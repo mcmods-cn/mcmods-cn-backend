@@ -1,0 +1,58 @@
+name: Build local release smoke image
+on:
+  push:
+    branches: ['qa/release-smoke-image-*']
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Exact source commit in this repository
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DECLARED_SOURCE: ${{ inputs.source_commit }}
+      REPOSITORY_NAME: ${{ github.event.repository.name }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and save image from exact application commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_commit="${DECLARED_SOURCE:-$(git rev-parse HEAD^)}"
+          [[ "$source_commit" =~ ^[a-f0-9]{40}$ ]]
+          git checkout --detach "$source_commit"
+          test -z "$(git status --porcelain)"
+          case "$REPOSITORY_NAME" in
+            mcmods-cn-backend) component=backend; args=() ;;
+            mcmods-cn-frontend)
+              component=frontend
+              args=(--build-arg NEXT_PUBLIC_API_BASE_URL=https://127.0.0.1:3348/service
+                    --build-arg NEXT_PUBLIC_SITE_URL=https://127.0.0.1:3348
+                    --build-arg NEXT_PUBLIC_YGGDRASIL_API_ROOT=https://127.0.0.1:3348/service/api/yggdrasil/)
+              ;;
+            *) exit 2 ;;
+          esac
+          tag="mcmods-local-$component:review-$source_commit"
+          out="$RUNNER_TEMP/local-smoke"
+          mkdir -m 700 "$out"
+          docker build --pull --label "org.opencontainers.image.revision=$source_commit" --label mcmods.review.project=nov24-release-smoke "${args[@]}" -t "$tag" .
+          docker inspect --type image --format '{{.Id}} {{.Os}} {{.Architecture}} {{.Config.User}}' "$tag" > "$out/image.txt"
+          git rev-parse HEAD HEAD^{tree} > "$out/source.txt"
+          docker save "$tag" | gzip -1 > "$out/image.tar.gz"
+          (cd "$out" && sha256sum image.tar.gz source.txt image.txt > SHA256SUMS)
+          echo "IMAGE_ARTIFACT=local-smoke-$component-$source_commit" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.IMAGE_ARTIFACT }}
+          path: ${{ runner.temp }}/local-smoke/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
