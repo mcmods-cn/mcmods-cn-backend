@@ -1,6 +1,10 @@
+import json
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
-from review_snapshot import INSPECTION_CATEGORIES, evaluate, file_category
+from review_snapshot import INSPECTION_CATEGORIES, REPOSITORIES, collect, evaluate, file_category
 
 
 COMMIT = "a" * 40
@@ -104,6 +108,41 @@ class ReviewSnapshotTests(unittest.TestCase):
                 self.assertFalse(verdict["reading"]["complete"])
                 self.assertFalse(verdict["semantic"]["declared"])
                 self.assertEqual(verdict["inspected"], expected_inspection)
+
+    def test_published_snapshot_replays_its_pins_and_review_declarations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            snapshots, declarations = {}, []
+            path = "app.py"
+            for repository in sorted(REPOSITORIES):
+                root = workspace / repository
+                root.mkdir()
+                subprocess.run(["git", "-C", root, "init", "-q"], check=True)
+                (root / path).write_text("print('checked')\n", encoding="utf-8")
+                subprocess.run(["git", "-C", root, "add", path], check=True)
+                subprocess.run(["git", "-C", root, "-c", "user.name=Review Fixture", "-c",
+                                "user.email=review@example.test", "-c", "commit.gpgsign=false",
+                                "commit", "-qm", "initial"], check=True)
+                commit = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+                blob = subprocess.check_output(["git", "-C", root, "rev-parse", f"HEAD:{path}"], text=True).strip()
+                snapshots[repository] = {"commit": commit, "default_owner": repository}
+                declarations.append({"repo": repository, "path": path, "commit": commit,
+                                     "blob_sha": blob, "read_ranges": [[1, 1]], "status": "reviewed",
+                                     "semantic_review": "The fixture prints a fixed line and writes no data."})
+
+            records = workspace / "declarations.json"
+            records.write_text(json.dumps(declarations), encoding="utf-8")
+            published = collect(workspace, snapshots, [records])
+            archive = workspace / "archive.json"
+            archive.write_text(json.dumps(published), encoding="utf-8")
+            replayed = collect(workspace, published["snapshots"], [archive])
+            self.assertEqual(replayed["counts"], published["counts"])
+            self.assertTrue(all(file["status"] == "reviewed" for file in replayed["files"]))
+
+            published["files"][0]["evidence"] = []
+            archive.write_text(json.dumps(published), encoding="utf-8")
+            replayed = collect(workspace, published["snapshots"], [archive])
+            self.assertEqual(replayed["files"][0]["status"], "pending")
 
 
 if __name__ == "__main__":

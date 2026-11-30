@@ -27,6 +27,8 @@
 
 剩下的两项 PostgreSQL 条件用例需要真实人机验证回执。在有效 Minecraft 会话中使用正式 remapped Fabric 和 Forge JAR 入世界并导出，再将同一未修改 ZIP 上传，完成独立审核和匿名核对。目标云服务、跨主机故障恢复和实体 GPU 的验收依赖目标环境。保留各次运行的原始失败与跳过，按[隔离验证说明](testing-isolated-environment.md)复跑对应用例。
 
+头像限流专项中，同一创作者遵守 `Retry-After` 等待 3,292 秒，原草稿再次提交得到 201。随后独立审核夹具持有的旧会话已到期，第四份审核返回 401，原专项整体仍失败。保留已通过的限流恢复证据，复跑时为同一独立审核者重新登录。[同账号限流原始运行](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/46450526917)
+
 ### 11 月 24 日复查记录
 
 2026-11-24 的复查起点为后端 `650a423d`、前端 `f7e2beed`、exporter `91b0fafe`。完整性检查按各仓实际 Git 树和内容哈希运行。新一轮逐行阅读、以前同哈希的记录、二进制与格式核验分别统计。发布时需配对实际验过的源码与产物。
@@ -104,7 +106,7 @@ PostgreSQL 18.6 上，131 条待解析 Mod 关系原需 268 次 SQL，已有目�
 
 保留期专项在 PostgreSQL 18.6 和受控 OSS 上等待真实十分钟。上传票据有效期间，原始上传对象仍可读，针对该对象键的 DELETE 请求为零。到期后两个 Worker 合计删除该原始键一次，并保留了审计身份。完整数据库门会条件跳过这项长测试；专项结果单列。复跑 `TestAuditGR001DefaultTicketRealExpiryRemovesOriginalPrivateBytesIntegration` 时按[测试环境说明](testing-isolated-environment.md)准备隔离资源。早先的同包旅程还观测到一次原始导入事件被投递两次，业务只产生一份导入修订和一笔配额。该次要求单次投递的运行退出 1。发行检查需要分别核对 stream 序号、数据库尝试、最终修订、通知和配额。[队列交付及恢复](queue-recovery.md)
 
-逐文件记录包含三个固定 Git SHA、每份文件的 Git blob、SHA-256、分类、连续阅读区间或格式核验依据。条目保留实际阅读者的职责与调用链记录。将三仓完整 Git 克隆放在同一目录，打开下列命令所在的后端仓库。命令会重新读取记录中的 Git 对象并检查区间，输出中单列运行验证。[逐文件记录](audit/current-review.json.gz) · [核对工具](../tools/audit/review_snapshot.py)
+逐文件记录包含三个固定 Git SHA、每份文件的 Git blob、SHA-256、分类、连续阅读区间或格式核验依据。条目保留实际阅读者的职责与调用链记录。将三仓完整 Git 克隆放在同一目录，在后端仓库运行下列命令。工具从归档提取逐份声明，重新读取对应 Git 对象并检查区间，运行验证在输出中单列。[逐文件记录](audit/current-review.json.gz) · [核对工具](../tools/audit/review_snapshot.py)
 
 ```sh
 work=$(mktemp -d)

@@ -175,13 +175,31 @@ def evaluate(records, commit, oid, sha256, lines, roots, *, reread=False, inspec
             "inspected": inspected, "evidence": current, "previous_evidence": sorted(set(stale))}
 
 
+def proof_declarations(value):
+    if not isinstance(value, dict) or value.get("format") != 1 or "snapshots" not in value:
+        yield from rows(value)
+        return
+
+    # A published inventory keeps the declarations that supported each file.
+    # Its aggregate status and read ranges cannot establish new evidence.
+    for file in rows(value):
+        for evidence in file.get("evidence", []):
+            yield {**{key: evidence[key] for key in REVIEW_FIELDS if key in evidence},
+                   "repo": file["repo"], "path": file["path"], "sha256": file["sha256"],
+                   "blob_sha": file["blob_sha"], "commit": evidence["commit"],
+                   "status": evidence["declared_status"], "read_ranges": evidence["read_ranges"],
+                   "semantic_review": evidence["semantic_basis"], "inspection": evidence["inspection"]}
+
+
 def collect(workspace, snapshots, proof_paths):
+    snapshots = {repo: {"commit": spec, "default_owner": repo} if isinstance(spec, str) else spec
+                 for repo, spec in snapshots.items()}
     roots = {repo: workspace / repo for repo in snapshots}
     if set(roots) != REPOSITORIES:
         raise ValueError("Snapshots must name all three repositories")
     proof = defaultdict(list)
     for path in sorted(proof_paths):
-        for row in rows(read_json(path)):
+        for row in proof_declarations(read_json(path)):
             repo, name = row.get("repo"), row.get("path")
             if repo not in roots or not isinstance(name, str) or not name or PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts:
                 raise ValueError(f"Invalid repository-relative proof path in {path.name}")
