@@ -4,6 +4,31 @@
 
 ## 当前版本与验收
 
+11 月 30 日复查使用后端 `7aebdf9a8814b2a7cd8923b0ee89bc89aebe1f45`、前端 `3be5ae9c5e994f99b3ed7bd6a67c299ff22779c0` 与 exporter `5d1e387155eb6a3dd4b3bd0e08c82ba053d363f2`。运行记录和导出包按各自产出提交标注。[前端状态与截图](https://github.com/mcmods-cn/mcmods-cn-frontend/blob/3be5ae9/docs/frontend-state-recovery.md) · [导出契约与复验步骤](https://github.com/mcmods-cn/mcmods_exporter/blob/5d1e387/docs/contract-validation.md)
+
+| 门禁 | 实际结果与范围 |
+| --- | --- |
+| PostgreSQL 全量 | Go 1.26.11、PostgreSQL 18.6、generation 172。100 批发现并执行 2,466 个顶层用例，2,425 通过、41 条件跳过、零失败，runner 退出 0。子用例 2,250 通过、1 条件跳过。专项验证按原用例名补齐 39 个顶层跳过和 1 个子用例跳过，原始跳过仍保留。重新初始化与备份恢复使用同一安装入口。[后端综合门](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45414396484) |
+| Redis、JetStream 与搜索 | 同一后端质量、并行 race、容器及真实服务专项通过。三个同机 JetStream 节点各保留独立数据，重复三次验证 leader 停机、订阅重连、原消息字节恢复和后续交付。目标跨主机网络仍需验收。[真实服务专项](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45414396419) |
+| 投稿与评论 | 简单项目和整合包收到 428 后可打开验证窗，取消后保留表单和基准修订。失效证明退出旧窗口，重新打开可加载验证脚本。迟到的评论回执只清理对应草稿，重新挂载的附件编辑器可以继续提交。真实 Chromium 的验证服务响应由夹具提供。[浏览器门](https://github.com/mcmods-cn/mcmods-cn-frontend/actions/runs/46460976435) · [截图与复跑](https://github.com/mcmods-cn/mcmods-cn-frontend/blob/3be5ae9/docs/ui/README.md) |
+| 发行运行 | 后端 `7aebdf9` 和前端 `7c0f461` 的 OCI 在隔离 Linux 上以配置 UID 65532 和 1001、零有效 capabilities 运行。真实 PostgreSQL、Redis、NATS、TLS 1.3、登录退出、一次通知交付及 6 项 Chromium 冒烟均通过。前端后继提交只更新浏览器夹具和说明。[前端镜像构建](https://github.com/mcmods-cn/mcmods-cn-frontend/actions/runs/46458180656) |
+| 导出与包生命周期 | 失败的 PNG 与 OBJ 不会替换完整文件，遗留私有暂存文件会阻止发布 ZIP。真实 Fabric 开发包经浏览器分片续传，完成请求只计一次配额，独立审核前匿名不可读，审核后公开配方、模型和 PNG 与原包相符。另一份已发布的小包在签名到期后删除了一次原件，公开派生文件仍可读。注册表分步写出后，实游戏对照的 13 份注册表和 6,322 项资源内容一致。[导出契约](https://github.com/mcmods-cn/mcmods_exporter/blob/5d1e387/docs/contract-validation.md) · [双加载器构建](https://github.com/mcmods-cn/mcmods_exporter/actions/runs/46460574656) |
+
+后端依赖扫描未发现应用可达的受影响符号。5 项记录属于已引入模块，未匹配实际导入的软件包。[扫描日志](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/46457818475)
+
+本次发行归档使用工作流制品 `15399475600`。Fabric 和 Forge 均在独立的 Minecraft 1.20.1 标准实例中被对应加载器识别。[JAR 下载与校验](https://github.com/mcmods-cn/mcmods_exporter/actions/runs/46460574656/artifacts/15399475600)
+
+| 加载器 | remapped JAR 的 SHA-256 |
+| --- | --- |
+| Fabric | `1712e74555d8ed82a4ea702135fcb43dbab3caea1d707427f4ee955bbf96323a` |
+| Forge | `a7b8df031c43497a475e698887dd23a6a1b5da924908e30a6832ae35f860b70e` |
+
+分步注册表写出的同输入对照使用 JDK 17、一个游戏 CPU 和 Mesa 软件渲染。写入单步最大值由 925.178 ms 降至 10.521 ms，注册表全部步骤耗时由 8,461 ms 升至 9,752 ms。两轮的活跃 tick P95 分别为 54.920 ms 与 56.107 ms，完整帧 P95 分别为 112.937 ms 与 80.239 ms。两轮最长的活跃 tick 都发生在注册表阶段，进程日志同时记录了约 1.89 s 和 1.57 s 的完整 GC 暂停。旧钩子未给每帧记录绝对时间，主机 CPU 和 I/O 计数也包含其他进程。该对照仅适用于实际使用的单核软件环境。[性能复验方法](https://github.com/mcmods-cn/mcmods_exporter/blob/5d1e387/docs/contract-validation.md#measuring-export-work-per-tick)
+
+剩下的两项 PostgreSQL 条件用例需要真实人机验证回执。在有效 Minecraft 会话中使用正式 remapped Fabric 和 Forge JAR 入世界并导出，再将同一未修改 ZIP 上传，完成独立审核和匿名核对。目标云服务、跨主机故障恢复和实体 GPU 的验收依赖目标环境。保留各次运行的原始失败与跳过，按[隔离验证说明](testing-isolated-environment.md)复跑对应用例。
+
+### 11 月 24 日复查记录
+
 2026-11-24 的复查起点为后端 `650a423d`、前端 `f7e2beed`、exporter `91b0fafe`。完整性检查按各仓实际 Git 树和内容哈希运行。新一轮逐行阅读、以前同哈希的记录、二进制与格式核验分别统计。发布时需配对实际验过的源码与产物。
 
 | 本次复查的业务链 | 复跑入口和验收范围 |
@@ -71,7 +96,7 @@ PostgreSQL 18.6 上，131 条待解析 Mod 关系原需 268 次 SQL，已有目�
 
 英文浅色桌面和简中深色窄屏中，掉落表保存按钮锁定后仍与可用状态逐像素相同。共享编辑器在 `c3ca2f2` 上为顶部与底部的原生按钮使用同一禁用样式。真实 Chromium 测得两处不透明度均从 1 降至 0.5，纠正输入后均恢复到 1。该版本的实际前端镜像配合 `2daeee3` 后端，也通过本机 TLS、登录退出、通知 Worker 和同一未改 ZIP 的续传、独立审核及匿名展示。[正式前端镜像](https://github.com/mcmods-cn/mcmods-cn-frontend/actions/runs/45403447980) · [截图、用例和输入](https://github.com/mcmods-cn/mcmods-cn-frontend/blob/6d8a8e8/docs/ui/README.md)
 
-后端 `0c9e61f` 的质量、并行 race、容器构建及四种服务专项均通过。真实服务专项为 31 项顶层和 6 项子用例，零跳过。完整 PostgreSQL 门使用独立数据库、全部发现的批次和逐名输出。维护者可从指定运行的 PostgreSQL 步骤分别核对各用例终态和 `DB_SUITE runner_exit`。此前本机冻结版本 `9cfab4d` 的完整门运行了 99 批，2,434 个顶层用例中有 2,372 个通过、21 个失败、41 个跳过，退出码为 1。对已暴露的配方查询、自动化回执、收藏额度及创作者修订夹具按各自版本留证。[当前完整数据库门](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45399009308) · [当前真实服务专项](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45399009326) · [当前 Go 依赖审计](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45399009317)
+后端 `0c9e61f` 的质量、并行 race、容器构建及四种服务专项均通过。真实服务专项为 31 项顶层和 6 项子用例，零跳过。完整 PostgreSQL 门使用独立数据库、全部发现的批次和逐名输出。维护者可从指定运行的 PostgreSQL 步骤分别核对各用例终态和 `DB_SUITE runner_exit`。此前本机冻结版本 `9cfab4d` 的完整门运行了 99 批，2,434 个顶层用例中有 2,372 个通过、21 个失败、41 个跳过，退出码为 1。对已暴露的配方查询、自动化回执、收藏额度及创作者修订夹具按各自版本留证。[当次完整数据库门](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45399009308) · [当次真实服务专项](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45399009326) · [当次 Go 依赖审计](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45399009317)
 
 较早的托管门 `840f009` 运行 100 批，顶层 2,411 通过、8 失败、41 跳过，子例 2,246 通过、1 失败、1 跳过，退出码 1。两份皮肤夹具只给写处理函数传入用户编号，生产实现重新检查活动会话后提前返回 401。`c853006` 用已签发的合成编辑员会话和具备对应写权限的合成所有者完成原有操作。定向 PostgreSQL 门的两项顶层、三项子例均通过，验证单连接更新成功写入，以及私有纹理冲突返回 409 后数据库保持原值。整门另按该次运行核对。[原完整门](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45391231761) · [修正两份夹具](https://github.com/mcmods-cn/mcmods-cn-backend/commit/c853006735612d3ce8cbe9d78d03ff99bd60d490) · [修正后的完整门](https://github.com/mcmods-cn/mcmods-cn-backend/actions/runs/45403881389)
 
