@@ -1,7 +1,7 @@
 name: Verify same-account creator avatar retry after quota expiry
 on:
   push:
-    branches: [qa/named-identity-natural-nov30]
+    branches: [qa/named-identity-reviewer-preflight-nov30, qa/named-identity-natural-reviewer-nov30]
 permissions:
   contents: read
 jobs:
@@ -19,6 +19,7 @@ jobs:
     env:
       CASE: creator
       CREATOR_KIND: natural
+      MCMODS_QA_EXPIRED_REVIEWER_ONLY: ${{ github.ref_name == 'qa/named-identity-reviewer-preflight-nov30' && '1' || '0' }}
       APP_ENV: test
       DATABASE_URL: postgres://postgres@127.0.0.1:5432/mcmods_test?sslmode=disable
       JWT_SECRET: isolated-provider-acceptance-only-signing-material
@@ -35,8 +36,10 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with: {go-version-file: code/go.mod, cache-dependency-path: code/go.sum}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        if: env.MCMODS_QA_EXPIRED_REVIEWER_ONLY != '1'
         with: {node-version: '24.19.0', cache: npm, cache-dependency-path: frontend/package-lock.json}
       - name: Install the locked frontend and Chromium
+        if: env.MCMODS_QA_EXPIRED_REVIEWER_ONLY != '1'
         working-directory: frontend
         run: |
           npm ci

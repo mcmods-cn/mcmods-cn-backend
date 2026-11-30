@@ -31,6 +31,19 @@ if test "${CREATOR_KIND:-}" = natural; then
 fi
 go test "${compile_flags[@]}" -c -o "$work/identity.test" ./internal/httpapi
 cd "$BASE/internal/httpapi"
+if test "${CREATOR_KIND:-}" = natural; then
+  reviewer_case=TestAuditOSS001ExpiredReviewerLogsInForTheSameIndependentApproval
+  reviewer_exit=0
+  go tool test2json -t -p mcmods-cn-backend/internal/httpapi "$work/identity.test" -test.v=test2json -test.count=1 -test.run "^$reviewer_case$" -test.timeout=120s > "$work/reviewer.private" || reviewer_exit=$?
+  jq -s --arg name "$reviewer_case" --argjson exit "$reviewer_exit" '{
+    fixture: $name,
+    exit: $exit,
+    events: [.[] | select(.Action != "output") | {Action, Test, Elapsed, Time}],
+    reauthenticated: any(.[]; .Action == "output" and (.Output | contains("expired reviewer HTTP 401, same reviewer real login/identity/approval each HTTP 200")))
+  }' "$work/reviewer.private" > "$pub/reviewer-preflight.json"
+  jq -e --arg name "$reviewer_case" '.exit == 0 and .reauthenticated and any(.events[]; .Action == "pass" and .Test == $name) and all(.events[]; .Action != "fail" and .Action != "skip")' "$pub/reviewer-preflight.json" >/dev/null
+  if test "${MCMODS_QA_EXPIRED_REVIEWER_ONLY:-}" = 1; then exit 0; fi
+fi
 go tool test2json -t -p mcmods-cn-backend/internal/httpapi "$work/identity.test" -test.v=test2json -test.count=1 -test.run "^$name$" -test.timeout="$test_deadline" > "$work/go.private" 2>&1 & service=$!
 front=''; gateway=''; finished=''
 finish(){
