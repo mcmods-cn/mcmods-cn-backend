@@ -176,17 +176,32 @@ def evaluate(records, commit, oid, sha256, lines, roots, *, reread=False, inspec
 
 
 def proof_declarations(value):
-    if not isinstance(value, dict) or value.get("format") != 1 or "snapshots" not in value:
+    if not isinstance(value, dict) or "format" not in value or "snapshots" not in value:
         yield from rows(value)
         return
 
+    files = value.get("files")
+    if type(value["format"]) is not int or value["format"] != 1 or not isinstance(files, list):
+        raise ValueError("Unsupported review inventory format")
+
     # A published inventory keeps the declarations that supported each file.
     # Its aggregate status and read ranges cannot establish new evidence.
-    for file in rows(value):
-        for evidence in file.get("evidence", []):
+    for file in files:
+        if not isinstance(file, dict):
+            raise ValueError("Expected a file in the review inventory")
+        declarations = file.get("evidence", [])
+        if not isinstance(declarations, list):
+            raise ValueError("Expected a list of review declarations")
+        sha256 = fingerprint(file, "sha256")
+        blob = fingerprint(file, "blob_sha")
+        if declarations and (len(sha256) != 64 or len(blob) != 40):
+            raise ValueError("Invalid hashes for a file with review declarations")
+        for evidence in declarations:
+            if not isinstance(evidence, dict):
+                raise ValueError("Expected an object for each review declaration")
             yield {**{key: evidence[key] for key in REVIEW_FIELDS if key in evidence},
-                   "repo": file["repo"], "path": file["path"], "sha256": file["sha256"],
-                   "blob_sha": file["blob_sha"], "commit": evidence["commit"],
+                   "repo": file["repo"], "path": file["path"], "sha256": sha256,
+                   "blob_sha": blob, "commit": evidence["commit"],
                    "status": evidence["declared_status"], "read_ranges": evidence["read_ranges"],
                    "semantic_review": evidence["semantic_basis"], "inspection": evidence["inspection"]}
 

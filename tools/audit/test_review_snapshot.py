@@ -139,6 +139,17 @@ class ReviewSnapshotTests(unittest.TestCase):
             self.assertEqual(replayed["counts"], published["counts"])
             self.assertTrue(all(file["status"] == "reviewed" for file in replayed["files"]))
 
+            first_file = published["files"][0]
+            for label, invalid in (
+                ("format", {**published, "format": True}),
+                ("file", {**published, "files": [None]}),
+                ("hash", {**published, "files": [{**first_file, "sha256": "invalid"}]}),
+            ):
+                with self.subTest(label=label):
+                    archive.write_text(json.dumps(invalid), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        collect(workspace, published["snapshots"], [archive])
+
             published["files"][0]["evidence"] = []
             archive.write_text(json.dumps(published), encoding="utf-8")
             replayed = collect(workspace, published["snapshots"], [archive])
