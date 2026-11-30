@@ -1,17 +1,13 @@
-name: Verify live skin, transfer, avatar and AI configuration
+name: Verify same-account creator avatar retry after quota expiry
 on:
   push:
-    branches: [qa/named-identity-journeys-nov24]
+    branches: [qa/named-identity-natural-nov30]
 permissions:
   contents: read
 jobs:
   live-provider:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        kind: [author, team, natural]
     services:
       postgres:
         image: postgres:18.6
@@ -22,7 +18,7 @@ jobs:
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 25
     env:
       CASE: creator
-      CREATOR_KIND: ${{ matrix.kind }}
+      CREATOR_KIND: natural
       APP_ENV: test
       DATABASE_URL: postgres://postgres@127.0.0.1:5432/mcmods_test?sslmode=disable
       JWT_SECRET: isolated-provider-acceptance-only-signing-material
@@ -31,9 +27,9 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with: {path: harness, persist-credentials: false}
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
-        with: {path: code, ref: 214195c8984b19d516044c7716c076278b7c6f77, persist-credentials: false}
+        with: {path: code, ref: 7aebdf9a8814b2a7cd8923b0ee89bc89aebe1f45, persist-credentials: false}
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
-        with: {repository: mcmods-cn/mcmods-cn-frontend, path: frontend, ref: 7fd79235539a048c65dc5fda42929fd166d61385, persist-credentials: false}
+        with: {repository: mcmods-cn/mcmods-cn-frontend, path: frontend, ref: 45a8b79f191dd3659ce9cd9474e59634c7193a4b, persist-credentials: false}
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with: {repository: mcmods-cn/mcmods_exporter, path: exporter, ref: 1e00e8b302d5c514cbc2204a556a610bc944c9da, persist-credentials: false}
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
@@ -55,7 +51,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: identity-${{ matrix.kind }}
+          name: identity-natural
           path: |
             ${{ runner.temp }}/identity-public/
           if-no-files-found: warn

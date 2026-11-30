@@ -101,16 +101,24 @@ try{
    assert.ok(Number.isInteger(seconds)&&seconds>60&&seconds<=3600);
    const expectedDraft=saved.request().postDataJSON(),started=Date.now(),priorPage=q.url();
    assert.equal(expectedDraft.avatarFileId,fileId);
+   await fs.writeFile(path.join(run,'rate-window.json'),JSON.stringify({observedUTC:new Date(started).toISOString(),httpStatus:429,code:body.code,retryAfter:seconds}),{mode:0o600});
+   step('dismiss the creator quota notice');
+   assert.ok(typeof body.error==='string'&&body.error.trim());
+   const notice=q.getByRole('alertdialog').filter({hasText:body.error});
+   await notice.getByText(body.error,{exact:true}).waitFor();
+   await notice.getByRole('button',{name:'Close',exact:true}).click();
+   await notice.waitFor({state:'hidden'});
+   assert.equal(await name.inputValue(),expectedDraft.name);
    step('same actor and draft await real Retry-After');
    console.log('Waiting for the observed creator-write Retry-After:',seconds,'seconds');
-   await fs.writeFile(path.join(run,'rate-window.json'),JSON.stringify({observedUTC:new Date(started).toISOString(),httpStatus:429,code:body.code,retryAfter:seconds}),{mode:0o600});
    await sleep(seconds*1000+1000);assert.ok(Date.now()-started>=seconds*1000);
    assert.equal(q.url(),priorPage);
+   assert.equal(await name.inputValue(),expectedDraft.name);
    const current=await q.evaluate(async()=>{const r=await fetch('/api/v1/auth/me',{credentials:'include',cache:'no-store'});return {status:r.status,id:(await r.json()).data?.id}});
    assert.equal(current.status,200);assert.equal(current.id,credentials.publicId);
    step('same actor submit after expiry');saved=await submitCreator();assert.deepEqual(saved.request().postDataJSON(),expectedDraft);
    journey.push({action:'ordinary-quota-retry',initial:429,retryAfterSeconds:seconds,actualWaitMs:Date.now()-started,
-    sameActor:true,sameDraft:true,sameDatabase:true,terminal:saved.status(),startedUTC:new Date(started).toISOString(),retriedUTC:new Date().toISOString()});
+    closedRateNotice:true,sameActor:true,sameDraft:true,sameDatabase:true,terminal:saved.status(),startedUTC:new Date(started).toISOString(),retriedUTC:new Date().toISOString()});
   }
   assert.equal(saved.status(),action==='edit'?200:201);
   const payload=saved.request().postDataJSON(),result=(await saved.json()).data;
