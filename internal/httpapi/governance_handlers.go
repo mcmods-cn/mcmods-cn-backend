@@ -371,10 +371,11 @@ func (s *Server) reportTargetSnapshot(
 }
 
 func reportCommentAttachmentSnapshots(ctx context.Context, queryer reportSnapshotQueryer, commentID int64) ([]map[string]any, error) {
-	rows, err := queryer.Query(ctx, `select file.public_id,file.original_name,file.content_type,file.size_bytes,file.sha256,
-		share.public_code,share.status
-		from comment_log_bindings binding join oss_files file on file.id=binding.attachment_file_id
-		left join log_shares share on share.id=binding.log_share_id
+	rows, err := queryer.Query(ctx, `select file.public_id,coalesce(nullif(file.source_original_name,''),file.original_name),file.content_type,file.size_bytes,file.sha256,
+		binding.kind,binding.processing_status,file.status,file.scan_status,share.public_code,share.status
+		from comment_attachments binding join oss_files file on file.id=binding.attachment_file_id
+		left join comment_log_bindings log_binding on log_binding.comment_id=binding.comment_id and log_binding.attachment_file_id=binding.attachment_file_id
+		left join log_shares share on share.id=log_binding.log_share_id
 		where binding.comment_id=$1 order by binding.created_at,binding.attachment_file_id`, commentID)
 	if err != nil {
 		return nil, err
@@ -384,13 +385,15 @@ func reportCommentAttachmentSnapshots(ctx context.Context, queryer reportSnapsho
 	for rows.Next() {
 		var publicID, originalName, contentType, sha256 string
 		var sizeBytes int64
+		var kind, processingStatus, fileStatus, scanStatus string
 		var logShareCode, logShareStatus *string
-		if err = rows.Scan(&publicID, &originalName, &contentType, &sizeBytes, &sha256, &logShareCode, &logShareStatus); err != nil {
+		if err = rows.Scan(&publicID, &originalName, &contentType, &sizeBytes, &sha256, &kind, &processingStatus, &fileStatus, &scanStatus, &logShareCode, &logShareStatus); err != nil {
 			return nil, err
 		}
 		items = append(items, map[string]any{
 			"public_id": publicID, "original_name": originalName, "content_type": contentType,
 			"size_bytes": sizeBytes, "sha256": sha256,
+			"kind": kind, "processing_status": processingStatus, "file_status": fileStatus, "scan_status": scanStatus,
 			"log_share_code": logShareCode, "log_share_status": logShareStatus,
 		})
 	}
@@ -1073,7 +1076,16 @@ func (s *Server) moderationHideTarget(ctx context.Context, tx pgx.Tx, targetType
 		if kind == "bug" {
 			kind = "issue"
 		}
-		return expectModerationUpdate(tx.Exec(ctx, `update community_posts set status='deleted',updated_at=now() where public_id=$1 and kind=$2 and status='active'`, publicID, kind))
+		var postID int64
+		err := tx.QueryRow(ctx, `update community_posts set status='deleted',updated_at=now() where public_id=$1 and kind=$2 and status='active' returning id`, publicID, kind).Scan(&postID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return governanceActionInputError("举报目标不存在、已经隐藏或状态已变化")
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `select register_deleted_bounty_refund($1)`, postID)
+		return err
 	case "skin":
 		var assetID int64
 		var blobHash string

@@ -293,11 +293,7 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	storageClient, storageConfig, err := s.ossClient(r.Context())
-	if err != nil {
-		writeYggdrasilInternalError(w)
-		return
-	}
+	storageClient, storageConfig, storageErr := s.ossClient(r.Context())
 
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -320,7 +316,8 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilError(w, http.StatusForbidden, "ForbiddenOperationException", "Account is unavailable.", "")
 		return
 	}
-	assetLimit, err = authorizeYggdrasilTextureSessionTx(r.Context(), tx, yggdrasilBearerToken(r), userID, profileID)
+	var profileVisibility string
+	assetLimit, profileVisibility, err = authorizeYggdrasilTextureSessionTx(r.Context(), tx, yggdrasilBearerToken(r), userID, profileID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeYggdrasilError(w, http.StatusUnauthorized, "UnauthorizedException", "Invalid access token.", "")
@@ -330,10 +327,27 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var assetID int64
-	err = tx.QueryRow(r.Context(), `select id from skin_assets
+	var assetVisibility string
+	err = tx.QueryRow(r.Context(), `select id,visibility from skin_assets
 		where owner_id=$1 and blob_hash=$2 and kind=$3 and model=$4 and status='active' and review_status='approved'
-		order by id desc limit 1 for update`, userID, texture.Hash, kind, model).Scan(&assetID)
-	if errors.Is(err, pgx.ErrNoRows) {
+		order by (visibility='private' and $5<>'private'),id desc limit 1 for update`, userID, texture.Hash, kind, model, profileVisibility).Scan(&assetID, &assetVisibility)
+	createAsset := errors.Is(err, pgx.ErrNoRows)
+	if err != nil && !createAsset {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	if createAsset {
+		assetVisibility = "private"
+	}
+	if !skinProfileAllowsTexture(profileVisibility, assetVisibility) {
+		writeYggdrasilError(w, http.StatusConflict, "ForbiddenOperationException", errPrivateSkinProfileConflict.Error(), "")
+		return
+	}
+	if createAsset {
+		if storageErr != nil {
+			writeYggdrasilInternalError(w)
+			return
+		}
 		assetCount, recentCreates, usageErr := readSkinCreationUsage(r.Context(), tx, userID)
 		if usageErr != nil {
 			writeYggdrasilInternalError(w)
@@ -422,7 +436,7 @@ func (s *Server) yggdrasilDeleteTexture(w http.ResponseWriter, r *http.Request) 
 		writeYggdrasilError(w, http.StatusForbidden, "ForbiddenOperationException", "Account is unavailable.", "")
 		return
 	}
-	if _, err = authorizeYggdrasilTextureSessionTx(r.Context(), tx, yggdrasilBearerToken(r), userID, profileID); err != nil {
+	if _, _, err = authorizeYggdrasilTextureSessionTx(r.Context(), tx, yggdrasilBearerToken(r), userID, profileID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeYggdrasilError(w, http.StatusUnauthorized, "UnauthorizedException", "Invalid access token.", "")
 		} else {
@@ -451,32 +465,33 @@ func (s *Server) yggdrasilDeleteTexture(w http.ResponseWriter, r *http.Request) 
 // order: account, profile, then token. Keep these locks through the write so
 // revocation, credential rotation and profile deletion cannot pass between the
 // authorization check and the texture mutation.
-func authorizeYggdrasilTextureSessionTx(ctx context.Context, tx pgx.Tx, token string, userID, profileID int64) (int, error) {
+func authorizeYggdrasilTextureSessionTx(ctx context.Context, tx pgx.Tx, token string, userID, profileID int64) (int, string, error) {
 	var lockedID int64
+	var visibility string
 	if err := tx.QueryRow(ctx, `select user_id from yggdrasil_accounts
 		where user_id=$1 and enabled=true for update`, userID).Scan(&lockedID); err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	if err := tx.QueryRow(ctx, `select id from player_profiles
-		where id=$1 and user_id=$2 and status='active' for update`, profileID, userID).Scan(&lockedID); err != nil {
-		return 0, err
+	if err := tx.QueryRow(ctx, `select visibility from player_profiles
+		where id=$1 and user_id=$2 and status='active' for update`, profileID, userID).Scan(&visibility); err != nil {
+		return 0, "", err
 	}
 	if err := tx.QueryRow(ctx, `with locked_token as materialized (
 		select id,status,expires_at from yggdrasil_tokens
 		where access_token_hash=$1 and user_id=$2 and player_profile_id=$3 for update
 	) select id from locked_token where status='active' and expires_at>clock_timestamp()`,
 		hashYggdrasilToken(token), userID, profileID).Scan(&lockedID); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	resolved, err := resolveUsersRootPermissionsQuery(ctx, tx, []int64{userID})
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	actor := security.Claims{Subject: userID, PermissionRules: resolved[userID].Permissions}
 	if !claimsAllow(actor, yggdrasilLoginPermission) || claimsExplicitlyAllow(actor, "account.banned") {
-		return 0, pgx.ErrNoRows
+		return 0, "", pgx.ErrNoRows
 	}
-	return skinAssetLimit(actor.PermissionRules), nil
+	return skinAssetLimit(actor.PermissionRules), visibility, nil
 }
 
 func (s *Server) authorizeYggdrasilTextureChange(r *http.Request, uuid string) (int64, int64, bool) {

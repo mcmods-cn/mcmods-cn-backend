@@ -98,8 +98,8 @@ func retryAITaskDeliveryTx(ctx context.Context, tx pgx.Tx, taskUID string, claim
 	if _, err = tx.Exec(ctx, `update ai_tasks set queued_at=now(),updated_at=now() where id=$1`, taskID); err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(ctx, `insert into app_logs(category,level,action,target,payload)
-	 values('security','warning','ai_delivery_retried',$1,jsonb_build_object(
+	_, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,payload)
+	 values('security','warn',$2,'ai_delivery_retried',$1,jsonb_build_object(
 	 'actorUserId',$2::bigint,'eventId',$3::text,'deadLetterId',$4::bigint))`, taskUID, operator.Subject, eventID, deadID)
 	return eventID, err
 }

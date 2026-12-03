@@ -608,6 +608,16 @@ func (s *Server) mutateSticker(w http.ResponseWriter, r *http.Request, update bo
 			writeError(w, 409, "sticker changed while its image was being locked")
 			return
 		}
+	}
+	actor, ok := requireCurrentWritePermission(w, r, tx, "sticker.manage")
+	if !ok {
+		return
+	}
+	if (!update || image.FileID > 0) && !claimsAllow(actor, "sticker.upload") {
+		writeError(w, 403, "sticker upload permission is required")
+		return
+	}
+	if update {
 		if image.FileID > 0 {
 			_, err = tx.Exec(r.Context(), `update stickers set image_file_id=$2,mime_type=$3,width=$4,height=$5,file_size=$6,checksum=$7,status=$8,sort_order=$9,updated_at=now() where id=$1`, stickerID, image.FileID, image.ContentType, image.Width, image.Height, image.Size, image.SHA256, status, request.SortOrder)
 		} else {
@@ -618,7 +628,7 @@ func (s *Server) mutateSticker(w http.ResponseWriter, r *http.Request, update bo
 			writeAPIError(w, 400, "STICKER_IMAGE_REQUIRED", "a validated PNG or GIF is required", 0, nil)
 			return
 		}
-		err = tx.QueryRow(r.Context(), `insert into stickers(pack_id,code,image_file_id,mime_type,width,height,file_size,checksum,status,sort_order,created_by) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`, packID, code, image.FileID, image.ContentType, image.Width, image.Height, image.Size, image.SHA256, status, request.SortOrder, currentClaims(r).Subject).Scan(&stickerID)
+		err = tx.QueryRow(r.Context(), `insert into stickers(pack_id,code,image_file_id,mime_type,width,height,file_size,checksum,status,sort_order,created_by) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`, packID, code, image.FileID, image.ContentType, image.Width, image.Height, image.Size, image.SHA256, status, request.SortOrder, actor.Subject).Scan(&stickerID)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 404, "sticker does not exist")

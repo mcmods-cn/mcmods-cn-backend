@@ -519,6 +519,10 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !validModSiteID(request.Snapshot.SiteID) {
+		writeError(w, http.StatusBadRequest, errSimpleProjectRevisionSiteID.Error())
+		return
+	}
 	if err = ensureSimpleProjectSiteIDAvailable(r.Context(), s.db, projectType, request.Snapshot.SiteID, current.ID); err != nil {
 		if errors.Is(err, errSimpleProjectSiteIDTaken) {
 			writeError(w, http.StatusConflict, "project site ID is already used")
@@ -830,8 +834,13 @@ func writeSimpleProjectParentValidationError(w http.ResponseWriter, err error) {
 	}
 }
 
+var errSimpleProjectRevisionSiteID = errors.New("project revision requires a valid site ID")
+
 func applySimpleProjectSnapshotTx(ctx context.Context, tx pgx.Tx, projectID, revisionID, actorID int64,
 	canManageAuthors, canManageTeams bool, snapshot simpleProjectSnapshot) error {
+	if !validModSiteID(snapshot.SiteID) {
+		return errSimpleProjectRevisionSiteID
+	}
 	if err := checkProjectRevisionModerationTx(ctx, tx, simpleProjectAggregate, projectID); err != nil {
 		return err
 	}

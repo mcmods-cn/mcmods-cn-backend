@@ -243,87 +243,152 @@ func (c *Cache) ChatPresence(ctx context.Context, userID int64) (int64, bool) {
 	return entry.conversationID, true
 }
 
+// A PostgreSQL snapshot may already include a committed change whose cache
+// notification is still in transit. Writers invalidate instead of adding a
+// delta to a snapshot with an unknown commit boundary.
 func (c *Cache) LoadUnread(ctx context.Context, userID int64, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
 	if c == nil || userID <= 0 {
 		return loader(ctx)
 	}
-	var epoch int64
-	shared := c.redis != nil && c.cfg.UnreadCounterEnabled
-	if shared {
-		key, _ := c.redisKey("unread:user:" + strconv.FormatInt(userID, 10))
-		started := time.Now()
-		pipe := c.redis.Pipeline()
-		version := pipe.Get(ctx, c.prefix+"unread:global-epoch")
-		hash := pipe.HGetAll(ctx, key)
-		_, err := pipe.Exec(ctx)
-		c.recordRedisResult(started, err)
-		var versionErr error
-		epoch, versionErr = version.Int64()
-		// A missing epoch represents zero until the first broadcast.
-		shared = hash.Err() == nil && (versionErr == nil || errors.Is(versionErr, redis.Nil))
-		if shared {
-			fields := hash.Val()
-			storedEpoch, epochErr := strconv.ParseInt(fields["epoch"], 10, 64)
-			notifications, notificationErr := strconv.ParseInt(fields["notifications"], 10, 64)
-			messages, messageErr := strconv.ParseInt(fields["messages"], 10, 64)
-			if fields["version"] == "2" && epochErr == nil && notificationErr == nil && messageErr == nil && storedEpoch == epoch {
-				c.metrics.redisHits.Add(1)
-				value := UnreadSummary{Notifications: max(notifications, 0), Messages: max(messages, 0)}
-				c.storeLocalUnread(userID, value, epoch, c.cfg.UnreadTTL)
-				c.metrics.hits.Add(1)
-				return value, nil
-			}
-			c.metrics.redisMisses.Add(1)
-		}
+	value, err := c.unreadSnapshot(ctx, userID, loader)
+	if errors.Is(err, redis.TxFailedErr) {
+		// A writer changed the generation during the query. Read fresh facts
+		// without repopulating this contested entry.
+		return loader(ctx)
 	}
-	// Only use the replica's copy during local operation or a Redis outage.
-	// A missing shared hash may be another writer's explicit invalidation.
-	if !shared {
-		c.mu.Lock()
-		epoch = c.unreadEpoch
-		entry, ok := c.unread[userID]
+	return value, err
+}
+
+var errUnreadCacheMiss = errors.New("unread summary is not cached")
+
+func (c *Cache) unreadSnapshot(ctx context.Context, userID int64, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
+	if c.redis != nil && c.cfg.UnreadCounterEnabled {
+		return c.sharedUnreadSnapshot(ctx, userID, loader)
+	}
+	c.mu.Lock()
+	epoch := c.unreadEpoch
+	entry := c.unread[userID]
+	if entry.epoch == epoch && entry.loadID == 0 && time.Now().Before(entry.expiresAt) {
 		c.mu.Unlock()
-		if ok && time.Now().Before(entry.expiresAt) && entry.epoch == epoch {
-			c.metrics.hits.Add(1)
-			return UnreadSummary{Notifications: entry.notifications, Messages: entry.messages}, nil
-		}
+		c.metrics.hits.Add(1)
+		return UnreadSummary{Notifications: entry.notifications, Messages: entry.messages}, nil
 	}
+	if loader == nil {
+		c.mu.Unlock()
+		return UnreadSummary{}, errUnreadCacheMiss
+	}
+	// The fill token lives in the bounded cache. Expiry, eviction and
+	// invalidation all make a stale loader's token unusable.
+	c.unreadLoadID++
+	token := c.unreadLoadID
+	c.putLocalUnreadLocked(userID, unreadEntry{epoch: epoch, loadID: token, expiresAt: time.Now().Add(c.unreadTTL())})
+	c.mu.Unlock()
+
+	value, err := c.loadUnreadTruth(ctx, loader)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.unread[userID].loadID != token || c.unreadEpoch != epoch {
+		if err != nil {
+			return UnreadSummary{}, err
+		}
+		return UnreadSummary{}, redis.TxFailedErr
+	}
+	if err != nil {
+		delete(c.unread, userID)
+		return UnreadSummary{}, err
+	}
+	c.storeLocalUnreadLocked(userID, value, epoch)
+	return value, nil
+}
+
+func (c *Cache) loadUnreadTruth(ctx context.Context, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
 	c.metrics.misses.Add(1)
 	c.metrics.postgresLoads.Add(1)
 	c.metrics.unreadRebuilds.Add(1)
 	value, err := loader(ctx)
-	if err != nil {
-		return UnreadSummary{}, err
-	}
 	value.Notifications = max(value.Notifications, 0)
 	value.Messages = max(value.Messages, 0)
-	c.SetUnread(ctx, userID, value, epoch)
+	return value, err
+}
+
+func (c *Cache) sharedUnreadSnapshot(ctx context.Context, userID int64, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
+	key, _ := c.redisKey("unread:user:" + strconv.FormatInt(userID, 10))
+	epochKey := c.prefix + "unread:global-epoch"
+	var value UnreadSummary
+	var epoch int64
+	var loadErr error
+	started := time.Now()
+	err := c.redis.Watch(ctx, func(tx *redis.Tx) error {
+		pipe := tx.Pipeline()
+		version := pipe.Get(ctx, epochKey)
+		hash := pipe.HGetAll(ctx, key)
+		_, err := pipe.Exec(ctx)
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return err
+		}
+		if epoch, err = version.Int64(); err != nil && !errors.Is(err, redis.Nil) {
+			return err
+		}
+		fields, err := hash.Result()
+		if err != nil {
+			return err
+		}
+		notifications, nErr := strconv.ParseInt(fields["notifications"], 10, 64)
+		messages, mErr := strconv.ParseInt(fields["messages"], 10, 64)
+		if fields["version"] == "2" && fields["epoch"] == strconv.FormatInt(epoch, 10) && nErr == nil && mErr == nil {
+			c.metrics.redisHits.Add(1)
+			c.metrics.hits.Add(1)
+			value = UnreadSummary{Notifications: max(0, notifications), Messages: max(0, messages)}
+			return nil
+		}
+		c.metrics.redisMisses.Add(1)
+		if loader == nil {
+			return errUnreadCacheMiss
+		}
+		if value, loadErr = c.loadUnreadTruth(ctx, loader); loadErr != nil {
+			return loadErr
+		}
+		_, err = tx.TxPipelined(ctx, func(batch redis.Pipeliner) error {
+			batch.HSet(ctx, key, "version", "2", "epoch", epoch, "notifications", value.Notifications, "messages", value.Messages)
+			batch.Expire(ctx, key, c.unreadTTL())
+			return nil
+		})
+		return err
+	}, epochKey, key)
+	if loadErr != nil || errors.Is(err, errUnreadCacheMiss) || errors.Is(err, redis.TxFailedErr) {
+		return UnreadSummary{}, err
+	}
+	c.recordRedisResult(started, err)
+	if err != nil {
+		// Without a shared generation, a process-local copy cannot observe a
+		// peer's commit. Serve the authoritative query during the outage.
+		if loader == nil {
+			return UnreadSummary{}, err
+		}
+		return c.loadUnreadTruth(ctx, loader)
+	}
+	c.mu.Lock()
+	c.storeLocalUnreadLocked(userID, value, epoch)
+	c.mu.Unlock()
 	return value, nil
 }
 
-// ReconcileUnread compares a cached derivative with PostgreSQL truth and
-// replaces drifted values. A cache miss is rebuilt but is not counted as drift.
+// Reconciliation truth is an earlier batch snapshot. Only invalidate observed
+// drift; the next reader takes a fresh snapshot and fences its fill.
 func (c *Cache) ReconcileUnread(ctx context.Context, userID int64, truth UnreadSummary) (bool, error) {
 	if c == nil || userID <= 0 {
 		return false, nil
 	}
 	c.metrics.unreadCalibrations.Add(1)
-	loadedTruth := false
-	current, err := c.LoadUnread(ctx, userID, func(context.Context) (UnreadSummary, error) {
-		loadedTruth = true
-		return truth, nil
-	})
-	if err != nil || loadedTruth {
-		return false, err
-	}
-	drifted := current.Notifications != truth.Notifications || current.Messages != truth.Messages
-	if !drifted {
+	current, err := c.unreadSnapshot(ctx, userID, nil)
+	if errors.Is(err, errUnreadCacheMiss) {
 		return false, nil
 	}
+	if err != nil || current == truth {
+		return false, err
+	}
 	c.metrics.unreadDrifts.Add(1)
-	c.InvalidateUnread(ctx, userID)
-	_, err = c.LoadUnread(ctx, userID, func(context.Context) (UnreadSummary, error) { return truth, nil })
-	return true, err
+	return true, c.invalidateUnread(ctx, userID)
 }
 
 // UnreadReconciliationCandidates returns a rotating, bounded sample of live
@@ -343,7 +408,9 @@ func (c *Cache) UnreadReconciliationCandidates(limit int) []int64 {
 			delete(c.unread, userID)
 			continue
 		}
-		ids = append(ids, userID)
+		if entry.loadID == 0 {
+			ids = append(ids, userID)
+		}
 	}
 	if len(ids) == 0 {
 		c.unreadSampleCursor = 0
@@ -363,83 +430,38 @@ func (c *Cache) UnreadReconciliationCandidates(limit int) []int64 {
 	return sample
 }
 
-func (c *Cache) SetUnread(ctx context.Context, userID int64, value UnreadSummary, epoch int64) {
-	if c == nil || userID <= 0 {
-		return
+func (c *Cache) unreadTTL() time.Duration {
+	if c.cfg.UnreadTTL > 0 {
+		return c.cfg.UnreadTTL
 	}
-	if epoch < 0 {
-		epoch = 0
-	}
-	ttl := c.cfg.UnreadTTL
-	if ttl <= 0 {
-		ttl = 5 * time.Minute
-	}
-	value.Notifications = max(value.Notifications, 0)
-	value.Messages = max(value.Messages, 0)
-	c.storeLocalUnread(userID, value, epoch, ttl)
-	if c.redis == nil || !c.cfg.UnreadCounterEnabled {
-		return
-	}
-	key, valid := c.redisKey("unread:user:" + strconv.FormatInt(userID, 10))
-	if !valid {
-		return
-	}
-	started := time.Now()
-	pipe := c.redis.Pipeline()
-	pipe.HSet(ctx, key, "notifications", value.Notifications, "messages", value.Messages, "epoch", epoch, "version", "2")
-	pipe.Expire(ctx, key, ttl)
-	_, err := pipe.Exec(ctx)
-	c.recordRedisResult(started, err)
-}
-
-func (c *Cache) AdjustUnread(ctx context.Context, userID int64, field string, delta int64) {
-	if c == nil || userID <= 0 || (field != "notifications" && field != "messages") || delta == 0 {
-		return
-	}
-	epoch := c.currentUnreadEpoch(ctx)
-	c.mu.Lock()
-	if entry, ok := c.unread[userID]; ok && time.Now().Before(entry.expiresAt) && entry.epoch == epoch {
-		if field == "notifications" {
-			entry.notifications = max(entry.notifications+delta, 0)
-		} else {
-			entry.messages = max(entry.messages+delta, 0)
-		}
-		c.unread[userID] = entry
-	}
-	c.mu.Unlock()
-	if c.redis == nil || !c.cfg.UnreadCounterEnabled {
-		return
-	}
-	key, valid := c.redisKey("unread:user:" + strconv.FormatInt(userID, 10))
-	if !valid {
-		return
-	}
-	ttl := c.cfg.UnreadTTL
-	if ttl <= 0 {
-		ttl = 5 * time.Minute
-	}
-	started := time.Now()
-	// A delta knows only one count and cannot rebuild a stale snapshot.
-	_, err := c.redis.Eval(ctx, `
-if redis.call('EXISTS',KEYS[1])==0 then return -1 end
-if redis.call('HGET',KEYS[1],'version')~='2' then return -1 end
-if redis.call('HGET',KEYS[1],'epoch')~=ARGV[3] then return -1 end
-local value=redis.call('HINCRBY',KEYS[1],ARGV[1],ARGV[2])
-if value<0 then value=0 redis.call('HSET',KEYS[1],ARGV[1],0) end
-redis.call('PEXPIRE',KEYS[1],ARGV[4])
-return value
-`, []string{key}, field, delta, epoch, ttl.Milliseconds()).Result()
-	c.recordRedisResult(started, err)
+	return 5 * time.Minute
 }
 
 func (c *Cache) InvalidateUnread(ctx context.Context, userID int64) {
-	if c == nil || userID <= 0 {
-		return
+	if c != nil && userID > 0 {
+		_ = c.invalidateUnread(ctx, userID)
 	}
+}
+
+func (c *Cache) invalidateUnread(ctx context.Context, userID int64) error {
 	c.mu.Lock()
 	delete(c.unread, userID)
 	c.mu.Unlock()
-	c.Delete(ctx, "unread:user:"+strconv.FormatInt(userID, 10))
+	if c.redis == nil || !c.cfg.UnreadCounterEnabled {
+		return nil
+	}
+	key, _ := c.redisKey("unread:user:" + strconv.FormatInt(userID, 10))
+	// Even a missing key must register a mutation for concurrent WATCH
+	// readers. This tombstone carries no partial counts and expires normally.
+	started := time.Now()
+	_, err := c.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.HIncrBy(ctx, key, "generation", 1)
+		pipe.HDel(ctx, key, "version", "notifications", "messages", "epoch")
+		pipe.Expire(ctx, key, c.unreadTTL())
+		return nil
+	})
+	c.recordRedisResult(started, err)
+	return err
 }
 
 func (c *Cache) BumpUnreadEpoch(ctx context.Context) int64 {
@@ -466,32 +488,11 @@ func (c *Cache) BumpUnreadEpoch(ctx context.Context) int64 {
 	return epoch
 }
 
-func (c *Cache) currentUnreadEpoch(ctx context.Context) int64 {
-	if c.redis != nil && c.cfg.UnreadCounterEnabled {
-		key, valid := c.redisKey("unread:global-epoch")
-		if valid {
-			started := time.Now()
-			value, err := c.redis.Get(ctx, key).Int64()
-			c.recordRedisResult(started, err)
-			if err == nil {
-				return value
-			}
-			if errors.Is(err, redis.Nil) {
-				return 0
-			}
-		}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.unreadEpoch
+func (c *Cache) storeLocalUnreadLocked(userID int64, value UnreadSummary, epoch int64) {
+	c.putLocalUnreadLocked(userID, unreadEntry{notifications: value.Notifications, messages: value.Messages, epoch: epoch, expiresAt: time.Now().Add(c.unreadTTL())})
 }
 
-func (c *Cache) storeLocalUnread(userID int64, value UnreadSummary, epoch int64, ttl time.Duration) {
-	if ttl <= 0 {
-		ttl = 5 * time.Minute
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *Cache) putLocalUnreadLocked(userID int64, entry unreadEntry) {
 	if _, exists := c.unread[userID]; !exists && len(c.unread) >= maxLocalEntries {
 		now := time.Now()
 		for id, entry := range c.unread {
@@ -506,5 +507,5 @@ func (c *Cache) storeLocalUnread(userID int64, value UnreadSummary, epoch int64,
 			}
 		}
 	}
-	c.unread[userID] = unreadEntry{notifications: value.Notifications, messages: value.Messages, epoch: epoch, expiresAt: time.Now().Add(ttl)}
+	c.unread[userID] = entry
 }

@@ -28,7 +28,7 @@ func TestOCT02TransferResponseKeepsRecipientWalletPrivateIntegration(t *testing.
 	if _, err := pool.Exec(ctx, `insert into user_currency_balances(user_id,currency_id,balance) values($1,$3,1000),($2,$3,987654)`, senderID, recipientID, currencyID); err != nil {
 		t.Fatal(err)
 	}
-	response := performTEST044Request(ctx, server.requirePermission("economy.transfer", server.transferCurrency), token, http.MethodPost, "/api/v1/users/me/economy/transfer", fmt.Sprintf(`{"recipient":%q,"currency":"diamond","amount":100}`, recipientPublicID), nil)
+	response := performTEST044Request(ctx, server.requirePermission("economy.transfer", server.transferCurrency), token, http.MethodPost, "/api/v1/users/me/economy/transfer", fmt.Sprintf(`{"idempotencyKey":"privacy","recipient":%q,"currency":"diamond","amount":100}`, recipientPublicID), nil)
 	if response.Code != http.StatusOK {
 		t.Fatalf("transfer status=%d body=%s", response.Code, response.Body.String())
 	}

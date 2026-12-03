@@ -90,12 +90,10 @@ func (s *Server) setPlayerProfileTexture(w http.ResponseWriter, r *http.Request)
 	if _, ok := requireCurrentWritePermission(w, r, tx, "skin.profile.write"); !ok {
 		return
 	}
-	if profileVisibility != "private" {
-		for _, update := range updates {
-			if update.AssetPublicID != "" && update.Visibility == "private" {
-				writeError(w, http.StatusConflict, errPrivateSkinProfileConflict.Error())
-				return
-			}
+	for _, update := range updates {
+		if update.AssetPublicID != "" && !skinProfileAllowsTexture(profileVisibility, update.Visibility) {
+			writeError(w, http.StatusConflict, errPrivateSkinProfileConflict.Error())
+			return
 		}
 	}
 	for _, update := range updates {
@@ -139,6 +137,10 @@ func (s *Server) setPlayerProfileTexture(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, profile)
+}
+
+func skinProfileAllowsTexture(profileVisibility, assetVisibility string) bool {
+	return profileVisibility == "private" || assetVisibility != "private"
 }
 
 func parsePlayerTextureUpdates(request playerTextureRequest) ([]playerTextureUpdate, error) {

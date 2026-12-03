@@ -456,27 +456,19 @@ func (s *Server) verifyProjectExternalSource(ctx context.Context, projectType, s
 	if err = ensureModImportProviderAvailable(cfg, provider); err != nil {
 		return "", "", err
 	}
-	clientBase := cfg.Modrinth.BaseURL
-	if provider == "curseforge" {
-		clientBase = cfg.CurseForge.BaseURL
-	} else if provider == "github" {
+	if provider == "modrinth" {
+		id, verifyErr := verifiedModrinthAutomationID(ctx, cfg, projectType, reference)
+		return id, canonicalURL, verifyErr
+	}
+	clientBase := cfg.CurseForge.BaseURL
+	if provider == "github" {
 		clientBase = cfg.GitHub.BaseURL
 	}
 	client, err := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, clientBase)
 	if err != nil {
 		return "", "", err
 	}
-	if provider == "modrinth" {
-		var project modrinthProject
-		headers := publicProviderHeaders(cfg.UserAgent)
-		if err = getProviderJSON(ctx, client, cfg.Modrinth.BaseURL+"/project/"+url.PathEscape(reference), headers, &project); err != nil {
-			return "", "", err
-		}
-		if !publicModrinthProjectStatus(project.Status) || strings.TrimSpace(project.ID) == "" {
-			return "", "", errProviderSourceNotPublic
-		}
-		return project.ID, canonicalURL, nil
-	}
+
 	if provider == "github" {
 		var repository githubRepository
 		headers := publicProviderHeaders(cfg.UserAgent)
@@ -511,6 +503,46 @@ func (s *Server) verifyProjectExternalSource(ctx context.Context, projectType, s
 		return "", "", errInvalidAutomationSource
 	}
 	return numericID, canonicalURL, nil
+}
+
+func verifiedModrinthAutomationID(ctx context.Context, cfg modImportConfig, projectType, reference string) (string, error) {
+	client, err := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.Modrinth.BaseURL)
+	if err != nil {
+		return "", err
+	}
+	var project modrinthProject
+	if err = getProviderJSON(ctx, client, cfg.Modrinth.BaseURL+"/project/"+url.PathEscape(reference), publicProviderHeaders(cfg.UserAgent), &project); err != nil {
+		return "", err
+	}
+	if !publicModrinthProjectStatus(project.Status) || strings.TrimSpace(project.ID) == "" {
+		return "", errProviderSourceNotPublic
+	}
+	if modrinthAutomationProjectMatches(projectType, project) {
+		return project.ID, nil
+	}
+	// Modrinth also represents some plugins and data packs as mods. The
+	// loader identifying a supported type can appear only on a release.
+	if project.ProjectType == "mod" && (projectType == "plugin" || projectType == "datapack") {
+		var releases []modrinthProjectVersion
+		if err := getProviderJSON(ctx, client, cfg.Modrinth.BaseURL+"/project/"+url.PathEscape(project.ID)+"/version",
+			publicProviderHeaders(cfg.UserAgent), &releases); err != nil {
+			return "", err
+		}
+		for _, release := range releases {
+			if release.ProjectID == project.ID && publicModrinthVersionStatus(release.Status) &&
+				modrinthProjectMatchesSimpleType(projectType, project.ProjectType, release.Loaders) {
+				return project.ID, nil
+			}
+		}
+	}
+	return "", errInvalidAutomationSource
+}
+
+func modrinthAutomationProjectMatches(projectType string, project modrinthProject) bool {
+	if projectType == "mod" || projectType == "modpack" {
+		return project.ProjectType == projectType
+	}
+	return modrinthProjectMatchesSimpleType(projectType, project.ProjectType, project.Loaders)
 }
 
 func (s *Server) runProjectAutomation(w http.ResponseWriter, r *http.Request) {

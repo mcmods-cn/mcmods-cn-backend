@@ -311,11 +311,31 @@ func TestTEST020SeedCrawlerWorkerRetriesDegradesHonorsConcurrencyAndOwnsLeasesIn
 	if err = worker.schedule(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err = pool.QueryRow(ctx, `select status,attempts,next_attempt_at>now() from seed_crawler_runs where id=$1`, stolenRunID).Scan(&status, &attempts, &retryScheduled); err != nil || status != "pending" || attempts != 1 || !retryScheduled {
+		t.Fatalf("lease recovery did not back off: %q attempts=%d retry=%t error=%v", status, attempts, retryScheduled, err)
+	}
+	if _, err = pool.Exec(ctx, `update seed_crawler_runs set next_attempt_at=now() where id=$1`, stolenRunID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = worker.processOne(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if err = pool.QueryRow(ctx, `select status,attempts,lease_owner from seed_crawler_runs where id=$1`, stolenRunID).Scan(&status, &attempts, &lastError); err != nil {
 		t.Fatal(err)
 	}
 	if status != "completed" || attempts != 2 || lastError != "" {
 		t.Fatalf("recovered stolen lease status=%q attempts=%d owner=%q", status, attempts, lastError)
+	}
+	if _, err = pool.Exec(ctx, `update seed_crawler_runs set status='running',attempts=5,lease_expires_at=now()-interval '1 second' where id=$1`, stolenRunID); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = worker.schedule(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = pool.QueryRow(ctx, `select status,attempts,finished_at is not null,last_error from seed_crawler_runs where id=$1`, stolenRunID).Scan(&status, &attempts, &retryScheduled, &lastError); err != nil || status != "failed" || attempts != 5 || !retryScheduled || !strings.Contains(lastError, "exhausted") {
+		t.Fatalf("exhausted run %q attempts=%d finished=%t reason=%q error=%v", status, attempts, retryScheduled, lastError, err)
 	}
 }
 

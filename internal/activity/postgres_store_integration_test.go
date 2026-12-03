@@ -47,28 +47,96 @@ func (processor *replayProjectionProcessor) ActivityBatchCommitted(context.Conte
 	processor.committed++
 }
 
+func TestSiteActivityRefreshSerializesAcrossUTCDaysIntegration(t *testing.T) {
+	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
+		t.Skip("requires isolated PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	fixture, err := database.NewIsolatedTestSchema(ctx, config.Load().DB.ConnString(), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := fixture.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	pool := fixture.Pool
+	var userID int64
+	if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash) values('metrics','metrics@example.test','unused') returning id`).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	events := []Event{{UserID: userID, ActionID: ActionCreate, ObjectTypeID: ObjectUser, OccurredAt: now}, {UserID: userID, ActionID: ActionCreate, ObjectTypeID: ObjectUser, OccurredAt: now.AddDate(0, 0, -1)}}
+	const refresh = `select refresh_site_daily_metrics($1::date-1),refresh_site_daily_metrics($1::date)`
+	for i, refreshFirst := range []bool{true, false} {
+		holder, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Rollback(ctx)
+		if refreshFirst {
+			_, err = holder.Exec(ctx, refresh, now)
+		} else {
+			err = writeSiteActivityBatch(ctx, holder, events)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			if refreshFirst {
+				done <- newPostgresStore(pool, nil).WriteBestEffort(ctx, events)
+			} else {
+				_, err := pool.Exec(ctx, refresh, now)
+				done <- err
+			}
+		}()
+		for {
+			var blocked bool
+			if err = pool.QueryRow(ctx, `select exists(select from pg_stat_activity where datname=current_database() and $1::int=any(pg_blocking_pids(pid)))`, holder.Conn().PgConn().PID()).Scan(&blocked); err != nil {
+				t.Fatal(err)
+			}
+			if blocked {
+				break
+			}
+			select {
+			case early := <-done:
+				t.Fatalf("concurrent projection did not wait: %v", early)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if err = holder.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		var days int
+		if err = pool.QueryRow(ctx, `select count(*) from site_daily_metrics where metric_date between $1::date-1 and $1::date and actions=$2 and active_users=1`, now, i+1).Scan(&days); err != nil || days != 2 {
+			t.Fatalf("verified %d UTC days at %d actions error=%v", days, i+1, err)
+		}
+	}
+}
+
 func TestDurableOutboxProjectionFailureRollsBackAndReplaysIntegration(t *testing.T) {
 	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
 		t.Skip("set MCMODS_RUN_DB_INTEGRATION=1 to verify atomic durable activity projection")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	poolConfig, err := pgxpool.ParseConfig(config.Load().DB.ConnString())
+	// PostgreSQL does not resolve unqualified application functions in
+	// pg_temp. Use an owned ordinary schema for the transaction's projection.
+	fixture, err := database.NewIsolatedTestSchema(ctx, config.Load().DB.ConnString(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	poolConfig.MaxConns = 1
-	poolConfig.MinConns = 1
-	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	if err = database.InstallEphemeralSchema(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := fixture.Pool
 	defer func() {
-		if dropErr := database.DropEphemeralSchema(context.Background(), pool); dropErr != nil {
+		if dropErr := fixture.Close(context.Background()); dropErr != nil {
 			t.Errorf("drop ephemeral schema: %v", dropErr)
 		}
 	}()
@@ -92,7 +160,7 @@ func TestDurableOutboxProjectionFailureRollsBackAndReplaysIntegration(t *testing
 		t.Fatal(err)
 	}
 
-	if count, drainErr := store.DrainDurable(ctx, 10); drainErr == nil || count != 0 {
+	if count, drainErr := store.DrainDurable(ctx, 10); drainErr == nil || !strings.Contains(drainErr.Error(), "错") || count != 0 {
 		t.Fatalf("failed projection drained count=%d err=%v; want 0/error", count, drainErr)
 	}
 	assertDurableActivityState(t, ctx, pool, userID, 1, 0)

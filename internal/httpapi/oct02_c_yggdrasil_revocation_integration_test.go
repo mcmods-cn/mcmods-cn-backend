@@ -57,6 +57,38 @@ func TestOCT02CYggdrasilTextureUploadRejectsRevocationDuringBodyReadIntegration(
 	if err = writer.Close(); err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		profileVisibility, assetVisibility string
+		status                             int
+	}{
+		{"public", "private", http.StatusConflict}, {"unlisted", "private", http.StatusConflict},
+		{"private", "private", http.StatusNoContent}, {"public", "public", http.StatusNoContent},
+	} {
+		if _, err = f.db.Exec(f.ctx, `update player_profiles set visibility=$2 where id=$1`, profileID, tc.profileVisibility); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.db.Exec(f.ctx, `update skin_assets set visibility=$2 where public_id=$1`, asset.PublicID, tc.assetVisibility); err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPut, "/api/yggdrasil/api/user/profile/"+profile.UUID+"/skin", bytes.NewReader(body.Bytes())).WithContext(f.ctx)
+		request.SetPathValue("uuid", profile.UUID)
+		request.SetPathValue("textureType", "skin")
+		request.Header.Set("Authorization", "Bearer "+accessToken)
+		request.Header.Set("Content-Type", writer.FormDataContentType())
+		response := httptest.NewRecorder()
+		f.server.yggdrasilSetTexture(response, request)
+		if response.Code != tc.status {
+			t.Fatalf("profile=%s asset=%s status=%d body=%s", tc.profileVisibility, tc.assetVisibility, response.Code, response.Body.String())
+		}
+		var equipped int
+		if err = f.db.QueryRow(f.ctx, `select count(*) from player_profile_textures where profile_id=$1`, profileID).Scan(&equipped); err != nil || (equipped == 1) != (tc.status == http.StatusNoContent) {
+			t.Fatalf("equipped=%d err=%v", equipped, err)
+		}
+		if _, err = f.db.Exec(f.ctx, `delete from player_profile_textures where profile_id=$1`, profileID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for name, change := range map[string]string{
 		"revoked":           `update yggdrasil_tokens set status='revoked',revoked_at=now() where user_id=$1`,
 		"expired":           `update yggdrasil_tokens set expires_at=now()-interval '1 second' where user_id=$1`,

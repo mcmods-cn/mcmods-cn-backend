@@ -1,3 +1,5 @@
+//go:build unix
+
 // Command repair-creator-avatar-drafts defaults to a strictly scoped read-only
 // plan. Private state contains old access capabilities and never goes to stdout.
 package main

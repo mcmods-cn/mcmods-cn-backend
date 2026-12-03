@@ -222,7 +222,7 @@ func (worker *ProjectUpdateNotificationWorker) process(ctx context.Context, even
 	}
 	for _, userID := range insertedRecipients {
 		if worker.cache != nil {
-			worker.cache.AdjustUnread(ctx, userID, "notifications", 1)
+			worker.cache.InvalidateUnread(ctx, userID)
 		}
 		if worker.queue != nil {
 			_ = worker.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), realtimeEvent{ID: randomHex(12), Type: "notification.created", Data: map[string]any{"kind": "system"}})

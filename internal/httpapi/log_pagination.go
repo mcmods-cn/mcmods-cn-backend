@@ -139,7 +139,8 @@ func validLogCategory(category string) bool {
 			return true
 		}
 	}
-	return category == "permission_change" || category == "login_security" || category == "file_upload"
+	// Security audit records are readable but are outside configurable log cleanup.
+	return category == "security" || category == "permission_change" || category == "login_security" || category == "file_upload"
 }
 
 func validateLogSourceFilters(request logPageRequest) error {
@@ -267,15 +268,23 @@ func logPageSQL(request logPageRequest) (string, []any) {
 			where = append(where, fmt.Sprintf("l.result = $%d", len(args)))
 		}
 	default:
-		selectClause = `select l.id, l.category, l.level, actor.public_id as actor_id,
+		selectClause = `select l.id, l.category, case when l.level='warning' then 'warn' else l.level end as level, actor.public_id as actor_id,
 		        actor.username as actor_username,
 		        l.action, l.target, l.ip, l.user_agent, l.method, l.path, l.status, l.latency_ms, l.payload, l.created_at`
 		fromClause = `from app_logs l left join users actor on actor.id = l.actor_id`
 		args = append(args, request.Category)
-		where = append(where, "l.category = $1")
+		if request.Category == "admin_operation" {
+			where = append(where, "(l.category = $1 or l.category = 'security')")
+		} else {
+			where = append(where, "l.category = $1")
+		}
 		if request.Level != "" {
 			args = append(args, request.Level)
-			where = append(where, fmt.Sprintf("l.level = $%d", len(args)))
+			if request.Level == "warn" {
+				where = append(where, fmt.Sprintf("(l.level = $%d or l.level = 'warning')", len(args)))
+			} else {
+				where = append(where, fmt.Sprintf("l.level = $%d", len(args)))
+			}
 		}
 		if request.Status != "" {
 			status, _ := strconv.Atoi(request.Status)

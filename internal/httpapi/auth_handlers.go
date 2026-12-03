@@ -46,8 +46,9 @@ type registerRequest struct {
 }
 
 type loginRequest struct {
-	Account  string `json:"account"`
-	Password string `json:"password"`
+	AccountType string `json:"accountType"`
+	Account     string `json:"account"`
+	Password    string `json:"password"`
 }
 
 type emailCodeRequest struct {
@@ -228,7 +229,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusTooManyRequests, "auth_rate_limited", "too many login attempts; please try again later", 900, nil)
 		return
 	}
-	user, passwordHash, err := s.findUserForLogin(r.Context(), account)
+	if req.AccountType != "" && req.AccountType != "username" && req.AccountType != "email" && req.AccountType != "publicId" {
+		writeError(w, http.StatusBadRequest, "账号标识类型不正确")
+		return
+	}
+	user, passwordHash, err := s.findUserForLogin(r.Context(), account, req.AccountType)
 	userFound := err == nil
 	if errors.Is(err, pgx.ErrNoRows) {
 		passwordHash = loginDummyPasswordHash
@@ -283,6 +288,11 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "邮箱格式不正确")
 		return
 	}
+	location := s.requestClientLocation(r)
+	if s.emailCodeRateLimited(r.Context(), req.Email, req.Purpose, location.IP, r.Header.Get("X-Client-ID")) {
+		writeAPIError(w, http.StatusTooManyRequests, "auth_rate_limited", "too many verification-code requests; please try again later", 600, nil)
+		return
+	}
 	if req.Purpose == "register" {
 		var exists bool
 		if err := s.db.QueryRow(r.Context(), `select exists(select 1 from users where lower(email)=lower($1))`, req.Email).Scan(&exists); err != nil {
@@ -305,21 +315,15 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "验证码处理失败")
 		return
 	}
-	location := s.requestClientLocation(r)
 	codeID, err := s.storeEmailVerificationCode(
 		r.Context(),
 		req.Email,
 		req.Purpose,
 		codeHash,
 		location.IP,
-		r.Header.Get("X-Client-ID"),
 		time.Now().Add(10*time.Minute),
 	)
 	if err != nil {
-		if err == errAuthRateLimited {
-			writeAPIError(w, http.StatusTooManyRequests, "auth_rate_limited", "too many verification-code requests; please try again later", 600, nil)
-			return
-		}
 		writeError(w, http.StatusInternalServerError, "验证码保存失败")
 		return
 	}
@@ -587,13 +591,20 @@ func (s *Server) issueToken(ctx context.Context, db databaseQuery, user loginAcc
 	return issuedAuthSession{token: token, marker: browserSessionMarker(claims.SessionID)}, nil
 }
 
-func (s *Server) findUserForLogin(ctx context.Context, account string) (loginAccount, string, error) {
+func (s *Server) findUserForLogin(ctx context.Context, account, accountType string) (loginAccount, string, error) {
 	var user loginAccount
 	var passwordHash string
 	query := `select id, public_id, username, email, password_hash, email_verified, status, created_at, last_login_at, avatar_url, signature, auth_version
-		from users
-		where lower(email) = lower($1) or lower(username) = lower($1) or public_id = lower($1)`
-	args := []any{account}
+		from (
+			select matched.*, count(*) over() as matches from (
+				select * from users where
+					(($2='' or $2='email') and lower(email)=lower($1)) or
+					(($2='' or $2='username') and lower(username)=lower($1)) or
+					(($2='' or $2='publicId') and public_id=lower($1))
+				limit 2
+			) matched
+		) candidate where matches=1`
+	args := []any{account, accountType}
 	err := s.db.QueryRow(ctx, query, args...).Scan(
 		&user.ID,
 		&user.PublicID,

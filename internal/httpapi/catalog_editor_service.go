@@ -142,7 +142,7 @@ func (s *Server) submitCatalogEditorMutation(r *http.Request, snapshot catalogEd
 		reviewRequired = false
 	}
 	reviewStatus := "approved"
-	if reviewRequired {
+	if reviewRequired || antiAbuseModerationRequired(r) {
 		reviewStatus = "pending"
 	}
 	reason := strings.TrimSpace(catalogSnapshotReason(snapshot))

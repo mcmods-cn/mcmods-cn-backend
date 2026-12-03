@@ -33,7 +33,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 	adminID, _, adminToken := createTEST044User(t, ctx, pool, cfg, "admin", "UTC")
 
 	transferHandler := server.requirePermission("economy.transfer", server.transferCurrency)
-	transferBody := fmt.Sprintf(`{"recipient":%q,"currency":"diamond","amount":500}`, recipientPublicID)
+	transferBody := fmt.Sprintf(`{"idempotencyKey":"first","recipient":%q,"currency":"diamond","amount":500}`, recipientPublicID)
 	if response := performTEST044Request(ctx, transferHandler, senderToken, http.MethodPost,
 		"/api/v1/users/me/economy/transfer", transferBody, nil); response.Code != http.StatusForbidden {
 		t.Fatalf("transfer without permission status=%d body=%s", response.Code, response.Body.String())
@@ -59,8 +59,9 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 	var transferWait sync.WaitGroup
 	startTransfers := make(chan struct{})
 	transferStatuses := make(chan int, 2)
-	concurrentBody := fmt.Sprintf(`{"recipient":%q,"currency":"diamond","amount":800}`, recipientPublicID)
+
 	for index := 0; index < 2; index++ {
+		concurrentBody := fmt.Sprintf(`{"idempotencyKey":"concurrent-%d","recipient":%q,"currency":"diamond","amount":800}`, index, recipientPublicID)
 		transferWait.Add(1)
 		go func() {
 			defer transferWait.Done()
@@ -125,13 +126,13 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 
 	purchaseHandler := server.requirePermission("shop.purchase", server.purchaseShopItem)
 	if response := performTEST044Request(ctx, purchaseHandler, senderToken, http.MethodPost,
-		"/api/v1/users/me/shop/purchase", `{"itemCode":"project_heat_boost","quantity":2}`, nil); response.Code != http.StatusForbidden {
+		"/api/v1/users/me/shop/purchase", `{"itemCode":"project_heat_boost","quantity":2,"idempotencyKey":"purchase-boost"}`, nil); response.Code != http.StatusForbidden {
 		t.Fatalf("item-specific purchase permission status=%d body=%s", response.Code, response.Body.String())
 	}
 	grantTEST044Permissions(t, ctx, pool, senderID,
 		"shop.project_heat_boost.purchase", "shop.project_heat_boost.use")
 	if response := performTEST044Request(ctx, purchaseHandler, senderToken, http.MethodPost,
-		"/api/v1/users/me/shop/purchase", `{"itemCode":"project_heat_boost","quantity":2}`, nil); response.Code != http.StatusOK {
+		"/api/v1/users/me/shop/purchase", `{"itemCode":"project_heat_boost","quantity":2,"idempotencyKey":"purchase-boost"}`, nil); response.Code != http.StatusOK {
 		t.Fatalf("purchase status=%d body=%s", response.Code, response.Body.String())
 	}
 	var heatItemID int64
@@ -289,7 +290,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 	}
 	if response := performTEST044Request(ctx, transferHandler, senderToken, http.MethodPost,
 		"/api/v1/users/me/economy/transfer",
-		fmt.Sprintf(`{"recipient":%q,"currency":"diamond","amount":10}`, recipientPublicID), nil); response.Code != http.StatusOK {
+		fmt.Sprintf(`{"idempotencyKey":"after-recalculation","recipient":%q,"currency":"diamond","amount":10}`, recipientPublicID), nil); response.Code != http.StatusOK {
 		t.Fatalf("session after role recalculation status=%d body=%s", response.Code, response.Body.String())
 	}
 }

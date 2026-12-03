@@ -121,3 +121,56 @@ func TestSearchProjectionRetainsLatestCreatorNameAcrossWorkersIntegration(t *tes
 		t.Fatalf("creator projection after both acknowledgements: PostgreSQL name=%q pending=%d applied=%q", authoritative, pending, applied)
 	}
 }
+
+func TestCreatorRenameRefreshesBoundProjectDocumentsIntegration(t *testing.T) {
+	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
+		t.Skip("enable the owned PostgreSQL fixture for project projections")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	pool := newTEST030IsolatedDatabase(t, ctx)
+	if _, err := pool.Exec(ctx, `insert into creators(kind,name,normalized_name,review_status)
+		values('author','Previous author','previous author','approved');
+		insert into mods(project_code,slug,primary_name,review_status) values('rename001','rename-mod','Mod','approved');
+		insert into modpacks(slug,primary_name,review_status) values('rename-pack','Pack','approved');
+		insert into content_creator_bindings(subject_type,subject_id,creator_id,status)
+		select route.entity_type,route.internal_id,creator.id,'approved' from public_routes route cross join creators creator
+		where route.entity_type in ('mod','modpack') and creator.name='Previous author'`); err != nil {
+		t.Fatal(err)
+	}
+	provider := newTEST030Typesense(t)
+	server := httptest.NewServer(provider)
+	t.Cleanup(server.Close)
+	client := New(config.TypesenseConfig{Enabled: true, URL: server.URL, CollectionPrefix: "rename", Timeout: 3 * time.Second})
+	worker := NewWorker(pool, client)
+	if err := worker.rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkProjectDocuments := func(want string) {
+		t.Helper()
+		if err := worker.drain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var pending int
+		if err := pool.QueryRow(ctx, `select count(*) from search_index_queue where document_type in ('mod','modpack')`).Scan(&pending); err != nil || pending != 0 {
+			t.Fatalf("pending project documents %d, err=%v", pending, err)
+		}
+		provider.mutex.Lock()
+		defer provider.mutex.Unlock()
+		documents := provider.collections[provider.aliases[client.Alias("projects")]]
+		if len(documents) != 2 {
+			t.Fatalf("project documents=%v", documents)
+		}
+		for id, document := range documents {
+			names, ok := document["creators"].([]any)
+			if !ok || len(names) != 1 || names[0] != want {
+				t.Errorf("project %s authors=%v, want %q", id, names, want)
+			}
+		}
+	}
+	checkProjectDocuments("Previous author")
+	if _, err := pool.Exec(ctx, `update creators set name='Current author',normalized_name='current author' where name='Previous author'`); err != nil {
+		t.Fatal(err)
+	}
+	checkProjectDocuments("Current author")
+}

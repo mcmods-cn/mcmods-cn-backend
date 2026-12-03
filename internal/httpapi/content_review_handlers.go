@@ -276,6 +276,13 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" {
+			if err = resolveCommunityPostCover(r.Context(), tx, submittedBy, postID, &snapshot); errors.Is(err, errCommunityPostCoverUnavailable) {
+				writeAPIError(w, http.StatusConflict, "COMMUNITY_POST_COVER_UNAVAILABLE", err.Error(), 0, nil)
+				return
+			} else if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to resolve community post cover")
+				return
+			}
 			if err = applyCommunityPostSnapshotTx(r.Context(), tx, postID, revisionID, snapshot, security.Claims{Subject: submittedBy}); errors.Is(err, errCommunityPostProjectReferenceNotVisible) {
 				writeError(w, http.StatusConflict, "community post project reference is no longer visible")
 				return

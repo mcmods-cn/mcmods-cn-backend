@@ -54,6 +54,7 @@ func TestSEC016SeedCrawlerConcurrentBudgetReservationsIntegration(t *testing.T) 
 	if _, err = pool.Exec(ctx, `create table seed_crawler_translation_tasks (
 		candidate_id bigint not null,
 		locale text not null,
+		source_hash text not null default '', translation_result jsonb, retry_at timestamptz not null default now(),
 		status text not null default 'pending',
 		attempts integer not null default 0,
 		input_tokens bigint not null default 0,
@@ -80,7 +81,7 @@ func TestSEC016SeedCrawlerConcurrentBudgetReservationsIntegration(t *testing.T) 
 	for candidateID := int64(1); candidateID <= 2; candidateID++ {
 		candidateID := candidateID
 		go func() {
-			reservation, allowed, reserveErr := worker.reserveSeedTranslationBudget(ctx, candidateID, "en-US", 100, 60)
+			reservation, allowed, reserveErr := worker.reserveSeedTranslationBudget(ctx, candidateID, "en-US", "v1", 100, 60)
 			results <- result{candidateID: candidateID, reservation: reservation, allowed: allowed, err: reserveErr}
 		}()
 	}
@@ -111,14 +112,18 @@ func TestSEC016SeedCrawlerConcurrentBudgetReservationsIntegration(t *testing.T) 
 		t.Fatalf("reserved tokens=%d, want 60", reserved)
 	}
 
-	if err = worker.settleSeedTranslationBudget(ctx, winnerReservation, "completed", aiTaskUsage{InputTokens: 20, OutputTokens: 20}, ""); err != nil {
+	if err = worker.settleSeedTranslationBudget(ctx, winnerReservation, "completed", aiTaskUsage{InputTokens: 20, OutputTokens: 20}, "", map[string]string{"name": "translated"}); err != nil {
 		t.Fatal(err)
 	}
-	retryReservation, allowed, err := worker.reserveSeedTranslationBudget(ctx, winner, "en-US", 100, 60)
-	if err != nil || !allowed {
-		t.Fatalf("same-task retry reservation after settlement allowed=%t err=%v", allowed, err)
+	retryReservation, allowed, err := worker.reserveSeedTranslationBudget(ctx, winner, "en-US", "v1", 100, 60)
+	if err != nil || allowed || retryReservation.result["name"] != "translated" {
+		t.Fatalf("completed work was not reused: allowed=%t result=%v err=%v", allowed, retryReservation.result, err)
 	}
-	if err = worker.settleSeedTranslationBudget(ctx, retryReservation, "completed", aiTaskUsage{InputTokens: 5, OutputTokens: 5}, ""); err != nil {
+	retryReservation, allowed, err = worker.reserveSeedTranslationBudget(ctx, winner, "en-US", "v2", 100, 60)
+	if err != nil || !allowed {
+		t.Fatalf("new source version reservation allowed=%t err=%v", allowed, err)
+	}
+	if err = worker.settleSeedTranslationBudget(ctx, retryReservation, "completed", aiTaskUsage{InputTokens: 5, OutputTokens: 5}, "", map[string]string{"name": "translated"}); err != nil {
 		t.Fatal(err)
 	}
 	var cumulative int64
@@ -128,24 +133,24 @@ func TestSEC016SeedCrawlerConcurrentBudgetReservationsIntegration(t *testing.T) 
 	if cumulative != 50 {
 		t.Fatalf("same-day retry replaced earlier usage: cumulative=%d, want 50", cumulative)
 	}
-	secondReservation, allowed, err := worker.reserveSeedTranslationBudget(ctx, loser, "en-US", 100, 50)
+	secondReservation, allowed, err := worker.reserveSeedTranslationBudget(ctx, loser, "en-US", "v1", 100, 50)
 	if err != nil || !allowed {
 		t.Fatalf("reservation at exact remaining budget allowed=%t err=%v", allowed, err)
 	}
-	if _, allowed, err = worker.reserveSeedTranslationBudget(ctx, 3, "en-US", 100, 1); err != nil || allowed {
+	if _, allowed, err = worker.reserveSeedTranslationBudget(ctx, 3, "en-US", "v1", 100, 1); err != nil || allowed {
 		t.Fatalf("over-budget reservation allowed=%t err=%v", allowed, err)
 	}
-	if err = worker.settleSeedTranslationBudget(ctx, secondReservation, "failed", aiTaskUsage{InputTokens: 5, OutputTokens: 5}, "invalid result"); err != nil {
+	if err = worker.settleSeedTranslationBudget(ctx, secondReservation, "failed", aiTaskUsage{InputTokens: 5, OutputTokens: 5}, "invalid result", nil); err != nil {
 		t.Fatal(err)
 	}
-	uncertainReservation, allowed, err := worker.reserveSeedTranslationBudget(ctx, 3, "en-US", 100, 40)
+	uncertainReservation, allowed, err := worker.reserveSeedTranslationBudget(ctx, 3, "en-US", "v1", 100, 40)
 	if err != nil || !allowed {
 		t.Fatalf("known usage did not release the unused reservation: allowed=%t err=%v", allowed, err)
 	}
-	if err = worker.settleSeedTranslationBudget(ctx, uncertainReservation, "completed", aiTaskUsage{}, ""); err != nil {
+	if err = worker.settleSeedTranslationBudget(ctx, uncertainReservation, "completed", aiTaskUsage{}, "", map[string]string{"name": "translated"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, allowed, err = worker.reserveSeedTranslationBudget(ctx, 4, "en-US", 100, 1); err != nil || allowed {
+	if _, allowed, err = worker.reserveSeedTranslationBudget(ctx, 4, "en-US", "v1", 100, 1); err != nil || allowed {
 		t.Fatalf("successful response without usage reopened the hard budget: allowed=%t err=%v", allowed, err)
 	}
 	if _, err = pool.Exec(ctx, `insert into seed_crawler_translation_tasks(candidate_id,locale,status,input_tokens,output_tokens,usage_date)
@@ -183,7 +188,7 @@ func TestSEC016SeedCrawlerConcurrentBudgetReservationsIntegration(t *testing.T) 
 	if _, err = pool.Exec(ctx, `alter table seed_crawler_translation_tasks rename to sec016_broken_translation_tasks`); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = worker.reserveSeedTranslationBudget(ctx, 5, "en-US", 100, 1); err == nil {
+	if _, _, err = worker.reserveSeedTranslationBudget(ctx, 5, "en-US", "v1", 100, 1); err == nil {
 		t.Fatal("budget reservation failed open when PostgreSQL usage state was unavailable")
 	}
 }

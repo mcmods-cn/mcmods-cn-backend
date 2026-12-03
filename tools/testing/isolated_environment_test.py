@@ -1,9 +1,10 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import isolated_environment as environment
 
@@ -59,7 +60,8 @@ class EnvironmentOwnershipTests(unittest.TestCase):
                     copied.append(args[1])
                     Path(args[2]).write_text("synthetic executable")
 
-            with patch.object(environment, "docker", side_effect=fake_docker), \
+            with patch.object(Path, "chmod", autospec=True, side_effect=Path.chmod) as chmod, \
+                    patch.object(environment, "docker", side_effect=fake_docker), \
                     patch.object(environment, "ready_typesense") as ping, patch.object(environment.subprocess, "run") as command:
                 environment.up(state, "go", real_services=True)
                 values = json.loads((state / "environment.json").read_text())
@@ -73,7 +75,9 @@ class EnvironmentOwnershipTests(unittest.TestCase):
                 for service in ("REDIS", "TYPESENSE"):
                     executable = Path(values[f"MCMODS_TEST_{service}_BINARY"])
                     self.assertEqual(executable.parent, state)
-                    self.assertEqual(executable.stat().st_mode & 0o777, 0o700)
+                    self.assertIn(call(executable, 0o700), chmod.call_args_list)
+                    if os.name == "posix":
+                        self.assertEqual(executable.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(values["TYPESENSE_API_KEY"], "")
                 self.assertTrue(values["MCMODS_TEST_TYPESENSE_API_KEY"])
                 (state / "keep.txt").write_text("operator backup")
@@ -177,8 +181,12 @@ class EnvironmentOwnershipTests(unittest.TestCase):
     def test_written_environment_files_are_private(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "environment.json"
-            environment.write_private(path, "synthetic fixture")
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with patch.object(Path, "chmod", autospec=True, side_effect=Path.chmod) as chmod:
+                environment.write_private(path, "synthetic fixture")
+            chmod.assert_called_once_with(path, 0o600)
+            self.assertEqual(path.read_text(), "synthetic fixture")
+            if os.name == "posix":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_down_preserves_additional_backups_after_owned_resource_removal(self):
         with tempfile.TemporaryDirectory() as directory:

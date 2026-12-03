@@ -58,6 +58,7 @@ func (payload *taskPayload) UnmarshalJSON(data []byte) error {
 	type taskPayloadAlias taskPayload
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
+	decoder.UseNumber()
 	var decoded taskPayloadAlias
 	if err := decoder.Decode(&decoded); err != nil {
 		return err
@@ -434,6 +435,10 @@ func (s *Server) saveTask(w http.ResponseWriter, r *http.Request, currentPublicI
 		writeError(w, http.StatusBadRequest, "task rewards are invalid")
 		return
 	}
+	if err := progression.ValidateTaskConfiguration(condition, rewards); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save task")
@@ -616,12 +621,26 @@ func (s *Server) adminActivityEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "limit": limit, "offset": offset})
 }
 
+func taskInteger(value any) (int64, bool) {
+	switch n := value.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
 func validateTaskCondition(condition map[string]any) error {
 	action := normalizeCode(stringValue(condition["action"]))
 	objectType := normalizeCode(stringValue(condition["objectType"]))
 	metric := normalizeCode(stringValue(condition["metric"]))
-	target := int64Value(condition["target"])
-	if action == "" || objectType == "" || !stringIn(metric, "count", "markdown_bytes") || target <= 0 {
+	target, integer := taskInteger(condition["target"])
+	if action == "" || objectType == "" || !stringIn(metric, "count", "markdown_bytes") || !integer || target <= 0 {
 		return errors.New("task condition requires action, objectType, metric and a positive target")
 	}
 	if activitycatalog.ActionID(action) == 0 {
@@ -648,9 +667,13 @@ func normalizeTaskRewards(rewards map[string]any) ([]string, error) {
 	if rewards == nil {
 		return nil, errors.New("task rewards must be an object")
 	}
-	experience := int64Value(rewards["experience"])
-	if experience < 0 {
-		return nil, errors.New("task experience reward cannot be negative")
+	var experience int64
+	if value, exists := rewards["experience"]; exists {
+		var integer bool
+		experience, integer = taskInteger(value)
+		if !integer || experience < 0 {
+			return nil, errors.New("task experience reward must be a nonnegative integer")
+		}
 	}
 	rewards["experience"] = experience
 	rawCurrencies, object := rewards["currencies"].(map[string]any)
@@ -673,11 +696,15 @@ func decodeTaskConfigurationMaps(conditionRaw, rewardsRaw []byte) (map[string]an
 		return nil, nil, err
 	}
 	condition := make(map[string]any)
-	if err := json.Unmarshal(conditionRaw, &condition); err != nil {
+	conditionDecoder := json.NewDecoder(bytes.NewReader(conditionRaw))
+	conditionDecoder.UseNumber()
+	if err := conditionDecoder.Decode(&condition); err != nil {
 		return nil, nil, fmt.Errorf("decode task condition: %w", err)
 	}
 	rewards := make(map[string]any)
-	if err := json.Unmarshal(rewardsRaw, &rewards); err != nil {
+	rewardsDecoder := json.NewDecoder(bytes.NewReader(rewardsRaw))
+	rewardsDecoder.UseNumber()
+	if err := rewardsDecoder.Decode(&rewards); err != nil {
 		return nil, nil, fmt.Errorf("decode task rewards: %w", err)
 	}
 	return condition, rewards, nil
@@ -687,8 +714,8 @@ func normalizeTaskCurrencyRewards(rawCurrencies map[string]any) (map[string]int6
 	currencies := make(map[string]int64, len(rawCurrencies))
 	for rawCode, value := range rawCurrencies {
 		code := normalizeCode(rawCode)
-		amount := int64Value(value)
-		if code == "" || amount <= 0 {
+		amount, integer := taskInteger(value)
+		if code == "" || !integer || amount <= 0 {
 			return nil, errors.New("task currency rewards must use a currency code and positive amount")
 		}
 		if _, duplicate := currencies[code]; duplicate {

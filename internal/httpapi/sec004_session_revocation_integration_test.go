@@ -53,12 +53,10 @@ func TestSEC004CommittedStatusChangeFailsClosedWhenVersionPublicationFailsIntegr
 	t.Cleanup(func() { _ = cache.Close() })
 	server := &Server{db: pool, cache: cache}
 
-	var operatorID, targetID, authVersion int64
+	operator := createRoleGraphTestOperator(t, ctx, pool)
+	grantTEST044Permissions(t, ctx, pool, operator.Subject, "user.write")
+	var targetID, authVersion int64
 	var targetPublicID string
-	if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash,email_verified,status)
-		values('sec004_operator','sec004-operator@example.invalid','test-only',true,'active') returning id`).Scan(&operatorID); err != nil {
-		t.Fatal(err)
-	}
 	if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash,email_verified,status)
 		values('sec004_target','sec004-target@example.invalid','test-only',true,'active')
 		returning id,public_id,auth_version`).Scan(&targetID, &targetPublicID, &authVersion); err != nil {
@@ -92,7 +90,7 @@ func TestSEC004CommittedStatusChangeFailsClosedWhenVersionPublicationFailsIntegr
 
 	request := httptest.NewRequest("PUT", "/api/v1/admin/users/"+targetPublicID+"/status", strings.NewReader(`{"status":"disabled"}`)).WithContext(ctx)
 	request.SetPathValue("id", targetPublicID)
-	request = request.WithContext(context.WithValue(request.Context(), claimsContextKey, security.Claims{Subject: operatorID}))
+	request = request.WithContext(context.WithValue(request.Context(), claimsContextKey, operator))
 	response := httptest.NewRecorder()
 	server.updateUserStatus(response, request)
 	if response.Code != 503 || !strings.Contains(response.Body.String(), `"code":"SECURITY_VERSION_REFRESH_FAILED"`) ||

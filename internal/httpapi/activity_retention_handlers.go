@@ -183,15 +183,35 @@ func (s *Server) updateActivityRetentionConfig(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "failed to start activity retention update")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err = lockActivityRetentionPolicyTx(r.Context(), tx); err != nil {
+		writeError(w, 500, "failed to lock activity retention policy")
+		return
+	}
 	raw, _ := json.Marshal(config)
-	_, err = s.db.Exec(r.Context(), `insert into system_settings(key,value,updated_by,updated_at) values($1,$2::jsonb,$3,now())
+	_, err = tx.Exec(r.Context(), `insert into system_settings(key,value,updated_by,updated_at) values($1,$2::jsonb,$3,now())
 		on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`,
 		activityRetentionSettingKey, raw, currentClaims(r).Subject)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save activity retention configuration")
 		return
 	}
+	if err = tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "failed to save activity retention configuration")
+		return
+	}
 	writeJSON(w, http.StatusOK, config)
+}
+
+// The setting row may not exist before the first configuration save.
+func lockActivityRetentionPolicyTx(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1,0))`, activityRetentionSettingKey)
+	return err
 }
 
 func loadActivityRetentionConfig(ctx context.Context, db activityRetentionQueryer) (activityRetentionConfig, error) {
@@ -505,8 +525,18 @@ func (s *Server) executeActivityCleanup(w http.ResponseWriter, r *http.Request) 
 	var rawFilter []byte
 	var expectedHash, status string
 	var matched int64
-	err := s.db.QueryRow(r.Context(), `select filters,confirmation_hash,status,matched_count from activity_cleanup_runs
-		where public_id=$1 and source='manual' and initiated_by=$2 and expires_at>now()`, request.PreviewID, currentClaims(r).Subject).
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "failed to start activity cleanup")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err = lockActivityRetentionPolicyTx(r.Context(), tx); err != nil {
+		writeError(w, 500, "failed to lock activity retention policy")
+		return
+	}
+	err = tx.QueryRow(r.Context(), `select filters,confirmation_hash,status,matched_count from activity_cleanup_runs
+		where public_id=$1 and source='manual' and initiated_by=$2 for update`, request.PreviewID, currentClaims(r).Subject).
 		Scan(&rawFilter, &expectedHash, &status, &matched)
 	if err == pgx.ErrNoRows {
 		writeError(w, http.StatusNotFound, "activity cleanup preview does not exist or expired")
@@ -530,7 +560,7 @@ func (s *Server) executeActivityCleanup(w http.ResponseWriter, r *http.Request) 
 			"activity cleanup preview predates exact membership protection; create a new preview", 0, nil)
 		return
 	}
-	config, err := loadActivityRetentionConfig(r.Context(), s.db)
+	config, err := loadActivityRetentionConfig(r.Context(), tx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to reload activity cleanup policy")
 		return
@@ -545,10 +575,18 @@ func (s *Server) executeActivityCleanup(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	tag, err := s.db.Exec(r.Context(), `update activity_cleanup_runs set status='running',started_at=now()
-		where public_id=$1 and status='preview'`, request.PreviewID)
-	if err != nil || tag.RowsAffected() != 1 {
-		writeError(w, http.StatusConflict, "activity cleanup preview was already used")
+	tag, err := tx.Exec(r.Context(), `update activity_cleanup_runs set status='running',started_at=clock_timestamp()
+		where public_id=$1 and status='preview' and expires_at>clock_timestamp()`, request.PreviewID)
+	if err != nil {
+		writeError(w, 500, "failed to claim activity cleanup")
+		return
+	}
+	if tag.RowsAffected() != 1 {
+		writeError(w, http.StatusNotFound, "activity cleanup preview does not exist or expired")
+		return
+	}
+	if err = tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "failed to claim activity cleanup")
 		return
 	}
 	deleted, cleanupErr := deleteActivityEventsInBatches(r.Context(), s.db, request.PreviewID, filter)

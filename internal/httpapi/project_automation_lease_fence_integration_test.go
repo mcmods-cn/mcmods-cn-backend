@@ -184,7 +184,8 @@ func TestOCT02ProjectAutomationCrashRecoveryHasAttemptLimitIntegration(t *testin
 	if err := pool.QueryRow(ctx, `insert into project_auto_update_settings(project_route_id,update_kind,source_type,interval_code,enabled,next_run_at) values($1,'minecraft_versions','modrinth','week',false,now()-interval '1 day') returning id`, route).Scan(&setting); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, `insert into project_auto_update_runs(setting_id,status,lease_owner,lease_expires_at,attempts) values($1,'running','crashed-attempt',now()-interval '1 minute',5) returning id`, setting).Scan(&run); err != nil {
+	if err := pool.QueryRow(ctx, `insert into project_auto_update_runs(setting_id,status,lease_owner,lease_expires_at,attempts,leased_configured_at)
+		select id,'running','crashed-attempt',now()-interval '1 minute',5,updated_at from project_auto_update_settings where id=$1 returning id`, setting).Scan(&run); err != nil {
 		t.Fatal(err)
 	}
 	worker := &ProjectAutomationWorker{server: &Server{db: pool}}
@@ -198,5 +199,18 @@ func TestOCT02ProjectAutomationCrashRecoveryHasAttemptLimitIntegration(t *testin
 	var attempts int
 	if err := pool.QueryRow(ctx, `select run.status,run.lease_owner,run.attempts,run.finished_at is not null,setting.last_status,setting.next_run_at>now() from project_auto_update_runs run join project_auto_update_settings setting on setting.id=run.setting_id where run.id=$1`, run).Scan(&status, &owner, &attempts, &finished, &lastStatus, &nextCycle); err != nil || status != "dead_letter" || owner != "" || attempts != 5 || !finished || lastStatus != "dead_letter" || !nextCycle {
 		t.Fatalf("crash recovery state=%s owner=%s attempts=%d finished=%t setting=%s nextcycle=%t error=%v", status, owner, attempts, finished, lastStatus, nextCycle, err)
+	}
+	if _, err := pool.Exec(ctx, `update project_auto_update_runs set status='running',lease_expires_at=now()-interval '1 minute' where id=$1`, run); err != nil {
+		t.Fatal(err)
+	}
+	var saved, actual time.Time
+	if err := pool.QueryRow(ctx, `update project_auto_update_settings set updated_at=clock_timestamp(), next_run_at=now()+interval '3 days' where id=$1 returning next_run_at`, setting).Scan(&saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.recoverExpiredLeases(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `select next_run_at from project_auto_update_settings where id=$1`, setting).Scan(&actual); err != nil || !actual.Equal(saved) {
+		t.Fatalf("editor schedule replaced: got %v want %v error=%v", actual, saved, err)
 	}
 }

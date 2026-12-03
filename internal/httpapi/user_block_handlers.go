@@ -133,12 +133,29 @@ func (s *Server) userBlock(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"blocked": true, "created": tag.RowsAffected() > 0})
 }
 
-func (s *Server) usersBlockEachOther(ctx context.Context, firstUserID, secondUserID int64) (bool, error) {
+func requireUnblockedConversationTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, firstUserID, secondUserID int64) bool {
+	if err := lockUserRelationshipPairTx(r.Context(), tx, firstUserID, secondUserID); err != nil {
+		writeError(w, 500, "检查私聊权限失败")
+		return false
+	}
+	blocked, err := usersBlockEachOther(r.Context(), tx, firstUserID, secondUserID)
+	if err != nil {
+		writeError(w, 500, "检查私聊权限失败")
+		return false
+	}
+	if blocked {
+		writeError(w, 403, "当前无法与该用户私聊")
+		return false
+	}
+	return true
+}
+
+func usersBlockEachOther(ctx context.Context, query databaseQuery, firstUserID, secondUserID int64) (bool, error) {
 	if firstUserID <= 0 || secondUserID <= 0 || firstUserID == secondUserID {
 		return false, nil
 	}
 	var blocked bool
-	err := s.db.QueryRow(ctx, `select exists(select 1 from user_blocks
+	err := query.QueryRow(ctx, `select exists(select 1 from user_blocks
 		where (blocker_id=$1 and blocked_id=$2) or (blocker_id=$2 and blocked_id=$1))`, firstUserID, secondUserID).Scan(&blocked)
 	return blocked, err
 }

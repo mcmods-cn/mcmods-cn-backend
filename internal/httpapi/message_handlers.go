@@ -138,26 +138,30 @@ func (s *Server) startConversation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "不能与自己创建私聊")
 		return
 	}
-	blocked, err := s.usersBlockEachOther(r.Context(), claims.Subject, targetUserID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "检查私聊权限失败")
-		return
-	}
-	if blocked {
-		writeError(w, http.StatusForbidden, "当前无法与该用户私聊")
-		return
-	}
 	if !s.userHasPermission(r.Context(), targetUserID, "user.message.receive") {
 		writeError(w, http.StatusForbidden, "对方没有接收私聊的权限")
 		return
 	}
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "创建私聊失败")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, targetUserID) {
+		return
+	}
 	low, high := orderedUserIDs(claims.Subject, targetUserID)
 	var conversationPublicID string
-	err = s.db.QueryRow(r.Context(), `insert into direct_conversations(user_low_id,user_high_id)
+	err = tx.QueryRow(r.Context(), `insert into direct_conversations(user_low_id,user_high_id)
 		values($1,$2) on conflict(user_low_id,user_high_id)
 		do update set updated_at=direct_conversations.updated_at returning public_id`, low, high).Scan(&conversationPublicID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建私聊失败")
+		return
+	}
+	if err = tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "创建私聊失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"id": conversationPublicID})
@@ -199,7 +203,7 @@ func (s *Server) conversationMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if readTag.RowsAffected() > 0 {
-		s.cache.AdjustUnread(r.Context(), claims.Subject, "messages", -readTag.RowsAffected())
+		s.cache.InvalidateUnread(r.Context(), claims.Subject)
 		s.publishRealtimeUser(claims.Subject, "unread.changed", map[string]string{"kind": "messages"})
 	}
 	writeBoundedCatalogJSON(w, map[string]any{
@@ -240,15 +244,6 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 	if claims.Subject == low {
 		recipientID = high
 	}
-	blocked, err := s.usersBlockEachOther(r.Context(), claims.Subject, recipientID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "检查私聊权限失败")
-		return
-	}
-	if blocked {
-		writeError(w, http.StatusForbidden, "当前无法与该用户私聊")
-		return
-	}
 	if !s.userHasPermission(r.Context(), recipientID, "user.message.receive") {
 		writeError(w, http.StatusForbidden, "对方没有接收私聊的权限")
 		return
@@ -258,7 +253,7 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 	var recipientShowsOnline bool
 	_ = s.db.QueryRow(r.Context(), `select show_online_status from users where id=$1`, recipientID).Scan(&recipientShowsOnline)
 	var senderName, recipientPublicID string
-	if err = s.db.QueryRow(r.Context(), `select sender.username,recipient.public_id from users sender cross join users recipient
+	if err := s.db.QueryRow(r.Context(), `select sender.username,recipient.public_id from users sender cross join users recipient
 		where sender.id=$1 and recipient.id=$2`, claims.Subject, recipientID).Scan(&senderName, &recipientPublicID); err != nil {
 		writeError(w, http.StatusInternalServerError, "发送私聊消息失败")
 		return
@@ -281,6 +276,9 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, recipientID) {
+		return
+	}
 	item, err := createDirectMessageTx(r.Context(), tx, conversationID, claims.Subject, recipientID, request.Body, active, emailEvent, r.Header.Get("X-Request-ID"))
 	if err == nil {
 		err = tx.Commit(r.Context())
@@ -290,7 +288,7 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !active {
-		s.cache.AdjustUnread(r.Context(), recipientID, "messages", 1)
+		s.cache.InvalidateUnread(r.Context(), recipientID)
 	}
 	s.publishRealtimeUser(recipientID, "message.created", map[string]any{"conversationId": conversationPublicID, "messageId": item.ID})
 	item.ConversationID = conversationPublicID

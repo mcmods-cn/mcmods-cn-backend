@@ -57,6 +57,7 @@ type RealtimeLease struct {
 func (lease *RealtimeLease) ID() string { return lease.id }
 
 type unreadEntry struct {
+	loadID        uint64
 	notifications int64
 	messages      int64
 	epoch         int64
@@ -119,6 +120,7 @@ type Cache struct {
 	unread             map[int64]unreadEntry
 	unreadEpoch        int64
 	unreadSampleCursor int64
+	unreadLoadID       uint64
 	claims             map[string]time.Time
 	claimOwners        map[string]string
 	limits             map[string]localLimit

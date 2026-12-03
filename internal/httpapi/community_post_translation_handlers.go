@@ -41,7 +41,9 @@ func (s *Server) requestCommunityPostTranslation(w http.ResponseWriter, r *http.
 		return
 	}
 	var cachedTitle, cachedBody string
-	err = s.db.QueryRow(r.Context(), `select title,body_markdown from community_post_translations where post_id=$1 and locale=$2 and source_revision_id=$3`, postID, targetLocale, revisionID).Scan(&cachedTitle, &cachedBody)
+	err = s.db.QueryRow(r.Context(), `select tr.title,tr.body_markdown from community_post_translations tr
+		join community_posts post on post.id=tr.post_id and post.published_revision_id=tr.source_revision_id
+		where tr.post_id=$1 and tr.locale=$2 and tr.source_revision_id=$3 and post.status='active' and post.review_status='approved'`, postID, targetLocale, revisionID).Scan(&cachedTitle, &cachedBody)
 	if err == nil {
 		skipRequestActivity(r) // Cached translation creates no new task.
 		writeJSON(w, http.StatusOK, map[string]any{"cached": true, "translation": map[string]string{"title": cachedTitle, "bodyMarkdown": cachedBody}})
@@ -58,12 +60,22 @@ func (s *Server) requestCommunityPostTranslation(w http.ResponseWriter, r *http.
 		return
 	}
 	task, err := s.enqueueCommunityPostTranslation(r.Context(), publicID, postID, revisionID, sourceLocale, targetLocale, title, body, claims.Subject, limit, r)
+	if errors.Is(err, errCommunityTranslationSourceChanged) {
+		writeAPIError(w, http.StatusConflict, "COMMUNITY_TRANSLATION_SOURCE_CHANGED", err.Error(), 0, nil)
+		return
+	}
 	if err != nil {
 		writeContentTranslationEnqueueError(w, publicID, err)
 		return
 	}
+	if task.CachedTranslation != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"cached": true, "translation": task.CachedTranslation})
+		return
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"taskId": task.TaskUID, "status": task.Status, "countsTowardDailyTokenQuota": true})
 }
+
+var errCommunityTranslationSourceChanged = errors.New("translation source changed; refresh the post and request a new translation")
 
 func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID string, postID, revisionID int64, sourceLocale, targetLocale, title, body string, actorID, tokenLimit int64, requests ...*http.Request) (enqueuedContentTranslation, error) {
 	var request *http.Request
@@ -96,11 +108,31 @@ func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID s
 	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, concurrencyKey); err != nil {
 		return enqueuedContentTranslation{}, err
 	}
+	var currentRevision int64
+	err = tx.QueryRow(ctx, `select published_revision_id from community_posts
+		where id=$1 and status='active' and review_status='approved' for share`, postID).Scan(&currentRevision)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && currentRevision != revisionID) {
+		return enqueuedContentTranslation{}, errCommunityTranslationSourceChanged
+	}
+	if err != nil {
+		return enqueuedContentTranslation{}, err
+	}
 	var existing enqueuedContentTranslation
-	err = tx.QueryRow(ctx, `select task_uid,status from ai_tasks where task_type=$1 and concurrency_key=$2
-		and status in ('queued','running','retrying') order by created_at desc limit 1`, aiTaskContentTranslation, concurrencyKey).
-		Scan(&existing.TaskUID, &existing.Status)
+	var cachedTitle, cachedBody string
+	// Completion publishes the cache and changes the task status atomically.
+	// Both alternatives must be read in the same statement snapshot.
+	err = tx.QueryRow(ctx, `select task_uid,status,title,body_markdown from (
+		select ''::text task_uid,'cached'::text status,title,body_markdown,0 priority
+		from community_post_translations where post_id=$3 and locale=$4 and source_revision_id=$5
+		union all
+		(select task_uid,status,'','',1 from ai_tasks where task_type=$1 and concurrency_key=$2
+		and status in ('queued','running','retrying') order by created_at desc,id desc limit 1)
+		) candidates order by priority limit 1`, aiTaskContentTranslation, concurrencyKey, postID, targetLocale, revisionID).
+		Scan(&existing.TaskUID, &existing.Status, &cachedTitle, &cachedBody)
 	if err == nil {
+		if existing.Status == "cached" {
+			existing.CachedTranslation = map[string]string{"title": cachedTitle, "bodyMarkdown": cachedBody}
+		}
 		if request != nil {
 			skipRequestActivity(request)
 		}
@@ -160,28 +192,35 @@ func (s *Server) communityPostTranslationResult(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusInternalServerError, "translation task data is invalid")
 		return
 	}
-	var sourceVisible bool
-	if err = s.db.QueryRow(r.Context(), `select exists(select 1 from community_posts where id=$1 and status='active' and review_status='approved')`, payload.PostInternalID).Scan(&sourceVisible); err != nil {
+	var currentRevision int64
+	var title, body *string
+	err = s.db.QueryRow(r.Context(), `select post.published_revision_id,tr.title,tr.body_markdown
+		from community_posts post left join community_post_translations tr
+		on $4::text='completed' and tr.post_id=post.id and tr.locale=$2 and tr.source_revision_id=$3
+			and post.published_revision_id=tr.source_revision_id
+		where post.id=$1 and post.status='active' and post.review_status='approved'`,
+		payload.PostInternalID, payload.TargetLocale, payload.SourceRevision, status).Scan(&currentRevision, &title, &body)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "translation source not found")
+		return
+	}
+	if err != nil {
+		logCommunityPostDataFailure("translation_result", taskUID, err)
 		writeError(w, http.StatusServiceUnavailable, "failed to check translation source")
 		return
 	}
-	if !sourceVisible {
-		writeError(w, http.StatusNotFound, "translation source not found")
+	if currentRevision != payload.SourceRevision {
+		writeJSON(w, http.StatusOK, map[string]string{"taskId": taskUID, "status": "expired", "error": errCommunityTranslationSourceChanged.Error()})
 		return
 	}
 	response := map[string]any{"taskId": taskUID, "status": status, "error": publicTranslationTaskError(status)}
 	if status == "completed" {
-		var title, body string
-		err = s.db.QueryRow(r.Context(), `select title,body_markdown from community_post_translations where post_id=$1 and locale=$2 and source_revision_id=$3`, payload.PostInternalID, payload.TargetLocale, payload.SourceRevision).Scan(&title, &body)
-		if errors.Is(err, pgx.ErrNoRows) {
-			err = errors.New("completed community post translation result is missing")
-		}
-		if err != nil {
-			logCommunityPostDataFailure("translation_result", taskUID, err)
+		if title == nil || body == nil {
+			logCommunityPostDataFailure("translation_result", taskUID, errors.New("completed community post translation result is missing"))
 			writeError(w, http.StatusInternalServerError, "translation result is unavailable")
 			return
 		}
-		response["translation"] = map[string]string{"title": title, "bodyMarkdown": body}
+		response["translation"] = map[string]string{"title": *title, "bodyMarkdown": *body}
 	}
 	writeJSON(w, http.StatusOK, response)
 }

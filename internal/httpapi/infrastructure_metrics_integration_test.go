@@ -195,7 +195,8 @@ func assertDeadLetterReplayAudit(t *testing.T, ctx context.Context, pool *pgxpoo
 		t.Fatalf("dead letter replay timestamp = %v, error = %v", replayedAt, err)
 	}
 	var payload []byte
-	if err := pool.QueryRow(ctx, `select payload from app_logs where action='dead_letter_replayed' and target=$1`, strconv.FormatInt(id, 10)).Scan(&payload); err != nil {
+	if err := pool.QueryRow(ctx, `select payload from app_logs where action='dead_letter_replayed' and target=$1
+		and category='security' and level='warn' and actor_id=$2`, strconv.FormatInt(id, 10), actor).Scan(&payload); err != nil {
 		t.Fatal(err)
 	}
 	var audit struct {
@@ -244,7 +245,7 @@ func openDeadLetterReplayTestDB(t *testing.T) *pgxpool.Pool {
 		attempts bigint not null,last_error text not null,failed_at timestamptz not null default now(),
 		replayed_at timestamptz,unique(event_id,failure_stage));
 		create temp table app_logs(
-		id bigserial primary key,category text not null,level text not null,action text not null,target text not null,payload jsonb not null)`); err != nil {
+		id bigserial primary key,category text not null,level text not null,actor_id bigint,action text not null,target text not null,payload jsonb not null)`); err != nil {
 		pool.Close()
 		t.Fatal(err)
 	}

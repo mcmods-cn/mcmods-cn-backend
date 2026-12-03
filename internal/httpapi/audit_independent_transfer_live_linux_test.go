@@ -85,7 +85,7 @@ func TestIndependentP1FID001LiveBrowserFixture(t *testing.T) {
 	}
 	// Demonstrate the ambiguous legacy field rejects without funding either
 	// target. The browser must use explicit public identity to succeed.
-	raw := f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", map[string]any{"recipient": "222333444", "currency": "diamond", "amount": 100}, 409)
+	raw := f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", map[string]any{"idempotencyKey": newExportID(), "recipient": "222333444", "currency": "diamond", "amount": 100}, 409)
 	if !strings.Contains(string(raw), "TRANSFER_RECIPIENT_AMBIGUOUS") {
 		t.Fatal("legacy lookup did not produce exact ambiguity code")
 	}

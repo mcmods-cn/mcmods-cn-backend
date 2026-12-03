@@ -127,8 +127,9 @@ func TestAdminAuthorizationWritesAreTransactionalAndImmediatelyEffectiveIntegrat
 	if response.Code != http.StatusOK {
 		t.Fatalf("user permission write status=%d body=%s", response.Code, response.Body.String())
 	}
-	if got := counter.queries.Load(); got > 18 {
-		t.Fatalf("one role plus one direct permission used %d SQL statements; want at most 18", got)
+	// Include ordered account locks, live session and current permission resolution.
+	if got := counter.queries.Load(); got > 21 {
+		t.Fatalf("one role plus one direct permission used %d SQL statements; want at most 21", got)
 	}
 
 	var afterAuthVersion, afterPermissionVersion int64

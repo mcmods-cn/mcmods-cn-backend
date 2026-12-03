@@ -187,8 +187,8 @@ func (worker *ProjectAutomationWorker) processOne(ctx context.Context) (bool, er
 	}
 	job.LeaseOwner = "project-auto-update:" + newExportID()
 	if _, err = tx.Exec(ctx, `update project_auto_update_runs set status='running',lease_owner=$3,
-		lease_expires_at=now()+$2::interval,attempts=attempts+1,started_at=coalesce(started_at,now()) where id=$1`,
-		job.RunID, projectAutomationLease.String(), job.LeaseOwner); err != nil {
+		lease_expires_at=now()+$2::interval,attempts=attempts+1,started_at=coalesce(started_at,now()),leased_configured_at=$4 where id=$1`,
+		job.RunID, projectAutomationLease.String(), job.LeaseOwner, job.ConfiguredAt); err != nil {
 		return false, err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -270,6 +270,23 @@ func (worker *ProjectAutomationWorker) execute(ctx context.Context, job projectA
 	if err = ensureModImportProviderAvailable(cfg, job.SourceType); err != nil {
 		return nil, "credentials_invalid", err
 	}
+	if job.Kind == "site_downloads" {
+		if _, err = requireProjectRedistribution(ctx, worker.server.db, job); err != nil {
+			if errors.Is(err, errRedistributionNotAllowed) {
+				return nil, "license_denied", err
+			}
+			return nil, "configuration_error", err
+		}
+	}
+	if job.SourceType == "modrinth" {
+		id, verifyErr := verifiedModrinthAutomationID(ctx, cfg, job.ProjectType, job.ExternalID)
+		if errors.Is(verifyErr, errInvalidAutomationSource) || verifyErr == nil && id != job.ExternalID {
+			return nil, "invalid_source", errInvalidAutomationSource
+		}
+		if verifyErr != nil {
+			return nil, providerFailureCode(verifyErr), verifyErr
+		}
+	}
 	switch job.Kind {
 	case "minecraft_versions":
 		if job.SourceType == "github" {
@@ -309,12 +326,6 @@ func (worker *ProjectAutomationWorker) execute(ctx context.Context, job projectA
 		}
 		return result, "update_conflict", updateErr
 	case "site_downloads":
-		if _, err = requireProjectRedistribution(ctx, worker.server.db, job); err != nil {
-			if errors.Is(err, errRedistributionNotAllowed) {
-				return nil, "license_denied", err
-			}
-			return nil, "configuration_error", err
-		}
 		files, loadErr := worker.loadProviderFiles(ctx, job, cfg)
 		if loadErr != nil {
 			return nil, providerFailureCode(loadErr), loadErr
@@ -657,9 +668,9 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 		}
 	}
 	for _, release := range releases {
-		if release.PublishedAt.IsZero() {
-			release.PublishedAt = time.Now().UTC()
-		}
+		release.PublishedAt = release.PublishedAt.UTC()
+		release.Version = strings.TrimSpace(release.Version)
+		release.URL = strings.TrimSpace(release.URL)
 		rawMinecraftVersions := uniqueTrimmed(release.GameVersions, 100)
 		candidateVersions := release.GameVersions
 		if len(candidateVersions) == 0 {
@@ -677,9 +688,9 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 		}
 		releaseMetadata := map[string]any{"minecraftVersions": release.GameVersions, "loaders": release.Loaders,
 			"rawMinecraftVersions": rawMinecraftVersions, "unmappedMinecraftVersions": unmappedVersions}
-		signature, _ := json.Marshal(map[string]any{"body": body, "metadata": releaseMetadata})
-		hashBytes := sha256.Sum256(signature)
-		bodyHash := hex.EncodeToString(hashBytes[:])
+		legacySignature, _ := json.Marshal(map[string]any{"body": body, "metadata": releaseMetadata})
+		legacyHash := fmt.Sprintf("%x", sha256.Sum256(legacySignature))
+		bodyHash := changelogReleaseHash(release, body, releaseMetadata)
 		tx, err := worker.server.db.Begin(ctx)
 		if err != nil {
 			return nil, err
@@ -705,6 +716,40 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 		if _, err = authorizeAutomationProject(ctx, tx, job.ActorID, job.ProjectPublicID, false, true); err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, err
+		}
+		// The previous signature omitted the version, timestamp and URL. Recover
+		// them from the last approved upstream revision, even after a manual edit.
+		if lookupErr == nil && binding.bodyHash == legacyHash && binding.publicID != nil {
+			var old projectChangelogSnapshot
+			var oldURL string
+			err = tx.QueryRow(ctx, `select revision.snapshot,coalesce(request.metadata->>'externalURL','')
+				from content_revisions revision join change_requests request on request.proposed_revision_id=revision.id
+				where revision.aggregate_type=$1 and revision.aggregate_key=$2 and revision.source='auto_update'
+					and request.status='approved' and request.metadata->>'externalReleaseId'=$3
+				order by revision.revision_no desc limit 1`, projectChangelogAggregate, *binding.publicID, release.ID).Scan(&old, &oldURL)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+			if err == nil && old.ProjectVersion == release.Version && oldURL == release.URL &&
+				(release.PublishedAt.IsZero() || old.EventAt.Equal(release.PublishedAt)) {
+				if _, err = tx.Exec(ctx, `update external_release_bindings set external_body_hash=$4
+					where project_route_id=$1 and source_type=$2 and external_release_id=$3`, job.RouteID, job.SourceType, release.ID, bodyHash); err != nil {
+					_ = tx.Rollback(ctx)
+					return nil, err
+				}
+				binding.bodyHash = bodyHash
+			}
+			err = nil
+		}
+		if release.PublishedAt.IsZero() {
+			release.PublishedAt = time.Now().UTC()
+			if binding.entryID != 0 {
+				if err = tx.QueryRow(ctx, `select event_at from project_changelogs where id=$1`, binding.entryID).Scan(&release.PublishedAt); err != nil {
+					_ = tx.Rollback(ctx)
+					return nil, err
+				}
+			}
 		}
 		if errors.Is(lookupErr, pgx.ErrNoRows) {
 			var internalID int64
@@ -775,6 +820,14 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 	}
 	return map[string]any{"created": created, "updated": updated, "unchanged": unchanged, "manualOverrideConflicts": manualConflicts,
 		"skippedUnknownMinecraftVersions": skippedUnknownVersions}, nil
+}
+
+func changelogReleaseHash(release projectAutomationRelease, body string, metadata map[string]any) string {
+	data, _ := json.Marshal(map[string]any{
+		"version": release.Version, "publishedAt": release.PublishedAt.UTC(), "url": release.URL,
+		"body": body, "metadata": metadata,
+	})
+	return fmt.Sprintf("v2:%x", sha256.Sum256(data))
 }
 
 type managedChangelogRelease struct {

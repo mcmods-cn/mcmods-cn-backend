@@ -198,7 +198,7 @@ func (s *Server) reviewPendingComment(w http.ResponseWriter, r *http.Request) {
 		notifications := make([]pendingWatchNotification, 0)
 		var recipientID int64
 		if parentID != nil {
-			if err = tx.QueryRow(r.Context(), `select author_id from comments where id=$1 and status='published'`, *parentID).Scan(&recipientID); errors.Is(err, pgx.ErrNoRows) {
+			if err = tx.QueryRow(r.Context(), `select author_id from comments where id=$1 and status='published' for share`, *parentID).Scan(&recipientID); errors.Is(err, pgx.ErrNoRows) {
 				writeError(w, 409, "reply target unavailable")
 				return
 			} else if err != nil {

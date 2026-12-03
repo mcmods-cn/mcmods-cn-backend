@@ -24,7 +24,7 @@ func TestAuditKnownDataDiagnosisIsReadOnlyAndOmitsPrivateDataIntegration(t *test
 	if _, err := f.db.Exec(f.ctx, `insert into user_currency_balances(user_id,currency_id,balance) select $1,id,1000 from currencies where code='diamond'`, f.userIDs[f.editor]); err != nil {
 		t.Fatal(err)
 	}
-	f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", map[string]any{"recipientPublicId": "diagdecoy", "currency": "diamond", "amount": 100}, 200)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", map[string]any{"idempotencyKey": newExportID(), "recipientPublicId": "diagdecoy", "currency": "diamond", "amount": 100}, 200)
 	if _, err := f.db.Exec(f.ctx, `insert into oss_files(bucket,endpoint,region,object_key,status,sha256) values('fixture','https://example.test','fixture','synthetic-private-path','active',repeat('a',64))`); err != nil {
 		t.Fatal(err)
 	}

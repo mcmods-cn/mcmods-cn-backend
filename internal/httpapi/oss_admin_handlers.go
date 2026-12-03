@@ -41,7 +41,8 @@ func (s *Server) ossFiles(w http.ResponseWriter, r *http.Request) {
 	where := []string{"1 = 1"}
 	if category != "" {
 		args = append(args, category)
-		where = append(where, fmt.Sprintf("category = $%d", len(args)))
+		where = append(where, fmt.Sprintf(`(category = $%[1]d or exists(select 1 from mod_gallery_images g join mods m on m.id=g.mod_id
+			where g.oss_file_id=oss_files.id and $%[1]d='project/mods/'||m.project_code||'/files/text/'||m.project_code||'/gallery'))`, len(args)))
 	}
 	if prefix != "" {
 		args = append(args, prefix+"%")

@@ -39,11 +39,11 @@ func TestAuditFID001PublicRecipientNeverUsesInternalIDFullHTTPIntegration(t *tes
 		want   int
 		target int64
 	}{
-		{`{"recipient":"222333444","currency":"diamond","amount":100}`, 200, target},
-		{`{"recipient":"000123456","currency":"diamond","amount":100}`, 200, numericName},
-		{`{"recipient":"000000123","currency":"diamond","amount":100}`, 200, zeroTarget},
-		{`{"recipient":"222333445","currency":"diamond","amount":100}`, 404, 0},
-		{`{"recipient":"test044-test013-editor","currency":"diamond","amount":100}`, 400, 0},
+		{`{"idempotencyKey":"identity-1","recipient":"222333444","currency":"diamond","amount":100}`, 200, target},
+		{`{"idempotencyKey":"identity-2","recipient":"000123456","currency":"diamond","amount":100}`, 200, numericName},
+		{`{"idempotencyKey":"identity-3","recipient":"000000123","currency":"diamond","amount":100}`, 200, zeroTarget},
+		{`{"idempotencyKey":"identity-4","recipient":"222333445","currency":"diamond","amount":100}`, 404, 0},
+		{`{"idempotencyKey":"identity-5","recipient":"test044-test013-editor","currency":"diamond","amount":100}`, 400, 0},
 	} {
 		f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", mustAuditJSON(t, row.body), row.want)
 		if row.want == 200 {
@@ -59,9 +59,9 @@ func TestAuditFID001PublicRecipientNeverUsesInternalIDFullHTTPIntegration(t *tes
 	if _, err := f.db.Exec(f.ctx, `update users set username='222333444' where id=$1`, decoy); err != nil {
 		t.Fatal(err)
 	}
-	f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", map[string]any{"recipient": "222333444", "currency": "diamond", "amount": 100}, 409)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", map[string]any{"idempotencyKey": newExportID(), "recipient": "222333444", "currency": "diamond", "amount": 100}, 409)
 	assertTEST044TransferLedger(t, f.ctx, f.db, currencyID, ledgerCount)
-	f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", map[string]any{"recipientPublicId": "222333444", "currency": "diamond", "amount": 100}, 200)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/economy/transfer", map[string]any{"idempotencyKey": newExportID(), "recipientPublicId": "222333444", "currency": "diamond", "amount": 100}, 200)
 	assertTEST044Balances(t, f.ctx, f.db, currencyID, map[int64]int64{target: 200, sender: 600})
 	assertTEST044TransferLedger(t, f.ctx, f.db, currencyID, ledgerCount+2)
 }

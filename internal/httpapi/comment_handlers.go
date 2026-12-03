@@ -568,7 +568,7 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 			where $5::text<>'' and comment.public_id=$5::text
 			  and comment.target_type=$1::text and comment.target_id=$2::bigint
 			  and comment.target_version_id is not distinct from $3::bigint
-			  and comment.status in ('published','deleted')
+			  and comment.status='published'
 			for update
 		), floor_counter as (
 			insert into comment_floor_counters(target_type,target_id,target_version_key,last_floor)
@@ -594,15 +594,6 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 			join comment_closure path on path.descendant_id=inserted.parent_id
 			union all
 			select inserted.id,inserted.id,0 from inserted_comment inserted
-			returning ancestor_id,descendant_id,depth
-		), updated_counts as (
-			update comments comment
-			set descendant_count=comment.descendant_count+1,
-				child_count=comment.child_count+case when comment.id=inserted.parent_id then 1 else 0 end
-			from inserted_comment inserted
-			where inserted.parent_id is not null
-			  and comment.id in (select ancestor_id from inserted_path where depth>0)
-			returning comment.id
 		)
 		select inserted.id,inserted.public_id,inserted.parent_id,inserted.root_id,inserted.depth,
 			coalesce(parent.author_id,0)
@@ -1043,6 +1034,17 @@ func (s *Server) commentReaction(w http.ResponseWriter, r *http.Request) {
 		values($1,$2,$3) on conflict do nothing`
 	if r.Method == http.MethodDelete {
 		query = `delete from comment_reactions where comment_id=$1 and user_id=$2 and reaction=$3`
+	} else {
+		var writable bool
+		err = tx.QueryRow(r.Context(), `select status='published' from comments where id=$1 for share`, commentID).Scan(&writable)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !writable) {
+			writeAPIError(w, http.StatusConflict, "COMMENT_NOT_REACTABLE", "当前评论不可表态", 0, nil)
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "读取评论状态失败")
+			return
+		}
 	}
 	result, err := tx.Exec(r.Context(), query, commentID, claims.Subject, reaction)
 	if err != nil {

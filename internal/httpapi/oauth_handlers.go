@@ -770,41 +770,63 @@ func (s *Server) findOrCreateOAuthUser(ctx context.Context, profile oauthProvide
 	if err != pgx.ErrNoRows {
 		return user, err
 	}
-	if profile.EmailVerified && strings.TrimSpace(profile.Email) != "" {
-		err = tx.QueryRow(
+	findVerifiedOwner := func() error {
+		if !profile.EmailVerified || strings.TrimSpace(profile.Email) == "" {
+			return pgx.ErrNoRows
+		}
+		return tx.QueryRow(
 			ctx,
 			`select id,public_id,username,email,email_verified,status,created_at,last_login_at,avatar_url,signature,auth_version
-			 from users where lower(email)=lower($1)`,
+			 from users where lower(email)=lower($1) for share`,
 			profile.Email,
 		).Scan(&user.ID, &user.PublicID, &user.Username, &user.Email, &user.EmailVerified, &user.Status, &user.CreatedAt, &user.LastLoginAt, &user.AvatarURL, &user.Signature, &user.authVersion)
-		if err != nil && err != pgx.ErrNoRows {
-			return user, err
-		}
 	}
-	if user.ID == 0 {
-		created = true
-		username := normalizeOAuthUsername(profile.Provider, defaultString(profile.Username, profile.ProviderUserID)+"_"+profile.ProviderUserID)
+	err = findVerifiedOwner()
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return user, err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		base := normalizeOAuthUsername(profile.Provider, defaultString(profile.Username, profile.ProviderUserID)+"_"+profile.ProviderUserID)
+		placeholder := !profile.EmailVerified || strings.TrimSpace(profile.Email) == ""
 		email := profile.Email
-		if email == "" {
+		if placeholder {
 			email = profile.Provider + "-" + profile.ProviderUserID + "@oauth.mcmods.cn"
 		}
-		err = tx.QueryRow(
-			ctx,
-			`insert into users (
-				username, email, password_hash, email_verified, status,
-				registration_ip, registration_country_code, registration_city
-			 )
-			 values ($1, $2, 'oauth-login-disabled', $3, 'active', $4, $5, $6)
-			 returning id, public_id, username, email, email_verified, status, created_at, last_login_at, auth_version`,
-			username,
-			email,
-			profile.EmailVerified,
-			location.IP,
-			location.CountryCode,
-			location.City,
-		).Scan(&user.ID, &user.PublicID, &user.Username, &user.Email, &user.EmailVerified, &user.Status, &user.CreatedAt, &user.LastLoginAt, &user.authVersion)
-		if err != nil {
-			return user, err
+		username := base
+		for attempt := 0; attempt < 8; attempt++ {
+			if attempt > 0 {
+				suffix, randomErr := randomState()
+				if randomErr != nil {
+					return user, randomErr
+				}
+				username = base[:min(len(base), 23)] + "_" + suffix[:8]
+				if placeholder {
+					email = profile.Provider + "-" + suffix + "@oauth.mcmods.cn"
+				}
+			}
+			err = tx.QueryRow(ctx, `insert into users(username,email,password_hash,email_verified,status,
+				registration_ip,registration_country_code,registration_city)
+				values($1,$2,'oauth-login-disabled',$3,'active',$4,$5,$6) on conflict do nothing
+				returning id,public_id,username,email,email_verified,status,created_at,last_login_at,auth_version`,
+				username, email, profile.EmailVerified, location.IP, location.CountryCode, location.City).Scan(
+				&user.ID, &user.PublicID, &user.Username, &user.Email, &user.EmailVerified, &user.Status, &user.CreatedAt, &user.LastLoginAt, &user.authVersion)
+			if err == nil {
+				created = true
+				break
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return user, err
+			}
+			err = findVerifiedOwner()
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return user, err
+			}
+		}
+		if user.ID == 0 {
+			return user, errors.New("could not allocate OAuth account identity")
 		}
 	}
 	if created {
@@ -843,7 +865,8 @@ func normalizeOAuthUsername(provider string, username string) string {
 	if base == "" || len(base) < 3 {
 		base = provider + "_user"
 	}
-	return provider + "_" + base
+	candidate := provider + "_" + base
+	return candidate[:min(len(candidate), 32)]
 }
 
 func randomState() (string, error) {

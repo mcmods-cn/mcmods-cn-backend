@@ -49,6 +49,10 @@ func TestTEST019ProjectAutomationWorkerRetriesCompletesIdempotentlyAndRecoversLe
 	publishedAt := time.Now().UTC().Add(-30 * 24 * time.Hour).Truncate(time.Second)
 	var providerRequests atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/project/test019-project" {
+			_, _ = w.Write([]byte(`{"id":"test019-project","status":"approved","project_type":"mod"}`))
+			return
+		}
 		if r.URL.Path != "/project/test019-project/version" {
 			http.NotFound(w, r)
 			return

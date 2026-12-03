@@ -75,8 +75,9 @@ type updateContentLocalizationPayload struct {
 }
 
 type enqueuedContentTranslation struct {
-	TaskUID string
-	Status  string
+	TaskUID           string
+	Status            string
+	CachedTranslation map[string]string
 }
 
 type ownedLocalizationRouteKey struct{}

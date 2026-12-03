@@ -1,6 +1,11 @@
 package database
 
 func schemaInstallationStatements() []string {
+	return append(generation172Statements(), generation173UpgradeStatements()...)
+}
+
+// Keep the previous release's installation definition reproducible for upgrades.
+func generation172Statements() []string {
 	statements := make([]string, 0, 256)
 	statements = append(statements, baselineSchemaStatements()...)
 	statements = append(statements, catalogImportArtifactSchemaStatements()...)

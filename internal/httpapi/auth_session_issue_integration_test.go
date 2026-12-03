@@ -15,7 +15,7 @@ func TestWebSessionIsBoundToProvedAccountRevision(t *testing.T) {
 	if err := f.db.QueryRow(f.ctx, "select email from users where id=$1", f.userIDs[f.editor]).Scan(&email); err != nil {
 		t.Fatal(err)
 	}
-	account, _, err := f.server.findUserForLogin(f.ctx, email)
+	account, _, err := f.server.findUserForLogin(f.ctx, email, "email")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -72,7 +72,7 @@ func (worker *ProjectAutomationWorker) recoverExpiredLeases(ctx context.Context)
 		return err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `select run.id,setting.id,run.attempts,setting.interval_code
+	rows, err := tx.Query(ctx, `select run.id,setting.id,run.attempts,setting.interval_code,run.leased_configured_at
 		from project_auto_update_runs run join project_auto_update_settings setting on setting.id=run.setting_id
 		where run.status='running' and (run.lease_expires_at is null or run.lease_expires_at<=now())
 		order by run.id for update of run,setting skip locked limit 50`)
@@ -83,11 +83,12 @@ func (worker *ProjectAutomationWorker) recoverExpiredLeases(ctx context.Context)
 		run, setting int64
 		attempts     int
 		interval     string
+		configuredAt *time.Time
 	}
 	items := make([]expired, 0, 50)
 	for rows.Next() {
 		var item expired
-		if err = rows.Scan(&item.run, &item.setting, &item.attempts, &item.interval); err != nil {
+		if err = rows.Scan(&item.run, &item.setting, &item.attempts, &item.interval, &item.configuredAt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -106,9 +107,11 @@ func (worker *ProjectAutomationWorker) recoverExpiredLeases(ctx context.Context)
 			finished_at=case when $2='dead_letter' then now() else null end where id=$1`, item.run, status); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `update project_auto_update_settings set last_run_at=now(),last_status=$2,
-			last_error_code='lease_expired',last_error='worker lease expired',
-			next_run_at=case when $2='dead_letter' then $3 else next_run_at end where id=$1`, item.setting, status, autoUpdateNextRun(item.interval, time.Now().UTC())); err != nil {
+		job := projectAutomationJob{SettingID: item.setting, Interval: item.interval}
+		if item.configuredAt != nil {
+			job.ConfiguredAt = *item.configuredAt
+		}
+		if err = updateProjectAutomationRunSummaryTx(ctx, tx, job, status, "lease_expired", "worker lease expired", status == "dead_letter" && item.configuredAt != nil); err != nil {
 			return err
 		}
 	}

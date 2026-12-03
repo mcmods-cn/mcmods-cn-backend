@@ -511,15 +511,16 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	admin := claimsAllow(claims, "admin.*")
 	var blueprintID, ownerID int64
-	var title, description, format, status, reviewStatus, normalizedKey, coverKey, lastError, uploaderPublicID, username, avatar string
+	var title, description, format, status, reviewStatus, normalizedKey, coverKey, coverSource, lastError, uploaderPublicID, username, avatar string
 	var sizeX, sizeY, sizeZ, paletteCount, entityCount, dataVersion int
 	var blockCount int64
 	var createdAt, updatedAt time.Time
 	err := s.db.QueryRow(r.Context(), `select b.id,b.owner_id,b.title,b.description_markdown,b.source_format,b.status,b.review_status,
-		b.normalized_object_key,b.cover_object_key,b.size_x,b.size_y,b.size_z,b.block_count,b.palette_count,b.entity_count,b.data_version,case when b.owner_id=$2 or $3 then b.last_error else '' end,b.created_at,b.updated_at,
-		u.public_id,u.username,u.avatar_url from blueprints b join users u on u.id=b.owner_id where b.public_id=$1 and b.status<>'deleted'
+		b.normalized_object_key,b.cover_object_key,coalesce(cover.source,''),b.size_x,b.size_y,b.size_z,b.block_count,b.palette_count,b.entity_count,b.data_version,case when b.owner_id=$2 or $3 then b.last_error else '' end,b.created_at,b.updated_at,
+		u.public_id,u.username,u.avatar_url from blueprints b join users u on u.id=b.owner_id
+		left join oss_files cover on cover.id=b.cover_file_id where b.public_id=$1 and b.status<>'deleted'
 		and (b.review_status in ('not_required','approved') or b.owner_id=$2 or $3)`, publicID, claims.Subject, admin).
-		Scan(&blueprintID, &ownerID, &title, &description, &format, &status, &reviewStatus, &normalizedKey, &coverKey, &sizeX, &sizeY, &sizeZ, &blockCount, &paletteCount, &entityCount, &dataVersion, &lastError, &createdAt, &updatedAt, &uploaderPublicID, &username, &avatar)
+		Scan(&blueprintID, &ownerID, &title, &description, &format, &status, &reviewStatus, &normalizedKey, &coverKey, &coverSource, &sizeX, &sizeY, &sizeZ, &blockCount, &paletteCount, &entityCount, &dataVersion, &lastError, &createdAt, &updatedAt, &uploaderPublicID, &username, &avatar)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "蓝图不存在")
 		return
@@ -564,8 +565,15 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 		"createdAt": createdAt, "updatedAt": updatedAt, "canEdit": claims.Subject == ownerID || admin,
 		"uploader": map[string]any{"id": uploaderPublicID, "username": username, "avatarUrl": avatar},
 		"variants": variants, "materials": materials, "requiredMods": requiredModsByID[blueprintID], "assetRevisions": assetRevisions, "renderAvailable": normalizedKey != "",
-		"coverUrl": blueprintCoverPath(publicID, updatedAt), "coverGenerated": strings.Contains(coverKey, "/cover/generated-"),
+		"coverUrl": blueprintCoverPath(publicID, updatedAt), "coverGenerated": isGeneratedBlueprintCover(coverSource, coverKey),
 	})
+}
+
+func isGeneratedBlueprintCover(source, key string) bool {
+	if source == "blueprint_generated_cover" {
+		return true
+	}
+	return strings.Contains(key, "/cover/generated-") && (source == "" || source == "upload")
 }
 
 func (s *Server) blueprintAssetRevisions(ctx context.Context, blueprintID int64) ([]map[string]any, error) {

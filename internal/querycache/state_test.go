@@ -2,7 +2,6 @@ package querycache
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,25 +39,29 @@ func TestPresenceTracksMultipleSessionsWithoutKeysScan(t *testing.T) {
 	}
 }
 
-func TestUnreadCacheLoadsOnceAndNeverGoesNegative(t *testing.T) {
+func TestUnreadInvalidationRebuildsBothCountsOnce(t *testing.T) {
 	cache, _ := redisStateTestCache(t)
-	ctx := context.Background()
-	var loads atomic.Int32
+	ctx := t.Context()
+	var loads int
+	truth := UnreadSummary{Notifications: 2, Messages: 1}
 	loader := func(context.Context) (UnreadSummary, error) {
-		loads.Add(1)
-		return UnreadSummary{Notifications: 2, Messages: 1}, nil
+		loads++
+		return truth, nil
 	}
 	first, err := cache.LoadUnread(ctx, 9, loader)
 	if err != nil || first.Total() != 3 {
-		t.Fatalf("unexpected unread value %+v err=%v", first, err)
+		t.Fatalf("summary=%+v err=%v", first, err)
 	}
-	cache.AdjustUnread(ctx, 9, "messages", -100)
-	second, err := cache.LoadUnread(ctx, 9, loader)
-	if err != nil || second.Messages != 0 || second.Notifications != 2 {
-		t.Fatalf("unsafe unread decrement: %+v err=%v", second, err)
+	cache.InvalidateUnread(ctx, 9)
+	truth.Messages = 0
+	for range 2 {
+		value, err := cache.LoadUnread(ctx, 9, loader)
+		if err != nil || value != truth {
+			t.Fatalf("summary=%+v want=%+v err=%v", value, truth, err)
+		}
 	}
-	if loads.Load() != 1 {
-		t.Fatalf("loader called %d times, want 1", loads.Load())
+	if loads != 2 {
+		t.Fatalf("loaded %d times, want 2", loads)
 	}
 }
 
@@ -67,9 +70,9 @@ func TestAuditNEXT001LegacyUnreadDerivativeIsRebuilt(t *testing.T) {
 	ctx := context.Background()
 	key := cache.prefix + "unread:user:9"
 	redisServer.HSet(key, "notifications", "77", "messages", "0", "epoch", "0")
-	cache.AdjustUnread(ctx, 9, "messages", 1)
+	cache.InvalidateUnread(ctx, 9)
 	if redisServer.HGet(key, "version") != "" {
-		t.Fatal("delta promoted an unverified legacy derivative")
+		t.Fatal("invalidation promoted an unverified legacy derivative")
 	}
 	value, err := cache.LoadUnread(ctx, 9, func(context.Context) (UnreadSummary, error) { return UnreadSummary{Notifications: 1}, nil })
 	if err != nil || value.Notifications != 1 {
@@ -94,9 +97,9 @@ func TestUnreadReconciliationRepairsDrift(t *testing.T) {
 		t.Fatalf("reconcile drifted=%v err=%v", drifted, err)
 	}
 	value, err := cache.LoadUnread(ctx, 11, func(context.Context) (UnreadSummary, error) {
-		return UnreadSummary{}, nil
+		return UnreadSummary{Notifications: 2, Messages: 2}, nil
 	})
-	if err != nil || value.Notifications != 2 || value.Messages != 1 {
+	if err != nil || value.Notifications != 2 || value.Messages != 2 {
 		t.Fatalf("unexpected reconciled value %+v err=%v", value, err)
 	}
 	metrics := cache.Metrics()
@@ -134,6 +137,56 @@ func TestUnreadReconciliationCandidatesRotateOnlyLiveServedEntries(t *testing.T)
 	cache.mu.Unlock()
 	if retainedExpired {
 		t.Fatal("expired unread derivative remained a reconciliation candidate")
+	}
+}
+
+func TestUnreadColdLoadCannotRefillAfterCommit(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "shared"}[shared], func(t *testing.T) {
+			reader := New(config.RedisConfig{UnreadTTL: time.Minute})
+			writer := reader
+			if shared {
+				reader, _ = redisStateTestCache(t)
+				writer = New(reader.Config())
+				t.Cleanup(func() { _ = writer.Close() })
+			}
+			ctx := t.Context()
+			taken, release := make(chan struct{}), make(chan struct{})
+			calls := 0
+			done := make(chan UnreadSummary, 1)
+			go func() {
+				value, err := reader.LoadUnread(ctx, 72, func(context.Context) (UnreadSummary, error) {
+					calls++
+					if calls == 1 {
+						close(taken)
+						<-release
+						return UnreadSummary{}, nil
+					}
+					return UnreadSummary{Messages: 1}, nil
+				})
+				if err != nil {
+					t.Error(err)
+				}
+				done <- value
+			}()
+			<-taken
+			writer.InvalidateUnread(ctx, 72)
+			close(release)
+			if got := <-done; got.Messages != 1 {
+				t.Fatalf("returned superseded snapshot %+v", got)
+			}
+			value, err := reader.LoadUnread(ctx, 72, func(context.Context) (UnreadSummary, error) { return UnreadSummary{Messages: 1}, nil })
+			if err != nil || value.Messages != 1 {
+				t.Fatalf("stored stale snapshot %+v error=%v", value, err)
+			}
+			if _, err = reader.ReconcileUnread(ctx, 72, UnreadSummary{}); err != nil {
+				t.Fatal(err)
+			}
+			value, err = reader.LoadUnread(ctx, 72, func(context.Context) (UnreadSummary, error) { return UnreadSummary{Messages: 2}, nil })
+			if err != nil || value.Messages != 2 {
+				t.Fatalf("reconciliation restored an old snapshot %+v error=%v", value, err)
+			}
+		})
 	}
 }
 

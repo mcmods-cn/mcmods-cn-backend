@@ -153,7 +153,7 @@ func (s *Server) markNotificationRead(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"read": true})
 		return
 	}
-	s.cache.AdjustUnread(r.Context(), claims.Subject, "notifications", -1)
+	s.cache.InvalidateUnread(r.Context(), claims.Subject)
 	writeJSON(w, http.StatusOK, map[string]bool{"read": true})
 }
 

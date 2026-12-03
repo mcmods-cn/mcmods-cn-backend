@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"mcmods-cn-backend/internal/searchindex"
@@ -13,12 +12,6 @@ type indexedSearchPage struct {
 	IDs   []int64
 	Total int
 	Used  bool
-}
-
-type indexedCreatorCounts struct {
-	Author int
-	Team   int
-	Used   bool
 }
 
 func (s *Server) searchProjectPage(ctx context.Context, query, projectType, category, version, loader string,
@@ -43,52 +36,6 @@ func (s *Server) searchProjectPage(ctx context.Context, query, projectType, cate
 		FilterBy: strings.Join(filters, " && "), SortBy: "_text_match:desc,updated_at:desc",
 		Page: 1, PerPage: 250,
 	}, projectType, claims.Subject, limit, offset)
-}
-
-func (s *Server) searchCreatorPage(ctx context.Context, query, kind string, claims security.Claims, admin bool, limit, offset int) indexedSearchPage {
-	if strings.TrimSpace(query) == "" || !searchPageSupported(s.search, limit, offset) {
-		return indexedSearchPage{}
-	}
-	filters := make([]string, 0, 2)
-	if kind != "" {
-		filters = append(filters, "kind:="+typesenseFilterValue(kind))
-	}
-	if !admin {
-		visibility := "review_status:=approved"
-		if claims.Subject > 0 {
-			visibility = fmt.Sprintf("(review_status:=approved || created_by:=%d)", claims.Subject)
-		}
-		filters = append(filters, visibility)
-	}
-	result, err := s.search.Search(ctx, searchindex.SearchRequest{
-		Collection: "creators", Query: query, QueryBy: []string{"name", "text"}, Infix: []string{"fallback", "off"}, FilterBy: strings.Join(filters, " && "),
-		SortBy: "_text_match:desc,updated_at:desc", Page: offset/limit + 1, PerPage: limit,
-	})
-	if err != nil {
-		return indexedSearchPage{}
-	}
-	return indexedSearchPage{IDs: result.IDs, Total: result.Found, Used: true}
-}
-
-func (s *Server) searchCreatorCounts(ctx context.Context, query string, claims security.Claims, admin bool) indexedCreatorCounts {
-	if strings.TrimSpace(query) == "" || s.search == nil || !s.search.Ready() {
-		return indexedCreatorCounts{}
-	}
-	filter := ""
-	if !admin {
-		filter = "review_status:=approved"
-		if claims.Subject > 0 {
-			filter = fmt.Sprintf("(review_status:=approved || created_by:=%d)", claims.Subject)
-		}
-	}
-	result, err := s.search.Search(ctx, searchindex.SearchRequest{
-		Collection: "creators", Query: query, QueryBy: []string{"name", "text"}, Infix: []string{"fallback", "off"}, FilterBy: filter,
-		FacetBy: []string{"kind"}, Page: 1, PerPage: 1,
-	})
-	if err != nil {
-		return indexedCreatorCounts{}
-	}
-	return indexedCreatorCounts{Author: result.Facets["kind"]["author"], Team: result.Facets["kind"]["team"], Used: true}
 }
 
 func (s *Server) searchResourcePage(ctx context.Context, query, kindCode, namespace string, limit, offset int) indexedSearchPage {
@@ -157,10 +104,7 @@ func typesenseFilterValue(value string) string {
 // set exceeds the fixed work budget, use the existing SQL search fallback.
 const maximumVisibilitySearchCandidates = 5000
 
-func (s *Server) currentVisibleIndexPage(ctx context.Context, request searchindex.SearchRequest, entityType string, viewerID int64, limit, offset int) indexedSearchPage {
-	if s.db == nil {
-		return indexedSearchPage{}
-	}
+func (s *Server) boundedSearchCandidateIDs(ctx context.Context, request searchindex.SearchRequest) ([]int64, bool) {
 	ids := make([]int64, 0)
 	seen := map[int64]bool{}
 	expected := -1
@@ -168,12 +112,12 @@ func (s *Server) currentVisibleIndexPage(ctx context.Context, request searchinde
 		request.Page, request.PerPage = page, 250
 		result, err := s.search.Search(ctx, request)
 		if err != nil || result.Found > maximumVisibilitySearchCandidates {
-			return indexedSearchPage{}
+			return nil, false
 		}
 		if expected < 0 {
 			expected = result.Found
 		} else if expected != result.Found {
-			return indexedSearchPage{}
+			return nil, false
 		}
 		for _, id := range result.IDs {
 			if !seen[id] {
@@ -185,10 +129,21 @@ func (s *Server) currentVisibleIndexPage(ctx context.Context, request searchinde
 			break
 		}
 		if len(result.IDs) == 0 {
-			return indexedSearchPage{}
+			return nil, false
 		}
 	}
 	if len(ids) != expected {
+		return nil, false
+	}
+	return ids, true
+}
+
+func (s *Server) currentVisibleIndexPage(ctx context.Context, request searchindex.SearchRequest, entityType string, viewerID int64, limit, offset int) indexedSearchPage {
+	if s.db == nil {
+		return indexedSearchPage{}
+	}
+	ids, ok := s.boundedSearchCandidateIDs(ctx, request)
+	if !ok {
 		return indexedSearchPage{}
 	}
 	var query string

@@ -27,9 +27,9 @@ func TestProjectChangelogAutomationRetainsIndependentHistoryWhenSourceReboundInt
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/project/" + source:
-			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"approved"}`, source)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"approved","project_type":"mod"}`, source)
 		case "/project/" + replacement:
-			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"approved"}`, replacement)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"approved","project_type":"mod"}`, replacement)
 		case "/project/" + source + "/version":
 			body := originalBody
 			if updated.Load() {

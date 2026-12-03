@@ -143,6 +143,51 @@ func (f test042Fixture) balance(t *testing.T, token string, currency int64, want
 	}
 }
 
+func TestCommunityCoverApprovalAndDraftCompletionReplayIntegration(t *testing.T) {
+	f := newTEST042Fixture(t)
+	owner := f.userIDs[f.editor]
+	grantTEST044Permissions(t, f.ctx, f.db, owner, "user.draft.retention_seconds.3600")
+	snapshot := f.snapshot("tutorial", "Review this cover")
+	if err := f.db.QueryRow(f.ctx, `insert into oss_files(object_key,category,source,original_name,content_type,size_bytes,uploader_id,status,scan_status)
+		values('covers/approved.png','profile','upload','approved.png','image/png',128,$1,'active','clean') returning public_id`, owner).Scan(&snapshot.CoverFileID); err != nil {
+		t.Fatal(err)
+	}
+	post := f.create(t, f.editor, snapshot)
+	f.review(t, post, "approved")
+	if got := f.detail(t, "", post.ID).CoverFileID; got != snapshot.CoverFileID {
+		t.Fatalf("approved cover = %q want %q", got, snapshot.CoverFileID)
+	}
+	completion := map[string]any{"draftKey": "tutorial:new", "projectKey": post.ID, "projectTitle": snapshot.Title, "kind": "tutorial", "title": snapshot.Title,
+		"editUrl": "/tutorials/new", "targetUrl": "/tutorials/" + post.ID, "changeRequestId": post.ChangeRequestID, "payload": snapshot}
+	op := test038Operation{http.MethodPost, "/api/v1/users/me/drafts/complete", completion}
+	for _, response := range f.parallel(t, f.editor, []test038Operation{op, op, op}) {
+		if response.status != http.StatusOK {
+			t.Fatalf("completion status=%d body=%s", response.status, response.raw)
+		}
+	}
+	var count int
+	if err := f.db.QueryRow(f.ctx, `select count(*) from user_drafts where user_id=$1 and submitted_at is not null`, owner).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("completed records=%d error=%v", count, err)
+	}
+	// A surviving historical copy still represents this submission after the marked copy is removed.
+	if _, err := f.db.Exec(f.ctx, `update user_drafts set completion_key=null where user_id=$1`, owner); err != nil {
+		t.Fatal(err)
+	}
+	f.require(t, f.editor, op.method, op.route, op.body, http.StatusOK)
+	if err := f.db.QueryRow(f.ctx, `select count(*) from user_drafts where user_id=$1`, owner).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("replay of historical completion created a second record: %d/%v", count, err)
+	}
+	snapshot.Title = "Cover unavailable at review"
+	second := f.create(t, f.editor, snapshot)
+	if _, err := f.db.Exec(f.ctx, `update oss_files set status='deleted' where public_id=$1`, snapshot.CoverFileID); err != nil {
+		t.Fatal(err)
+	}
+	raw := f.require(t, f.reviewer, http.MethodPatch, "/api/v1/content-revisions/"+second.RevisionID, map[string]string{"status": "approved"}, http.StatusConflict)
+	if !strings.Contains(string(raw), "COMMUNITY_POST_COVER_UNAVAILABLE") {
+		t.Fatalf("cover conflict: %s", raw)
+	}
+}
+
 func TestTEST042FourKindsCreateReviewAndPermissionMatrixFullHTTPIntegration(t *testing.T) {
 	for _, kind := range []string{"tutorial", "issue", "news", "discussion"} {
 		t.Run(kind, func(t *testing.T) {

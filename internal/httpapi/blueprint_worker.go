@@ -267,7 +267,7 @@ func (worker *BlueprintWorker) failBlueprintJob(ctx context.Context, job claimed
 		return false, err
 	}
 	withdrawn := errors.Is(cause, errBlueprintJobWithdrawn)
-	terminal := withdrawn || job.attempts >= job.maxAttempts || errors.Is(cause, errBlueprintEntityDataWouldBeLost)
+	terminal := withdrawn || job.attempts >= job.maxAttempts || errors.Is(cause, errBlueprintEntityDataWouldBeLost) || errors.Is(cause, errBlueprintCoordinateConflict)
 	lastError := diagnostic.Text(cause.Error(), 2000)
 	if terminal && !withdrawn {
 		if err = worker.notifyAuthorizedBlueprintFailureTx(ctx, tx, job.blueprintID, job.createdBy, job.operation, lastError); err != nil {

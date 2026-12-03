@@ -179,7 +179,12 @@ class LocalInventoryTests(unittest.TestCase):
         output.mkdir()
         sentinel = Path(self.temp.name) / "sentinel"
         sentinel.write_text("must remain")
-        (output / "review-records.json").symlink_to(sentinel)
+        try:
+            (output / "review-records.json").symlink_to(sentinel)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows account lacks the privilege to create symbolic links")
+            raise
         input_file = Path(self.temp.name) / "input.json"
         input_file.write_text("[]")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:

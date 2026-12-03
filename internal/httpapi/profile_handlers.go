@@ -218,9 +218,8 @@ func (s *Server) followUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "检查用户状态失败")
 		return
 	}
-	var blocked bool
-	if err = tx.QueryRow(r.Context(), `select exists(select 1 from user_blocks
-		where (blocker_id=$1 and blocked_id=$2) or (blocker_id=$2 and blocked_id=$1))`, claims.Subject, targetID).Scan(&blocked); err != nil {
+	blocked, err := usersBlockEachOther(r.Context(), tx, claims.Subject, targetID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "检查用户关系失败")
 		return
 	}

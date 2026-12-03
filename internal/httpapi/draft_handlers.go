@@ -360,7 +360,30 @@ func (s *Server) completeUserDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to resolve draft review authority")
 		return
 	}
-	if err = enforceUserDraftQuota(r.Context(), tx, claims.Subject, request.DraftKey, request.Payload, true, defaultUserDraftQuotaPolicy); err != nil {
+	if err = lockUserDraftQuota(r.Context(), tx, claims.Subject); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to lock draft storage")
+		return
+	}
+	// Every accepted server submission creates its own minecraft_servers row,
+	// including a new submission for an address that was previously rejected.
+	completionKey := "server:" + request.ReviewTargetPublicID
+	if request.ChangeRequestID != "" {
+		completionKey = "change:" + request.ChangeRequestID
+	}
+	var completed bool
+	if err = tx.QueryRow(r.Context(), `select exists(select 1 from user_drafts
+		where user_id=$1 and submitted_at is not null and expires_at>now() and
+			(completion_key=$2 or (completion_key is null and (change_request_id=$3 or review_target_id=$4))))`,
+		claims.Subject, completionKey, authority.ChangeRequestID, authority.ReviewTargetID).Scan(&completed); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check draft completion")
+		return
+	}
+	if completed {
+		skipRequestActivity(r)
+		writeJSON(w, http.StatusOK, map[string]any{"completed": true})
+		return
+	}
+	if err = checkLockedUserDraftQuota(r.Context(), tx, claims.Subject, request.DraftKey, request.Payload, true, defaultUserDraftQuotaPolicy); err != nil {
 		if writeUserDraftQuotaError(w, err) {
 			return
 		}
@@ -380,9 +403,9 @@ func (s *Server) completeUserDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err = tx.Exec(r.Context(), `update user_drafts set project_key=$2,project_title=$3,target_url=$4,
-		change_request_id=$5,review_target_type=$6,review_target_id=$7,submitted_status=$8,
+		change_request_id=$5,review_target_type=$6,review_target_id=$7,submitted_status=$8,completion_key=$9,
 		submitted_at=now(),updated_at=now() where id=$1`, draftID, request.ProjectKey, request.ProjectTitle,
-		request.TargetURL, authority.ChangeRequestID, authority.ReviewTargetType, authority.ReviewTargetID, authority.Status); err != nil {
+		request.TargetURL, authority.ChangeRequestID, authority.ReviewTargetType, authority.ReviewTargetID, authority.Status, completionKey); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to complete draft")
 		return
 	}
@@ -542,11 +565,21 @@ func (s *Server) consumeUserDraftWriteBudget(w http.ResponseWriter, r *http.Requ
 
 func enforceUserDraftQuota(ctx context.Context, tx pgx.Tx, userID int64, draftKey string, payload json.RawMessage,
 	completing bool, policy userDraftQuotaPolicy) error {
+	if err := lockUserDraftQuota(ctx, tx, userID); err != nil {
+		return err
+	}
+	return checkLockedUserDraftQuota(ctx, tx, userID, draftKey, payload, completing, policy)
+}
+
+func lockUserDraftQuota(ctx context.Context, tx pgx.Tx, userID int64) error {
+	_, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('user-draft-quota:'||$1::bigint::text,0))`, userID)
+	return err
+}
+
+func checkLockedUserDraftQuota(ctx context.Context, tx pgx.Tx, userID int64, draftKey string, payload json.RawMessage,
+	completing bool, policy userDraftQuotaPolicy) error {
 	if len(payload) == 0 || len(payload) > maximumDraftPayloadBytes {
 		return errUserDraftPayloadTooLarge
-	}
-	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('user-draft-quota:'||$1::bigint::text,0))`, userID); err != nil {
-		return err
 	}
 	if _, err := tx.Exec(ctx, `delete from user_drafts where user_id=$1 and expires_at<=now()`, userID); err != nil {
 		return err
@@ -555,7 +588,7 @@ func enforceUserDraftQuota(ctx context.Context, tx pgx.Tx, userID int64, draftKe
 	var incomingBytes int64
 	err := tx.QueryRow(ctx, `select
 		count(*) filter(where submitted_at is null),
-		count(*) filter(where submitted_at is not null),
+		count(distinct (change_request_id,review_target_id)) filter(where submitted_at is not null),
 		coalesce(sum(octet_length(payload::text)),0),
 		coalesce(max(octet_length(payload::text)) filter(where submitted_at is null and draft_key=$2),0),
 		coalesce(bool_or(submitted_at is null and draft_key=$2),false),

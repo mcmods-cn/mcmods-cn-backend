@@ -192,7 +192,7 @@ func (worker *NotificationWorker) createDirectNotification(ctx context.Context, 
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
-	worker.cache.AdjustUnread(ctx, event.RecipientID, "notifications", 1)
+	worker.cache.InvalidateUnread(ctx, event.RecipientID)
 	worker.publishRealtime(event.RecipientID, "notification.created", map[string]any{"kind": event.Kind})
 	return nil
 }

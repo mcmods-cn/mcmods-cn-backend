@@ -156,6 +156,9 @@ func (worker *OSSDeletionWorker) complete(ctx context.Context, job ossDeletionJo
 
 func (worker *OSSDeletionWorker) deleteObject(ctx context.Context, job ossDeletionJob) error {
 	cfg := worker.server.ossConfigFromSettings(ctx)
+	if err := worker.restoreDeletedGalleryReceipt(ctx, job, cfg); err != nil {
+		return err
+	}
 	if job.RawUploadBindingID != nil {
 		return worker.deleteOriginalUpload(ctx, job, cfg)
 	}
@@ -184,7 +187,10 @@ func (worker *OSSDeletionWorker) deleteObject(ctx context.Context, job ossDeleti
 	if job.FileID == nil {
 		var registered bool
 		if err := tx.QueryRow(ctx, `select exists(
-			select 1 from oss_files where object_key=$1 and status<>'deleted')`, job.ObjectKey).Scan(&registered); err != nil {
+			select 1 from oss_files where object_key=$1 and status<>'deleted')
+			or exists(select 1 from oss_upload_byte_bindings b join oss_files f on f.id=b.file_id
+				where $4='mod-gallery-rehome' and b.status='committed' and f.status<>'deleted'
+				and b.bucket=$2 and b.endpoint=$3 and (b.stored_object_key=$1 or b.sealed_source_key=$1))`, job.ObjectKey, job.Bucket, job.Endpoint, job.Reason).Scan(&registered); err != nil {
 			return fmt.Errorf("guard unregistered OSS object deletion: %w", err)
 		}
 		if registered {

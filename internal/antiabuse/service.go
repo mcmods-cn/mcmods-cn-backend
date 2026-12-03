@@ -332,6 +332,12 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 			decision = Decision{Outcome: Moderation, Code: "moderation_required", Message: "验证服务暂时不可用，提交已进入审核", RiskScore: score, Rules: append(compactStrings(rules), "challenge_issue_failed"), Moderation: true}
 		}
 	}
+	if decision.Outcome == TempBlock || decision.Outcome == AccountReview {
+		decision.restrictionSource, err = randomToken(24)
+		if err != nil {
+			return Decision{}, err
+		}
+	}
 	return decision, nil
 }
 
@@ -515,7 +521,7 @@ func (s *Service) RecordDecision(ctx context.Context, input Evaluation, decision
 		return nil
 	}
 	var resultErr error
-	if decision.Outcome == TempBlock || decision.Outcome == AccountReview {
+	if decision.restrictionSource != "" && (decision.Outcome == TempBlock || decision.Outcome == AccountReview) {
 		if err := s.applyAutomaticRestriction(ctx, input, decision); err != nil {
 			s.restrictionFailed.Add(1)
 			resultErr = fmt.Errorf("persist automatic restriction: %w", err)
@@ -850,9 +856,13 @@ func (s *Service) applyAutomaticRestriction(ctx context.Context, input Evaluatio
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `insert into anti_abuse_restrictions(user_id,actions,mode,source,rule_code,risk_score,reason,automatic,ends_at)
-		values($1,array[$2],'cooldown','automatic',$3,$4,'Automated temporary anti-abuse restriction',true,$5)`, input.UserID, input.Action, firstString(decision.Rules), decision.RiskScore, endsAt); err != nil {
+	tag, err := tx.Exec(ctx, `insert into anti_abuse_restrictions(user_id,actions,mode,source,rule_code,risk_score,reason,automatic,ends_at,decision_source)
+		values($1,array[$2],'cooldown','automatic',$3,$4,'Automated temporary anti-abuse restriction',true,$5,$6) on conflict(decision_source) do nothing`, input.UserID, input.Action, firstString(decision.Rules), decision.RiskScore, endsAt, decision.restrictionSource)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return tx.Commit(ctx)
 	}
 	if _, err = tx.Exec(ctx, `insert into anti_abuse_user_states(user_id,trust_level,risk_score,hit_count,restricted_until,last_event_at)
 		values($1,'restricted',$2,1,$3,now()) on conflict(user_id) do update set trust_level='restricted',

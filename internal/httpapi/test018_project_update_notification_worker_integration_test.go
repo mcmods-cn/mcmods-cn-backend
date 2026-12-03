@@ -82,7 +82,7 @@ func TestTEST018ProjectUpdateWorkerBatchesFiltersRetriesAndRecoversIntegration(t
 	}
 
 	cache := querycache.New(appconfig.RedisConfig{UnreadTTL: time.Minute})
-	cache.SetUnread(ctx, recipientIDs[0], querycache.UnreadSummary{}, 0)
+	assertTEST018CachedUnread(t, ctx, pool, cache, recipientIDs[0], 0)
 	workerA := NewProjectUpdateNotificationWorker(pool, nil, cache)
 	workerB := NewProjectUpdateNotificationWorker(pool, nil, cache)
 	eventID := insertTEST018ProjectUpdateTask(t, ctx, pool, routeID, actorID, "initial")
@@ -109,14 +109,14 @@ func TestTEST018ProjectUpdateWorkerBatchesFiltersRetriesAndRecoversIntegration(t
 	assertTEST018Task(t, ctx, pool, eventID, "completed", recipientIDs[200], 201, 0)
 	assertTEST018Deliveries(t, ctx, pool, eventID, 201, 101, 100)
 	assertTEST018NoDeliveries(t, ctx, pool, eventID, append([]int64{actorID}, recipientIDs[201:]...))
-	assertTEST018CachedUnread(t, ctx, cache, recipientIDs[0], 1)
+	assertTEST018CachedUnread(t, ctx, pool, cache, recipientIDs[0], 1)
 
 	if err = workerA.process(ctx, eventID); err != nil {
 		t.Fatal(err)
 	}
 	assertTEST018Task(t, ctx, pool, eventID, "completed", recipientIDs[200], 201, 0)
 	assertTEST018Deliveries(t, ctx, pool, eventID, 201, 101, 100)
-	assertTEST018CachedUnread(t, ctx, cache, recipientIDs[0], 1)
+	assertTEST018CachedUnread(t, ctx, pool, cache, recipientIDs[0], 1)
 
 	retryEventID := insertTEST018ProjectUpdateTask(t, ctx, pool, routeID, actorID, "transient")
 	if _, err = pool.Exec(ctx, `alter table users rename column preferred_ui_language to test018_broken_locale`); err != nil {
@@ -141,7 +141,7 @@ func TestTEST018ProjectUpdateWorkerBatchesFiltersRetriesAndRecoversIntegration(t
 	}
 	assertTEST018Task(t, ctx, pool, retryEventID, "completed", recipientIDs[200], 201, 1)
 	assertTEST018Deliveries(t, ctx, pool, retryEventID, 201, 101, 100)
-	assertTEST018CachedUnread(t, ctx, cache, recipientIDs[0], 2)
+	assertTEST018CachedUnread(t, ctx, pool, cache, recipientIDs[0], 2)
 
 	staleEventID := insertTEST018ProjectUpdateTask(t, ctx, pool, routeID, actorID, "stale-processing")
 	if _, err = pool.Exec(ctx, `update project_update_notification_tasks
@@ -156,7 +156,7 @@ func TestTEST018ProjectUpdateWorkerBatchesFiltersRetriesAndRecoversIntegration(t
 	}
 	assertTEST018Task(t, ctx, pool, staleEventID, "completed", recipientIDs[200], 201, 0)
 	assertTEST018Deliveries(t, ctx, pool, staleEventID, 201, 101, 100)
-	assertTEST018CachedUnread(t, ctx, cache, recipientIDs[0], 3)
+	assertTEST018CachedUnread(t, ctx, pool, cache, recipientIDs[0], 3)
 
 	hiddenEventID := insertTEST018ProjectUpdateTask(t, ctx, pool, routeID, actorID, "hidden-target")
 	if _, err = pool.Exec(ctx, `update mods set review_status='pending' where id=$1`, projectID); err != nil {
@@ -174,7 +174,7 @@ func TestTEST018ProjectUpdateWorkerBatchesFiltersRetriesAndRecoversIntegration(t
 	if hiddenStatus != "completed" || hiddenError != "target unavailable" || hiddenCount != 0 {
 		t.Fatalf("hidden task=(%s,%q,%d), want completed target unavailable without delivery", hiddenStatus, hiddenError, hiddenCount)
 	}
-	assertTEST018CachedUnread(t, ctx, cache, recipientIDs[0], 3)
+	assertTEST018CachedUnread(t, ctx, pool, cache, recipientIDs[0], 3)
 }
 
 func insertTEST018ProjectUpdateTask(t *testing.T, ctx context.Context, pool *pgxpool.Pool, routeID, actorID int64, batch string) int64 {
@@ -233,10 +233,17 @@ func assertTEST018NoDeliveries(t *testing.T, ctx context.Context, pool *pgxpool.
 	}
 }
 
-func assertTEST018CachedUnread(t *testing.T, ctx context.Context, cache *querycache.Cache, userID, want int64) {
+func assertTEST018CachedUnread(t *testing.T, ctx context.Context, pool *pgxpool.Pool, cache *querycache.Cache, userID, want int64) {
 	t.Helper()
 	value, err := cache.LoadUnread(ctx, userID, func(context.Context) (querycache.UnreadSummary, error) {
-		return querycache.UnreadSummary{}, fmt.Errorf("cached unread derivative for user %d was unexpectedly invalidated", userID)
+		items, err := loadUnreadTruth(ctx, pool, unreadTruthInternalUsersSQL, []int64{userID})
+		if err != nil {
+			return querycache.UnreadSummary{}, err
+		}
+		if len(items) != 1 {
+			return querycache.UnreadSummary{}, fmt.Errorf("unread facts missing for %d", userID)
+		}
+		return items[0].Summary, nil
 	})
 	if err != nil {
 		t.Fatal(err)

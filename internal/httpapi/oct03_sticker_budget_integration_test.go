@@ -35,7 +35,14 @@ func TestOCT03StickerConcurrentBudgetAdmissionAndBoundedPublicCatalogIntegration
 		t.Fatalf("fresh catalog packs=%d error=%v", initial, err)
 	}
 	f.server.cfg.Sticker = config.StickerConfig{MaxPacks: 3, MaxStickersPerPack: 2, MaxCatalogItems: 3}
-	claims := security.Claims{Subject: f.userIDs[f.editor], PermissionRules: []security.PermissionRule{{Code: "sticker.upload", Allow: true, Priority: 100}}}
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "sticker.manage", "sticker.upload")
+	claims, err := security.ParseToken(f.server.cfg.JWTSecret, f.editor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.server.resolveClaimsSubject(f.ctx, &claims); err != nil {
+		t.Fatal(err)
+	}
 	names := stickerTranslationMap{}
 	for _, locale := range editableStickerLocales() {
 		names[locale] = "Synthetic budget fixture"

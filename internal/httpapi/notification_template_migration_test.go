@@ -13,6 +13,30 @@ import (
 	"mcmods-cn-backend/internal/querycache"
 )
 
+func TestBuiltInNotificationTemplateRejectsInventedProducerVariable(t *testing.T) {
+	config := defaultNotificationTemplateConfig()
+	for index := range config.Templates {
+		item := &config.Templates[index]
+		if item.Code != "direct_message_email" {
+			continue
+		}
+		item.Translations["en-US"] = localizedNotificationTemplate{Title: "{sender}", Body: "{preview} {recipient}"}
+		item.Variables = append(item.Variables, "recipient")
+		if err := validateNotificationTemplateConfig(config); err == nil {
+			t.Fatal("accepted unavailable recipient variable")
+		}
+		legacy, err := renderNotificationTemplateForLocale(config, "en-US", item.Code, map[string]string{"sender": "Tester", "preview": "Hello"})
+		if err != nil || legacy.Body != "Hello" || strings.Contains(legacy.Title, "{recipient}") {
+			t.Fatalf("legacy fallback=%+v error=%v", legacy, err)
+		}
+		if _, err = renderNotificationTemplateForLocale(config, "en-US", item.Code, map[string]string{"sender": "Tester"}); err == nil {
+			t.Fatal("missing guaranteed preview was accepted")
+		}
+		return
+	}
+	t.Fatal("missing direct_message_email template")
+}
+
 func TestMigratedSystemNotificationsHaveLocalizedTemplates(t *testing.T) {
 	configuration := defaultNotificationTemplateConfig()
 	if err := validateNotificationTemplateConfig(configuration); err != nil {

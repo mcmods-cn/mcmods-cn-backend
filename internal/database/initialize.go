@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaGeneration = 172
+const schemaGeneration = 173
 
 const applicationSearchPath = "public, pg_temp"
 
@@ -25,16 +25,23 @@ const schemaMetadataDDL = `create table schema_metadata (
 // Initialize installs the current schema and its first-boot seed data together.
 // An existing installation is checked without rewriting its settings or grants.
 func Initialize(ctx context.Context, db *pgxpool.Pool) error {
-	return initialize(ctx, db, false)
+	return initialize(ctx, db, false, false)
+}
+
+// InitializeOrUpgrade is the operator entry point. Application startup only
+// validates an existing installation; a new binary cannot migrate a live fleet
+// simply by starting against the old database.
+func InitializeOrUpgrade(ctx context.Context, db *pgxpool.Pool) error {
+	return initialize(ctx, db, false, true)
 }
 
 // BootstrapAdmin is an explicit operator action available only until this
 // installation's initial administrator has been created once.
 func BootstrapAdmin(ctx context.Context, db *pgxpool.Pool) error {
-	return initialize(ctx, db, true)
+	return initialize(ctx, db, true, true)
 }
 
-func initialize(ctx context.Context, db *pgxpool.Pool, bootstrapAdmin bool) error {
+func initialize(ctx context.Context, db *pgxpool.Pool, bootstrapAdmin, allowUpgrade bool) error {
 	// Each waiting installer must see the preceding commit after the lock is
 	// acquired, even if the database has a stricter default isolation level.
 	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -57,6 +64,11 @@ func initialize(ctx context.Context, db *pgxpool.Pool, bootstrapAdmin bool) erro
 		return fmt.Errorf("inspect database schema: %w", err)
 	}
 	if hasMetadata {
+		if allowUpgrade {
+			if err = upgradePreviousSchema(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if err = checkInstalledSchema(ctx, tx); err != nil {
 			return err
 		}

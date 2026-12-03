@@ -121,11 +121,12 @@ func applyLockedCurrencyBalanceChangeTx(
 	if err != nil {
 		return 0, fmt.Errorf("encode currency transaction metadata: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `insert into currency_transactions(
+	if err := tx.QueryRow(ctx, `with entry as (insert into currency_transactions(
 		user_id,currency_id,amount_delta,balance_after,transaction_type,counterparty_user_id,
 		reference_type,reference_key,metadata
-	) values($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		userID, currencyID, delta, next, transactionType, counterparty, referenceType, referenceKey, raw); err != nil {
+	) values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning amount_delta)
+		select case when amount_delta<0 then settle_deleted_bounty_refunds($1,$2) else $4::bigint end from entry`,
+		userID, currencyID, delta, next, transactionType, counterparty, referenceType, referenceKey, raw).Scan(&next); err != nil {
 		return 0, err
 	}
 	return next, nil
