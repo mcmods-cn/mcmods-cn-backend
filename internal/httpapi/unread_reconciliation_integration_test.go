@@ -67,13 +67,16 @@ func TestUnreadReconciliationQueryIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidates := cache.UnreadReconciliationCandidates(5)
-	if _, _, err = reconcileUnreadUsers(ctx, pool, cache, candidates); err != nil {
-		t.Fatal(err)
+	processed, drifts, err := reconcileUnreadUsers(ctx, pool, cache, candidates)
+	if err != nil || processed != 1 || drifts != 1 {
+		t.Fatalf("reconciled users=%d drifts=%d err=%v", processed, drifts, err)
 	}
-	value, err := cache.LoadUnread(ctx, userID, func(context.Context) (querycache.UnreadSummary, error) {
-		return querycache.UnreadSummary{}, nil
-	})
-	if err != nil || value.Notifications != 2 || value.Messages != 1 {
-		t.Fatalf("reconciled unread value=%+v err=%v", value, err)
+	rebuilds := cache.Metrics().UnreadRebuilds
+	value := invokeTEST021UnreadSummary(t, ctx, &Server{db: pool, cache: cache}, userID)
+	if value.Notifications != 2 || value.Messages != 1 || value.Total != 3 {
+		t.Fatalf("reconciled unread value=%+v", value)
+	}
+	if got := cache.Metrics().UnreadRebuilds - rebuilds; got != 1 {
+		t.Fatalf("expected one fresh unread load after invalidation, got %d", got)
 	}
 }

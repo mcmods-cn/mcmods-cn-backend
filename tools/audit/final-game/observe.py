@@ -25,8 +25,6 @@ import urllib.request
 import uuid
 import zipfile
 
-from PIL import Image
-
 EXPECTED_SHA = '059b1c56921a3f70b934bd577fd940486982da03b24d2f6dca7c0efcfb5af2eb'
 EXPECTED_PRODUCER = '806214802c1e3447a9895fa5311e73f3be6edfcc'
 CORE_SETTLE_SECONDS = 120
@@ -395,6 +393,8 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
             check('Actual early source lifecycle ' + role, status == (200 if role == 'upload' else 404))
         status, raw, _ = fetch(api + '/api/v1/oss/files/' + job['source_public'] + '/content')
         check('Anonymous consumed source cannot become a public inline asset', status == 404 and json.loads(raw)['error'] == 'public OSS file does not exist')
+        from PIL import Image
+
         media_checks = []
         for media in data['media']:
             if not (media['fileStatus'] == 'active'):

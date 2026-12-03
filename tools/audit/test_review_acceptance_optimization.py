@@ -24,12 +24,14 @@ class IndependentAcceptanceTests(unittest.TestCase):
                 }))
                 evidence = root / "evidence"
                 result = subprocess.run(
-                    [sys.executable, "-B", *flags, str(observer), str(runtime),
+                    [sys.executable, "-B", "-S", *flags, str(observer), str(runtime),
                      str(root / "browser-journey.json"), str(evidence)],
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertNotEqual(result.returncode, 0)
-                report = json.loads((evidence / "acceptance.json").read_text())
+                report_path = evidence / "acceptance.json"
+                self.assertTrue(report_path.is_file(), result.stderr)
+                report = json.loads(report_path.read_text())
                 self.assertEqual(report["status"], "FAIL")
                 self.assertEqual([row["result"] for row in report["checks"]], ["FAIL"])
                 self.assertFalse((root / "terminal-acceptance.json").exists())
