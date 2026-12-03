@@ -1,6 +1,9 @@
 package httpapi
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+)
 
 func TestModContentSnapshotAggregateKey(t *testing.T) {
 	t.Parallel()
@@ -122,6 +125,26 @@ func TestValidateModContentAdvancementLayoutResolvesParents(t *testing.T) {
 	}
 	if err := validateModContentAdvancementLayout(resources, identities); err != nil {
 		t.Fatalf("validateModContentAdvancementLayout() error = %v", err)
+	}
+}
+
+func TestAdvancementLayoutLongChain(t *testing.T) {
+	const count = 20000
+	resources := make([]modContentLayoutResourceEdit, count)
+	identities := make(map[string]modContentLayoutResourceIdentity, count)
+	parentID := ""
+	for index := range resources {
+		id := strconv.Itoa(index)
+		resources[index] = modContentLayoutResourceEdit{ResourcePublicID: id, Advancement: &modContentAdvancementLayoutEdit{ParentResourcePublicID: parentID}}
+		identities[id] = modContentLayoutResourceIdentity{KindCode: "minecraft.advancement"}
+		parentID = id
+	}
+	if err := validateModContentAdvancementLayout(resources, identities); err != nil {
+		t.Fatal(err)
+	}
+	resources[0].Advancement.ParentResourcePublicID = parentID
+	if err := validateModContentAdvancementLayout(resources, identities); err == nil {
+		t.Fatal("accepted a cycle through the entire chain")
 	}
 }
 

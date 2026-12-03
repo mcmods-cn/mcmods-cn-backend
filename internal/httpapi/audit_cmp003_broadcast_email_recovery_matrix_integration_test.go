@@ -68,9 +68,17 @@ func TestAuditCMP003BroadcastEmailRecipientPolicyAndSingleConnectionWorkersRecov
  create trigger audit_broadcast_second_email_fault before insert on nats_outbox for each row execute function audit_broadcast_second_email_fault()`); err != nil {
 		t.Fatal(err)
 	}
-	ctx := queue.WithEventID(f.ctx, eventID)
+	if err = workers[0].handleEvent(queue.WithEventID(f.ctx, eventID), raw); err != nil {
+		t.Fatal(err)
+	}
+	var notificationID int64
+	if err = f.db.QueryRow(f.ctx, `select id from notifications where source_event_id=$1`, eventID).Scan(&notificationID); err != nil {
+		t.Fatal(err)
+	}
+	batchID, batch := readBroadcastEmailBatch(t, f, notificationID, 0)
+	ctx := queue.WithEventID(f.ctx, batchID)
 	before := f.facts(t)
-	err = workers[0].handleEvent(ctx, raw)
+	err = workers[0].handleEvent(ctx, batch)
 	var pgerr *pgconn.PgError
 	if !errors.As(err, &pgerr) || pgerr.Code != "XX001" || pgerr.ConstraintName != "audit_broadcast_second_email_intent" {
 		t.Fatalf("second email intent did not reach exact fault: %v", err)
@@ -83,32 +91,26 @@ func TestAuditCMP003BroadcastEmailRecipientPolicyAndSingleConnectionWorkersRecov
 	if _, err = f.db.Exec(f.ctx, `drop trigger audit_broadcast_second_email_fault on nats_outbox;drop function audit_broadcast_second_email_fault()`); err != nil {
 		t.Fatal(err)
 	}
-	// Both real single-slot consumers must reach the exact owned insert barrier
-	// before release. A unique source_event_id then permits just one commit.
-	key := time.Now().UnixNano()
-	if _, err = f.db.Exec(f.ctx, `create function audit_broadcast_delivery_barrier() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(`+strconv.FormatInt(key, 10)+`);return new;end $$;
- create trigger audit_broadcast_delivery_barrier before insert on notifications for each row execute function audit_broadcast_delivery_barrier()`); err != nil {
-		t.Fatal(err)
-	}
+	// Hold the durable cursor row until both single-slot consumers are waiting.
 	hold, err := f.db.Begin(f.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer hold.Rollback(f.ctx)
-	var holderPID int
-	if err = hold.QueryRow(f.ctx, `select pg_backend_pid() from pg_advisory_xact_lock($1)`, key).Scan(&holderPID); err != nil {
+	if _, err = hold.Exec(f.ctx, `select notification_id from broadcast_email_fanouts where notification_id=$1 for update`, notificationID); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 2)
 	for _, worker := range workers {
-		go func(w *NotificationWorker) { done <- w.handleEvent(ctx, raw) }(worker)
+		go func(w *NotificationWorker) { done <- w.handleEvent(ctx, batch) }(worker)
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	var waitErr error
 	for {
 		var count int
-		if waitErr = observer.QueryRow(f.ctx, `select count(*) from pg_stat_activity where datname=current_database() and application_name=$1 and $2=any(pg_blocking_pids(pid))`, label, holderPID).Scan(&count); waitErr != nil || count == 2 {
+		if waitErr = observer.QueryRow(f.ctx, `select count(*) from pg_stat_activity where datname=current_database() and application_name=$1
+			and wait_event_type='Lock' and query like '%from broadcast_email_fanouts%' and cardinality(pg_blocking_pids(pid))>0`, label).Scan(&count); waitErr != nil || count == 2 {
 			break
 		}
 		select {
@@ -134,7 +136,7 @@ func TestAuditCMP003BroadcastEmailRecipientPolicyAndSingleConnectionWorkersRecov
 	if waitErr != nil {
 		t.Fatalf("both exact owned Worker inserts did not reach barrier: %v", waitErr)
 	}
-	t.Log("Both exact owned actual Worker inserts observed waiting on this holder before release; each product pool still has exactly one slot")
+
 	if n := f.number(t, `select count(*) from notifications where source_event_id=$1`, eventID); n != 1 {
 		t.Fatalf("concurrent source notification count=%d want1", n)
 	}
@@ -146,5 +148,7 @@ func TestAuditCMP003BroadcastEmailRecipientPolicyAndSingleConnectionWorkersRecov
 			t.Fatalf("eligible recipient intents=%d want1", n)
 		}
 	}
-	t.Log("Second precise email fault rolls back first intent+notification; two exact-barrier actual Workers with one slot each recover1notification+2recipient intents; disabled/unverified/opted-out excluded; no SMTP/NATS transport")
+	if n := f.number(t, `select count(*) from broadcast_email_fanouts`); n != 0 {
+		t.Fatalf("completed cursor still exists")
+	}
 }

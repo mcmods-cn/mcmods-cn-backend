@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"mcmods-cn-backend/internal/catalogpolicy"
 )
 
 // Catalog counts come from the site's route projection used for sorting.
@@ -97,7 +99,7 @@ func parseCatalogModFilters(value string) []string {
 	result := make([]string, 0, 8)
 	seen := make(map[string]struct{}, 8)
 	for _, candidate := range strings.Split(value, ",") {
-		normalized := normalizeCatalogModIdentifier(candidate)
+		normalized := catalogpolicy.NormalizeModIdentifier(candidate)
 		if normalized == "" {
 			continue
 		}
@@ -111,20 +113,6 @@ func parseCatalogModFilters(value string) []string {
 		}
 	}
 	return result
-}
-
-func normalizeCatalogModIdentifier(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if value == "" || len(value) > 128 {
-		return ""
-	}
-	for _, character := range value {
-		if (character < 'a' || character > 'z') && (character < '0' || character > '9') &&
-			character != '_' && character != '-' && character != '.' {
-			return ""
-		}
-	}
-	return value
 }
 
 func parseCatalogQuery(value string) (string, bool) {

@@ -205,16 +205,12 @@ func (s *Server) loadMetricProjectEditors(ctx context.Context, target metricTarg
 		return nil, err
 	}
 	rows.Close()
-	urls := make([]string, len(items))
-	for index := range items {
-		urls[index] = items[index].AvatarURL
+	fields := make([]*string, len(items))
+	for i := range items {
+		fields[i] = &items[i].AvatarURL
 	}
-	resolved, err := s.resolveStoredOSSImageURLsWithConfig(ctx, s.ossConfigFromSettings(ctx), urls)
-	if err != nil {
+	if err := s.resolveProjectImageFields(ctx, s.ossConfigFromSettings(ctx), fields); err != nil {
 		return nil, err
-	}
-	for index := range items {
-		items[index].AvatarURL = resolved[index]
 	}
 	return items, nil
 }
@@ -440,16 +436,12 @@ func (s *Server) loadMetricEditHistory(ctx context.Context, target metricTarget,
 }
 
 func (s *Server) resolveMetricActorAvatars(ctx context.Context, items []contentMetricActor) ([]contentMetricActor, error) {
-	urls := make([]string, len(items))
-	for index := range items {
-		urls[index] = items[index].AvatarURL
+	fields := make([]*string, len(items))
+	for i := range items {
+		fields[i] = &items[i].AvatarURL
 	}
-	resolved, err := s.resolveStoredOSSImageURLsWithConfig(ctx, s.ossConfigFromSettings(ctx), urls)
-	if err != nil {
+	if err := s.resolveProjectImageFields(ctx, s.ossConfigFromSettings(ctx), fields); err != nil {
 		return nil, err
-	}
-	for index := range items {
-		items[index].AvatarURL = resolved[index]
 	}
 	return items, nil
 }
@@ -482,16 +474,12 @@ func (s *Server) loadMetricDevelopers(ctx context.Context, target metricTarget) 
 		return nil, err
 	}
 	rows.Close()
-	urls := make([]string, len(items))
-	for index := range items {
-		urls[index] = items[index].AvatarURL
+	fields := make([]*string, len(items))
+	for i := range items {
+		fields[i] = &items[i].AvatarURL
 	}
-	resolved, err := s.resolveStoredOSSImageURLsWithConfig(ctx, s.ossConfigFromSettings(ctx), urls)
-	if err != nil {
+	if err := s.resolveProjectImageFields(ctx, s.ossConfigFromSettings(ctx), fields); err != nil {
 		return nil, err
-	}
-	for index := range items {
-		items[index].AvatarURL = resolved[index]
 	}
 	return items, nil
 }
@@ -516,21 +504,8 @@ func (s *Server) loadMetricReferences(ctx context.Context, target metricTarget, 
 		if err = rows.Scan(&item.ID, &item.Kind, &item.Title, &item.PublishedAt); err != nil {
 			return nil, err
 		}
-		item.URL = metricReferenceURL(item.Kind, item.ID)
+		item.URL = communityPostPath(item.Kind, item.ID)
 		items = append(items, item)
 	}
 	return items, rows.Err()
-}
-
-func metricReferenceURL(kind, publicID string) string {
-	switch kind {
-	case "tutorial":
-		return "/tutorials/" + publicID
-	case "issue":
-		return "/issues/" + publicID
-	case "news":
-		return "/news/" + publicID
-	default:
-		return "/discussions/" + publicID
-	}
 }

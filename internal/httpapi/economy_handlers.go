@@ -412,7 +412,8 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "currency is unavailable")
 		return
 	}
-	if err = lockCurrencyBalancesTx(r.Context(), tx, currencyID, senderID, recipientID); err != nil {
+	senderCurrent, recipientCurrent, err := lockCurrencyBalancesTx(r.Context(), tx, currencyID, senderID, recipientID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to lock balances")
 		return
 	}
@@ -422,8 +423,8 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	referenceKey := "operation:" + strconv.FormatInt(receiptID, 10)
-	senderBalance, err := changeCurrencyBalanceByIDTx(
-		r.Context(), tx, senderID, currencyID, -request.Amount, "transfer_out",
+	senderBalance, err := applyLockedCurrencyBalanceChangeTx(
+		r.Context(), tx, senderID, currencyID, senderCurrent, -request.Amount, "transfer_out",
 		&recipientID, "transfer", referenceKey, map[string]any{"tax": tax, "received": received},
 	)
 	if err != nil {
@@ -434,8 +435,8 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to debit sender")
 		return
 	}
-	_, err = changeCurrencyBalanceByIDTx(
-		r.Context(), tx, recipientID, currencyID, received, "transfer_in",
+	_, err = applyLockedCurrencyBalanceChangeTx(
+		r.Context(), tx, recipientID, currencyID, recipientCurrent, received, "transfer_in",
 		&senderID, "transfer", referenceKey, map[string]any{"tax": tax, "sent": request.Amount},
 	)
 	if err != nil {
@@ -517,10 +518,6 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 	total, totalErr := calculateShopTotal(unitPrice, request.Quantity)
 	if totalErr != nil {
 		writeError(w, http.StatusBadRequest, "shop item price is outside the supported range")
-		return
-	}
-	if _, err = lockCurrencyBalanceTx(r.Context(), tx, userID, currencyID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to lock balance")
 		return
 	}
 	balance, err := changeCurrencyBalanceByIDTx(

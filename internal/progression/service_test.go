@@ -52,3 +52,27 @@ func TestPeriodKeyUsesUserTimezone(t *testing.T) {
 		t.Fatalf("monthly period key = %q, want 2026-08", got)
 	}
 }
+
+func TestBatchLocationsCacheDSTMidnightAndInvalidZones(t *testing.T) {
+	locations := batchLocations{"": time.UTC}
+	const zone = "America/New_York"
+	ny := locations.resolve(zone)
+	if ny == time.UTC || locations.resolve(zone) != ny {
+		t.Fatal("valid location was not reused")
+	}
+	for _, tc := range []struct{ instant, day string }{
+		{"2026-03-08T04:59:59Z", "2026-03-07"}, {"2026-03-08T05:00:00Z", "2026-03-08"},
+		{"2026-03-09T03:59:59Z", "2026-03-08"}, {"2026-03-09T04:00:00Z", "2026-03-09"},
+	} {
+		stamp, err := time.Parse(time.RFC3339, tc.instant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if day := PeriodKey("daily", stamp, ny); day != tc.day {
+			t.Errorf("%s: %s, want %s", tc.instant, day, tc.day)
+		}
+	}
+	if locations.resolve("invalid/test-zone") != time.UTC || locations["invalid/test-zone"] != time.UTC || locations.resolve("") != time.UTC {
+		t.Fatal("invalid or missing timezone did not retain UTC")
+	}
+}

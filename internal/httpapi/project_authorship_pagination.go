@@ -7,9 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -38,13 +36,9 @@ func parseProjectAuthorshipPageRequest(values url.Values, userID int64, canManag
 	if status != "pending" && status != "approved" && status != "rejected" && status != "revoked" {
 		return projectAuthorshipPageRequest{}, errors.New("relationship status is invalid")
 	}
-	limit := 50
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 100 {
-			return projectAuthorshipPageRequest{}, errors.New("relationship page limit is invalid")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), 50, 100)
+	if !validLimit {
+		return projectAuthorshipPageRequest{}, errors.New("relationship page limit is invalid")
 	}
 	scope := projectAuthorshipPageScope(status, limit, userID, canManageAuthors, canManageTeams)
 	cursor, err := decodeProjectAuthorshipPageCursor(values.Get("cursor"), scope)
@@ -90,8 +84,7 @@ func decodeProjectAuthorshipPageCursor(raw, scope string) (*projectAuthorshipPag
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid project authorship cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != projectAuthorshipCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != projectAuthorshipCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("invalid project authorship cursor")
 	}

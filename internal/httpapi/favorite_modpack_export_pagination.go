@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -133,12 +132,4 @@ func favoriteExportPageSQL(request favoriteExportPageRequest) (string, []any) {
 	query += fmt.Sprintf(" order by task.created_at desc,task.id desc limit $%d", len(arguments)+1)
 	arguments = append(arguments, request.Limit+1)
 	return query, arguments
-}
-
-func ensureJSONEOF(decoder *json.Decoder) error {
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return errors.New("unexpected trailing JSON")
-	}
-	return nil
 }

@@ -52,7 +52,7 @@ type Server struct {
 }
 
 const corsAllowedHeaders = "Authorization, Content-Type, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token"
-const corsExposedHeaders = "Retry-After, X-MCMods-API-Response, X-MCMods-Auth-State, X-MCMods-Permission-Version, X-MCMods-RBAC-Version"
+const corsExposedHeaders = "Retry-After, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
 
 func NewServer(ctx context.Context, cfg config.Config, db *pgxpool.Pool, queueClient *queue.Client, sharedCache *querycache.Cache, activityMonitor *activity.Monitor, searchClient *searchindex.Client) *Server {
 	if sharedCache == nil {

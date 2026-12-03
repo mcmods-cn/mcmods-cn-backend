@@ -2,7 +2,7 @@
 
 本站的 HTTP API、审核和后台任务使用 Go 与 PostgreSQL。玩家在游戏里生成资料包，编辑者在前端选定项目与资料版本，后端核验原包、保存修订并控制发布。涉及游戏对象的生产规则在 [exporter](https://github.com/mcmods-cn/mcmods_exporter)，页面与浏览器传输在 [frontend](https://github.com/mcmods-cn/mcmods-cn-frontend)。
 
-上线和回滚前，核对验收绑定的三仓提交、generation 173、发行产物及目标环境待验项。[当前版本与验收](docs/governance.md#当前版本与验收) · [系统与权限地图](docs/system-map.md) · [安全复核](docs/security-review-2026-11.md)
+上线和回滚前，核对验收绑定的三仓提交、generation 174、发行产物及目标环境待验项。[当前版本与验收](docs/governance.md#当前版本与验收) · [系统与权限地图](docs/system-map.md) · [安全复核](docs/security-review-2026-11.md)
 
 ## 本地启动
 
@@ -48,7 +48,7 @@ go test -race -p 1 ./internal/queue ./internal/querycache -count=1
 
 ## 数据库安装、发布和恢复
 
-在已确认用途的 PostgreSQL 18.6 空库配置服务端环境，安装 schema 后再启动 API 与 Worker。安装 DDL、必需权限和禁用密码登录的系统身份共用一个事务。进程启动时用同一入口核对版本、DDL 定义指纹和实际 catalog 指纹。当前基线为 generation 173。已有第 172 代库先完成逻辑备份，暂停旧 API 和 Worker 后运行下方的 `db-initialize`。命令核对原版 DDL 和数据库结构指纹，随后在同一事务升级并保留账号、授权与业务数据。默认执行时限为 2 分钟，已有大量数据时，可用 `go run ./cmd/db-initialize -timeout 30m` 指定本次升级时限。恢复全库备份后可重复运行该命令。外部更新日志和镜像下载分别以所属项目及供应商身份定键。项目换来源后仍保留自己的已发布内容和人工修订。版本或结构不符时拒绝启动。其他旧版本的库用对应应用版本读取，只有已核实归属的开发库才可重建。[隔离环境重建](docs/testing-isolated-environment.md#重建任务自有环境)
+在已确认用途的 PostgreSQL 18.6 空库配置服务端环境，安装 schema 后再启动 API 与 Worker。安装 DDL、必需权限和禁用密码登录的系统身份共用一个事务。进程启动时用同一入口核对版本、DDL 定义指纹和实际 catalog 指纹。当前基线为 generation 174。已有第 172 或 173 代库先完成逻辑备份，暂停旧 API 和 Worker 后运行下方的 `db-initialize`。命令核对原版 DDL 和数据库结构指纹，随后在同一事务升级并保留账号、授权与业务数据。默认执行时限为 2 分钟，已有大量数据时，可用 `go run ./cmd/db-initialize -timeout 30m` 指定本次升级时限。恢复全库备份后可重复运行该命令。外部更新日志和镜像下载分别以所属项目及供应商身份定键。项目换来源后仍保留自己的已发布内容和人工修订。版本或结构不符时拒绝启动。其他旧版本的库用对应应用版本读取，只有已核实归属的开发库才可重建。[隔离环境重建](docs/testing-isolated-environment.md#重建任务自有环境)
 
 在 PostgreSQL 集成 CI 中，服务容器使用同版本的 `pg_dump --format=custom` 与 `pg_restore --single-transaction --exit-on-error`，向独立空库恢复完整结构和数据，再比较系统身份公开 ID 并运行同一份 `db-initialize`。转储使用 `--no-owner --no-privileges`，部署时单独恢复环境角色、授权和对象存储文件。[恢复门禁](.github/workflows/ci.yml)
 

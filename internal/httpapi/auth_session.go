@@ -23,6 +23,7 @@ func browserSessionMarker(sessionID string) string {
 
 func (s *Server) writeLoginResult(w http.ResponseWriter, r *http.Request, status int, session issuedAuthSession, user authenticatedUserResponse) {
 	s.setAuthSessionCookie(w, r, session)
+	setPermissionVersionHeaders(w, user.PermissionVersion, user.RBACVersion, user.ProjectACLVersion)
 	writeJSON(w, status, map[string]any{"user": user, "sessionMarker": session.marker})
 }
 

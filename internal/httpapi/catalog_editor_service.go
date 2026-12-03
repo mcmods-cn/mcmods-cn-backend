@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -846,11 +847,11 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 		where source_entity_id=$1 and source_revision_id is null and field_path like 'bindings.%'`, snapshot.EntityID); err != nil {
 		return err
 	}
-	slotKeys := make([]string, 0, len(edit.Bindings))
-	for slotKey := range edit.Bindings {
-		slotKeys = append(slotKeys, slotKey)
+	slotKeys := slices.Sorted(maps.Keys(edit.Bindings))
+	known, err := resolveRecipeBindingResourcesTx(ctx, tx, edit.Bindings, slotKeys)
+	if err != nil {
+		return err
 	}
-	sort.Strings(slotKeys)
 	for ordinal, slotKey := range slotKeys {
 		binding := edit.Bindings[slotKey]
 		bindingID := catalogSnapshotID("canonical-recipe-binding", strconv.FormatInt(revisionID, 10), strconv.FormatInt(snapshot.EntityID, 10), slotKey)
@@ -861,18 +862,12 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 			return err
 		}
 		for index, candidate := range binding.Candidates {
-			var resourceID int64
+			resourceID := known[strings.ToLower(strings.TrimSpace(candidate.ResourcePublicID))]
 			if candidate.RawResourceID != "" {
 				resourceID, err = ensurePlaceholderGameResourceTx(ctx, tx, candidate.KindCode, candidate.RawResourceID)
-			} else {
-				var resourceIDs []int64
-				resourceIDs, err = resolveActiveResourcePublicIDsTx(ctx, tx, []string{candidate.ResourcePublicID})
-				if err == nil {
-					resourceID = resourceIDs[0]
+				if err != nil {
+					return err
 				}
-			}
-			if err != nil {
-				return err
 			}
 			candidateID := catalogSnapshotID("canonical-recipe-candidate", strconv.FormatInt(revisionID, 10), bindingID, strconv.Itoa(index))
 			if _, err = tx.Exec(ctx, `insert into recipe_binding_candidates(identity_key,binding_id,candidate_index,resource_id,amount,probability,byproduct,definition)
@@ -974,18 +969,9 @@ func validateCatalogSnapshotReferencesTx(ctx context.Context, tx pgx.Tx, snapsho
 				return errCatalogEditorReference
 			}
 		}
-		for _, binding := range snapshot.Recipe.Bindings {
-			publicIDs := make([]string, 0, len(binding.Candidates))
-			for index := range binding.Candidates {
-				if binding.Candidates[index].ResourcePublicID != "" {
-					publicIDs = append(publicIDs, binding.Candidates[index].ResourcePublicID)
-				}
-			}
-			if _, err = resolveActiveResourcePublicIDsTx(ctx, tx, publicIDs); err != nil {
-				return err
-			}
-		}
-		return nil
+		bindings := snapshot.Recipe.Bindings
+		_, err = resolveRecipeBindingResourcesTx(ctx, tx, bindings, slices.Sorted(maps.Keys(bindings)))
+		return err
 	default:
 		return errCatalogEditorInvalid
 	}
@@ -1038,6 +1024,36 @@ func ensurePlaceholderGameResourceTx(ctx context.Context, tx pgx.Tx, kindCode, r
 		return 0, err
 	}
 	return entityID, nil
+}
+
+func resolveRecipeBindingResourcesTx(ctx context.Context, tx pgx.Tx, bindings map[string]catalogRecipeBindingEdit, slots []string) (map[string]int64, error) {
+	resolved := make(map[string]int64)
+	var publicIDs []string
+	for _, slot := range slots {
+		slotIDs := make(map[string]bool)
+		for _, candidate := range bindings[slot].Candidates {
+			if candidate.ResourcePublicID == "" {
+				continue
+			}
+			id := strings.ToLower(strings.TrimSpace(candidate.ResourcePublicID))
+			if slotIDs[id] {
+				return nil, errCatalogEditorReference
+			}
+			slotIDs[id] = true
+			if _, seen := resolved[id]; !seen {
+				resolved[id] = 0
+				publicIDs = append(publicIDs, id)
+			}
+		}
+	}
+	ids, err := resolveActiveResourcePublicIDsTx(ctx, tx, publicIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i, id := range ids {
+		resolved[publicIDs[i]] = id
+	}
+	return resolved, nil
 }
 
 func resolveActiveResourcePublicIDsTx(ctx context.Context, tx pgx.Tx, publicIDs []string) ([]int64, error) {

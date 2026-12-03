@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import call, patch
 
 import isolated_environment as environment
+import private_state
 
 OWNER = "a" * 32
 DATABASE = "test_mcmods_audit_0123456789abcdef"
@@ -54,7 +55,8 @@ class EnvironmentOwnershipTests(unittest.TestCase):
                 if args[0] == "inspect":
                     service = args[1]
                     binding = {"HostIp": "127.0.0.1", "HostPort": str(10000 + ports[service])}
-                    return json.dumps([{"Config": {"Labels": {environment.LABEL: owner_labels[service]}},
+                    return json.dumps([{"Id": service, "Name": "/" + environment.container_name(service, owner_labels[service]),
+                                        "Config": {"Labels": {environment.LABEL: owner_labels[service]}},
                                         "NetworkSettings": {"Ports": {f"{ports[service]}/tcp": [binding]}}}])
                 if args[0] == "cp":
                     copied.append(args[1])
@@ -103,7 +105,8 @@ class EnvironmentOwnershipTests(unittest.TestCase):
                 if args[0] == "start":
                     raise subprocess.CalledProcessError(125, "docker start")
                 if args[0] == "inspect":
-                    return json.dumps([{"Config": {"Labels": {environment.LABEL: owner}}}])
+                    return json.dumps([{"Id": "created-postgres", "Name": "/" + environment.container_name("postgres", owner),
+                                        "Config": {"Labels": {environment.LABEL: owner}}}])
 
             with patch.object(environment, "docker", side_effect=fake_docker) as docker:
                 with self.assertRaises(subprocess.CalledProcessError):
@@ -114,6 +117,61 @@ class EnvironmentOwnershipTests(unittest.TestCase):
                 environment.down(state)
                 self.assertEqual(docker.call_args.args, ("rm", "-f", "-v", "created-postgres"))
                 self.assertFalse(state.exists())
+
+    def test_down_recovers_a_create_interrupted_before_the_id_was_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "services"
+            identifier = "1" * 64
+
+            def crash_at_create(*args, **kwargs):
+                if args[0] == "create":
+                    plan = environment.read_resource_record(state)
+                    self.assertEqual(plan["containers"], {})
+                    self.assertEqual(plan["pending"], {"service": "postgres", "name": args[args.index("--name") + 1]})
+                    self.assertIn(environment.LABEL + "=" + plan["owner"], args)
+                    with self.assertRaisesRegex(RuntimeError, "already running"):
+                        environment.down(state)
+                    raise InterruptedError("container created, client lost response")
+
+            with patch.object(environment, "docker", side_effect=crash_at_create), self.assertRaises(InterruptedError):
+                environment.up(state, "go")
+            record = environment.read_resource_record(state)
+            name = record["pending"]["name"]
+
+            def recover(*args, **kwargs):
+                if args[0] == "container":
+                    self.assertEqual(args[-1], "name=^/" + name + "$")
+                    return identifier
+                if args == ("inspect", identifier):
+                    return json.dumps([{"Id": identifier, "Name": "/" + name,
+                                        "Config": {"Labels": {environment.LABEL: record["owner"]}}}])
+                self.assertEqual(args, ("rm", "-f", "-v", identifier))
+
+            with patch.object(environment, "docker", side_effect=recover) as docker:
+                environment.down(state)
+                self.assertEqual([c.args[0] for c in docker.call_args_list], ["container", "inspect", "rm"])
+            self.assertFalse(state.exists())
+
+    def test_pending_cleanup_checks_exact_name_and_full_owner_before_any_removal(self):
+        for defect in ("name", "owner", "record"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                name = environment.container_name("redis", OWNER)
+                record = {"owner": OWNER, "database": DATABASE, "containers": {"postgres": "2" * 64},
+                          "pending": {"service": "redis", "name": name if defect != "record" else "foreign"}}
+                environment.private_json(state / "resources.json", record)
+
+                def recover(*args, **kwargs):
+                    if args[0] == "container":
+                        return "1" * 64
+                    self.assertEqual(args, ("inspect", "1" * 64))
+                    return json.dumps([{"Id": "1" * 64, "Name": "/other" if defect == "name" else "/" + name,
+                                        "Config": {"Labels": {environment.LABEL: OWNER[:12] if defect == "owner" else OWNER}}}])
+
+                with patch.object(environment, "docker", side_effect=recover) as docker, self.assertRaises(RuntimeError):
+                    environment.down(state)
+                self.assertEqual(len(docker.call_args_list), 0 if defect == "record" else 2)
+                self.assertTrue((state / "resources.json").exists())
 
     def test_owner_mismatch_prevents_any_removal(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -183,10 +241,22 @@ class EnvironmentOwnershipTests(unittest.TestCase):
             path = Path(directory) / "environment.json"
             with patch.object(Path, "chmod", autospec=True, side_effect=Path.chmod) as chmod:
                 environment.write_private(path, "synthetic fixture")
-            chmod.assert_called_once_with(path, 0o600)
+            temporary, mode = chmod.call_args.args
+            self.assertEqual((temporary.parent, mode), (path.parent, 0o600))
+            self.assertNotEqual(temporary, path)
             self.assertEqual(path.read_text(), "synthetic fixture")
             if os.name == "posix":
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_failed_atomic_update_keeps_previous_private_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "resources.json"
+            before = {"containers": {"postgres": "p"}}
+            environment.private_json(path, before)
+            with patch.object(private_state.os, "fsync", side_effect=OSError("sync failed")), self.assertRaises(OSError):
+                environment.private_json(path, {"containers": {}})
+            self.assertEqual(json.loads(path.read_text()), before)
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_down_preserves_additional_backups_after_owned_resource_removal(self):
         with tempfile.TemporaryDirectory() as directory:

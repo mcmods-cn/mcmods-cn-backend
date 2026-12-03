@@ -6,7 +6,6 @@ Legacy scopes lacking their creation proof are held, never adopted by name.
 import argparse
 import hashlib
 from http.client import HTTPConnection, HTTPException
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,6 +18,13 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
+
+if __package__:
+    from . import isolated_environment as owned
+    from .private_state import private_json
+else:
+    import isolated_environment as owned
+    from private_state import private_json
 
 BE = Path(__file__).resolve().parents[2]
 FE = STATE = SCOPE = COPY = BASE = None
@@ -166,45 +172,10 @@ func run() error {
 PATTERN = re.compile(r'^test_mcmods_live_[a-f0-9]{20}$')
 CLEANUP_VERSION = 2
 DATABASE_MARKER = re.compile(r'^mcmods-live-v2-owned:[a-f0-9]{32}$')
-spec = importlib.util.spec_from_file_location('owned_services', BE / 'tools/testing/isolated_environment.py')
-owned = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(owned)
 
 
 def fingerprint(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def private_json(path, value):
-    # Receipts authorize later cleanup. Readers must see the old complete value
-    # or the new complete value, never a truncated/partially written document.
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode='w',prefix='.'+path.name+'.',dir=path.parent,delete=False) as output:
-            temporary = Path(output.name)
-            output.write(json.dumps(value, indent=2) + '\n')
-            output.flush()
-            os.fsync(output.fileno())
-        temporary.chmod(0o600)
-        if os.name == 'nt':
-            # Win32 cannot fsync a directory fd. Request a durable replacement.
-            import ctypes
-            from ctypes import wintypes
-            move = ctypes.WinDLL('kernel32', use_last_error=True).MoveFileExW
-            move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
-            move.restype = wintypes.BOOL
-            if not move(str(temporary), str(path), 0x1 | 0x8):  # REPLACE_EXISTING | WRITE_THROUGH
-                raise ctypes.WinError(ctypes.get_last_error())
-        else:
-            os.replace(temporary,path)
-            directory = os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def guarded_parent():

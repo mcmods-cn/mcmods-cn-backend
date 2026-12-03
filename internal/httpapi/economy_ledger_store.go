@@ -40,15 +40,18 @@ func resolveTransferRecipient(ctx context.Context, tx pgx.Tx, value string) (int
 	return userID, nil
 }
 
-func lockCurrencyBalancesTx(ctx context.Context, tx pgx.Tx, currencyID, firstUserID, secondUserID int64) error {
-	if firstUserID > secondUserID {
-		firstUserID, secondUserID = secondUserID, firstUserID
+// Acquire wallet locks in user ID order and return balances in caller order.
+func lockCurrencyBalancesTx(ctx context.Context, tx pgx.Tx, currencyID, senderID, recipientID int64) (int64, int64, error) {
+	first, second := min(senderID, recipientID), max(senderID, recipientID)
+	firstBalance, err := lockCurrencyBalanceTx(ctx, tx, first, currencyID)
+	if err != nil {
+		return 0, 0, err
 	}
-	if _, err := lockCurrencyBalanceTx(ctx, tx, firstUserID, currencyID); err != nil {
-		return err
+	secondBalance, err := lockCurrencyBalanceTx(ctx, tx, second, currencyID)
+	if senderID == first {
+		return firstBalance, secondBalance, err
 	}
-	_, err := lockCurrencyBalanceTx(ctx, tx, secondUserID, currencyID)
-	return err
+	return secondBalance, firstBalance, err
 }
 
 func lockCurrencyBalanceTx(ctx context.Context, tx pgx.Tx, userID, currencyID int64) (int64, error) {

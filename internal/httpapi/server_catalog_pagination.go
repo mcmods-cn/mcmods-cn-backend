@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"sort"
 	"strconv"
@@ -152,7 +151,7 @@ func decodeServerCatalogPageCursor(raw string, request serverCatalogPageRequest)
 	decoder := json.NewDecoder(bytes.NewReader(decoded))
 	decoder.DisallowUnknownFields()
 	var cursor serverCatalogPageCursor
-	if err = decoder.Decode(&cursor); err != nil || requireServerCatalogCursorEOF(decoder) != nil ||
+	if err = decoder.Decode(&cursor); err != nil || ensureJSONEOF(decoder) != nil ||
 		cursor.Version != serverCatalogCursorVersion || cursor.Scope != request.Scope ||
 		cursor.Sort != request.Sort || cursor.Direction != request.Direction {
 		return nil, errors.New("invalid server catalog cursor")
@@ -195,14 +194,6 @@ func validServerCatalogSQLCursor(cursor serverCatalogPageCursor) bool {
 	default:
 		return !cursor.UpdatedAt.IsZero()
 	}
-}
-
-func requireServerCatalogCursorEOF(decoder *json.Decoder) error {
-	var extra json.RawMessage
-	if errors.Is(decoder.Decode(&extra), io.EOF) {
-		return nil
-	}
-	return errors.New("invalid server catalog cursor")
 }
 
 func serverCatalogNextCursor(request serverCatalogPageRequest, hit searchindex.SearchHit) string {

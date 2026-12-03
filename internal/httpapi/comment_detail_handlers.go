@@ -495,6 +495,31 @@ func queryCommentItemsWithQueryer(ctx context.Context, queryer commentQueryer, i
 	return items, nil
 }
 
+const commentOwnershipFieldsSQL = `coalesce(direct_mod.project_code,direct_modpack.public_id,direct_simple.public_id,resource_mod.project_code,''),coalesce(post.author_id,0),coalesce(post.kind,'')`
+
+const commentOwnershipJoinSQL = `from comments comment
+		left join mods direct_mod on comment.target_type='mod' and direct_mod.id=comment.target_id
+		left join modpacks direct_modpack on comment.target_type='modpack' and direct_modpack.id=comment.target_id
+		left join simple_projects direct_simple on comment.target_type=direct_simple.project_type and direct_simple.id=comment.target_id
+		left join mod_content_versions resource_version
+			on comment.target_type='mod_resource' and resource_version.id=comment.target_version_id
+		left join mods resource_mod on resource_mod.id=resource_version.mod_id
+		left join community_posts post on comment.target_type='community_post' and post.id=comment.target_id`
+
+type commentModerationAccess struct {
+	Moderate   bool
+	Pin        bool
+	PostAuthor bool
+}
+
+func commentModerationCapabilities(actor security.Claims, projectID, postKind string, postAuthorID int64) commentModerationAccess {
+	return commentModerationAccess{
+		Moderate:   claimsAllow(actor, "comment.moderate") || (projectID != "" && claimsAllow(actor, "project.comment.moderate."+projectID)),
+		Pin:        claimsAllow(actor, "comment.pin") || (projectID != "" && claimsAllow(actor, "project.comment.pin."+projectID)),
+		PostAuthor: actor.Subject > 0 && actor.Subject == postAuthorID && communityPostAuthorModeratesComments(postKind),
+	}
+}
+
 func (s *Server) annotateCommentPermissions(ctx context.Context, items []commentResponse, claims security.Claims) error {
 	if len(items) == 0 {
 		return nil
@@ -520,16 +545,9 @@ func (s *Server) annotateCommentPermissions(ctx context.Context, items []comment
 	}
 	rows, err := s.db.Query(ctx, `select comment.public_id,comment.author_id,
 		comment.target_type,comment.target_id,comment.target_version_id,
-		coalesce(direct_mod.project_code,direct_modpack.public_id,direct_simple.public_id,resource_mod.project_code,''),coalesce(post.author_id,0),coalesce(post.kind,''),comment.parent_id is null,
+		`+commentOwnershipFieldsSQL+`,comment.parent_id is null,
 		coalesce(post.accepted_comment_id=comment.id,false)
-		from comments comment
-		left join mods direct_mod on comment.target_type='mod' and direct_mod.id=comment.target_id
-		left join modpacks direct_modpack on comment.target_type='modpack' and direct_modpack.id=comment.target_id
-		left join simple_projects direct_simple on comment.target_type=direct_simple.project_type and direct_simple.id=comment.target_id
-		left join mod_content_versions resource_version
-			on comment.target_type='mod_resource' and resource_version.id=comment.target_version_id
-		left join mods resource_mod on resource_mod.id=resource_version.mod_id
-		left join community_posts post on comment.target_type='community_post' and post.id=comment.target_id
+		`+commentOwnershipJoinSQL+`
 		where comment.public_id=any($1::text[])`, commentIDs)
 	if err != nil {
 		return err
@@ -583,16 +601,12 @@ func (s *Server) annotateCommentPermissions(ctx context.Context, items []comment
 		if claims.Subject == 0 {
 			continue
 		}
-		moderator := claimsAllow(claims, "comment.moderate") ||
-			(value.ProjectID != "" && claimsAllow(claims, "project.comment.moderate."+value.ProjectID))
-		pinModerator := claimsAllow(claims, "comment.pin") ||
-			(value.ProjectID != "" && claimsAllow(claims, "project.comment.pin."+value.ProjectID))
-		postAuthorModerator := communityPostAuthorModeratesComments(value.TargetKind) && value.TargetAuthorID == claims.Subject
+		access := commentModerationCapabilities(claims, value.ProjectID, value.TargetKind, value.TargetAuthorID)
 		own := claims.Subject == value.AuthorID
 		targetOwnerBlocksViewer := targetOwnerBlocks[newCommentTargetIdentity(value.TargetType, value.TargetID, value.TargetVersion)]
-		item.CanEdit = !item.Deleted && (moderator || own && claimsAllow(claims, "comment.edit.own"))
-		item.CanDelete = !item.Deleted && !value.AcceptedAnswer && (moderator || postAuthorModerator || own && claimsAllow(claims, "comment.delete.own"))
-		item.CanPin = value.Root && !item.Deleted && (pinModerator || postAuthorModerator)
+		item.CanEdit = !item.Deleted && (access.Moderate || own && claimsAllow(claims, "comment.edit.own"))
+		item.CanDelete = !item.Deleted && !value.AcceptedAnswer && (access.Moderate || access.PostAuthor || own && claimsAllow(claims, "comment.delete.own"))
+		item.CanPin = value.Root && !item.Deleted && (access.Pin || access.PostAuthor)
 		item.CanReply = !item.Deleted && claimsAllow(claims, "comment.create") && !targetOwnerBlocksViewer
 		item.CanReact = !item.Deleted && claimsAllow(claims, "comment.react")
 		item.CanReport = !item.Deleted && !own && claimsAllow(claims, "report.create")

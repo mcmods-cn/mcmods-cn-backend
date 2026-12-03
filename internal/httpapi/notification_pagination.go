@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -50,13 +49,9 @@ func parseNotificationPageRequest(values url.Values, userID int64) (notification
 	if kind != "" && !notificationKinds[kind] {
 		return notificationPageRequest{}, errors.New("invalid notification kind")
 	}
-	limit := notificationDefaultPageLimit
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > notificationMaximumPageLimit {
-			return notificationPageRequest{}, errors.New("invalid notification page limit")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), notificationDefaultPageLimit, notificationMaximumPageLimit)
+	if !validLimit {
+		return notificationPageRequest{}, errors.New("invalid notification page limit")
 	}
 	scope := notificationPageScope(userID, kind, limit)
 	cursor, err := decodeNotificationPageCursor(values.Get("cursor"), scope)
@@ -100,8 +95,7 @@ func decodeNotificationPageCursor(raw, scope string) (*notificationPageCursor, e
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid notification cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != notificationCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != notificationCursorVersion ||
 		cursor.Scope != scope || cursor.UpdatedAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("invalid notification cursor")
 	}

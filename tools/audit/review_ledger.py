@@ -131,14 +131,26 @@ def fingerprint(row, *keys):
                  and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", row[key])), "")
 
 
+def claimed_fingerprint(row, *keys):
+    """Keep an invalid or contradictory claim from becoming an absent claim."""
+    claims = [row[key] for key in keys if row.get(key) not in (None, "")]
+    if not claims:
+        return ""
+    value = fingerprint(row, *keys)
+    return value if value and all(item == value for item in claims) else "invalid"
+
+
+def current_fingerprints_match(final_sha, final_blob, sha, blob):
+    return (bool(final_sha or final_blob) and (not final_sha or final_sha == sha)
+            and (not final_blob or final_blob == blob))
+
+
 def matches_proof(row, sha256, blob, lines):
     if row.get("status") in {"partial", "unreviewed", "modified_pending_recheck"}:
         return False
-    final = fingerprint(row, "final_sha256", "final_review_version")
-    recorded_blob = fingerprint(row, "blob", "blob_sha", "git_blob", "git_blob_sha",
-                                "sha", "baseline_blob")
-    return semantic(row) and covered(row, lines) and (
-        final == sha256 or recorded_blob == blob)
+    final = claimed_fingerprint(row, "final_sha256", "final_review_version")
+    recorded_blob = claimed_fingerprint(row, "blob", "blob_sha", "git_blob", "git_blob_sha", "sha")
+    return semantic(row) and covered(row, lines) and current_fingerprints_match(final, recorded_blob, sha256, blob)
 
 
 def safe_text(value, roots):
@@ -186,9 +198,9 @@ def normalize(row, default_repo, owner, source, kind, roots):
         "repo": repo, "path": path, "owner": owner, "source": source,
         "kind": kind, "status": str(row.get("status", row.get("state", ""))),
         "read_ranges": intervals, "semantic_review": semantic(row),
-        "final_sha256": fingerprint(row, "final_sha256", "final_review_version"),
-        "blob_sha": fingerprint(row, "blob", "blob_sha", "git_blob", "git_blob_sha",
-                                "sha", "baseline_blob"),
+        "final_sha256": claimed_fingerprint(row, "final_sha256", "final_review_version"),
+        "blob_sha": claimed_fingerprint(row, "blob", "blob_sha", "git_blob", "git_blob_sha", "sha"),
+        "baseline_blob": fingerprint(row, "baseline_blob"),
         "baseline": fingerprint(row, "baseline", "baseline_commit", "ref"),
         "baseline_sha256": fingerprint(row, "sha256", "baseline_sha256"),
         "category": safe_text(row.get("category", ""), roots),
@@ -313,9 +325,8 @@ def inventory(roots, evidence, generated):
                 else:
                     status = "unreviewed"
             matching = next((r for r in valid if r["owner"] == owner), valid[0] if valid else None)
-            current_reads = [r for r in candidates if sha and (
-                r["final_sha256"] == sha or r["blob_sha"] == blob
-                or not r["final_sha256"] and r["baseline_sha256"] == sha)]
+            current_reads = [r for r in candidates if sha and current_fingerprints_match(
+                r["final_sha256"], r["blob_sha"], sha, blob)]
             read_record = matching or next((r for r in current_reads if r["owner"] == owner),
                                           current_reads[0] if current_reads else None)
             ranges = read_record["read_ranges"] if read_record else []

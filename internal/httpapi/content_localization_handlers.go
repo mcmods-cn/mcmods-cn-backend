@@ -75,6 +75,7 @@ type updateContentLocalizationPayload struct {
 }
 
 type enqueuedContentTranslation struct {
+	taskID            int64
 	TaskUID           string
 	Status            string
 	CachedTranslation map[string]string
@@ -653,7 +654,7 @@ func (s *Server) enqueueCatalogContentTranslation(
 		request = requests[0]
 	}
 	targetLocale = normalizeContentLocale(targetLocale)
-	if targetLocale == "" || source.Locale == "" {
+	if !validContentLocaleTag(targetLocale) || source.Locale == "" {
 		return enqueuedContentTranslation{}, errors.New("translation locales are invalid")
 	}
 	if actorID <= 0 || tokenLimit <= 0 {
@@ -721,21 +722,40 @@ func (s *Server) enqueueCatalogContentTranslation(
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return enqueuedContentTranslation{}, err
 	}
-	if err = reserveAITaskQuotaTx(ctx, tx, actorID, tokenLimit, reserved); err != nil {
-		return enqueuedContentTranslation{}, err
-	}
-	taskUID := "ai_" + randomHex(16)
-	var taskID int64
-	err = tx.QueryRow(ctx, `
-		insert into ai_tasks(
-		 task_uid,task_type,provider,model,status,priority,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens
-		) values($1,$2,$3,$4,'queued',0,$5,$6::jsonb,$7,now(),$8) returning id`,
-		taskUID, aiTaskContentTranslation, provider.Code, model.Model, concurrencyKey, string(rawPayload), actorID, reserved,
-	).Scan(&taskID)
+	task, err := insertQuotaBackedTranslationTx(ctx, tx, quotaBackedTranslation{
+		provider: provider.Code, model: model.Model, concurrencyKey: concurrencyKey, payload: rawPayload,
+		actorID: actorID, tokenLimit: tokenLimit, reserved: reserved, eventType: "ai.content_translation.requested",
+	}, request)
 	if err != nil {
 		return enqueuedContentTranslation{}, err
 	}
-	if err = enqueueAITaskTx(ctx, tx, "ai.content_translation.requested", taskID, taskUID, aiTaskContentTranslation, ""); err != nil {
+	if err = tx.Commit(ctx); err != nil {
+		return enqueuedContentTranslation{}, err
+	}
+	s.logQueuedAITask(ctx, task.taskID, task.TaskUID, aiTaskContentTranslation)
+	return task, nil
+}
+
+type quotaBackedTranslation struct {
+	provider, model, concurrencyKey, eventType string
+	payload                                    []byte
+	actorID, tokenLimit, reserved              int64
+}
+
+func insertQuotaBackedTranslationTx(ctx context.Context, tx pgx.Tx, input quotaBackedTranslation, request *http.Request) (enqueuedContentTranslation, error) {
+	if err := reserveAITaskQuotaTx(ctx, tx, input.actorID, input.tokenLimit, input.reserved); err != nil {
+		return enqueuedContentTranslation{}, err
+	}
+	task := enqueuedContentTranslation{TaskUID: "ai_" + randomHex(16), Status: "queued"}
+	err := tx.QueryRow(ctx, `insert into ai_tasks(
+		task_uid,task_type,provider,model,status,priority,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens)
+		values($1,$2,$3,$4,'queued',0,$5,$6::jsonb,$7,now(),$8) returning id`,
+		task.TaskUID, aiTaskContentTranslation, input.provider, input.model, input.concurrencyKey, input.payload,
+		input.actorID, input.reserved).Scan(&task.taskID)
+	if err != nil {
+		return enqueuedContentTranslation{}, err
+	}
+	if err = enqueueAITaskTx(ctx, tx, input.eventType, task.taskID, task.TaskUID, aiTaskContentTranslation, ""); err != nil {
 		return enqueuedContentTranslation{}, err
 	}
 	if request != nil {
@@ -743,11 +763,7 @@ func (s *Server) enqueueCatalogContentTranslation(
 			return enqueuedContentTranslation{}, fmt.Errorf("%w: %w", errContentTranslationActivity, err)
 		}
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return enqueuedContentTranslation{}, err
-	}
-	s.logQueuedAITask(ctx, taskID, taskUID, aiTaskContentTranslation)
-	return enqueuedContentTranslation{TaskUID: taskUID, Status: "queued"}, nil
+	return task, nil
 }
 
 func contentTranslationConcurrencyKey(entityType string, entityID int64, source catalogLocalizationPayload, targetLocale string, actorID int64) string {

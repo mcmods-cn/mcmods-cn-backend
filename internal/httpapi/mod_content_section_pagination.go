@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 )
 
@@ -57,7 +56,7 @@ func decodeModContentSectionCursor(raw, scope string) (*modContentSectionPageCur
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid mod-content section cursor")
 	}
-	if err = decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) ||
+	if ensureJSONEOF(decoder) != nil ||
 		cursor.Version != modContentSectionCursorVersion || cursor.Scope != scope ||
 		cursor.Ordinal < 0 || cursor.ResourceID <= 0 || cursor.Total < 0 ||
 		len(cursor.SortPath) < 2 || len(cursor.SortPath) > 2*(maxModContentCategoryDepth+1) {

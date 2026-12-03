@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create disposable, labelled loopback services; never reset a supplied DB URL."""
 import argparse
+from contextlib import contextmanager
 import errno
 import json
 import os
@@ -12,6 +13,11 @@ import subprocess
 import time
 from urllib.request import ProxyHandler, build_opener
 from urllib.parse import parse_qsl, urlsplit
+
+if __package__:
+    from .private_state import private_json, write_private
+else:
+    from private_state import private_json, write_private
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 DEFAULT_STATE = REPOSITORY / ".audit-test-environment"
@@ -38,10 +44,32 @@ def docker(*arguments, capture=False, environment_overlay=None):
     ).stdout
 
 
-def write_private(path, value):
-    with open(path, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as target:
-        target.write(value)
-    path.chmod(0o600)
+def container_name(service, owner):
+    return "mcmods-audit-" + service + "-" + owner[:12]
+
+
+@contextmanager
+def lifecycle_lock(state):
+    # A down racing the gap between recording the plan and docker create
+    # could otherwise confirm absence and discard the only copy of the plan.
+    if os.name == "nt":
+        try:
+            descriptor = os.open(state / ".resources.lock",
+                                 os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY, 0o600)
+        except FileExistsError as error:
+            raise RuntimeError("environment creation or cleanup is already running") from error
+    else:
+        descriptor = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if os.name != "nt":
+            import fcntl
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("environment creation or cleanup is already running") from error
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def verify_container(name, owner):
@@ -49,6 +77,12 @@ def verify_container(name, owner):
     if (description["Config"].get("Labels") or {}).get(LABEL) != owner:
         raise RuntimeError("refusing to operate on a container without this environment's owner label")
     return description
+
+
+def verify_planned_container(identifier, name, owner):
+    description = verify_container(identifier, owner)
+    if description.get("Id") != identifier or description.get("Name") != "/" + name:
+        raise RuntimeError("container identity does not match the recorded creation plan")
 
 
 def read_resource_record(state):
@@ -63,6 +97,14 @@ def read_resource_record(state):
             service not in SERVICE_PORTS or not isinstance(identifier, str) or not identifier
             for service, identifier in containers.items()):
         raise RuntimeError("owned environment resource list is invalid")
+    if "pending" in record:
+        pending = record["pending"]
+        if not isinstance(pending, dict) or not isinstance(pending.get("service"), str):
+            raise RuntimeError("owned environment creation plan is invalid")
+        service = pending["service"]
+        if (service not in SERVICE_PORTS or service in containers
+                or pending.get("name") != container_name(service, owner)):
+            raise RuntimeError("owned environment creation plan is invalid")
     return record
 
 
@@ -70,7 +112,7 @@ def read_owned_state(state):
     record = read_resource_record(state)
     environment = json.loads((state / "environment.json").read_text())
     containers = record["containers"]
-    if set(containers) not in ({"postgres", "redis", "nats"}, set(SERVICE_PORTS)):
+    if "pending" in record or set(containers) not in ({"postgres", "redis", "nats"}, set(SERVICE_PORTS)):
         raise RuntimeError("owned environment service inventory is incomplete")
     endpoints = {}
     for name, identifier in containers.items():
@@ -118,11 +160,16 @@ def up(state, go_binary, real_services=False):
         raise RuntimeError("state directory already exists; use run or down instead of overwriting it")
     docker("info", "--format", "{{.ServerVersion}}", capture=True)
     state.mkdir(mode=0o700, parents=True)
+    with lifecycle_lock(state):
+        create_services(state, go_binary, real_services)
+
+
+def create_services(state, go_binary, real_services):
     owner = secrets.token_hex(16)
     database = "test_mcmods_audit_" + secrets.token_hex(8)
     database_password = secrets.token_urlsafe(32)
     record = {"owner": owner, "database": database, "containers": {}}
-    write_private(state / "resources.json", json.dumps(record, indent=2) + "\n")
+    private_json(state / "resources.json", record)
     ports = {service: SERVICE_PORTS[service] for service in IMAGES}
     images = dict(IMAGES)
     commands = {"postgres": ["postgres", "-c", "max_locks_per_transaction=512"],
@@ -135,7 +182,7 @@ def up(state, go_binary, real_services=False):
         commands["typesense"] = ["--data-dir", "/data", "--thread-pool-size", "2", "--num-collections-parallel-load", "2"]
         typesense_key = secrets.token_hex(32)
     for service in ports:
-        name = "mcmods-audit-" + service + "-" + owner[:12]
+        name = container_name(service, owner)
         options = ["create", "--name", name, "--label", LABEL + "=" + owner,
                    "-p", "127.0.0.1::" + str(ports[service])]
         credentials = {}
@@ -146,10 +193,14 @@ def up(state, go_binary, real_services=False):
         elif service == "typesense":
             options += ["-e", "TYPESENSE_API_KEY", "--tmpfs", "/data:rw,size=384m"]
             credentials["TYPESENSE_API_KEY"] = typesense_key
+        record["pending"] = {"service": service, "name": name}
+        private_json(state / "resources.json", record)
         container_id = docker(*options, images[service], *commands[service], capture=True,
                               environment_overlay=credentials).strip()
+        verify_planned_container(container_id, name, owner)
         record["containers"][service] = container_id
-        write_private(state / "resources.json", json.dumps(record, indent=2) + "\n")
+        del record["pending"]
+        private_json(state / "resources.json", record)
         docker("start", container_id, capture=True)
         info = verify_container(container_id, owner)
         binding = info["NetworkSettings"]["Ports"][str(ports[service]) + "/tcp"][0]
@@ -192,7 +243,7 @@ def up(state, go_binary, real_services=False):
             "MCMODS_RUN_TYPESENSE_INTEGRATION": "1", "MCMODS_TEST_TYPESENSE_URL": address,
             "MCMODS_TEST_TYPESENSE_API_KEY": typesense_key,
         })
-    write_private(state / "environment.json", json.dumps(environment, indent=2) + "\n")
+    private_json(state / "environment.json", environment)
     write_private(state / "activate.sh", "".join(f"export {key}={shlex.quote(value)}\n" for key, value in environment.items()))
     # The entrypoint's temporary initialization server uses a Unix socket only.
     # Check our container's TCP listener before using its published host port.
@@ -221,10 +272,30 @@ def run(state, command):
 
 
 def down(state):
-    record = read_resource_record(state)
+    with lifecycle_lock(state):
+        remove_recorded_resources(state, read_resource_record(state))
+    try:
+        state.rmdir()
+    except OSError as error:
+        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+        print("Retained state directory containing other files; backups were not removed.")
+    print("Removed only this environment's labelled disposable resources.")
+
+
+def remove_recorded_resources(state, record):
     # Check every resource before removing any. Remove only recorded container
     # IDs and their own anonymous volumes; never a user-supplied path or DB.
     remaining = []
+    if pending := record.get("pending"):
+        name = pending["name"]
+        identifier = docker("container", "ls", "-aq", "--no-trunc", "--filter",
+                            "name=^/" + name + "$", capture=True).strip()
+        if identifier:
+            if not re.fullmatch(r"[a-f0-9]{64}", identifier):
+                raise RuntimeError("pending name did not resolve to a single container ID")
+            verify_planned_container(identifier, name, record["owner"])
+            remaining.append(identifier)
     for container_id in record["containers"].values():
         try:
             verify_container(container_id, record["owner"])
@@ -242,17 +313,9 @@ def down(state):
         for source in NATIVE_BINARIES.values():
             (state / Path(source).name).unlink(missing_ok=True)
         (state / "postgres-ddl.lock").unlink(missing_ok=True)
-    for filename in ("resources.json", "environment.json", "activate.sh"):
+    for filename in ("environment.json", "activate.sh", "resources.json"):
         path = state / filename
-        if path.exists():
-            path.unlink()
-    try:
-        state.rmdir()
-    except OSError as error:
-        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-            raise
-        print("Retained state directory containing other files; backups were not removed.")
-    print("Removed only this environment's labelled disposable resources.")
+        path.unlink(missing_ok=True)
 
 
 def rebuild(state, replacement, go_binary):

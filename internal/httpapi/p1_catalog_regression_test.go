@@ -120,7 +120,7 @@ func TestEmbeddedIconCatalogStopsAtRawRowQuota(t *testing.T) {
 
 func TestSimpleProjectPublishedSnapshotRequiresSiteID(t *testing.T) {
 	for _, id := range []string{"", " ", "-invalid"} {
-		err := applySimpleProjectSnapshotTx(context.Background(), nil, 1, 1, 1, false, false, simpleProjectSnapshot{SiteID: id})
+		err := applySimpleProjectSnapshotTx(context.Background(), nil, 1, 1, 1, false, false, simpleProjectSnapshot{SiteID: id}, simpleProjectParentBatch{})
 		if !errors.Is(err, errSimpleProjectRevisionSiteID) {
 			t.Errorf("site ID %q: %v", id, err)
 		}

@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -145,13 +143,9 @@ func parseFavoritePageQuery(values url.Values) (int, string, error) {
 			return 0, "", fmt.Errorf("favorite query parameter %q must appear exactly once", key)
 		}
 	}
-	limit := defaultFavoritePageLimit
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > maximumFavoritePageLimit {
-			return 0, "", errors.New("invalid favorite page size")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), defaultFavoritePageLimit, maximumFavoritePageLimit)
+	if !validLimit {
+		return 0, "", errors.New("invalid favorite page size")
 	}
 	return limit, values.Get("cursor"), nil
 }
@@ -237,8 +231,7 @@ func decodeFavoritePageCursor(raw string, destination any) error {
 	if err = decoder.Decode(destination); err != nil {
 		return err
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+	if ensureJSONEOF(decoder) != nil {
 		return errors.New("invalid favorite cursor")
 	}
 	return nil

@@ -19,6 +19,8 @@
 
 GitHub 登录需要供应商返回有效的数值用户 ID。已有绑定按这个 ID 识别。初次绑定在用户授权读取邮箱时查询已验证地址，服务暂不可用返回 502，可保留原身份重试。未授权读取邮箱或供应商确认没有已验证地址时，可按既有站内占位地址流程开户。
 
+浏览器从注册、密码登录和邮箱登录的 `data.user` 或 `GET /api/v1/auth/me` 的 `data` 读取 `permissionVersion`、`rbacVersion`、`projectAclVersion` 三个整数。已认证的请求同时返回可由跨域前端读取的 `X-MCMods-Permission-Version`、`X-MCMods-RBAC-Version`、`X-MCMods-Project-ACL-Version`。任一已观察版本变化时重新读取会话用户。访问仅提供前两项的旧后端时，客户端继续按这两项判断。OAuth 回调设置会话 Cookie 后重定向，浏览器随后从 `/auth/me` 获取版本。
+
 三个授权版本和用户 ID 一起决定已解析权限的缓存键。
 
 ```text

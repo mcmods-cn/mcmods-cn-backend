@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"strconv"
 	"time"
@@ -120,8 +119,7 @@ func decodeCommentPageCursor(raw string, destination any) error {
 	if err = decoder.Decode(destination); err != nil {
 		return err
 	}
-	var extra any
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+	if ensureJSONEOF(decoder) != nil {
 		return errors.New("游标不正确")
 	}
 	return nil

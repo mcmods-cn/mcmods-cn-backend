@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -102,8 +101,7 @@ func (s *Server) requireSiteLogoUploadPermission(next http.HandlerFunc) http.Han
 			writeAPIError(w, http.StatusForbidden, "SITE_LOGO_AUTH_DENIED", "logo upload permission is required", 0, nil)
 			return
 		}
-		w.Header().Set(permissionVersionHeader, strconv.FormatInt(claims.PermissionVersion, 10))
-		w.Header().Set(rbacVersionHeader, strconv.FormatInt(claims.RBACVersion, 10))
+		setPermissionVersionHeaders(w, claims.PermissionVersion, claims.RBACVersion, claims.ProjectACLVersion)
 		markActivityUser(r, claims.Subject)
 		s.serveProtectedMutation(w, r.WithContext(context.WithValue(r.Context(), claimsContextKey, claims)), next)
 	}

@@ -65,11 +65,11 @@ func (m Mailer) SendEvent(ctx context.Context, to, subject, body, eventID string
 	if !m.Enabled() {
 		return fmt.Errorf("mail system is not configured")
 	}
-	fromAddress, err := parseMailbox(m.Config.From)
+	fromAddress, err := ParseMailbox(m.Config.From)
 	if err != nil {
 		return fmt.Errorf("invalid sender address: %w", err)
 	}
-	toAddress, err := parseMailbox(to)
+	toAddress, err := ParseMailbox(to)
 	if err != nil {
 		return fmt.Errorf("invalid recipient address: %w", err)
 	}
@@ -98,7 +98,7 @@ func (m Mailer) SendEvent(ctx context.Context, to, subject, body, eventID string
 	return sendSMTP(ctx, addr, host, auth, fromAddress.Address, []string{toAddress.Address}, []byte(message), m.Config.UseTLS)
 }
 
-func parseMailbox(value string) (*mail.Address, error) {
+func ParseMailbox(value string) (*mail.Address, error) {
 	if strings.ContainsAny(value, "\r\n") {
 		return nil, errors.New("mailbox contains a line break")
 	}

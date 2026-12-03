@@ -8,8 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -115,8 +113,7 @@ func decodeLogShareChunkCursor(raw, scope string) (int, error) {
 	if err = decoder.Decode(&cursor); err != nil {
 		return 0, errors.New("invalid log share chunk cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != logShareChunkCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != logShareChunkCursorVersion ||
 		cursor.Scope != scope || cursor.Offset <= 0 || cursor.Offset > maxLogShareChunkOffset {
 		return 0, errors.New("invalid log share chunk cursor")
 	}
@@ -299,23 +296,7 @@ func setPrivateLogShareReadHeaders(w http.ResponseWriter) {
 }
 
 func (s *Server) allowLogShareRead(w http.ResponseWriter, r *http.Request, scope string, anonymousLimit int) bool {
-	if s.antiAbuse == nil || !s.antiAbuse.Enabled() {
-		return true
-	}
-	claims := currentClaims(r)
-	identity := s.requestClientLocation(r).IP
-	limit := anonymousLimit
-	if claims.Subject > 0 {
-		identity += fmt.Sprintf(":user:%d", claims.Subject)
-		limit *= 2
-	}
-	allowed, retry := s.antiAbuse.ExpensiveReadLimit(r.Context(), scope, identity, limit, time.Minute)
-	if allowed {
-		return true
-	}
-	seconds := max(1, int(retry.Round(time.Second).Seconds()))
-	writeAPIError(w, http.StatusTooManyRequests, "LOG_SHARE_READ_RATE_LIMIT", "log share read rate exceeded", seconds, nil)
-	return false
+	return s.allowExpensiveRead(w, r, scope, anonymousLimit, "LOG_SHARE_READ_RATE_LIMIT", "log share read rate exceeded")
 }
 
 func (s *Server) acquireLogShareBodyRead(w http.ResponseWriter, r *http.Request, scope string, anonymousLimit int) (func(), bool) {

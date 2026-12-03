@@ -123,7 +123,8 @@ func TestAvailabilityCORSFollowsReadyServer(t *testing.T) {
 				if response.Code != want || headers.Get("Vary") != "Origin" ||
 					(headers.Get("Access-Control-Allow-Origin") == cfg.FrontendOrigin) != (origin == cfg.FrontendOrigin) ||
 					(headers.Get("Access-Control-Allow-Credentials") == "true") != (origin == cfg.FrontendOrigin) ||
-					!strings.Contains(headers.Get("Access-Control-Expose-Headers"), "Retry-After") {
+					!strings.Contains(headers.Get("Access-Control-Expose-Headers"), "Retry-After") ||
+					!strings.Contains(headers.Get("Access-Control-Expose-Headers"), "X-MCMods-Project-ACL-Version") {
 					t.Fatalf("%s %s origin=%q status=%d headers=%v", phase, method, origin, response.Code, headers)
 				}
 				for _, requested := range strings.Split(r.Header.Get("Access-Control-Request-Headers"), ",") {

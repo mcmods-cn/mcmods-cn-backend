@@ -159,7 +159,7 @@ func (s *Server) submitModRevision(w http.ResponseWriter, r *http.Request) {
 	if status == "approved" {
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applyModSnapshot(r.Context(), tx, identity.ID, created.RevisionID, claims.Subject,
-			canManageAuthors, canManageTeams, request.Snapshot); err != nil {
+			canManageAuthors, canManageTeams, request.Snapshot, nil); err != nil {
 			if errors.Is(err, errProjectModerationHidden) {
 				writeError(w, http.StatusConflict, errProjectModerationHidden.Error())
 				return
@@ -412,7 +412,7 @@ func (s *Server) reviewModRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applyModSnapshot(r.Context(), tx, modID, revisionID, claims.Subject,
-			canManageAuthors, canManageTeams, snapshot); err != nil {
+			canManageAuthors, canManageTeams, snapshot, nil); err != nil {
 			if errors.Is(err, errProjectModerationHidden) {
 				writeProjectModerationConflict(w, r, tx, changeRequestID, claims.Subject)
 				return
@@ -553,7 +553,7 @@ func scanModRevision(row scanner) (modRevisionResponse, error) {
 }
 
 func applyModSnapshot(ctx context.Context, tx pgx.Tx, modID, revisionID, relationshipActorID int64,
-	canManageAuthors, canManageTeams bool, snapshot createModRequest) error {
+	canManageAuthors, canManageTeams bool, snapshot createModRequest, r *http.Request) error {
 	if err := checkProjectRevisionModerationTx(ctx, tx, "mod", modID); err != nil {
 		return err
 	}
@@ -593,7 +593,7 @@ func applyModSnapshot(ctx context.Context, tx pgx.Tx, modID, revisionID, relatio
 		return err
 	}
 	if err = replaceModIdentifiersTx(ctx, tx, modID, snapshot.ModIDs); err != nil {
-		return err
+		return modIdentifierWriteError(err)
 	}
 	if _, err = tx.Exec(ctx, `update content_subjects set default_locale=$3,updated_at=now()
 		where subject_id=$1 and subject_type=$2`, modID, "mod", snapshot.DefaultLocale); err != nil {
@@ -617,29 +617,37 @@ func applyModSnapshot(ctx context.Context, tx pgx.Tx, modID, revisionID, relatio
 			return err
 		}
 	}
-	for index, link := range snapshot.Links {
-		if _, err = tx.Exec(ctx, `insert into mod_links(mod_id,link_type,url,note,display_order) values($1,$2,$3,$4,$5)`, modID, link.Type, link.URL, link.Note, index); err != nil {
-			return err
-		}
-	}
-	for _, tag := range snapshot.Tags {
-		if _, err = tx.Exec(ctx, `insert into mod_tags(mod_id,tag) values($1,$2)`, modID, tag); err != nil {
-			return err
-		}
-	}
-	if err = syncProjectCreatorBindingsTx(ctx, tx, "mod", modID, snapshot.Authors, relationshipActorID,
-		true, canManageAuthors, canManageTeams, nil); err != nil {
-		return err
-	}
-	if err = insertModCompatibilities(ctx, tx, modID, snapshot.Compatibilities); err != nil {
-		return err
-	}
-	if err = insertModRelationshipGroups(ctx, tx, modID, snapshot.RelationshipGroups); err != nil {
+	if err = insertModAssociationsTx(ctx, tx, modID, snapshot, relationshipActorID, true, canManageAuthors, canManageTeams, r); err != nil {
 		return err
 	}
 	// Approved source visibility and metadata participate in the public global
 	// catalog cache. Change its generation in the publication transaction.
 	return bumpCatalogDatasetVersionTx(ctx, tx)
+}
+
+func insertModAssociationsTx(ctx context.Context, tx pgx.Tx, modID int64, snapshot createModRequest,
+	relationshipActorID int64, approved, canManageAuthors, canManageTeams bool, r *http.Request) error {
+	for index, link := range snapshot.Links {
+		if _, err := tx.Exec(ctx, `insert into mod_links(mod_id,link_type,url,note,display_order) values($1,$2,$3,$4,$5)`, modID, link.Type, link.URL, link.Note, index); err != nil {
+			return &modAssociationError{err, http.StatusInternalServerError, "保存相关链接失败"}
+		}
+	}
+	for _, tag := range snapshot.Tags {
+		if _, err := tx.Exec(ctx, `insert into mod_tags(mod_id,tag) values($1,$2)`, modID, tag); err != nil {
+			return &modAssociationError{err, http.StatusInternalServerError, "保存模组标签失败"}
+		}
+	}
+	if err := syncProjectCreatorBindingsTx(ctx, tx, "mod", modID, snapshot.Authors, relationshipActorID,
+		approved, canManageAuthors, canManageTeams, r); err != nil {
+		return &modAssociationError{err, http.StatusBadRequest, err.Error()}
+	}
+	if err := insertModCompatibilities(ctx, tx, modID, snapshot.Compatibilities); err != nil {
+		return &modAssociationError{err, http.StatusInternalServerError, "保存模组兼容版本失败"}
+	}
+	if err := insertModRelationshipGroups(ctx, tx, modID, snapshot.RelationshipGroups); err != nil {
+		return &modAssociationError{err, http.StatusInternalServerError, "保存模组关系失败"}
+	}
+	return nil
 }
 
 func appendReviewResolutionTx(ctx context.Context, tx pgx.Tx, requestID int64, status string, actorID int64, note string, r *http.Request) error {

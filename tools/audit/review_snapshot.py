@@ -11,7 +11,8 @@ import re
 import subprocess
 import tempfile
 
-from review_ledger import covered, fingerprint, has_review_note, protected_input, read_json, read_ranges, rows, safe_text
+from review_ledger import (claimed_fingerprint, covered, current_fingerprints_match, fingerprint,
+                           has_review_note, protected_input, read_json, read_ranges, rows, safe_text)
 
 
 REPOSITORIES = {"mcmods-cn-backend", "mcmods-cn-frontend", "mcmods_exporter"}
@@ -141,12 +142,10 @@ def evaluate(records, commit, oid, sha256, lines, roots, *, reread=False, inspec
         method = record.get("inspection", "")
         if not ranges and not method and record.get("status") != "reviewed":
             continue
-        claimed_hash = fingerprint(record, "final_sha256", "sha256")
-        claimed_blob = fingerprint(record, "blob_sha", "git_blob")
+        claimed_hash = claimed_fingerprint(record, "final_sha256", "sha256")
+        claimed_blob = claimed_fingerprint(record, "blob_sha", "git_blob")
         recorded_commit = fingerprint(record, "baseline_commit", "commit", "ref")
-        matches = (recorded_commit and (claimed_hash or claimed_blob)
-                   and (not claimed_hash or claimed_hash == sha256)
-                   and (not claimed_blob or claimed_blob == oid))
+        matches = recorded_commit and current_fingerprints_match(claimed_hash, claimed_blob, sha256, oid)
         if not matches or (reread and recorded_commit != commit):
             stale.append(source)
             continue

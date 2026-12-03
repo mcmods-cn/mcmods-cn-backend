@@ -87,14 +87,10 @@ func (s *Service) ProcessActivityBatchTx(ctx context.Context, tx pgx.Tx, events 
 	if err != nil {
 		return err
 	}
+	locations := batchLocations{"": time.UTC}
 	deltas := make(map[progressKey]progressDelta)
 	for _, event := range events {
-		location := time.UTC
-		if timezone := timezones[event.UserID]; timezone != "" {
-			if loaded, loadErr := time.LoadLocation(timezone); loadErr == nil {
-				location = loaded
-			}
-		}
+		location := locations.resolve(timezones[event.UserID])
 		for _, task := range tasks {
 			if !matchesTask(task.Condition, event) {
 				continue
@@ -149,6 +145,21 @@ func (s *Service) ActivityBatchCommitted(ctx context.Context, events []activity.
 		keys = append(keys, querycache.UserPermissionVersionKey(event.UserID))
 	}
 	s.cache.Delete(ctx, keys...)
+}
+
+// batchLocations holds one resolution per distinct timezone for this transaction.
+type batchLocations map[string]*time.Location
+
+func (locations batchLocations) resolve(name string) *time.Location {
+	if location := locations[name]; location != nil {
+		return location
+	}
+	location, err := time.LoadLocation(name)
+	if err != nil {
+		location = time.UTC
+	}
+	locations[name] = location
+	return location
 }
 
 type progressionQueryer interface {

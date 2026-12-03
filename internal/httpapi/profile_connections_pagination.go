@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -97,8 +96,7 @@ func decodeUserConnectionPageCursor(raw, scope string) (*userConnectionPageCurso
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid user connection cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != userConnectionCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != userConnectionCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ConnectionUserID <= 0 {
 		return nil, errors.New("invalid user connection cursor")
 	}

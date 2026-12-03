@@ -18,7 +18,7 @@ func TestContentTranslationUsesSharedTransactionalAITaskOutbox(t *testing.T) {
 	}
 	content := string(contentSource)
 	start := strings.Index(content, "func (s *Server) enqueueCatalogContentTranslation(")
-	end := strings.Index(content, "func contentTranslationConcurrencyKey(")
+	end := strings.Index(content, "type quotaBackedTranslation struct")
 	if start < 0 || end <= start {
 		t.Fatal("content translation enqueue boundary was not found")
 	}
@@ -28,8 +28,15 @@ func TestContentTranslationUsesSharedTransactionalAITaskOutbox(t *testing.T) {
 			t.Fatalf("content translation retains direct task path %q", forbidden)
 		}
 	}
-	if outbox := strings.Index(enqueue, "enqueueAITaskTx(ctx, tx"); outbox < 0 || outbox > strings.LastIndex(enqueue, "tx.Commit(ctx)") {
+	if outbox := strings.Index(enqueue, "insertQuotaBackedTranslationTx(ctx, tx"); outbox < 0 || outbox > strings.LastIndex(enqueue, "tx.Commit(ctx)") {
 		t.Fatal("content task and outbox are not committed by the same transaction")
+	}
+
+	shared := goFunctionBody(t, content, "insertQuotaBackedTranslationTx")
+	for _, step := range []string{"reserveAITaskQuotaTx(ctx, tx", "tx.QueryRow(ctx", "enqueueAITaskTx(ctx, tx", "enqueueRequestActivityTx(request, tx"} {
+		if !strings.Contains(shared, step) {
+			t.Fatalf("shared translation transaction is missing %q", step)
+		}
 	}
 
 	aiSource, err := os.ReadFile("ai_handlers.go")
@@ -65,7 +72,7 @@ func TestContentTranslationUsesSharedTransactionalAITaskOutbox(t *testing.T) {
 	if strings.Contains(community, "publishContentTranslationTask") || strings.Contains(communityEnqueue, "PublishTask") {
 		t.Fatal("community translation retains the direct content task publisher")
 	}
-	if outbox := strings.Index(communityEnqueue, "enqueueAITaskTx(ctx, tx"); outbox < 0 || outbox > strings.LastIndex(communityEnqueue, "tx.Commit(ctx)") {
+	if outbox := strings.Index(communityEnqueue, "insertQuotaBackedTranslationTx(ctx, tx"); outbox < 0 || outbox > strings.LastIndex(communityEnqueue, "tx.Commit(ctx)") {
 		t.Fatal("community task and outbox are not committed by the same transaction")
 	}
 }

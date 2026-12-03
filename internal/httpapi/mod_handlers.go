@@ -178,6 +178,32 @@ var allowedModLinkTypes = stringSet(
 	"bilibili", "weibo", "tieba", "zhihu", "bcy", "ftb", "patreon", "buyMeACoffee", "kofi", "aifadian", "kook", "discord", "twitter", "youtube", "reddit", "other",
 )
 
+type modAssociationError struct {
+	error
+	status  int
+	message string
+}
+
+func (e *modAssociationError) Unwrap() error {
+	return e.error
+}
+
+func modIdentifierWriteError(err error) error {
+	if isUniqueViolation(err) {
+		return &modAssociationError{err, http.StatusConflict, "a mod ID is already assigned to another mod"}
+	}
+	return &modAssociationError{err, http.StatusInternalServerError, "failed to save mod IDs"}
+}
+
+func writeModCreationError(w http.ResponseWriter, err error) {
+	var association *modAssociationError
+	if errors.As(err, &association) {
+		writeError(w, association.status, association.message)
+		return
+	}
+	writeError(w, http.StatusInternalServerError, "发布模组版本失败")
+}
+
 func (s *Server) createMod(w http.ResponseWriter, r *http.Request) {
 	var req createModRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -284,44 +310,20 @@ func (s *Server) createMod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "保存模组资料失败")
 		return
 	}
-	if err = insertModIdentifiersTx(r.Context(), tx, modID, req.ModIDs); err != nil {
-		if isUniqueViolation(err) {
-			writeError(w, http.StatusConflict, "a mod ID is already assigned to another mod")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "failed to save mod IDs")
-		return
-	}
 	if err = validateModGalleryFilesTx(r.Context(), tx, 0, claims.Subject, req.GalleryImages); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	for index, link := range req.Links {
-		if _, err = tx.Exec(r.Context(), `insert into mod_links (mod_id, link_type, url, note, display_order) values ($1,$2,$3,$4,$5)`, modID, link.Type, link.URL, link.Note, index); err != nil {
-			writeError(w, http.StatusInternalServerError, "保存相关链接失败")
-			return
-		}
-	}
-	for _, tag := range req.Tags {
-		if _, err = tx.Exec(r.Context(), `insert into mod_tags (mod_id, tag) values ($1,$2)`, modID, tag); err != nil {
-			writeError(w, http.StatusInternalServerError, "保存模组标签失败")
-			return
-		}
-	}
 	canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
-	if err = syncProjectCreatorBindingsTx(r.Context(), tx, "mod", modID, req.Authors, claims.Subject,
-		reviewStatus == "approved", canManageAuthors, canManageTeams, r); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err = insertModCompatibilities(r.Context(), tx, modID, req.Compatibilities); err != nil {
-		writeError(w, http.StatusInternalServerError, "保存模组兼容版本失败")
-		return
-	}
-	if err = insertModRelationshipGroups(r.Context(), tx, modID, req.RelationshipGroups); err != nil {
-		writeError(w, http.StatusInternalServerError, "保存模组关系失败")
-		return
+	if reviewStatus != "approved" {
+		if err = insertModIdentifiersTx(r.Context(), tx, modID, req.ModIDs); err != nil {
+			writeModCreationError(w, modIdentifierWriteError(err))
+			return
+		}
+		if err = insertModAssociationsTx(r.Context(), tx, modID, req, claims.Subject, false, canManageAuthors, canManageTeams, r); err != nil {
+			writeModCreationError(w, err)
+			return
+		}
 	}
 	snapshot, err := json.Marshal(req)
 	if err != nil {
@@ -346,8 +348,8 @@ func (s *Server) createMod(w http.ResponseWriter, r *http.Request) {
 	}
 	if reviewStatus == "approved" {
 		if err = applyModSnapshot(r.Context(), tx, modID, createdRevision.RevisionID, claims.Subject,
-			canManageAuthors, canManageTeams, req); err != nil {
-			writeError(w, http.StatusInternalServerError, "发布模组版本失败")
+			canManageAuthors, canManageTeams, req, r); err != nil {
+			writeModCreationError(w, err)
 			return
 		}
 		if err = appendReviewResolutionTx(r.Context(), tx, createdRevision.ChangeRequestID, "approved", claims.Subject, "automatic approval", r); err != nil {
@@ -574,13 +576,19 @@ func appendProjectAuthorImages(fields []*string, authors []modAuthorPayload) []*
 }
 
 func (s *Server) resolveProjectImageFields(ctx context.Context, cfg ossConfigPayload, fields []*string) error {
+	return resolveImageFields(fields, func(urls []string) ([]string, error) {
+		return s.resolveStoredOSSImageURLsWithConfig(ctx, cfg, urls)
+	})
+}
+
+func resolveImageFields(fields []*string, resolve func([]string) ([]string, error)) error {
 	for len(fields) > 0 {
 		batch := fields[:min(len(fields), 256)]
 		urls := make([]string, len(batch))
 		for i, field := range batch {
 			urls[i] = *field
 		}
-		resolved, err := s.resolveStoredOSSImageURLsWithConfig(ctx, cfg, urls)
+		resolved, err := resolve(urls)
 		if err != nil {
 			return err
 		}

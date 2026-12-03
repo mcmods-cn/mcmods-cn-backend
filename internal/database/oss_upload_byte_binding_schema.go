@@ -72,10 +72,28 @@ type OSSUploadByteBindingState struct {
 	MaintenanceReady     bool   `json:"maintenance_ready"`
 	LegacyActiveFiles    int64  `json:"legacy_active_files_without_binding"`
 }
-type ossUploadBindingColumn struct {
+
+type schemaColumn struct {
 	Type    string `json:"type"`
 	NotNull bool   `json:"notNull"`
 	Default string `json:"default"`
+}
+
+func readSchemaColumns(ctx context.Context, q schemaQueryer, table string) (map[string]schemaColumn, error) {
+	var raw []byte
+	err := q.QueryRow(ctx, `select coalesce(jsonb_object_agg(a.attname, jsonb_build_object(
+		'type', format_type(a.atttypid,a.atttypmod), 'notNull', a.attnotnull,
+		'default', coalesce(pg_get_expr(d.adbin,d.adrelid),''))), '{}'::jsonb)
+		from pg_attribute a left join pg_attrdef d on d.adrelid=a.attrelid and d.adnum=a.attnum
+		where a.attrelid=$1::regclass and a.attnum>0 and not a.attisdropped`, table).Scan(&raw)
+	if err != nil {
+		return nil, err
+	}
+	var columns map[string]schemaColumn
+	if err = json.Unmarshal(raw, &columns); err != nil {
+		return nil, err
+	}
+	return columns, nil
 }
 
 func inspectOSSUploadByteBindings(ctx context.Context, q schemaQueryer, counts bool) (OSSUploadByteBindingState, error) {
@@ -97,12 +115,8 @@ func inspectOSSUploadByteBindings(ctx context.Context, q schemaQueryer, counts b
 		}
 		return state, nil
 	}
-	var raw []byte
-	if err := q.QueryRow(ctx, `select coalesce(jsonb_object_agg(attribute.attname,jsonb_build_object('type',format_type(attribute.atttypid,attribute.atttypmod),'notNull',attribute.attnotnull,'default',coalesce(pg_get_expr(default_row.adbin,default_row.adrelid),''))),'{}'::jsonb) from pg_attribute attribute left join pg_attrdef default_row on default_row.adrelid=attribute.attrelid and default_row.adnum=attribute.attnum where attribute.attrelid='public.oss_upload_byte_bindings'::regclass and attribute.attnum>0 and not attribute.attisdropped`).Scan(&raw); err != nil {
-		return state, err
-	}
-	var columns map[string]ossUploadBindingColumn
-	if err := json.Unmarshal(raw, &columns); err != nil {
+	columns, err := readSchemaColumns(ctx, q, "public.oss_upload_byte_bindings")
+	if err != nil {
 		return state, err
 	}
 	types := map[string]string{"id": "uuid", "owner_id": "bigint", "bucket": "text", "endpoint": "text", "region": "text", "use_cname": "boolean", "upload_object_key": "text", "logical_category": "text", "source": "text", "original_name": "text", "declared_sha256": "text", "declared_size_bytes": "bigint", "sealed_source_key": "text", "stored_object_key": "text", "source_verified_sha256": "text", "source_verified_size_bytes": "bigint", "stored_verified_sha256": "text", "stored_verified_size_bytes": "bigint", "file_id": "bigint", "status": "text", "run_token": "text", "lease_expires_at": "timestamp with time zone", "created_at": "timestamp with time zone", "updated_at": "timestamp with time zone"}

@@ -57,6 +57,8 @@ class ReviewSnapshotTests(unittest.TestCase):
     def test_mismatched_fingerprint_and_changed_caller_require_review(self):
         for evidence, options in (
             (proof(final_sha256="d" * 64, read_ranges=[[1, 6]]), {}),
+            (proof(blob_sha="d" * 40, read_ranges=[[1, 6]]), {}),
+            (proof(blob_sha="invalid", read_ranges=[[1, 6]]), {}),
             (proof(baseline_commit="e" * 40, read_ranges=[[1, 6]]), {"reread": True}),
         ):
             with self.subTest(evidence=evidence):

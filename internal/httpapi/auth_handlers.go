@@ -71,6 +71,7 @@ type authenticatedUserResponse struct {
 	PermissionRules   []security.PermissionRule `json:"permissionRules"`
 	PermissionVersion int64                     `json:"permissionVersion"`
 	RBACVersion       int64                     `json:"rbacVersion"`
+	ProjectACLVersion int64                     `json:"projectAclVersion"`
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
@@ -473,6 +474,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to resolve user permissions")
 		return
 	}
+	setPermissionVersionHeaders(w, authenticatedUser.PermissionVersion, authenticatedUser.RBACVersion, authenticatedUser.ProjectACLVersion)
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, struct {
 		authenticatedUserResponse
@@ -662,7 +664,10 @@ func (s *Server) authenticatedUser(ctx context.Context, user domain.User) (authe
 
 func authenticatedResponse(user domain.User, versions permissionVersions, roleCodes []string, permissionRules []security.PermissionRule) authenticatedUserResponse {
 	user.RoleCodes = roleCodes
-	return authenticatedUserResponse{User: user, PermissionRules: permissionRules, PermissionVersion: versions.User, RBACVersion: versions.RBAC}
+	return authenticatedUserResponse{
+		User: user, PermissionRules: permissionRules, PermissionVersion: versions.User,
+		RBACVersion: versions.RBAC, ProjectACLVersion: versions.ProjectACL,
+	}
 }
 
 func (s *Server) recordLogin(ctx context.Context, userID *int64, account string, location clientLocation, userAgent string, success bool, reason string) {

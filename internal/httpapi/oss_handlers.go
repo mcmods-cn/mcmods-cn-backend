@@ -116,25 +116,8 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	payload.Region = strings.TrimSpace(payload.Region)
-	payload.Endpoint = normalizeOSSEndpoint(payload.Endpoint)
-	payload.PublicEndpoint = normalizeOSSEndpoint(payload.PublicEndpoint)
-	payload.Bucket = strings.TrimSpace(payload.Bucket)
-	payload.AccessKeyID = strings.TrimSpace(payload.AccessKeyID)
-	payload.AccessKeySecret = strings.TrimSpace(payload.AccessKeySecret)
-	payload.SecurityToken = strings.TrimSpace(payload.SecurityToken)
-	payload.Prefix = normalizeObjectPrefix(payload.Prefix)
 	payload.AllowedExtensions = normalizeAllowedExtensions(payload.AllowedExtensions)
-	if payload.Endpoint == "" && payload.Region != "" {
-		payload.Endpoint = defaultOSSEndpoint(payload.Region)
-	}
 	payload = normalizeOSSConfig(payload)
-	if payload.DownloadURLTTLMinutes <= 0 {
-		payload.DownloadURLTTLMinutes = 10
-	}
-	if payload.DownloadURLTTLMinutes > maxOSSDownloadURLTTLMinutes {
-		payload.DownloadURLTTLMinutes = maxOSSDownloadURLTTLMinutes
-	}
 
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {

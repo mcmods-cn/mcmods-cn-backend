@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 )
 
@@ -34,13 +32,9 @@ type modRevisionHistoryPageCursor struct {
 }
 
 func parseModRevisionHistoryPageRequest(values url.Values, projectID string) (modRevisionHistoryPageRequest, error) {
-	limit := modRevisionHistoryDefaultLimit
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > modRevisionHistoryMaxLimit {
-			return modRevisionHistoryPageRequest{}, errors.New("invalid revision history page size")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), modRevisionHistoryDefaultLimit, modRevisionHistoryMaxLimit)
+	if !validLimit {
+		return modRevisionHistoryPageRequest{}, errors.New("invalid revision history page size")
 	}
 	scope := modRevisionHistoryPageScope(projectID, limit)
 	cursor, err := decodeModRevisionHistoryPageCursor(values.Get("cursor"), scope)
@@ -83,8 +77,7 @@ func decodeModRevisionHistoryPageCursor(raw, scope string) (*modRevisionHistoryP
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid revision history cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) ||
+	if ensureJSONEOF(decoder) != nil ||
 		cursor.Version != modRevisionHistoryCursorVersion || cursor.Scope != scope || cursor.RevisionNo <= 0 {
 		return nil, errors.New("invalid revision history cursor")
 	}

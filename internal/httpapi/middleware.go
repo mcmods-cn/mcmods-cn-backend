@@ -20,6 +20,7 @@ const (
 	authStateHeader         = "X-MCMods-Auth-State"
 	permissionVersionHeader = "X-MCMods-Permission-Version"
 	rbacVersionHeader       = "X-MCMods-RBAC-Version"
+	projectACLVersionHeader = "X-MCMods-Project-ACL-Version"
 	authStateInvalid        = "invalid"
 )
 
@@ -48,8 +49,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusServiceUnavailable, "authentication service is temporarily unavailable")
 			return
 		}
-		w.Header().Set(permissionVersionHeader, strconv.FormatInt(claims.PermissionVersion, 10))
-		w.Header().Set(rbacVersionHeader, strconv.FormatInt(claims.RBACVersion, 10))
+		setPermissionVersionHeaders(w, claims.PermissionVersion, claims.RBACVersion, claims.ProjectACLVersion)
 		markActivityUser(r, claims.Subject)
 		ctx := context.WithValue(r.Context(), claimsContextKey, claims)
 		s.serveProtectedMutation(w, r.WithContext(ctx), next)
@@ -81,8 +81,7 @@ func (s *Server) optionalAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusServiceUnavailable, "authentication service is temporarily unavailable")
 			return
 		}
-		w.Header().Set(permissionVersionHeader, strconv.FormatInt(claims.PermissionVersion, 10))
-		w.Header().Set(rbacVersionHeader, strconv.FormatInt(claims.RBACVersion, 10))
+		setPermissionVersionHeaders(w, claims.PermissionVersion, claims.RBACVersion, claims.ProjectACLVersion)
 		markActivityUser(r, claims.Subject)
 		ctx := context.WithValue(r.Context(), claimsContextKey, claims)
 		s.serveProtectedMutation(w, r.WithContext(ctx), next)
@@ -112,7 +111,14 @@ func (s *Server) resolveClaimsSubject(ctx context.Context, claims *security.Clai
 	claims.PermissionRules = rules
 	claims.PermissionVersion = versions.User
 	claims.RBACVersion = versions.RBAC
+	claims.ProjectACLVersion = versions.ProjectACL
 	return nil
+}
+
+func setPermissionVersionHeaders(w http.ResponseWriter, user, rbac, projectACL int64) {
+	w.Header().Set(permissionVersionHeader, strconv.FormatInt(user, 10))
+	w.Header().Set(rbacVersionHeader, strconv.FormatInt(rbac, 10))
+	w.Header().Set(projectACLVersionHeader, strconv.FormatInt(projectACL, 10))
 }
 
 func authTokenFromRequest(r *http.Request) (string, error) {

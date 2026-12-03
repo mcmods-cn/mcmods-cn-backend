@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -75,7 +74,6 @@ func parseLogPageRequest(values url.Values) (logPageRequest, error) {
 		Query:    strings.TrimSpace(values.Get("q")),
 		Level:    strings.ToLower(strings.TrimSpace(values.Get("level"))),
 		Status:   strings.ToLower(strings.TrimSpace(values.Get("status"))),
-		Limit:    logPageDefaultLimit,
 	}
 	if request.Category == "" {
 		request.Category = "system"
@@ -92,13 +90,11 @@ func parseLogPageRequest(values url.Values) (logPageRequest, error) {
 	if len(request.Status) > 64 {
 		return logPageRequest{}, errors.New("invalid log status")
 	}
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		limit, err := strconv.Atoi(rawLimit)
-		if err != nil || limit <= 0 || limit > logPageMaximumLimit {
-			return logPageRequest{}, errors.New("invalid log page limit")
-		}
-		request.Limit = limit
+	limit, validLimit := parsePageLimit(values.Get("limit"), logPageDefaultLimit, logPageMaximumLimit)
+	if !validLimit {
+		return logPageRequest{}, errors.New("invalid log page limit")
 	}
+	request.Limit = limit
 	if rawFrom := strings.TrimSpace(values.Get("from")); rawFrom != "" {
 		from, ok := parseLogTime(rawFrom, false)
 		if !ok {
@@ -213,22 +209,14 @@ func decodeLogPageCursor(raw string, scope string) (logPageCursor, error) {
 	if err = decoder.Decode(&cursor); err != nil {
 		return logPageCursor{}, errors.New("invalid log page cursor")
 	}
-	if err = ensureLogCursorEOF(decoder); err != nil {
-		return logPageCursor{}, err
+	if ensureJSONEOF(decoder) != nil {
+		return logPageCursor{}, errors.New("invalid log page cursor")
 	}
 	if cursor.Version != logPageCursorVersion || cursor.Scope != scope || cursor.ID <= 0 || cursor.CreatedAt.IsZero() {
 		return logPageCursor{}, errors.New("log page cursor does not match this query")
 	}
 	cursor.CreatedAt = cursor.CreatedAt.UTC()
 	return cursor, nil
-}
-
-func ensureLogCursorEOF(decoder *json.Decoder) error {
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return errors.New("invalid log page cursor")
-	}
-	return nil
 }
 
 func logPageSQL(request logPageRequest) (string, []any) {
@@ -324,30 +312,8 @@ func (s *Server) loadLogPage(ctx context.Context, request logPageRequest) (logPa
 	if err != nil {
 		return logPage{}, err
 	}
-	defer rows.Close()
-
-	fields := rows.FieldDescriptions()
-	items := make([]map[string]any, 0, request.Limit+1)
-	for rows.Next() {
-		values, valuesErr := rows.Values()
-		if valuesErr != nil {
-			return logPage{}, valuesErr
-		}
-		item := make(map[string]any, len(values))
-		for index, value := range values {
-			if raw, ok := value.([]byte); ok {
-				var decoded any
-				if json.Unmarshal(raw, &decoded) == nil {
-					value = decoded
-				} else {
-					value = string(raw)
-				}
-			}
-			item[string(fields[index].Name)] = value
-		}
-		items = append(items, item)
-	}
-	if err = rows.Err(); err != nil {
+	items, err := collectSimpleRows(rows)
+	if err != nil {
 		return logPage{}, err
 	}
 

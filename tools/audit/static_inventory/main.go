@@ -6,16 +6,14 @@ import (
 	"crypto/sha256"
 	"flag"
 	"fmt"
-	"go/ast"
-	"go/format"
-	"go/parser"
-	"go/token"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
+
+	"mcmods-cn-backend/tools/audit/internal/routeinventory"
 )
 
 type fileFinding struct {
@@ -44,7 +42,7 @@ func main() {
 	fmt.Printf("loaded %d manually reviewed file records\n", len(reviewed))
 	must(os.MkdirAll(*output, 0o755))
 	must(writeFileInventory(filepath.Join(*output, "FILE_COVERAGE_INVENTORY.md"), backend, *frontend))
-	must(writeRouteInventory(filepath.Join(*output, "API_ROUTE_INVENTORY.md"), filepath.Join(backend, "internal", "httpapi", "server.go")))
+	must(writeRouteInventory(filepath.Join(*output, "API_ROUTE_INVENTORY.md"), filepath.Join(backend, "internal", "httpapi")))
 }
 
 func writeFileInventory(path, backend, frontend string) error {
@@ -64,7 +62,10 @@ func writeFileInventory(path, backend, frontend string) error {
 		out.WriteString("| 文件 | 模块 | 行数 | 审查状态 | 主要职责 | 发现问题 |\n| --- | --- | ---: | --- | --- | --- |\n")
 		for _, relative := range files {
 			full := filepath.Join(repo.root, filepath.FromSlash(relative))
-			lines := lineCount(full)
+			lines, err := lineCount(full)
+			if err != nil {
+				return err
+			}
 			status, responsibility, finding, firstParty := classify(repo.name, repo.root, relative)
 			if firstParty {
 				firstPartyFiles++
@@ -212,98 +213,27 @@ func module(path string) string {
 	return parts[0]
 }
 
-func writeRouteInventory(path, source string) error {
-	fset := token.NewFileSet()
-	parsed, err := parser.ParseFile(fset, source, nil, parser.AllErrors)
+func writeRouteInventory(path, sourceDirectory string) error {
+	fset, files, err := routeinventory.ParsePackage(sourceDirectory)
 	if err != nil {
 		return err
 	}
-	type route struct{ method, path, guard, permission, handler, location string }
-	routes := make([]route, 0, 512)
-	ast.Inspect(parsed, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok || len(call.Args) != 2 {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "HandleFunc" {
-			return true
-		}
-		literal, ok := call.Args[0].(*ast.BasicLit)
-		if !ok || literal.Kind != token.STRING {
-			return true
-		}
-		value, err := strconv.Unquote(literal.Value)
-		if err != nil {
-			return true
-		}
-		parts := strings.SplitN(value, " ", 2)
-		if len(parts) != 2 {
-			return true
-		}
-		guard, permission, handler := routeExpression(call.Args[1])
-		position := fset.Position(call.Pos())
-		routes = append(routes, route{parts[0], parts[1], guard, permission, handler, fmt.Sprintf("server.go:%d", position.Line)})
-		return true
-	})
+	routes := routeinventory.Routes(fset, files)
 	sort.Slice(routes, func(i, j int) bool {
-		if routes[i].path == routes[j].path {
-			return routes[i].method < routes[j].method
+		if routes[i].Path == routes[j].Path {
+			return routes[i].Method < routes[j].Method
 		}
-		return routes[i].path < routes[j].path
+		return routes[i].Path < routes[j].Path
 	})
 	var out strings.Builder
 	out.WriteString("# API 路由静态清单\n\n")
-	out.WriteString("本清单从 `internal/httpapi/server.go` 的 Go AST 生成，列出全部注册路由及其外层认证守卫。对象级权限、限流、事务、表和副作用仍需进入 Handler 语义审查，不能仅凭本表断言安全。\n\n")
+	out.WriteString("本清单从 `internal/httpapi` 的 Go AST 生成，列出全部注册路由及其外层认证守卫。对象级权限、限流、事务、表和副作用仍需进入 Handler 语义审查，不能仅凭本表断言安全。\n\n")
 	out.WriteString("| 方法 | 路径 | 外层守卫 | 权限 | Handler | 注册位置 |\n| --- | --- | --- | --- | --- | --- |\n")
 	for _, item := range routes {
-		fmt.Fprintf(&out, "| %s | `%s` | %s | `%s` | `%s` | `%s` |\n", item.method, escape(item.path), item.guard, escape(item.permission), escape(item.handler), item.location)
+		fmt.Fprintf(&out, "| %s | `%s` | %s | `%s` | `%s` | `%s` |\n", item.Method, escape(item.Path), item.Guard, escape(item.Permission), escape(item.Handler), fmt.Sprintf("%s:%d", filepath.Base(item.Position.Filename), item.Position.Line))
 	}
 	fmt.Fprintf(&out, "\n合计：%d 条路由。\n", len(routes))
 	return os.WriteFile(path, []byte(out.String()), 0o644)
-}
-
-func routeExpression(expr ast.Expr) (guard, permission, handler string) {
-	handler = deepestName(expr)
-	guard = "public"
-	call, ok := expr.(*ast.CallExpr)
-	if !ok {
-		return guard, "", handler
-	}
-	name := deepestName(call.Fun)
-	switch name {
-	case "requireAuth", "optionalAuth":
-		guard = name
-	case "requirePermission":
-		guard = name
-		if len(call.Args) > 0 {
-			if value, ok := call.Args[0].(*ast.BasicLit); ok {
-				permission, _ = strconv.Unquote(value.Value)
-			}
-		}
-	}
-	if len(call.Args) > 0 {
-		handler = deepestName(call.Args[len(call.Args)-1])
-	}
-	return guard, permission, handler
-}
-
-func deepestName(expr ast.Expr) string {
-	switch value := expr.(type) {
-	case *ast.Ident:
-		return value.Name
-	case *ast.SelectorExpr:
-		return value.Sel.Name
-	case *ast.CallExpr:
-		if len(value.Args) > 0 {
-			return deepestName(value.Args[len(value.Args)-1])
-		}
-		return deepestName(value.Fun)
-	default:
-		var buffer bytes.Buffer
-		_ = format.Node(&buffer, token.NewFileSet(), expr)
-		return buffer.String()
-	}
 }
 
 func gitFiles(root string) ([]string, error) {
@@ -323,20 +253,32 @@ func gitFiles(root string) ([]string, error) {
 	return result, nil
 }
 
-func lineCount(path string) int {
+func lineCount(path string) (int, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	buffer := make([]byte, 64*1024)
-	scanner.Buffer(buffer, 8*1024*1024)
+	var buffer [64 * 1024]byte
 	count := 0
-	for scanner.Scan() {
+	unterminated := false
+	for {
+		n, err := file.Read(buffer[:])
+		if n > 0 {
+			count += bytes.Count(buffer[:n], []byte{'\n'})
+			unterminated = buffer[n-1] != '\n'
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return 0, fmt.Errorf("count lines in %s: %w", path, err)
+		}
+	}
+	if unterminated {
 		count++
 	}
-	return count
+	return count, nil
 }
 
 func escape(value string) string {

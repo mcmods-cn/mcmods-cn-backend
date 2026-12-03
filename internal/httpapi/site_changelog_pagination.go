@@ -7,9 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -123,13 +121,9 @@ func parseSiteChangelogPageRequest(values url.Values, admin bool) (siteChangelog
 			return siteChangelogPageRequest{}, errors.New("站点更新分页参数不正确")
 		}
 	}
-	limit := siteChangelogDefaultPageLimit
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > siteChangelogMaximumPageLimit {
-			return siteChangelogPageRequest{}, errors.New("站点更新分页大小不正确")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), siteChangelogDefaultPageLimit, siteChangelogMaximumPageLimit)
+	if !validLimit {
+		return siteChangelogPageRequest{}, errors.New("站点更新分页大小不正确")
 	}
 	locale := ""
 	scope := "admin"
@@ -167,8 +161,7 @@ func decodeSiteChangelogPageCursor(raw, scope string, limit int) (*siteChangelog
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("站点更新分页游标不正确")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != siteChangelogPageCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != siteChangelogPageCursorVersion ||
 		cursor.Scope != scope || cursor.Limit != limit || cursor.ChangeDate.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("站点更新分页游标不正确")
 	}

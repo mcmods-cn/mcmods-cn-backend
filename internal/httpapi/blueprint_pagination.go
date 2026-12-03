@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"strings"
 	"time"
@@ -117,8 +116,7 @@ func decodeBlueprintPageCursor(raw, scope string, sort catalogSort, direction ca
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid blueprint cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != blueprintPageCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != blueprintPageCursorVersion ||
 		cursor.Scope != scope || cursor.Sort != sort || cursor.Direction != direction || cursor.ID <= 0 ||
 		!validBlueprintSQLCursor(cursor) {
 		return nil, errors.New("invalid blueprint cursor")
@@ -129,18 +127,10 @@ func decodeBlueprintPageCursor(raw, scope string, sort catalogSort, direction ca
 }
 
 func validBlueprintSQLCursor(cursor blueprintPageCursor) bool {
-	switch cursor.Sort {
-	case catalogSortName:
-		return strings.TrimSpace(cursor.Name) != ""
-	case catalogSortPublished:
-		return !cursor.CreatedAt.IsZero() && !cursor.UpdatedAt.IsZero()
-	case catalogSortUpdated, catalogSortCollected:
-		return !cursor.UpdatedAt.IsZero()
-	case catalogSortRating:
-		return validNonNegativeDecimal(cursor.Metric) && cursor.RatingCount >= 0 && !cursor.UpdatedAt.IsZero()
-	default:
-		return validNonNegativeDecimal(cursor.Metric) && !cursor.UpdatedAt.IsZero()
-	}
+	return (catalogCursorKeys{
+		Sort: cursor.Sort, Name: cursor.Name, CreatedAt: cursor.CreatedAt, UpdatedAt: cursor.UpdatedAt,
+		Metric: cursor.Metric, RatingCount: cursor.RatingCount,
+	}).valid()
 }
 
 func blueprintCursorPredicateSQL(cursor *blueprintPageCursor, startParameter int) (string, []any) {

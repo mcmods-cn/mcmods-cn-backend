@@ -37,7 +37,7 @@ func parseConfigurationDynamicRegistryWithBudget(data []byte, budget *configurat
 			return "", nil, readErr
 		}
 		if present != 0 {
-			if readErr = skipConfigurationNBT(reader); readErr != nil {
+			if readErr = skipConfigurationNBT(reader, &budget.remainingNBTNodes); readErr != nil {
 				return "", nil, readErr
 			}
 		}
@@ -48,13 +48,12 @@ func parseConfigurationDynamicRegistryWithBudget(data []byte, budget *configurat
 	return registryName, entries, nil
 }
 
-func skipConfigurationNBT(reader *bytes.Reader) error {
+func skipConfigurationNBT(reader *bytes.Reader, remainingNodes *int) error {
 	tagType, err := reader.ReadByte()
 	if err != nil {
 		return err
 	}
-	remainingNodes := maximumConfigurationNBTNodes
-	return skipConfigurationNBTPayload(reader, tagType, 0, &remainingNodes)
+	return skipConfigurationNBTPayload(reader, tagType, 0, remainingNodes)
 }
 
 func skipConfigurationNBTPayload(reader *bytes.Reader, tagType byte, depth int, remainingNodes *int) error {

@@ -23,6 +23,10 @@ func (s *Server) requestCommunityPostTranslation(w http.ResponseWriter, r *http.
 		return
 	}
 	targetLocale := normalizeContentLocale(request.TargetLocale)
+	if !validContentLocaleTag(targetLocale) {
+		writeError(w, http.StatusBadRequest, "invalid target locale")
+		return
+	}
 	var postID, revisionID int64
 	var sourceLocale, title, body string
 	err := s.db.QueryRow(r.Context(), `select id,published_revision_id,source_locale,title,body_markdown from community_posts
@@ -36,7 +40,7 @@ func (s *Server) requestCommunityPostTranslation(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusInternalServerError, "failed to load translation source")
 		return
 	}
-	if targetLocale == "" || targetLocale == sourceLocale {
+	if targetLocale == sourceLocale {
 		writeError(w, http.StatusBadRequest, "translation request is invalid")
 		return
 	}
@@ -78,6 +82,10 @@ func (s *Server) requestCommunityPostTranslation(w http.ResponseWriter, r *http.
 var errCommunityTranslationSourceChanged = errors.New("translation source changed; refresh the post and request a new translation")
 
 func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID string, postID, revisionID int64, sourceLocale, targetLocale, title, body string, actorID, tokenLimit int64, requests ...*http.Request) (enqueuedContentTranslation, error) {
+	targetLocale = normalizeContentLocale(targetLocale)
+	if !validContentLocaleTag(targetLocale) || targetLocale == sourceLocale {
+		return enqueuedContentTranslation{}, errors.New("translation locales are invalid")
+	}
 	var request *http.Request
 	if len(requests) > 0 {
 		request = requests[0]
@@ -144,30 +152,18 @@ func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID s
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return enqueuedContentTranslation{}, err
 	}
-	if err = reserveAITaskQuotaTx(ctx, tx, actorID, tokenLimit, reserved); err != nil {
-		return enqueuedContentTranslation{}, err
-	}
-	taskUID := "ai_" + randomHex(16)
-	var taskID int64
-	err = tx.QueryRow(ctx, `insert into ai_tasks(task_uid,task_type,provider,model,status,priority,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens)
-		values($1,$2,$3,$4,'queued',0,$5,$6::jsonb,$7,now(),$8) returning id`, taskUID, aiTaskContentTranslation,
-		provider.Code, model.Model, concurrencyKey, string(raw), actorID, reserved).Scan(&taskID)
+	task, err := insertQuotaBackedTranslationTx(ctx, tx, quotaBackedTranslation{
+		provider: provider.Code, model: model.Model, concurrencyKey: concurrencyKey, payload: raw,
+		actorID: actorID, tokenLimit: tokenLimit, reserved: reserved, eventType: "ai.community_post_translation.requested",
+	}, request)
 	if err != nil {
 		return enqueuedContentTranslation{}, err
-	}
-	if err = enqueueAITaskTx(ctx, tx, "ai.community_post_translation.requested", taskID, taskUID, aiTaskContentTranslation, ""); err != nil {
-		return enqueuedContentTranslation{}, err
-	}
-	if request != nil {
-		if err = enqueueRequestActivityTx(request, tx); err != nil {
-			return enqueuedContentTranslation{}, fmt.Errorf("%w: %w", errContentTranslationActivity, err)
-		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return enqueuedContentTranslation{}, err
 	}
-	s.logQueuedAITask(ctx, taskID, taskUID, aiTaskContentTranslation)
-	return enqueuedContentTranslation{TaskUID: taskUID, Status: "queued"}, nil
+	s.logQueuedAITask(ctx, task.taskID, task.TaskUID, aiTaskContentTranslation)
+	return task, nil
 }
 
 func (s *Server) communityPostTranslationResult(w http.ResponseWriter, r *http.Request) {

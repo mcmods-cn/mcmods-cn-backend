@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"runtime"
@@ -269,7 +268,7 @@ func decodeDeadLetterPageCursor(value string) (deadLetterPageCursor, error) {
 	if err = decoder.Decode(&cursor); err != nil {
 		return deadLetterPageCursor{}, err
 	}
-	if err = decoder.Decode(&struct{}{}); err != io.EOF || cursor.Version != 1 || len(cursor.Scope) != 64 {
+	if ensureJSONEOF(decoder) != nil || cursor.Version != 1 || len(cursor.Scope) != 64 {
 		return deadLetterPageCursor{}, errors.New("invalid dead-letter cursor payload")
 	}
 	return cursor, nil

@@ -1,6 +1,10 @@
 package database
 
 func schemaInstallationStatements() []string {
+	return append(generation173Statements(), generation174UpgradeStatements()...)
+}
+
+func generation173Statements() []string {
 	return append(generation172Statements(), generation173UpgradeStatements()...)
 }
 

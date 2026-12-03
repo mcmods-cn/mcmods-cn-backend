@@ -101,15 +101,20 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 		raw, _ := json.Marshal(pendingCommentCursor{Status: status, CreatedAt: last.CreatedAt, PublicID: last.ID})
 		nextCursor = base64.RawURLEncoding.EncodeToString(raw)
 	}
+	keys := make([]commentTargetIdentity, len(candidates))
+	for i, item := range candidates {
+		keys[i] = newCommentTargetIdentity(item.targetType, item.targetID, item.targetVersionID)
+	}
+	targets, err := s.queryCommentTargetsByInternal(r.Context(), keys, security.Claims{})
+	if err != nil {
+		writeError(w, 500, "failed to load comment target")
+		return
+	}
 	items := make([]pendingCommentResponse, 0, len(candidates))
-	for _, item := range candidates {
-		target, loadErr := s.resolveCommentTargetByInternal(r.Context(), item.targetType, item.targetID, item.targetVersionID, security.Claims{})
-		if errors.Is(loadErr, pgx.ErrNoRows) {
+	for i, item := range candidates {
+		target, ok := targets[keys[i]]
+		if !ok {
 			continue
-		}
-		if loadErr != nil {
-			writeError(w, 500, "failed to load comment target")
-			return
 		}
 		item.Target = target
 		items = append(items, item)

@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -103,13 +101,9 @@ func parseCommunityPostPageRequest(values url.Values, claims security.Claims) (c
 	if !validSort || !validDirection {
 		return communityPostPageRequest{}, errors.New("invalid community post sort")
 	}
-	limit := 24
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, parseErr := strconv.Atoi(rawLimit)
-		if parseErr != nil || parsed < 1 || parsed > 100 {
-			return communityPostPageRequest{}, errors.New("invalid community post page size")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), 24, 100)
+	if !validLimit {
+		return communityPostPageRequest{}, errors.New("invalid community post page size")
 	}
 	request := communityPostPageRequest{
 		Kind: kind, Query: query, Category: category, Versions: versions, VersionMode: versionMode,
@@ -163,8 +157,7 @@ func decodeCommunityPostPageCursor(raw string, request communityPostPageRequest)
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid community post cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != communityPostPageCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != communityPostPageCursorVersion ||
 		cursor.Scope != request.Scope || cursor.Sort != request.Sort || cursor.Direction != request.Direction ||
 		cursor.ID <= 0 || !validCommunityPostPageCursor(cursor) {
 		return nil, errors.New("invalid community post cursor")

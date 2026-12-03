@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -196,13 +195,9 @@ func parseGovernancePageRequest(values url.Values, kind, qualifier string, defau
 			return governancePageRequest{}, errors.New("治理列表分页参数不正确")
 		}
 	}
-	limit := defaultLimit
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > governanceMaximumPageLimit {
-			return governancePageRequest{}, errors.New("治理列表分页大小不正确")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), defaultLimit, governanceMaximumPageLimit)
+	if !validLimit {
+		return governancePageRequest{}, errors.New("治理列表分页大小不正确")
 	}
 	scope := governancePageScope(kind, qualifier, limit)
 	cursor, err := decodeGovernancePageCursor(values.Get("cursor"), scope)
@@ -255,8 +250,7 @@ func decodeGovernancePageCursor(raw, scope string) (*governancePageCursor, error
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("治理列表分页游标不正确")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != governancePageCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != governancePageCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("治理列表分页游标不正确")
 	}
@@ -358,29 +352,22 @@ func collectAdminReportRows(rows checkedRows, capacity int) ([]adminReportListIt
 // The moderation record keeps the original URL. Both list audiences display a
 // historical avatar only while it is still available to a public viewer.
 func (s *Server) resolveBlackroomAvatars(ctx context.Context, fields []*string) error {
-	var urls []string
 	var targets []*string
 	for _, field := range fields {
 		if *field != "" {
-			urls = append(urls, *field)
 			targets = append(targets, field)
 		}
 	}
-	if len(urls) == 0 {
+	if len(targets) == 0 {
 		return nil
 	}
 	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, s.db)
 	if err != nil {
 		return err
 	}
-	resolved, err := s.resolveStoredOSSImageURLsForViewer(ctx, cfg, urls, 0)
-	if err != nil {
-		return err
-	}
-	for i, target := range targets {
-		*target = resolved[i]
-	}
-	return nil
+	return resolveImageFields(targets, func(urls []string) ([]string, error) {
+		return s.resolveStoredOSSImageURLsForViewer(ctx, cfg, urls, 0)
+	})
 }
 
 func (s *Server) queryPublicBlackroomPage(ctx context.Context, request governancePageRequest, now time.Time) (blackroomPage, error) {

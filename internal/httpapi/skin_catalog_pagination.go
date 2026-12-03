@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -75,13 +73,9 @@ func parseSkinCatalogPageRequest(values url.Values) (skinCatalogPageRequest, err
 	if model != "" && model != "default" && model != "slim" {
 		return skinCatalogPageRequest{}, errors.New("invalid skin model")
 	}
-	limit := 24
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 100 {
-			return skinCatalogPageRequest{}, errors.New("invalid skin catalog page size")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), 24, 100)
+	if !validLimit {
+		return skinCatalogPageRequest{}, errors.New("invalid skin catalog page size")
 	}
 	rawSort := strings.TrimSpace(values.Get("sort"))
 	if rawSort == "" {
@@ -147,7 +141,7 @@ func decodeSkinCatalogPageCursor(raw, scope string, sort catalogSort, direction 
 	decoder := json.NewDecoder(bytes.NewReader(decoded))
 	decoder.DisallowUnknownFields()
 	var cursor skinCatalogPageCursor
-	if err = decoder.Decode(&cursor); err != nil || requireSkinCatalogCursorEOF(decoder) != nil ||
+	if err = decoder.Decode(&cursor); err != nil || ensureJSONEOF(decoder) != nil ||
 		cursor.Version != skinCatalogPageCursorVersion || cursor.Scope != scope || cursor.Sort != sort ||
 		cursor.Direction != direction || cursor.ID <= 0 || !validSkinCatalogCursor(cursor) {
 		return nil, errors.New("invalid skin catalog cursor")
@@ -155,14 +149,6 @@ func decodeSkinCatalogPageCursor(raw, scope string, sort catalogSort, direction 
 	cursor.CreatedAt = cursor.CreatedAt.UTC()
 	cursor.UpdatedAt = cursor.UpdatedAt.UTC()
 	return &cursor, nil
-}
-
-func requireSkinCatalogCursorEOF(decoder *json.Decoder) error {
-	var extra json.RawMessage
-	if errors.Is(decoder.Decode(&extra), io.EOF) {
-		return nil
-	}
-	return errors.New("invalid skin catalog cursor")
 }
 
 func validSkinCatalogCursor(cursor skinCatalogPageCursor) bool {

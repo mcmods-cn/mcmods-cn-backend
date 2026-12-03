@@ -175,18 +175,11 @@ func (s *Server) resolveUserConnectionAvatars(ctx context.Context, items []userC
 	if len(items) == 0 {
 		return nil
 	}
-	urls := make([]string, len(items))
+	fields := make([]*string, len(items))
 	for i := range items {
-		urls[i] = items[i].AvatarURL
+		fields[i] = &items[i].AvatarURL
 	}
-	resolved, err := s.resolveStoredOSSImageURLsWithConfig(ctx, s.ossConfigFromSettings(ctx), urls)
-	if err != nil {
-		return err
-	}
-	for i := range items {
-		items[i].AvatarURL = resolved[i]
-	}
-	return nil
+	return s.resolveProjectImageFields(ctx, s.ossConfigFromSettings(ctx), fields)
 }
 
 func (s *Server) followUser(w http.ResponseWriter, r *http.Request) {

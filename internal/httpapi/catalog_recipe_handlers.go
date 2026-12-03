@@ -632,31 +632,10 @@ func (s *Server) catalogTagMemberRows(ctx context.Context, tagID int64, primary,
 	if err != nil {
 		return nil, err
 	}
-	items := []map[string]any{}
-	for rows.Next() {
-		var entityID int64
-		var publicID, kindCode, canonicalID, namespace, registry, defaultLocale, revisionID, iconPath, modSiteID string
-		var iconID sql.NullString
-		var names []byte
-		var ordinal int
-		if err = rows.Scan(&entityID, &publicID, &kindCode, &canonicalID, &namespace, &registry, &ordinal, &defaultLocale, &iconID, &revisionID, &iconPath, &modSiteID, &names); err != nil {
-			return nil, err
-		}
-		locale, name := catalogResolvedName(names, primary, secondary, defaultLocale)
-		iconURL := ""
-		if iconID.Valid {
-			iconURL = "/api/v1/catalog/resources/" + publicID + "/icon"
-		}
-		items = append(items, map[string]any{"publicId": publicID, "id": canonicalID, "kind": kindCode,
-			"registry": catalogResourceRegistry(kindCode, registry), "namespace": namespace, "ordinal": ordinal, "locale": locale, "name": name,
-			"names": json.RawMessage(names), "iconFileId": nullableCatalogString(iconID), "iconUrl": iconURL,
-			"revisionId": revisionID, "iconPath": iconPath, "modSiteId": modSiteID})
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
+	items, err := collectCatalogTagMembers(rows, primary, secondary, false)
+	if err != nil {
 		return nil, err
 	}
-	rows.Close()
 	if len(items) > 0 || !allowImportFallback {
 		if err = s.decorateResourceVersionRows(ctx, items, primary, secondary); err != nil {
 			return nil, err
@@ -690,14 +669,24 @@ func (s *Server) catalogTagMemberRows(ctx context.Context, tagID int64, primary,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
+	items, err = collectCatalogTagMembers(rows, primary, secondary, true)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.decorateResourceVersionRows(ctx, items, primary, secondary); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func collectCatalogTagMembers(rows pgx.Rows, primary, secondary string, imported bool) ([]map[string]any, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (map[string]any, error) {
 		var entityID int64
 		var publicID, kindCode, canonicalID, namespace, registry, defaultLocale, revisionID, iconPath, modSiteID string
 		var iconID sql.NullString
 		var names []byte
 		var ordinal int
-		if err = rows.Scan(&entityID, &publicID, &kindCode, &canonicalID, &namespace, &registry, &ordinal, &defaultLocale, &iconID, &revisionID, &iconPath, &modSiteID, &names); err != nil {
+		if err := row.Scan(&entityID, &publicID, &kindCode, &canonicalID, &namespace, &registry, &ordinal, &defaultLocale, &iconID, &revisionID, &iconPath, &modSiteID, &names); err != nil {
 			return nil, err
 		}
 		locale, name := catalogResolvedName(names, primary, secondary, defaultLocale)
@@ -705,18 +694,15 @@ func (s *Server) catalogTagMemberRows(ctx context.Context, tagID int64, primary,
 		if iconID.Valid {
 			iconURL = "/api/v1/catalog/resources/" + publicID + "/icon"
 		}
-		items = append(items, map[string]any{"publicId": publicID, "id": canonicalID, "kind": kindCode,
+		item := map[string]any{"publicId": publicID, "id": canonicalID, "kind": kindCode,
 			"registry": catalogResourceRegistry(kindCode, registry), "namespace": namespace, "ordinal": ordinal, "locale": locale, "name": name,
 			"names": json.RawMessage(names), "iconFileId": nullableCatalogString(iconID), "iconUrl": iconURL,
-			"revisionId": revisionID, "iconPath": iconPath, "modSiteId": modSiteID, "source": "import"})
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	if err = s.decorateResourceVersionRows(ctx, items, primary, secondary); err != nil {
-		return nil, err
-	}
-	return items, nil
+			"revisionId": revisionID, "iconPath": iconPath, "modSiteId": modSiteID}
+		if imported {
+			item["source"] = "import"
+		}
+		return item, nil
+	})
 }
 
 func (s *Server) catalogRecipeTypeCatalysts(ctx context.Context, typeID int64, primary, secondary string, allowImportFallback bool) ([]map[string]any, error) {

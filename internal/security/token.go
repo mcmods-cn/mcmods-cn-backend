@@ -19,6 +19,7 @@ type Claims struct {
 	AuthVersion       int64            `json:"ver"`
 	PermissionVersion int64            `json:"-"`
 	RBACVersion       int64            `json:"-"`
+	ProjectACLVersion int64            `json:"-"`
 	Username          string           `json:"username"`
 	Email             string           `json:"email"`
 	PermissionRules   []PermissionRule `json:"-"`

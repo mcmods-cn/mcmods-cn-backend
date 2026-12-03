@@ -103,3 +103,32 @@ func TestFabricRegistryAndEvidenceBudgetsAreSmallEnoughForOneProbe(t *testing.T)
 			maximumConfigurationIdentifiers, maximumConfigurationNamespaces)
 	}
 }
+
+func TestDynamicRegistriesShareNBTNodesAcrossEntriesAndPackets(t *testing.T) {
+	packet := func(count int32) []byte {
+		var data bytes.Buffer
+		_ = writeProtocolString(&data, "minecraft:dimension_type")
+		writeVarInt(&data, count)
+		for i := int32(0); i < count; i++ {
+			_ = writeProtocolString(&data, fmt.Sprintf("sample:item_%d", i))
+			data.Write([]byte{1, 10, 1, 0, 1, 'v', 1, 0}) // a compound with one byte member
+		}
+		return data.Bytes()
+	}
+	budget := newConfigurationParseBudget()
+	budget.remainingNBTNodes = 6
+	for _, count := range []int32{2, 1} {
+		if _, _, err := parseConfigurationDynamicRegistryWithBudget(packet(count), budget); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if budget.remainingNBTNodes != 0 {
+		t.Fatalf("remaining nodes=%d", budget.remainingNBTNodes)
+	}
+	if _, _, err := parseConfigurationDynamicRegistryWithBudget(packet(1), budget); err == nil {
+		t.Fatal("accepted another registry after consuming all six nodes")
+	}
+	if _, _, err := parseConfigurationDynamicRegistry(packet(1)); err != nil {
+		t.Fatalf("new connection: %v", err)
+	}
+}

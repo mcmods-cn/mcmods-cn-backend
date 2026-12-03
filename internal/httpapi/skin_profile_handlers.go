@@ -787,13 +787,8 @@ func (s *Server) userSkinAssetLimit(ctx context.Context, userID int64) (int, err
 
 func normalizedSkinPublicID(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
-	if len(value) != 9 {
+	if !validCatalogPublicID(value) {
 		return ""
-	}
-	for _, character := range value {
-		if (character < 'a' || character > 'z') && (character < '0' || character > '9') {
-			return ""
-		}
 	}
 	return value
 }

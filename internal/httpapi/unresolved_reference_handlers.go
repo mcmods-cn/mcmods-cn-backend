@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -221,8 +220,7 @@ func decodeUnresolvedReferencePageCursor(raw, scope string) (*unresolvedReferenc
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid unresolved reference cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != unresolvedReferencePageCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != unresolvedReferencePageCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.Origin < 0 || cursor.Origin > 1 || cursor.SourceRowID <= 0 {
 		return nil, errors.New("invalid unresolved reference cursor")
 	}

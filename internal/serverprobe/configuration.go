@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"mcmods-cn-backend/internal/catalogpolicy"
 )
 
 const (
@@ -34,11 +36,12 @@ var configurationProbeSlots = make(chan struct{}, maximumConcurrentConfiguration
 var errConfigurationProbeCapacity = errors.New("configuration probe capacity is full")
 
 type configurationParseBudget struct {
-	remaining int64
+	remaining         int64
+	remainingNBTNodes int
 }
 
 func newConfigurationParseBudget() *configurationParseBudget {
-	return &configurationParseBudget{remaining: maximumConfigurationIdentifiers}
+	return &configurationParseBudget{remaining: maximumConfigurationIdentifiers, remainingNBTNodes: maximumConfigurationNBTNodes}
 }
 
 func (budget *configurationParseBudget) claim(label string, count int32, remainingBytes int, minimumBytes int64) error {
@@ -666,6 +669,6 @@ func isDiscoverableModNamespace(namespace string) bool {
 	case "", "minecraft", "c", "forge", "neoforge", "fabric", "fabric-api", "fabricloader":
 		return false
 	default:
-		return normalizeModID(namespace) != ""
+		return catalogpolicy.NormalizeModIdentifier(namespace) != ""
 	}
 }

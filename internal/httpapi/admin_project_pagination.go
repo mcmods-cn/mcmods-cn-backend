@@ -8,10 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -55,7 +53,7 @@ func parseAdminProjectPageRequest(values url.Values) (adminProjectPageRequest, e
 	}
 
 	request := adminProjectPageRequest{
-		Query: strings.ToLower(strings.TrimSpace(values.Get("q"))), Limit: 30,
+		Query: strings.ToLower(strings.TrimSpace(values.Get("q"))),
 	}
 	if utf8.RuneCountInString(request.Query) > 200 || len(request.Query) > 800 {
 		return adminProjectPageRequest{}, errors.New("project search query is too long")
@@ -65,13 +63,11 @@ func parseAdminProjectPageRequest(values url.Values) (adminProjectPageRequest, e
 	if rawType != "" && request.ProjectType == "" {
 		return adminProjectPageRequest{}, errors.New("invalid project type")
 	}
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 100 {
-			return adminProjectPageRequest{}, errors.New("invalid project page size")
-		}
-		request.Limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), 30, 100)
+	if !validLimit {
+		return adminProjectPageRequest{}, errors.New("invalid project page size")
 	}
+	request.Limit = limit
 	request.Scope = adminProjectPageScope(request)
 	cursor, err := decodeAdminProjectPageCursor(values.Get("cursor"), request.Scope)
 	if err != nil {
@@ -115,8 +111,7 @@ func decodeAdminProjectPageCursor(raw, scope string) (*adminProjectPageCursor, e
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid project cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) ||
+	if ensureJSONEOF(decoder) != nil ||
 		cursor.Version != adminProjectPageCursorVersion || cursor.Scope != scope ||
 		!adminProjectHeatPattern.MatchString(cursor.Heat) || cursor.UpdatedAt.IsZero() || cursor.RouteID <= 0 {
 		return nil, errors.New("invalid project cursor")

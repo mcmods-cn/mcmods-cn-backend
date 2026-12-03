@@ -30,7 +30,7 @@ func TestAuditCMP003RequestedBroadcastEmailIntentCannotBeLostAfterNotificationCo
 		t.Fatal(err)
 	}
 	if _, err := f.db.Exec(f.ctx, `create function audit_cmp003_broadcast_email_fault() returns trigger language plpgsql as $$begin
- if new.event_type='notification.email.requested' then
+ if new.event_type='notification.broadcast_email.batch' then
  raise exception 'AUDIT_REQUESTED_EMAIL_INTENT_UNAVAILABLE' using errcode='XX001',constraint='audit_cmp003_broadcast_email_intent';
  end if;return new;end $$;
  create trigger audit_cmp003_broadcast_email_fault before insert on nats_outbox for each row execute function audit_cmp003_broadcast_email_fault()`); err != nil {
@@ -55,11 +55,35 @@ func TestAuditCMP003RequestedBroadcastEmailIntentCannotBeLostAfterNotificationCo
 			t.Fatal(err)
 		}
 	}
+	var notificationID int64
+	if err := f.db.QueryRow(f.ctx, "select id from notifications where source_event_id=$1", eventID).Scan(&notificationID); err != nil {
+		t.Fatal(err)
+	}
+	batchID, batch := readBroadcastEmailBatch(t, f, notificationID, 0)
+	for range 2 {
+		if err := worker.handleEvent(queue.WithEventID(f.ctx, batchID), batch); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if n := f.number(t, `select count(*) from notifications where source_event_id=$1`, eventID); n != 1 {
 		t.Fatalf("recovery/duplicate persisted %d notifications want1", n)
 	}
 	if n := f.number(t, `select count(*) from nats_outbox where event_type='notification.email.requested' and payload->>'title'=$1 and payload->>'recipientId'=$2::text`, title, strconv.FormatInt(f.userIDs[f.editor], 10)); n != 1 {
 		t.Fatalf("recovery/duplicate persisted %d requested email intents want1", n)
 	}
-	t.Log("Actual ordinary HTTP announcement and NotificationWorker: preciseXX001 rolls back notification+requested email intents; recovery/duplicate1notification+1intent; no SMTP/NATS transport claim")
+	if n := f.number(t, `select count(*) from broadcast_email_fanouts`); n != 0 {
+		t.Fatalf("completed fanouts=%d want 0", n)
+	}
+}
+
+func readBroadcastEmailBatch(t *testing.T, f auditFixGRFixture, notificationID, after int64) (string, []byte) {
+	t.Helper()
+	var id string
+	var raw []byte
+	if err := f.db.QueryRow(f.ctx, `select event_id,payload from nats_outbox where event_type='notification.broadcast_email.batch'
+		and (payload->>'notificationId')::bigint=$1 and coalesce((payload->>'afterUserId')::bigint,0)=$2`,
+		notificationID, after).Scan(&id, &raw); err != nil {
+		t.Fatal(err)
+	}
+	return id, raw
 }

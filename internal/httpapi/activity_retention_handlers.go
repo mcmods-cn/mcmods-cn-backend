@@ -26,6 +26,8 @@ const activityRetentionSettingKey = "activity.retention"
 
 const maxActivityCleanupPreviewEvents = int64(100000)
 
+var errActivityCleanupLookup = errors.New("failed to resolve activity cleanup filter")
+
 var activityActionIDs = activitycatalog.ActionIDs()
 
 var activityObjectTypeIDs = activitycatalog.ObjectTypeIDs()
@@ -289,38 +291,70 @@ func (s *Server) normalizeActivityCleanupFilter(ctx context.Context, request act
 			seenStrings["t:"+objectType] = true
 		}
 	}
+	var users, routeTypes, routeKeys []string
+	var objects []activityObjectFilter
 	for _, publicID := range request.Users {
 		publicID = strings.ToLower(strings.TrimSpace(publicID))
-		if publicID == "" || seenStrings["u:"+publicID] {
-			continue
+		if publicID != "" && !seenStrings["u:"+publicID] {
+			users = append(users, publicID)
+			seenStrings["u:"+publicID] = true
 		}
-		var userID int64
-		if err = s.db.QueryRow(ctx, `select id from users where public_id=$1`, publicID).Scan(&userID); err != nil {
-			return result, fmt.Errorf("cleanup user %q does not exist", publicID)
-		}
-		result.UserIDs = append(result.UserIDs, userID)
-		seenStrings["u:"+publicID] = true
 	}
 	for _, object := range request.Objects {
 		object.Type = strings.ToLower(strings.TrimSpace(object.Type))
 		object.ID = strings.ToLower(strings.TrimSpace(object.ID))
+		if _, allowed := activityObjectTypeIDs[object.Type]; !allowed {
+			return result, fmt.Errorf("activity object type %q is not allowed", object.Type)
+		}
 		key := "o:" + object.Type + ":" + object.ID
 		if seenStrings[key] {
 			continue
 		}
-		if _, allowed := activityObjectTypeIDs[object.Type]; !allowed {
-			return result, fmt.Errorf("activity object type %q is not allowed", object.Type)
-		}
+		seenStrings[key] = true
 		routeType := object.Type
 		if mapped := activityObjectRouteTypes[object.Type]; mapped != "" {
 			routeType = mapped
 		}
-		var routeID int64
-		if err = s.db.QueryRow(ctx, `select id from public_routes where entity_type=$1 and public_id=$2`, routeType, object.ID).Scan(&routeID); err != nil {
+		objects = append(objects, object)
+		routeTypes = append(routeTypes, routeType)
+		routeKeys = append(routeKeys, object.ID)
+	}
+	if len(users)+len(objects) == 0 {
+		return result, nil
+	}
+	rows, err := s.db.Query(ctx, `select ''::text,public_id,id from users where public_id=any($1::text[])
+		union all
+		select route.entity_type,route.public_id,route.id from unnest($2::text[],$3::text[]) requested(kind,key)
+		join public_routes route on route.entity_type=requested.kind and route.public_id=requested.key`, users, routeTypes, routeKeys)
+	if err != nil {
+		return result, fmt.Errorf("%w: %w", errActivityCleanupLookup, err)
+	}
+	defer rows.Close()
+	ids := make(map[activityObjectFilter]int64, len(users)+len(objects))
+	for rows.Next() {
+		var key activityObjectFilter
+		var id int64
+		if err = rows.Scan(&key.Type, &key.ID, &id); err != nil {
+			return result, fmt.Errorf("%w: %w", errActivityCleanupLookup, err)
+		}
+		ids[key] = id
+	}
+	if err = rows.Err(); err != nil {
+		return result, fmt.Errorf("%w: %w", errActivityCleanupLookup, err)
+	}
+	for _, publicID := range users {
+		id, ok := ids[activityObjectFilter{ID: publicID}]
+		if !ok {
+			return result, fmt.Errorf("cleanup user %q does not exist", publicID)
+		}
+		result.UserIDs = append(result.UserIDs, id)
+	}
+	for i, object := range objects {
+		id, ok := ids[activityObjectFilter{Type: routeTypes[i], ID: object.ID}]
+		if !ok {
 			return result, fmt.Errorf("cleanup object %s/%s does not exist", object.Type, object.ID)
 		}
-		result.ObjectRouteIDs = append(result.ObjectRouteIDs, routeID)
-		seenStrings[key] = true
+		result.ObjectRouteIDs = append(result.ObjectRouteIDs, id)
 	}
 	return result, nil
 }
@@ -364,6 +398,10 @@ func (s *Server) previewActivityCleanup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	filter, err := s.normalizeActivityCleanupFilter(r.Context(), request, time.Now().UTC())
+	if errors.Is(err, errActivityCleanupLookup) {
+		writeError(w, http.StatusInternalServerError, errActivityCleanupLookup.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

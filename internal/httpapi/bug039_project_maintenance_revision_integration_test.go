@@ -216,7 +216,7 @@ func seedPublishedMaintenanceModRevision(t *testing.T, ctx context.Context, pool
 		Metadata: map[string]any{"fixture": "BUG039"},
 	})
 	if err == nil {
-		err = applyModSnapshot(ctx, tx, modID, created.RevisionID, actorID, true, true, snapshot)
+		err = applyModSnapshot(ctx, tx, modID, created.RevisionID, actorID, true, true, snapshot, nil)
 	}
 	if err == nil {
 		err = appendReviewResolutionTx(ctx, tx, created.ChangeRequestID, "approved", actorID, "BUG039 published fixture", nil)
@@ -259,7 +259,7 @@ func seedPublishedMaintenanceSimpleProjectRevision(t *testing.T, ctx context.Con
 		Metadata: map[string]any{"fixture": "BUG039"},
 	})
 	if err == nil {
-		err = applySimpleProjectSnapshotTx(ctx, tx, projectID, created.RevisionID, actorID, true, true, snapshot)
+		err = applySimpleProjectSnapshotTx(ctx, tx, projectID, created.RevisionID, actorID, true, true, snapshot, simpleProjectParentBatch{})
 	}
 	if err == nil {
 		err = appendReviewResolutionTx(ctx, tx, created.ChangeRequestID, "approved", actorID, "BUG039 simple-project fixture", nil)

@@ -4,9 +4,25 @@ import test from "node:test";
 
 import {
   classifyLoadResponse,
+  LoadLatency,
   loadFailureRate,
   summarizeLoadOutcomes,
 } from "./load-test-lib.mjs";
+
+test("latency summary counts every sample and uses bounded histogram percentiles", () => {
+  const latency = new LoadLatency();
+  assert.deepEqual(latency.summary(), { average: 0, p50: 0, p90: 0, p95: 0, p99: 0, maximum: 0 });
+  for (const milliseconds of [0, 0.75, 1, 2, 100]) latency.record(milliseconds);
+  const result = latency.summary();
+  assert.equal(latency.count, 5);
+  assert.equal(result.average, 20.75);
+  assert.equal(result.maximum, 100);
+  assert.equal(result.p50, 1);
+  for (const percentile of [result.p90, result.p95, result.p99]) {
+    assert.ok(Math.abs(percentile - 100) < 0.1);
+    assert.ok(percentile <= result.maximum);
+  }
+});
 
 test("small real failure ratios never round to zero", () => {
   assert.equal(loadFailureRate(23, 14_613), 0.001574);

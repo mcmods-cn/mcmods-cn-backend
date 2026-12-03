@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -62,13 +61,9 @@ func parseProjectFilePageRequest(values url.Values, project projectFileContext) 
 	if source != "internal" && source != "modrinth" && source != "curseforge" {
 		return projectFilePageRequest{}, errors.New("project file source is required")
 	}
-	limit := projectFileDefaultPageLimit
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > projectFileMaximumPageLimit {
-			return projectFilePageRequest{}, errors.New("project file page limit is invalid")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), projectFileDefaultPageLimit, projectFileMaximumPageLimit)
+	if !validLimit {
+		return projectFilePageRequest{}, errors.New("project file page limit is invalid")
 	}
 	scope := projectFilePageScope(project, source, limit)
 	cursor, err := decodeProjectFilePageCursor(values.Get("cursor"), scope, source)
@@ -113,7 +108,6 @@ func decodeProjectFilePageCursor(raw, scope, source string) (*projectFilePageCur
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid project file cursor")
 	}
-	var extra json.RawMessage
 	validPosition := false
 	switch source {
 	case "internal":
@@ -124,7 +118,7 @@ func decodeProjectFilePageCursor(raw, scope, source string) (*projectFilePageCur
 	case "curseforge":
 		validPosition = cursor.Position > 0 && cursor.Anchor == "" && cursor.FileOffset == 0 && cursor.InternalID == 0 && cursor.CreatedAt.IsZero()
 	}
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != projectFileCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != projectFileCursorVersion ||
 		cursor.Scope != scope || !validPosition {
 		return nil, errors.New("invalid project file cursor")
 	}

@@ -103,10 +103,20 @@ func TestUnifiedReportSnapshotUsesOneRepeatableReadVisibilityBoundary(t *testing
 		"validateReportTargetVisibility(ctx, queryer, targetType, publicID, claims)",
 		"resolveFollowProjectTargetWithQueryer(ctx, queryer, publicID, claims)",
 		"resolveCommentTargetByInternalWithQueryer(",
-		"nearby.status in ('published','deleted')",
+		"queryReportCommentNeighbors(ctx, queryer, commentID, commentTargetType, commentTargetID, targetVersionID, created)",
 	} {
 		if !strings.Contains(source, required) {
 			t.Fatalf("unified report visibility boundary is missing %q", required)
+		}
+	}
+	neighbors := goFunctionBody(t, source, "queryReportCommentNeighbors")
+	for _, required := range []string{
+		"from comments where id<>$1 and target_type=$2 and target_id=$3", "status in ('published','deleted')",
+		"target_version_id is not distinct from $5", "from visible where created_at<$4 order by created_at desc,id limit 4",
+		"from visible where created_at>=$4 order by created_at,id limit 4",
+	} {
+		if !strings.Contains(neighbors, required) {
+			t.Fatalf("both directions must use the same visible target including its version: missing %q", required)
 		}
 	}
 }
