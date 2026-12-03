@@ -7,13 +7,12 @@ import (
 	"encoding/json"
 	"flag"
 	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
+
+	"mcmods-cn-backend/tools/audit/internal/routeinventory"
 )
 
 type Boundary struct {
@@ -28,34 +27,26 @@ type Boundary struct {
 	Callees             []string `json:"callees"`
 }
 type Route struct {
-	Pattern  string    `json:"pattern"`
-	Handler  string    `json:"handler"`
-	Review   string    `json:"review"`
-	Boundary *Boundary `json:"direct_boundary,omitempty"`
+	Pattern    string    `json:"pattern"`
+	Handler    string    `json:"handler"`
+	Review     string    `json:"review"`
+	Guard      string    `json:"guard"`
+	Permission string    `json:"permission,omitempty"`
+	File       string    `json:"file"`
+	Line       int       `json:"line"`
+	Boundary   *Boundary `json:"direct_boundary,omitempty"`
 }
 
 func main() {
 	root := flag.String("root", ".", "backend repository root")
 	flag.Parse()
-	fset := token.NewFileSet()
 	boundaries := map[string]*Boundary{}
-	var server *ast.File
-	entries, err := os.ReadDir(filepath.Join(*root, "internal/httpapi"))
+	fset, files, err := routeinventory.ParsePackage(filepath.Join(*root, "internal/httpapi"))
 	if err != nil {
 		panic(err)
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
-			continue
-		}
-		relative := filepath.ToSlash(filepath.Join("internal/httpapi", entry.Name()))
-		file, err := parser.ParseFile(fset, filepath.Join(*root, relative), nil, 0)
-		if err != nil {
-			panic(err)
-		}
-		if entry.Name() == "server.go" {
-			server = file
-		}
+	for _, file := range files {
+		relative := "internal/httpapi/" + filepath.Base(fset.Position(file.Pos()).Filename)
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Body == nil {
@@ -112,41 +103,17 @@ func main() {
 		}
 	}
 	routes := []Route{}
-	ast.Inspect(server, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok || len(call.Args) != 2 {
-			return true
+	for _, route := range routeinventory.Routes(fset, files) {
+		if (route.Method == "GET" || route.Method == "HEAD") && !strings.Contains(route.Path, "download") {
+			continue
 		}
-		selector, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || selector.Sel.Name != "HandleFunc" {
-			return true
-		}
-		literal, ok := call.Args[0].(*ast.BasicLit)
-		if !ok {
-			return true
-		}
-		pattern, err := strconv.Unquote(literal.Value)
-		if err != nil {
-			return true
-		}
-		method := strings.Fields(pattern)[0]
-		if method == "GET" || method == "HEAD" {
-			if !strings.Contains(pattern, "download") {
-				return true
-			}
-		}
-		handler := ""
-		ast.Inspect(call.Args[1], func(node ast.Node) bool {
-			if selected, ok := node.(*ast.SelectorExpr); ok {
-				if _, exists := boundaries[selected.Sel.Name]; exists {
-					handler = selected.Sel.Name
-				}
-			}
-			return true
+		routes = append(routes, Route{
+			Pattern: route.Method + " " + route.Path, Handler: route.Handler,
+			Guard: route.Guard, Permission: route.Permission,
+			File: "internal/httpapi/" + filepath.Base(route.Position.Filename), Line: route.Position.Line,
+			Review: "STATIC_CANDIDATE_REQUIRES_BRANCH_REVIEW_NOT_A_PASS", Boundary: boundaries[route.Handler],
 		})
-		routes = append(routes, Route{Pattern: pattern, Handler: handler, Review: "STATIC_CANDIDATE_REQUIRES_BRANCH_REVIEW_NOT_A_PASS", Boundary: boundaries[handler]})
-		return true
-	})
+	}
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Pattern < routes[j].Pattern })
 	report := struct {
 		Version    int                  `json:"version"`

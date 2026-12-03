@@ -83,7 +83,7 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 	})
 	for _, item := range []string{"oct02-background", "oct02-boost"} {
 		t.Run(item, func(t *testing.T) {
-			invoke(t, server.purchaseShopItem, fmt.Sprintf(`{"itemCode":%q,"quantity":1}`, item))
+			invoke(t, server.purchaseShopItem, fmt.Sprintf(`{"idempotencyKey":%q,"itemCode":%q,"quantity":1}`, item, item))
 			invoke(t, server.useShopItem, fmt.Sprintf(`{"itemCode":%q,"fileId":%q,"targetType":"mod","targetId":"poolmod01"}`, item, filePublicID))
 		})
 	}

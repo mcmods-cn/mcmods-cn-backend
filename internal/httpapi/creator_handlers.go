@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"mcmods-cn-backend/internal/activity"
+	"mcmods-cn-backend/internal/searchindex"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -117,31 +118,43 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 	if request.Cursor != nil && request.Cursor.Mode == creatorPageModeIndex {
 		indexedOffset = request.Cursor.Offset
 	}
-	indexed := indexedSearchPage{}
-	if catalogSortUsesSearchIndex(request.Sort) && (request.Cursor == nil || request.Cursor.Mode == creatorPageModeIndex) {
-		indexed = s.searchCreatorPage(r.Context(), query, kind, claims, admin, request.Limit, indexedOffset)
-		if request.Cursor != nil && request.Cursor.Mode == creatorPageModeIndex && !indexed.Used {
+	var rankedIDs []int64
+	indexed := false
+	if query != "" && catalogSortUsesSearchIndex(request.Sort) && (request.Cursor == nil || request.Cursor.Mode == creatorPageModeIndex) {
+		if searchPageSupported(s.search, request.Limit, indexedOffset) {
+			rankedIDs, indexed = s.boundedSearchCandidateIDs(r.Context(), searchindex.SearchRequest{
+				Collection: "creators", Query: query, QueryBy: []string{"name", "text"},
+				Infix: []string{"fallback", "off"}, SortBy: "_text_match:desc,updated_at:desc",
+			})
+		}
+		if request.Cursor != nil && !indexed {
 			writeError(w, http.StatusServiceUnavailable, "creator search cursor is temporarily unavailable")
 			return
 		}
 	}
-	indexedCounts := s.searchCreatorCounts(r.Context(), query, claims, admin)
+	// Count and materialize against one visibility snapshot, including when a
+	// moderation change commits while the external index is serving candidates.
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load creators")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	const matched = `(($4 and creator.id=any($5::bigint[])) or
+		(not $4 and ($1='' or creator.name ilike '%' || $1 || '%')))
+		and (creator.review_status='approved' or creator.created_by=$2 or $3)`
+	// Both counts describe the full search, independent of the selected tab.
+	queryArguments := []any{query, claims.Subject, admin, indexed, rankedIDs}
 	var authorCount, teamCount int
-	if indexedCounts.Used {
-		authorCount, teamCount = indexedCounts.Author, indexedCounts.Team
-	} else if err := s.db.QueryRow(r.Context(), `
-		select count(*) filter(where creator.kind='author'),
-		       count(*) filter(where creator.kind='team')
-		from creators creator
-		where ($1='' or creator.name ilike '%' || $1 || '%')
-		  and (creator.review_status='approved' or creator.created_by=$2 or $3)`,
-		query, claims.Subject, admin).Scan(&authorCount, &teamCount); err != nil {
+	if err = tx.QueryRow(r.Context(), `
+		select count(*) filter(where creator.kind='author'), count(*) filter(where creator.kind='team')
+		from creators creator where `+matched, queryArguments...).Scan(&authorCount, &teamCount); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to count creators")
 		return
 	}
-	orderSQL := catalogOrderSQL(request.Sort, request.Direction, indexed.Used, 6,
+	orderSQL := catalogOrderSQL(request.Sort, request.Direction, indexed, 5,
 		"creator.created_at", "creator.updated_at", "creator.id", "creator.name")
-	queryArguments := []any{kind, query, claims.Subject, admin, indexed.Used, indexed.IDs}
+	queryArguments = append(queryArguments, kind)
 	cursorPredicate := ""
 	if request.Cursor != nil && request.Cursor.Mode == creatorPageModeSQL {
 		var cursorArguments []any
@@ -149,12 +162,9 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 		queryArguments = append(queryArguments, cursorArguments...)
 	}
 	pageLimit := request.Limit + 1
-	if indexed.Used {
-		pageLimit = request.Limit
-	}
-	queryArguments = append(queryArguments, pageLimit)
-	limitParameter := len(queryArguments)
-	rows, err := s.db.Query(r.Context(), fmt.Sprintf(`
+	queryArguments = append(queryArguments, pageLimit, indexedOffset)
+	limitParameter := len(queryArguments) - 1
+	rows, err := tx.Query(r.Context(), fmt.Sprintf(`
 		select creator.public_id,creator.kind,creator.name,creator.avatar_url,creator.review_status,
 		       exists(select 1 from creator_claims claim where claim.creator_id=creator.id and claim.status='approved'),
 		       count(distinct mod.project_code),creator.id,creator.created_at,creator.updated_at,lower(creator.name),
@@ -167,14 +177,11 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 		left join mods mod on mod.id=binding.subject_id and mod.review_status='approved'
 		left join public_routes popularity_route on popularity_route.entity_type=creator.kind and popularity_route.internal_id=creator.id
 		left join content_popularity_stats popularity on popularity.object_route_id=popularity_route.id
-		where ($1='' or creator.kind=$1)
-		  and (($5 and creator.id=any($6::bigint[])) or (not $5 and ($2='' or creator.name ilike '%%' || $2 || '%%')))
-		  and (creator.review_status='approved' or creator.created_by=$3 or $4)
-		  %s
+		where ($6='' or creator.kind=$6) and %s %s
 		group by creator.id,popularity.heat_score,popularity.view_count,popularity.download_count,
 			popularity.favorite_count,popularity.bayesian_rating,popularity.rating_count,popularity.comment_count
 		order by %s
-		limit $%d`, cursorPredicate, orderSQL, limitParameter), queryArguments...)
+		limit $%d offset $%d`, matched, cursorPredicate, orderSQL, limitParameter, limitParameter+1), queryArguments...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load creators")
 		return
@@ -198,20 +205,22 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load creators")
 		return
 	}
-	hasMore := false
+	rows.Close()
+	if err = tx.Commit(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load creators")
+		return
+	}
+	hasMore := len(pageRows) > request.Limit
 	nextCursor := ""
-	if indexed.Used {
-		hasMore = indexed.Total > indexedOffset+request.Limit
-		if hasMore {
-			nextCursor = creatorIndexPageCursor(request, indexedOffset+request.Limit)
-		}
-	} else if len(pageRows) > request.Limit {
-		hasMore = true
+	if hasMore {
 		pageRows = pageRows[:request.Limit]
-		nextCursor = creatorSQLPageCursor(request, pageRows[len(pageRows)-1])
+		if indexed {
+			nextCursor = creatorIndexPageCursor(request, indexedOffset+request.Limit)
+		} else {
+			nextCursor = creatorSQLPageCursor(request, pageRows[len(pageRows)-1])
+		}
 	}
 	items := make([]creatorSummary, 0, len(pageRows))
-	rows.Close()
 	ossCfg := s.ossConfigFromSettings(r.Context())
 	avatarURLs := make([]string, len(pageRows))
 	for index, row := range pageRows {
@@ -398,7 +407,7 @@ func (s *Server) createCreator(w http.ResponseWriter, r *http.Request) {
 	reviewRequired := creatorReviewRequired(loadReviewConfig(r.Context(), s.db), snapshot.Kind, "create") &&
 		!claimsAllow(claims, "admin.*")
 	status := "approved"
-	if reviewRequired {
+	if reviewRequired || antiAbuseModerationRequired(r) {
 		status = "pending"
 	}
 	tx, err := s.db.Begin(r.Context())
@@ -522,7 +531,7 @@ func (s *Server) updateCreator(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := "approved"
-	if creatorReviewRequired(loadReviewConfig(r.Context(), tx), kind, "edit") &&
+	if antiAbuseModerationRequired(r) || creatorReviewRequired(loadReviewConfig(r.Context(), tx), kind, "edit") &&
 		!claimsAllow(claims, "admin.*") {
 		status = "pending"
 	}

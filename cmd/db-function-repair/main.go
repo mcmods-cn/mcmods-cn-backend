@@ -13,11 +13,11 @@ import (
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"time"
 
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/repairbackup"
 )
 
 func main() {
@@ -88,27 +88,8 @@ func run() error {
 }
 
 func writeBackup(path string, backup database.ProjectionFunctionBackup) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return errors.New("backup must be a new writable file; existing files are never overwritten")
-	}
-	defer file.Close()
-	if err := json.NewEncoder(file).Encode(backup); err != nil {
-		return fmt.Errorf("write function backup: %w", err)
-	}
-	if err := file.Sync(); err != nil {
-		return fmt.Errorf("sync function backup: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close function backup: %w", err)
-	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return errors.New("cannot sync the backup directory")
-	}
-	defer directory.Close()
-	if err := directory.Sync(); err != nil {
-		return errors.New("cannot persist the backup directory entry")
+	if err := repairbackup.WriteExclusiveJSON(path, backup); err != nil {
+		return fmt.Errorf("function backup: %w", err)
 	}
 	return nil
 }

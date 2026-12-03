@@ -121,6 +121,24 @@ class LocalInventoryTests(unittest.TestCase):
         self.assertEqual(value["status"], "partial")
         self.assertEqual(value["read_ranges"], [])
 
+    def test_conflicting_or_baseline_only_fingerprints_never_count_as_current_reads(self):
+        repo = ledger.REPOS[0]
+        source = (self.roots[repo] / "a.txt").read_bytes()
+        sha = hashlib.sha256(source).hexdigest()
+        blob = hashlib.sha1(b"blob " + str(len(source)).encode() + b"\0" + source).hexdigest()
+        for evidence in (
+            {"final_sha256": "d" * 64, "blob_sha": blob}, {"final_sha256": sha, "blob_sha": "d" * 40},
+            {"final_sha256": sha, "blob_sha": "bad"}, {"final_sha256": "d" * 64, "baseline_blob": blob},
+            {"baseline_blob": blob, "baseline_sha256": sha},
+        ):
+            with self.subTest(evidence=evidence):
+                entry = ledger.normalize({"path": "a.txt", "status": "reviewed", "semantic_review": True,
+                                          "read_ranges": [[1, 3]], **evidence}, repo, "root", "human.json", "proof", {})
+                result = next(row for row in self.rows([entry]) if row["repo"] == repo)
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["read_ranges"], [])
+                self.assertFalse(result["content_read"])
+                self.assertFalse(result["semantic_review"])
     def test_manual_assets_not_excluded_and_private_env_not_read(self):
         repo, root = ledger.REPOS[0], self.roots[ledger.REPOS[0]]
         entries = []
@@ -179,7 +197,12 @@ class LocalInventoryTests(unittest.TestCase):
         output.mkdir()
         sentinel = Path(self.temp.name) / "sentinel"
         sentinel.write_text("must remain")
-        (output / "review-records.json").symlink_to(sentinel)
+        try:
+            (output / "review-records.json").symlink_to(sentinel)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows account lacks the privilege to create symbolic links")
+            raise
         input_file = Path(self.temp.name) / "input.json"
         input_file.write_text("[]")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:

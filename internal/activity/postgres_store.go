@@ -57,10 +57,15 @@ func (store *postgresStore) WriteBestEffort(ctx context.Context, events []Event)
 	if len(events) == 0 {
 		return nil
 	}
-	if err := resolveObjectRouteIDs(ctx, store.db, events); err != nil {
+	tx, err := store.db.Begin(ctx)
+	if err != nil {
 		return err
 	}
-	if err := copyActivityEvents(ctx, store.db, events); err != nil {
+	defer tx.Rollback(ctx)
+	if err = writeSiteActivityBatch(ctx, tx, events); err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
 	store.processBestEffortProjections(ctx, events)
@@ -117,9 +122,7 @@ func (store *postgresStore) DrainDurable(ctx context.Context, limit int) (int, e
 		}
 		return 0, nil
 	}
-	if err = resolveObjectRouteIDs(ctx, tx, events); err == nil {
-		err = copyActivityEvents(ctx, tx, events)
-	}
+	err = writeSiteActivityBatch(ctx, tx, events)
 	if err == nil {
 		err = store.processDurableProjections(ctx, tx, events)
 	}
@@ -134,7 +137,6 @@ func (store *postgresStore) DrainDurable(ctx context.Context, limit int) (int, e
 		store.markDurableFailure(ids, err)
 		return 0, err
 	}
-	store.processSiteActivityProjection(ctx, events)
 	if store.processor != nil {
 		store.processor.ActivityBatchCommitted(ctx, events)
 	}
@@ -178,7 +180,6 @@ func (store *postgresStore) PoolSnapshot() PoolSnapshot {
 }
 
 func (store *postgresStore) processBestEffortProjections(ctx context.Context, events []Event) {
-	store.processSiteActivityProjection(ctx, events)
 	if store.processor != nil {
 		if err := store.processor.ProcessActivityBatch(ctx, events); err != nil {
 			log.Printf("process activity batch: %v", err)
@@ -186,7 +187,13 @@ func (store *postgresStore) processBestEffortProjections(ctx context.Context, ev
 	}
 }
 
-func (store *postgresStore) processSiteActivityProjection(ctx context.Context, events []Event) {
+func writeSiteActivityBatch(ctx context.Context, tx pgx.Tx, events []Event) error {
+	if err := resolveObjectRouteIDs(ctx, tx, events); err != nil {
+		return err
+	}
+	if err := copyActivityEvents(ctx, tx, events); err != nil {
+		return err
+	}
 	eventTimes := make([]time.Time, 0, len(events))
 	actorIDs := make([]int64, 0, len(events))
 	for _, event := range events {
@@ -197,12 +204,10 @@ func (store *postgresStore) processSiteActivityProjection(ctx context.Context, e
 		actorIDs = append(actorIDs, event.UserID)
 	}
 	if len(eventTimes) > 0 {
-		if _, err := store.db.Exec(ctx, `select record_site_activity_batch($1::timestamptz[],$2::bigint[])`, eventTimes, actorIDs); err != nil {
-			// Raw activity and the trigger-maintained user statistics are already
-			// committed. Periodic reconciliation can rebuild this site projection.
-			log.Printf("aggregate site activity batch: %v", err)
-		}
+		_, err := tx.Exec(ctx, `select record_site_activity_batch($1::timestamptz[],$2::bigint[])`, eventTimes, actorIDs)
+		return err
 	}
+	return nil
 }
 
 func (store *postgresStore) processDurableProjections(ctx context.Context, tx pgx.Tx, events []Event) error {

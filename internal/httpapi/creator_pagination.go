@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math/big"
 	"net/url"
 	"regexp"
@@ -134,7 +133,7 @@ func decodeCreatorPageCursor(raw, scope string, sort catalogSort, direction cata
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid creator cursor")
 	}
-	if err = requireCreatorCursorEOF(decoder); err != nil || cursor.Version != creatorPageCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != creatorPageCursorVersion ||
 		cursor.Scope != scope || cursor.Sort != sort || cursor.Direction != direction {
 		return nil, errors.New("invalid creator cursor")
 	}
@@ -153,28 +152,11 @@ func decodeCreatorPageCursor(raw, scope string, sort catalogSort, direction cata
 	return &cursor, nil
 }
 
-func requireCreatorCursorEOF(decoder *json.Decoder) error {
-	var extra json.RawMessage
-	err := decoder.Decode(&extra)
-	if errors.Is(err, io.EOF) {
-		return nil
-	}
-	return errors.New("invalid creator cursor")
-}
-
 func validCreatorSQLCursor(cursor creatorPageCursor) bool {
-	switch cursor.Sort {
-	case catalogSortName:
-		return strings.TrimSpace(cursor.Name) != ""
-	case catalogSortPublished:
-		return !cursor.CreatedAt.IsZero() && !cursor.UpdatedAt.IsZero()
-	case catalogSortUpdated, catalogSortCollected:
-		return !cursor.UpdatedAt.IsZero()
-	case catalogSortRating:
-		return validNonNegativeDecimal(cursor.Metric) && cursor.RatingCount >= 0 && !cursor.UpdatedAt.IsZero()
-	default:
-		return validNonNegativeDecimal(cursor.Metric) && !cursor.UpdatedAt.IsZero()
-	}
+	return (catalogCursorKeys{
+		Sort: cursor.Sort, Name: cursor.Name, CreatedAt: cursor.CreatedAt, UpdatedAt: cursor.UpdatedAt,
+		Metric: cursor.Metric, RatingCount: cursor.RatingCount,
+	}).valid()
 }
 
 func validNonNegativeDecimal(value string) bool {

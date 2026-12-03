@@ -14,7 +14,7 @@ func TestValidateTaskConditionSupportsCatalogResources(t *testing.T) {
 		"objectType":     " RESOURCE ",
 		"objectPublicId": "abc123xyz",
 		"metric":         " COUNT ",
-		"target":         float64(2),
+		"target":         json.Number("2"),
 	}
 	if err := validateTaskCondition(condition); err != nil {
 		t.Fatalf("validate resource task condition: %v", err)

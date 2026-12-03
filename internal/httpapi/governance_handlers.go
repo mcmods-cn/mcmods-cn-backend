@@ -297,6 +297,25 @@ func (s *Server) validateReportTargetVisibility(
 	return reportTargetVisibility{RouteType: target.Type, InternalID: target.InternalID, Path: target.URL}, nil
 }
 
+// Each direction reads at most four index entries (plus the excluded anchor).
+// ID ascending breaks timestamp ties on both sides before merging by distance.
+func queryReportCommentNeighbors(ctx context.Context, queryer reportSnapshotQueryer, commentID int64, targetType string, targetID int64, versionID *int64, created time.Time) (pgx.Rows, error) {
+	return queryer.Query(ctx, `with visible as not materialized (
+		select id,created_at from comments where id<>$1 and target_type=$2 and target_id=$3
+		and status in ('published','deleted') and coalesce(target_version_id,0)=coalesce($5::bigint,0)
+		and target_version_id is not distinct from $5
+	), candidates as (
+		(select id,created_at from visible where created_at<$4 order by created_at desc,id limit 4)
+		union all
+		(select id,created_at from visible where created_at>=$4 order by created_at,id limit 4)
+	), nearest as (
+		select id,abs(extract(epoch from (created_at-$4))) distance from candidates order by distance,id limit 4
+	)
+	select nearby.public_id,nearby.body,nearby.status,nearby.floor_number,nearby.created_at,author.public_id,author.username
+	from nearest join comments nearby on nearby.id=nearest.id join users author on author.id=nearby.author_id
+	order by nearest.distance,nearest.id`, commentID, targetType, targetID, created, versionID)
+}
+
 func (s *Server) reportTargetSnapshot(
 	ctx context.Context,
 	queryer reportSnapshotQueryer,
@@ -324,11 +343,7 @@ func (s *Server) reportTargetSnapshot(
 			return nil, reportTargetActor{}, err
 		}
 		contextItems := make([]map[string]any, 0, 4)
-		rows, queryErr := queryer.Query(ctx, `select nearby.public_id,nearby.body,nearby.status,nearby.floor_number,nearby.created_at,
-			author.public_id,author.username from comments nearby join users author on author.id=nearby.author_id
-			where nearby.id<>$1 and nearby.target_type=$2 and nearby.target_id=$3 and nearby.target_version_id is not distinct from $4
-			and nearby.status in ('published','deleted')
-			order by abs(extract(epoch from (nearby.created_at-$5))),nearby.id limit 4`, commentID, commentTargetType, commentTargetID, targetVersionID, created)
+		rows, queryErr := queryReportCommentNeighbors(ctx, queryer, commentID, commentTargetType, commentTargetID, targetVersionID, created)
 		if queryErr != nil {
 			return nil, reportTargetActor{}, queryErr
 		}
@@ -371,10 +386,11 @@ func (s *Server) reportTargetSnapshot(
 }
 
 func reportCommentAttachmentSnapshots(ctx context.Context, queryer reportSnapshotQueryer, commentID int64) ([]map[string]any, error) {
-	rows, err := queryer.Query(ctx, `select file.public_id,file.original_name,file.content_type,file.size_bytes,file.sha256,
-		share.public_code,share.status
-		from comment_log_bindings binding join oss_files file on file.id=binding.attachment_file_id
-		left join log_shares share on share.id=binding.log_share_id
+	rows, err := queryer.Query(ctx, `select file.public_id,coalesce(nullif(file.source_original_name,''),file.original_name),file.content_type,file.size_bytes,file.sha256,
+		binding.kind,binding.processing_status,file.status,file.scan_status,share.public_code,share.status
+		from comment_attachments binding join oss_files file on file.id=binding.attachment_file_id
+		left join comment_log_bindings log_binding on log_binding.comment_id=binding.comment_id and log_binding.attachment_file_id=binding.attachment_file_id
+		left join log_shares share on share.id=log_binding.log_share_id
 		where binding.comment_id=$1 order by binding.created_at,binding.attachment_file_id`, commentID)
 	if err != nil {
 		return nil, err
@@ -384,13 +400,15 @@ func reportCommentAttachmentSnapshots(ctx context.Context, queryer reportSnapsho
 	for rows.Next() {
 		var publicID, originalName, contentType, sha256 string
 		var sizeBytes int64
+		var kind, processingStatus, fileStatus, scanStatus string
 		var logShareCode, logShareStatus *string
-		if err = rows.Scan(&publicID, &originalName, &contentType, &sizeBytes, &sha256, &logShareCode, &logShareStatus); err != nil {
+		if err = rows.Scan(&publicID, &originalName, &contentType, &sizeBytes, &sha256, &kind, &processingStatus, &fileStatus, &scanStatus, &logShareCode, &logShareStatus); err != nil {
 			return nil, err
 		}
 		items = append(items, map[string]any{
 			"public_id": publicID, "original_name": originalName, "content_type": contentType,
 			"size_bytes": sizeBytes, "sha256": sha256,
+			"kind": kind, "processing_status": processingStatus, "file_status": fileStatus, "scan_status": scanStatus,
 			"log_share_code": logShareCode, "log_share_status": logShareStatus,
 		})
 	}
@@ -1073,7 +1091,16 @@ func (s *Server) moderationHideTarget(ctx context.Context, tx pgx.Tx, targetType
 		if kind == "bug" {
 			kind = "issue"
 		}
-		return expectModerationUpdate(tx.Exec(ctx, `update community_posts set status='deleted',updated_at=now() where public_id=$1 and kind=$2 and status='active'`, publicID, kind))
+		var postID int64
+		err := tx.QueryRow(ctx, `update community_posts set status='deleted',updated_at=now() where public_id=$1 and kind=$2 and status='active' returning id`, publicID, kind).Scan(&postID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return governanceActionInputError("举报目标不存在、已经隐藏或状态已变化")
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `select register_deleted_bounty_refund($1)`, postID)
+		return err
 	case "skin":
 		var assetID int64
 		var blobHash string

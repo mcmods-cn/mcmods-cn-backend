@@ -9,7 +9,7 @@ func TestParseMailboxRejectsHeaderInjection(t *testing.T) {
 		"",
 		"not-an-address",
 	} {
-		if _, err := parseMailbox(value); err == nil {
+		if _, err := ParseMailbox(value); err == nil {
 			t.Fatalf("expected %q to be rejected", value)
 		}
 	}
@@ -17,7 +17,7 @@ func TestParseMailboxRejectsHeaderInjection(t *testing.T) {
 
 func TestParseMailboxAcceptsAddressAndDisplayName(t *testing.T) {
 	for _, value := range []string{"user@example.com", "Mcmods-cn <noreply@example.com>"} {
-		address, err := parseMailbox(value)
+		address, err := ParseMailbox(value)
 		if err != nil {
 			t.Fatalf("parse %q: %v", value, err)
 		}

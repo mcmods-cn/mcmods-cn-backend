@@ -66,8 +66,8 @@ func TestSearchDrainDefersClaimWhileAnotherWorkerRebuildsIntegration(t *testing.
 			id bigint primary key,kind text not null,name text not null,description_markdown text not null,
 			review_status text not null,created_by bigint,updated_at timestamptz not null);
 		create table content_localizations (
-			subject_type text not null,subject_id bigint not null,content_markdown text not null);
-		create table creator_claims (creator_id bigint not null,status text not null,user_id bigint not null);
+			subject_type text not null,subject_id bigint not null,locale text not null,content_markdown text not null);
+		create table creator_claims (id bigint primary key,creator_id bigint not null,status text not null,user_id bigint not null);
 		insert into search_index_queue(document_type,document_id,operation) values('creator',58001,'delete')`); err != nil {
 		t.Fatal(err)
 	}

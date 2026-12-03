@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -40,12 +39,8 @@ func inspectOSSByteMaintenanceSchema(ctx context.Context, q schemaQueryer) (bool
 	if err := q.QueryRow(ctx, `select to_regclass('public.oss_upload_maintenance_actions') is not null`).Scan(&present); err != nil || !present {
 		return false, err
 	}
-	var raw []byte
-	if err := q.QueryRow(ctx, `select jsonb_object_agg(a.attname,jsonb_build_object('type',format_type(a.atttypid,a.atttypmod),'notNull',a.attnotnull,'default',coalesce(pg_get_expr(d.adbin,d.adrelid),''))) from pg_attribute a left join pg_attrdef d on d.adrelid=a.attrelid and d.adnum=a.attnum where a.attrelid='public.oss_upload_maintenance_actions'::regclass and a.attnum>0 and not a.attisdropped`).Scan(&raw); err != nil {
-		return false, err
-	}
-	var columns map[string]ossUploadBindingColumn
-	if err := json.Unmarshal(raw, &columns); err != nil {
+	columns, err := readSchemaColumns(ctx, q, "public.oss_upload_maintenance_actions")
+	if err != nil {
 		return false, err
 	}
 	types := map[string]string{"id": "uuid", "operation": "text", "state": "text", "file_id": "bigint", "bucket": "text", "endpoint": "text", "region": "text", "use_cname": "boolean", "binding_id": "uuid", "target_key": "text", "source_key": "text", "plan_sha256": "text", "backup_reference": "text", "file_preimage": "jsonb", "run_token": "text", "lease_expires_at": "timestamp with time zone", "created_at": "timestamp with time zone", "updated_at": "timestamp with time zone"}

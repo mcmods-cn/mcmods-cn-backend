@@ -10,12 +10,12 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/repairbackup"
 )
 
 func main() {
@@ -73,27 +73,8 @@ func run() error {
 }
 
 func persistMetadata(path string, metadata database.CatalogTagPrefixIndexBackup) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return errors.New("metadata destination must be a new writable file; existing files are never overwritten")
-	}
-	defer file.Close()
-	if err := json.NewEncoder(file).Encode(metadata); err != nil {
-		return errors.New("cannot write prior index metadata")
-	}
-	if err := file.Sync(); err != nil {
-		return errors.New("cannot persist prior index metadata")
-	}
-	if err := file.Close(); err != nil {
-		return errors.New("cannot close prior index metadata")
-	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return errors.New("cannot open index metadata directory")
-	}
-	defer directory.Close()
-	if err := directory.Sync(); err != nil {
-		return errors.New("cannot persist index metadata directory entry")
+	if err := repairbackup.WriteExclusiveJSON(path, metadata); err != nil {
+		return fmt.Errorf("prior index metadata: %w", err)
 	}
 	return nil
 }

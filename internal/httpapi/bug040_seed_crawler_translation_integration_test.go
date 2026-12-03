@@ -34,6 +34,11 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 			_, _ = response.Write([]byte(`{"id":"bug040-plugin-external","slug":"bug040-plugin","title":"English plugin","description":"English plugin summary","body":"English plugin body","project_type":"plugin","status":"approved","categories":["utility"],"game_versions":["1.20.1"],"loaders":["paper"],"license":{"id":"MIT"}}`))
 		case "/project/bug040-plugin-external/version":
 			_, _ = response.Write([]byte(`[]`))
+		case "/project/legacy-active", "/project/legacy-submitted":
+			id := strings.TrimPrefix(request.URL.Path, "/project/")
+			_ = json.NewEncoder(response).Encode(map[string]any{"id": id, "slug": id, "title": id, "description": "English summary", "body": "English body", "project_type": "plugin", "status": "approved", "categories": []string{"utility"}, "game_versions": []string{"1.20.1"}, "loaders": []string{"paper"}, "license": map[string]string{"id": "MIT"}})
+		case "/project/legacy-active/version", "/project/legacy-submitted/version":
+			_, _ = response.Write([]byte("[]"))
 		default:
 			http.NotFound(response, request)
 		}
@@ -41,6 +46,7 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 	defer provider.Close()
 
 	aiCalls := 0
+	failOnce := true
 	aiProvider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		aiCalls++
 		var body struct {
@@ -60,6 +66,14 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 				locale = candidate
 				break
 			}
+		}
+		if locale == "fr-FR" && failOnce {
+			failOnce = false
+			_ = json.NewEncoder(response).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]string{"content": `{"items":[]}`}}},
+				"usage":   map[string]int{"prompt_tokens": 3, "completion_tokens": 4},
+			})
+			return
 		}
 		nameKey := "primaryName"
 		if strings.Contains(prompt, `"key":"name"`) {
@@ -107,7 +121,7 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 	if _, err = pool.Exec(ctx, "insert into seed_crawler_configs(id) values(true)"); err != nil {
 		t.Fatal(err)
 	}
-	actor := seedAuthorizedAutomationFixture(t, ctx, pool, "project.create", "project.create.mod", "project.create.plugin", "content.no-review")
+	actor := seedAuthorizedAutomationFixture(t, ctx, pool, "project.edit", "project.create", "project.create.mod", "project.create.plugin", "content.no-review")
 	actorID := actor.Subject
 	worker := NewSeedCrawlerWorker(loaded, pool)
 	importConfig := defaultModImportConfig()
@@ -149,11 +163,31 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 		values($1,$1,'bug040-external','mod',1000,'{}') returning id`, crawlerRunID).Scan(&candidateID); err != nil {
 		t.Fatal(err)
 	}
-	status, createErr := worker.createSeedDraft(ctx, candidateID, actor, "mod", seedModrinthHit{
-		ProjectID: "bug040-external", Slug: "bug040-seed", Title: "English name", Downloads: 1000,
-	}, seedCrawlerRuntimeConfig{AIDailyTokenBudget: 10000, AutoSubmitReview: true})
-	if createErr != nil || status != "submitted" {
-		t.Fatalf("create translated seed draft = %q, err=%v", status, createErr)
+	hit := seedModrinthHit{ProjectID: "bug040-external", Slug: "bug040-seed", Title: "English name", Downloads: 1000}
+	process := func() (string, error) {
+		return worker.createSeedDraft(ctx, candidateID, actor, "mod", hit, seedCrawlerRuntimeConfig{AIDailyTokenBudget: 10000, AutoSubmitReview: true})
+	}
+	wantTranslations := len(supportedEditableContentLocales) - 1
+	if status, err := process(); err == nil || status != "" || aiCalls != wantTranslations {
+		t.Fatalf("incomplete candidate: status=%q calls=%d err=%v", status, aiCalls, err)
+	}
+	if _, err = pool.Exec(ctx, `update seed_crawler_translation_tasks set retry_at=now() where candidate_id=$1 and locale='fr-FR'`, candidateID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `create function pg_temp.fail_translated_draft() returns trigger language plpgsql as $$
+	begin raise exception 'translated draft save interrupted'; end $$;
+	create trigger fail_translated_draft before insert on user_drafts for each row execute function pg_temp.fail_translated_draft()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = process(); err == nil || !strings.Contains(err.Error(), "translated draft save interrupted") || aiCalls != wantTranslations+1 {
+		t.Fatalf("failed draft save: calls=%d err=%v", aiCalls, err)
+	}
+	if _, err = pool.Exec(ctx, `drop trigger fail_translated_draft on user_drafts`); err != nil {
+		t.Fatal(err)
+	}
+	status, createErr := process()
+	if createErr != nil || status != "submitted" || aiCalls != wantTranslations+1 {
+		t.Fatalf("create translated seed draft = %q, calls=%d err=%v", status, aiCalls, createErr)
 	}
 
 	var draftPayload []byte
@@ -191,10 +225,9 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 		Scan(&publishedLocalizations, &snapshotLocalizations, &completedTranslations, &inputTokens, &outputTokens); err != nil {
 		t.Fatal(err)
 	}
-	wantTranslations := len(supportedEditableContentLocales) - 1
-	if aiCalls != wantTranslations || completedTranslations != wantTranslations || inputTokens != int64(wantTranslations*3) || outputTokens != int64(wantTranslations*4) {
+	if aiCalls != wantTranslations+1 || completedTranslations != wantTranslations || inputTokens != int64((wantTranslations+1)*3) || outputTokens != int64((wantTranslations+1)*4) {
 		t.Errorf("AI work calls/completed/tokens=%d/%d/%d/%d, want %d/%d/%d/%d", aiCalls, completedTranslations,
-			inputTokens, outputTokens, wantTranslations, wantTranslations, wantTranslations*3, wantTranslations*4)
+			inputTokens, outputTokens, wantTranslations+1, wantTranslations, (wantTranslations+1)*3, (wantTranslations+1)*4)
 	}
 	if publishedLocalizations != len(supportedEditableContentLocales) || snapshotLocalizations != len(supportedEditableContentLocales) {
 		t.Errorf("published/snapshot localizations=%d/%d, want %d/%d after paid translations", publishedLocalizations,
@@ -238,12 +271,49 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 		Scan(&publishedLocalizations, &snapshotLocalizations, &completedTranslations, &inputTokens, &outputTokens); err != nil {
 		t.Fatal(err)
 	}
-	if aiCalls != wantTranslations*2 || completedTranslations != wantTranslations || inputTokens != int64(wantTranslations*3) || outputTokens != int64(wantTranslations*4) {
+	if aiCalls != wantTranslations*2+1 || completedTranslations != wantTranslations || inputTokens != int64(wantTranslations*3) || outputTokens != int64(wantTranslations*4) {
 		t.Errorf("plugin AI work total-calls/completed/tokens=%d/%d/%d/%d, want %d/%d/%d/%d", aiCalls,
-			completedTranslations, inputTokens, outputTokens, wantTranslations*2, wantTranslations, wantTranslations*3, wantTranslations*4)
+			completedTranslations, inputTokens, outputTokens, wantTranslations*2+1, wantTranslations, wantTranslations*3, wantTranslations*4)
 	}
 	if publishedLocalizations != len(supportedEditableContentLocales) || snapshotLocalizations != len(supportedEditableContentLocales) {
 		t.Errorf("plugin published/snapshot localizations=%d/%d, want %d/%d", publishedLocalizations,
 			snapshotLocalizations, len(supportedEditableContentLocales), len(supportedEditableContentLocales))
 	}
+	// Generation 172 could already have staged or published the original
+	// language. Exercise recovery on both sides of that immutable receipt.
+	for _, ext := range []string{"legacy-active", "legacy-submitted"} {
+		hit := seedModrinthHit{ProjectID: ext, Slug: ext, Title: ext, Downloads: 2000}
+		candidate, err := worker.upsertSeedCrawlerCandidate(ctx, crawlerRunID, "plugin", hit, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = worker.createSeedDraft(ctx, candidate.ID, actor, "plugin", hit, seedCrawlerRuntimeConfig{AutoSubmitReview: ext == "legacy-submitted"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = pool.Exec(ctx, `insert into seed_crawler_translation_tasks(candidate_id,locale,status) values($1,'fr-FR','failed')`, candidate.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = pool.Exec(ctx, `update seed_crawler_candidates c set translation_source=d.payload,translation_retry_at=now()
+			from user_drafts d where c.id=$1 and d.draft_key='seed-crawler:'||c.external_project_id`, candidate.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats := map[string]int{}
+	if err = worker.recoverLegacySeedTranslations(ctx, actor, seedCrawlerRuntimeConfig{AIDailyTokenBudget: 10000, ProjectTypes: []string{"plugin"}, BatchSize: 2}, stats); err != nil || stats["failed"] != 0 {
+		var reasons []string
+		_ = pool.QueryRow(ctx, `select array_agg(last_error) from seed_crawler_candidates where external_project_id like 'legacy-%'`).Scan(&reasons)
+		t.Fatalf("legacy repair: %v, %v, %v", stats, err, reasons)
+	}
+	var activeLocales, receiptLocales, proposedLocales int
+	if err = pool.QueryRow(ctx, `select
+		(select jsonb_array_length(payload->'localizations') from user_drafts where draft_key='seed-crawler:legacy-active'),
+		(select jsonb_array_length(payload->'localizations') from user_drafts where draft_key='seed-crawler:legacy-submitted'),
+		(select jsonb_array_length(rev.snapshot->'localizations') from change_requests req join content_revisions rev on rev.id=req.proposed_revision_id
+			where req.status='pending' and req.metadata ? 'seedCandidateId')`).Scan(&activeLocales, &receiptLocales, &proposedLocales); err != nil {
+		t.Fatal(err)
+	}
+	if activeLocales != 8 || receiptLocales != 1 || proposedLocales != 8 {
+		t.Errorf("legacy locales active/receipt/proposal=%d/%d/%d", activeLocales, receiptLocales, proposedLocales)
+	}
+
 }

@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -121,11 +120,8 @@ func parseMessagePageLimit(values url.Values, fallback, maximum int) (int, error
 	if err != nil {
 		return 0, err
 	}
-	if strings.TrimSpace(raw) == "" {
-		return fallback, nil
-	}
-	limit, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || limit < 1 || limit > maximum {
+	limit, valid := parsePageLimit(raw, fallback, maximum)
+	if !valid {
 		return 0, errors.New("invalid message page limit")
 	}
 	return limit, nil
@@ -185,7 +181,7 @@ func decodeConversationPageCursor(raw, scope string) (*conversationPageCursor, e
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid conversation cursor")
 	}
-	if err = requireMessageCursorEOF(decoder); err != nil || cursor.Version != conversationCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != conversationCursorVersion ||
 		cursor.Scope != scope || cursor.UpdatedAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("invalid conversation cursor")
 	}
@@ -213,7 +209,7 @@ func decodeDirectMessagePageCursor(raw, scope string) (*directMessagePageCursor,
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid direct-message cursor")
 	}
-	if err = requireMessageCursorEOF(decoder); err != nil || cursor.Version != directMessageCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != directMessageCursorVersion ||
 		cursor.Scope != scope || cursor.ID <= 0 {
 		return nil, errors.New("invalid direct-message cursor")
 	}
@@ -229,14 +225,6 @@ func decodeMessageCursor(raw string) ([]byte, error) {
 		return nil, errors.New("invalid message cursor")
 	}
 	return decoded, nil
-}
-
-func requireMessageCursorEOF(decoder *json.Decoder) error {
-	var extra json.RawMessage
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return errors.New("message cursor contains trailing data")
-	}
-	return nil
 }
 
 func conversationPageSQL(userID int64, request conversationPageRequest) (string, []any) {

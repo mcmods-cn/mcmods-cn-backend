@@ -130,34 +130,13 @@ func acceptsEncodingQuality(parameters []string) (bool, bool) {
 			return false, false
 		}
 		qualitySeen = true
-		var valid bool
-		accepted, valid = parseEncodingQuality(strings.TrimSpace(raw))
+		quality, valid := parseHTTPQuality(strings.TrimSpace(raw))
+		accepted = quality > 0
 		if !valid {
 			return false, false
 		}
 	}
 	return accepted, true
-}
-
-func parseEncodingQuality(value string) (bool, bool) {
-	integer, fraction, decimal := strings.Cut(value, ".")
-	if integer != "0" && integer != "1" {
-		return false, false
-	}
-	if !decimal {
-		return integer == "1", true
-	}
-	if len(fraction) > 3 {
-		return false, false
-	}
-	positive := integer == "1"
-	for _, digit := range fraction {
-		if digit < '0' || digit > '9' || integer == "1" && digit != '0' {
-			return false, false
-		}
-		positive = positive || digit != '0'
-	}
-	return positive, true
 }
 
 func compressibleContentType(value string) bool {

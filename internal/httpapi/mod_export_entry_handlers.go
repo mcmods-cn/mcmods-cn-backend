@@ -340,11 +340,11 @@ func (s *Server) modExportRecipesForObject(ctx context.Context, revisionID strin
 	rows, err := s.db.Query(ctx, `with preferred as (
 		select minecraft_version,loader from catalog_import_revisions where id=$1
 	), ranked as (
-		select binding.recipe_snapshot_id,bool_or(slot.role in ('output','byproduct')) produces,
+		select binding.recipe_snapshot_id,snapshot.recipe_id,bool_or(slot.role in ('output','byproduct')) produces,
 			bool_or(slot.role in ('input','catalyst')) uses,
 			row_number() over(partition by snapshot.recipe_id order by (snapshot.revision_id=$1) desc,
 			(revision.minecraft_version=preferred.minecraft_version) desc,
-			(revision.loader=preferred.loader) desc,coalesce(revision.activated_at,revision.created_at) desc) rank
+			(revision.loader=preferred.loader) desc,coalesce(revision.activated_at,revision.created_at) desc,snapshot.id) rank
 		from recipe_import_binding_candidates alternative
 		join recipe_import_bindings binding on binding.id=alternative.binding_id
 		join recipe_template_import_slots slot on slot.id=binding.template_slot_id
@@ -353,17 +353,26 @@ func (s *Server) modExportRecipesForObject(ctx context.Context, revisionID strin
 		cross join preferred
 		where alternative.resource_id=$2 and binding.ingredient_present
 			and (snapshot.revision_id=$1 or (`+publicImportRevisionSQL+`))
-		group by binding.recipe_snapshot_id,snapshot.recipe_id,snapshot.revision_id,
+		group by binding.recipe_snapshot_id,snapshot.id,snapshot.recipe_id,snapshot.revision_id,
 			revision.minecraft_version,revision.loader,preferred.minecraft_version,preferred.loader,
 			revision.activated_at,revision.created_at
+	), roles as (
+		(select recipe_snapshot_id,true produces,false uses from ranked
+		 where rank=1 and produces order by recipe_id limit 100)
+		union all
+		(select recipe_snapshot_id,false,true from ranked
+		 where rank=1 and uses order by recipe_id limit 100)
+	), selected as (
+		select recipe_snapshot_id,bool_or(produces) produces,bool_or(uses) uses
+		from roles group by recipe_snapshot_id
 	)
-	select recipe_entity.public_id,recipe_type.canonical_id,snapshot.id,ranked.produces,ranked.uses,snapshot.revision_id,
+	select recipe_entity.public_id,recipe_type.canonical_id,snapshot.id,selected.produces,selected.uses,snapshot.revision_id,
 		coalesce(recipe.canonical_source_id,snapshot.source_recipe_id)
-	from ranked join recipe_import_snapshots snapshot on snapshot.id=ranked.recipe_snapshot_id
+	from selected join recipe_import_snapshots snapshot on snapshot.id=selected.recipe_snapshot_id
 	join recipes recipe on recipe.entity_id=snapshot.recipe_id
 	join catalog_entities recipe_entity on recipe_entity.id=recipe.entity_id
 	join recipe_types recipe_type on recipe_type.entity_id=recipe.recipe_type_id
-	where ranked.rank=1 order by recipe.entity_id limit 200`, revisionID, resourceID)
+	order by recipe.entity_id`, revisionID, resourceID)
 	if err != nil {
 		return produces, uses, err
 	}
@@ -377,10 +386,10 @@ func (s *Server) modExportRecipesForObject(ctx context.Context, revisionID strin
 		recipe := map[string]any{"entityId": recipePublicID, "id": recipePublicID, "recipeId": sourceRecipeID, "type": recipeTypeID,
 			"recipeSnapshotId": snapshotID, "revisionId": sourceRevisionID}
 		decorations = append(decorations, recipe)
-		if isProduced && len(produces) < 100 {
+		if isProduced {
 			produces = append(produces, recipe)
 		}
-		if isUsed && len(uses) < 100 {
+		if isUsed {
 			uses = append(uses, recipe)
 		}
 	}

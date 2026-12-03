@@ -18,13 +18,21 @@ func TestAuditFixCMP006AutomationRevokedAuthorityIntegration(t *testing.T) {
 			permissions := []string{"project.create", "project.edit", "project.no-review", "content.no-review"}
 			actorID := configureSeededAutomationFixture(t, f.ctx, f.db, permissions...)
 			grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.reviewer], "*")
-			var calls atomic.Int32
+			var projectRequests, versionRequests atomic.Int32
 			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/project/audit-auto/version" {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/project/audit-auto":
+					projectRequests.Add(1)
+					fmt.Fprint(w, `{"id":"audit-auto","project_type":"mod","status":"approved"}`)
+					return
+				case "/project/audit-auto/version":
+					versionRequests.Add(1)
+				default:
+					t.Errorf("unexpected provider request %s", r.URL.Path)
 					http.NotFound(w, r)
 					return
 				}
-				calls.Add(1)
 				if mode == "revoked-during-provider" {
 					if _, revokeErr := f.db.Exec(f.ctx, `update user_permissions set allow=false where user_id=$1`, actorID); revokeErr != nil {
 						t.Error(revokeErr)
@@ -32,8 +40,7 @@ func TestAuditFixCMP006AutomationRevokedAuthorityIntegration(t *testing.T) {
 						return
 					}
 				}
-				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprintf(w, "[{\"id\":\"audit-release\",\"status\":\"listed\",\"name\":\"Audit release\",\"version_number\":\"1.0.0\",\"changelog\":\"Audit automated source\",\"date_published\":%q,\"version_type\":\"release\",\"game_versions\":[\"1.21.1\"],\"loaders\":[\"neoforge\"],\"files\":[]}]", time.Now().UTC().Format(time.RFC3339))
+				fmt.Fprintf(w, `[{"id":"audit-release","project_id":"audit-auto","status":"listed","name":"Audit release","version_number":"1.0.0","changelog":"Audit automated source","date_published":%q,"version_type":"release","game_versions":["1.21.1"],"loaders":["neoforge"],"files":[]}]`, time.Now().UTC().Format(time.RFC3339))
 			}))
 			t.Cleanup(provider.Close)
 			imp := defaultModImportConfig()
@@ -108,18 +115,25 @@ func TestAuditFixCMP006AutomationRevokedAuthorityIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			actorMatches := recordedActor != nil && *recordedActor == actorID
-			t.Logf("mode=%s run=%s error=%s providerRequests=%d approvedLogs=%d actorIsAutobot=%v", mode, status, code, calls.Load(), published, actorMatches)
+			t.Logf("mode=%s run=%s error=%s projectRequests=%d versionRequests=%d approvedLogs=%d actorIsAutobot=%v", mode, status, code, projectRequests.Load(), versionRequests.Load(), published, actorMatches)
+			var wantRequests int32
+			if mode == "enabled-control" || mode == "revoked-during-provider" {
+				wantRequests = 1
+			}
+			if projectRequests.Load() != wantRequests || versionRequests.Load() != wantRequests {
+				t.Errorf("provider should receive %d project and %d version requests", wantRequests, wantRequests)
+			}
 			switch mode {
 			case "enabled-control":
-				if status != "completed" || published != 1 || !actorMatches || calls.Load() != 1 {
+				if status != "completed" || published != 1 || !actorMatches {
 					t.Fatal("positive worker control did not publish once with actual system actor")
 				}
 			case "disabled-subject":
-				if status != "pending" || code != "automation_actor_unavailable" || published != 0 || calls.Load() != 0 || recordedActor != nil {
+				if status != "pending" || code != "automation_actor_unavailable" || published != 0 || recordedActor != nil {
 					t.Fatal("disabled system actor was replaced by administrator or published")
 				}
 			case "revoked-during-provider":
-				if calls.Load() != 1 || status != "pending" || code != "automation_permission_denied" || published != 0 || !actorMatches {
+				if status != "pending" || code != "automation_permission_denied" || published != 0 || !actorMatches {
 					t.Fatal("worker did not reject publication after the provider revoked the active system actor's permission")
 				}
 			default:

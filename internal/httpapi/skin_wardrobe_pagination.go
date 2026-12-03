@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -59,7 +57,6 @@ func parseSkinWardrobePageRequest(values url.Values, userID int64) (skinWardrobe
 		UserID: userID,
 		Kind:   strings.ToLower(strings.TrimSpace(values.Get("kind"))),
 		Model:  strings.ToLower(strings.TrimSpace(values.Get("model"))),
-		Limit:  defaultSkinWardrobePageLimit,
 	}
 	if request.Kind != "" && request.Kind != "skin" && request.Kind != "cape" {
 		return skinWardrobePageRequest{}, errors.New("wardrobe kind must be skin or cape")
@@ -67,13 +64,11 @@ func parseSkinWardrobePageRequest(values url.Values, userID int64) (skinWardrobe
 	if request.Model != "" && request.Model != "default" && request.Model != "slim" {
 		return skinWardrobePageRequest{}, errors.New("wardrobe model must be default or slim")
 	}
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > maximumSkinWardrobePageLimit {
-			return skinWardrobePageRequest{}, errors.New("invalid wardrobe page size")
-		}
-		request.Limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), defaultSkinWardrobePageLimit, maximumSkinWardrobePageLimit)
+	if !validLimit {
+		return skinWardrobePageRequest{}, errors.New("invalid wardrobe page size")
 	}
+	request.Limit = limit
 	request.Scope = skinWardrobePageScope(request)
 	cursor, err := decodeSkinWardrobePageCursor(values.Get("cursor"), request.Scope)
 	if err != nil {
@@ -118,8 +113,7 @@ func decodeSkinWardrobePageCursor(raw, scope string) (*skinWardrobePageCursor, e
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid wardrobe cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) ||
+	if ensureJSONEOF(decoder) != nil ||
 		cursor.Version != skinWardrobePageCursorVersion || cursor.Scope != scope ||
 		cursor.AddedAt.IsZero() || cursor.AssetID <= 0 {
 		return nil, errors.New("invalid wardrobe cursor")

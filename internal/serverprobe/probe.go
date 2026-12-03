@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"mcmods-cn-backend/internal/catalogpolicy"
 )
 
 const (
@@ -354,7 +356,7 @@ func parseStatusJSON(payload []byte, result *Result) error {
 		// empty Mod list and must not suppress the active Configuration probe.
 		result.ModListComplete = len(forge.Mods) > 0 && !forge.Truncated
 		for _, mod := range forge.Mods {
-			id := normalizeModID(mod.ModID)
+			id := catalogpolicy.NormalizeModIdentifier(mod.ModID)
 			if id == "" || isLoaderNamespace(id) {
 				continue
 			}
@@ -498,20 +500,6 @@ func readVarInt(reader io.ByteReader) (int32, error) {
 		}
 	}
 	return 0, errors.New("VarInt is too large")
-}
-
-func normalizeModID(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if value == "" || len(value) > 128 {
-		return ""
-	}
-	for _, character := range value {
-		if (character < 'a' || character > 'z') && (character < '0' || character > '9') &&
-			character != '_' && character != '-' && character != '.' {
-			return ""
-		}
-	}
-	return value
 }
 
 func isLoaderNamespace(value string) bool {

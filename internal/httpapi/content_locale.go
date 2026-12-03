@@ -291,7 +291,7 @@ func firstAcceptedContentLocale(header string) string {
 				continue
 			}
 			var ok bool
-			quality, ok = parseLanguageQuality(strings.TrimSpace(parameter[1]))
+			quality, ok = parseHTTPQuality(strings.TrimSpace(parameter[1]))
 			if !ok {
 				continue
 			}
@@ -305,7 +305,7 @@ func firstAcceptedContentLocale(header string) string {
 	return bestLocale
 }
 
-func parseLanguageQuality(value string) (int, bool) {
+func parseHTTPQuality(value string) (int, bool) {
 	if value == "0" {
 		return 0, true
 	}

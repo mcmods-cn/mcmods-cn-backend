@@ -20,7 +20,7 @@ func TestDraftQuotaCountsAndReclaimsAtomically(t *testing.T) {
 	if _, err = tx.Exec(ctx, `create temp table user_drafts(
 		id bigserial primary key,user_id bigint not null,draft_key text not null,
 		payload jsonb not null check(jsonb_typeof(payload)='object') check(octet_length(payload::text)<=524288),
-		submitted_at timestamptz,expires_at timestamptz not null) on commit drop`); err != nil {
+		change_request_id bigint,review_target_id bigint,submitted_at timestamptz,expires_at timestamptz not null) on commit drop`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = tx.Exec(ctx, `insert into user_drafts(user_id,draft_key,payload,expires_at)
@@ -40,13 +40,18 @@ func TestDraftQuotaCountsAndReclaimsAtomically(t *testing.T) {
 	if err = tx.QueryRow(ctx, `select count(*) from user_drafts where user_id=1 and draft_key='expired'`).Scan(&expired); err != nil || expired != 0 {
 		t.Fatalf("expired quota row count = %d/%v", expired, err)
 	}
-	if _, err = tx.Exec(ctx, `insert into user_drafts(user_id,draft_key,payload,submitted_at,expires_at)
-		values(2,'done-a','{"v":"a"}',now(),now()+interval '1 day'),
-		(2,'done-b','{"v":"b"}',now(),now()+interval '1 day')`); err != nil {
+	if _, err = tx.Exec(ctx, `insert into user_drafts(user_id,draft_key,payload,change_request_id,submitted_at,expires_at)
+		values(2,'done-a','{"v":"a"}',10,now(),now()+interval '1 day'),
+		(2,'done-a','{"v":"older"}',10,now(),now()+interval '1 day'),
+		(2,'done-b','{"v":"b"}',11,now(),now()+interval '1 day')`); err != nil {
 		t.Fatal(err)
 	}
 	if err = enforceUserDraftQuota(ctx, tx, 2, "done-c", json.RawMessage(`{"v":"c"}`), true, policy); !errors.Is(err, errUserDraftCountQuota) {
 		t.Fatalf("third completed draft quota error = %v", err)
+	}
+	policy.MaximumCompleted = 3
+	if err = enforceUserDraftQuota(ctx, tx, 2, "done-c", json.RawMessage(`{"v":"c"}`), true, policy); err != nil {
+		t.Fatalf("historical duplicate consumed a completed submission slot: %v", err)
 	}
 }
 

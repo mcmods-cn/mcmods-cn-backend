@@ -186,7 +186,83 @@ func TestOCT03CreatorCatalogRealTypesenseCursorIntegration(t *testing.T) {
 	if len(recovered.Items) != 1 || recovered.Items[0].PublicID != publicIDs[0] {
 		t.Fatalf("index cursor changed after recovery: %+v", recovered)
 	}
+	// Keep the index stale while the authoritative review status changes.
+	if _, err := f.db.Exec(f.ctx, `update creators set review_status='pending' where public_id=$1`, publicIDs[2]); err != nil {
+		t.Fatal(err)
+	}
+	page := read(path, http.StatusOK)
+	if len(page.Items) != 2 || page.Items[0].PublicID != publicIDs[1] || page.Items[1].PublicID != publicIDs[0] ||
+		page.HasMore || page.NextCursor != "" || page.Counts.Author != 2 || page.Counts.Team != 1 {
+		t.Fatalf("stale creator visibility leaked into counts or cursor: %+v", page)
+	}
 	if err := client.DeleteCollection(f.ctx, schema.Name); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCreatorSearchRevalidatesStaleCandidatesIntegration(t *testing.T) {
+	f := newTEST013Fixture(t)
+	type creatorHit struct {
+		Document searchindex.SearchHit `json:"document"`
+	}
+	var hits []creatorHit
+	var ids []string
+	for _, creator := range []struct{ kind, status, name string }{
+		{"author", "pending", "Needle hidden"}, {"team", "approved", "Needle team"},
+		{"author", "approved", "Needle Z"}, {"author", "approved", "Needle A"},
+	} {
+		var id int64
+		var publicID string
+		if err := f.db.QueryRow(f.ctx, `insert into creators(kind,review_status,name,normalized_name)
+			values($1,$2,$3,lower($3)) returning id,public_id`, creator.kind, creator.status, creator.name).Scan(&id, &publicID); err != nil {
+			t.Fatal(err)
+		}
+		hits = append(hits, creatorHit{Document: searchindex.SearchHit{InternalID: id}})
+		ids = append(ids, publicID)
+	}
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		found := len(hits)
+		if r.URL.Query().Get("q") == "Needle wide" {
+			found = maximumVisibilitySearchCandidates + 1
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"found": found, "hits": hits}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer engine.Close()
+	engineClient := searchindex.New(config.TypesenseConfig{Enabled: true, URL: engine.URL, APIKey: "test-key", CollectionPrefix: "fixture"})
+	engineClient.SetReady(true)
+	f.origin.Config.Handler.(*Server).search = engineClient
+	type page struct {
+		Items   []creatorSummary `json:"items"`
+		Counts  map[string]int   `json:"counts"`
+		HasMore bool             `json:"hasMore"`
+		Next    string           `json:"nextCursor"`
+	}
+	get := func(path string) page {
+		return decodeTEST022Data[page](t, f.require(t, "", http.MethodGet, path, nil, http.StatusOK))
+	}
+	path := "/api/v1/creators?query=Needle&sort=relevance&kind=author&limit=1"
+	first := get(path)
+	if len(first.Items) != 1 || first.Items[0].PublicID != ids[2] || first.Counts["author"] != 2 || first.Counts["team"] != 1 || !first.HasMore || first.Next == "" {
+		t.Fatalf("first page: %+v", first)
+	}
+	second := get(path + "&cursor=" + url.QueryEscape(first.Next))
+	if len(second.Items) != 1 || second.Items[0].PublicID != ids[3] || second.HasMore || second.Next != "" {
+		t.Fatalf("last page: %+v", second)
+	}
+	if _, err := f.db.Exec(f.ctx, `update creators set review_status='rejected' where public_id=$1`, ids[2]); err != nil {
+		t.Fatal(err)
+	}
+	last := get(path)
+	if len(last.Items) != 1 || last.Items[0].PublicID != ids[3] || last.Counts["author"] != 1 || last.HasMore {
+		t.Fatalf("stale index after moderation: %+v", last)
+	}
+	if _, err := f.db.Exec(f.ctx, `update creators set name='Needle wide' where public_id=$1`, ids[3]); err != nil {
+		t.Fatal(err)
+	}
+	fallback := get(strings.Replace(path, "query=Needle", "query=Needle+wide", 1))
+	if len(fallback.Items) != 1 || fallback.Items[0].PublicID != ids[3] || fallback.Counts["team"] != 0 || fallback.HasMore {
+		t.Fatalf("over-budget SQL fallback: %+v", fallback)
 	}
 }

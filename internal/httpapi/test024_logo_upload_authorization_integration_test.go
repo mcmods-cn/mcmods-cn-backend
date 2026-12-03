@@ -70,6 +70,13 @@ func TestTEST024LogoDelegationIsOpaqueScopedExpiringAndSessionBoundIntegration(t
 		if path == "/api/v1/admin/config/general/logo-upload-authorization" && want == http.StatusOK && !strings.Contains(response.Header.Get("Cache-Control"), "no-store") {
 			t.Fatal("delegation response must not be cached")
 		}
+		if strings.HasPrefix(auth, siteLogoCredentialScheme) && want == http.StatusNoContent {
+			for _, header := range []string{permissionVersionHeader, rbacVersionHeader, projectACLVersionHeader} {
+				if response.Header.Get(header) == "" {
+					t.Errorf("missing %s on delegated logo read", header)
+				}
+			}
+		}
 		return raw
 	}
 	path := "/api/v1/admin/config/general/logo-upload-authorization"

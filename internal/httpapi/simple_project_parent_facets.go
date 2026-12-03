@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -108,8 +107,7 @@ func decodeSimpleProjectParentFacetCursor(raw, scope string) (*simpleProjectPare
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("parent facet cursor is invalid")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) ||
+	if ensureJSONEOF(decoder) != nil ||
 		cursor.Version != simpleProjectParentFacetCursorVersion || cursor.Scope != scope ||
 		strings.TrimSpace(cursor.Label) == "" || strings.TrimSpace(cursor.Key) == "" {
 		return nil, errors.New("parent facet cursor is invalid")

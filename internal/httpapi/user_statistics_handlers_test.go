@@ -25,8 +25,13 @@ func TestActiveStreaks(t *testing.T) {
 		time.Date(2026, 8, 14, 0, 0, 0, 0, time.UTC),
 		time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC),
 	}
-	current, longest := activeStreaks(dates, now)
-	if current != 2 || longest != 3 {
-		t.Fatalf("unexpected streaks: current=%d longest=%d", current, longest)
+	for _, tc := range []struct {
+		offset, current int
+	}{{0, 2}, {1, 2}, {2, 0}} {
+		rows := &userStatisticsDateRowsStub{dates: dates}
+		current, longest, err := loadUserActiveStreaks(t.Context(), userStatisticsDateQueryStub{rows: rows}, 1, now.AddDate(0, 0, tc.offset))
+		if err != nil || current != tc.current || longest != 3 {
+			t.Fatalf("offset %d: current=%d longest=%d err=%v", tc.offset, current, longest, err)
+		}
 	}
 }

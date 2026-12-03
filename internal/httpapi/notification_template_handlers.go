@@ -237,6 +237,24 @@ func renderNotificationTemplateForLocale(config notificationTemplateConfig, requ
 		}
 	}
 	if len(missing) > 0 {
+		// An older server could store a built-in template with placeholders
+		// that its producer never supplies. Preserve the saved customization
+		// for administrators and use the built-in locale for this delivery.
+		defaults := defaultNotificationTemplateConfig()
+		for _, builtin := range defaults.Templates {
+			if builtin.Code != code {
+				continue
+			}
+			provided := stringSet(builtin.Variables...)
+			for _, key := range missing {
+				if !provided[key] {
+					fallback, fallbackErr := renderNotificationTemplateForLocale(defaults, requestedLocale, code, values)
+					fallback.Version = max(1, definition.Version)
+					return fallback, fallbackErr
+				}
+			}
+			break
+		}
 		return renderedNotificationTemplate{}, fmt.Errorf("notification template %q missing values: %s", code, strings.Join(missing, ","))
 	}
 	// Only the original template carries instructions. Values are ordinary user
@@ -406,6 +424,10 @@ func versionNotificationTemplateChanges(current, next notificationTemplateConfig
 
 func validateNotificationTemplateConfig(config notificationTemplateConfig) error {
 	seen := map[string]struct{}{}
+	producerVariables := map[string]map[string]bool{}
+	for _, definition := range defaultNotificationTemplateConfig().Templates {
+		producerVariables[definition.Code] = stringSet(definition.Variables...)
+	}
 	locales := supportedContentLocaleList()
 	for _, item := range config.Templates {
 		if item.Code == "" || len(item.Code) > 80 {
@@ -417,6 +439,11 @@ func validateNotificationTemplateConfig(config notificationTemplateConfig) error
 		seen[item.Code] = struct{}{}
 		allowed := map[string]struct{}{}
 		for _, variable := range item.Variables {
+			if provided, builtIn := producerVariables[item.Code]; builtIn {
+				if _, ok := provided[variable]; !ok {
+					return fmt.Errorf("模板 %s 的生产方不提供变量 %s", item.Code, variable)
+				}
+			}
 			allowed[variable] = struct{}{}
 		}
 		for _, locale := range locales {

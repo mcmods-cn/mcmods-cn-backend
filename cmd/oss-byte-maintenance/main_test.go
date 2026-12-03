@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"mcmods-cn-backend/internal/httpapi"
@@ -30,6 +31,13 @@ func TestMaintenancePlanFileIsPrivateSingleStrictJSON(t *testing.T) {
 				t.Fatal(err)
 			}
 			stat, err := os.Stat(path)
+			if err == nil && runtime.GOOS == "windows" && stat.Mode().Perm() != test.mode {
+				// A filesystem without POSIX privacy bits cannot admit a plan.
+				if _, readErr := readPlan(path); readErr == nil {
+					t.Fatal("plan admitted without a private file mode")
+				}
+				t.Skip("Windows cannot establish the requested POSIX plan mode")
+			}
 			if err != nil || stat.Mode().Perm() != test.mode {
 				t.Fatalf("fixture mode not established: %v", err)
 			}

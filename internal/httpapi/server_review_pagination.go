@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -39,13 +37,9 @@ func parseServerReviewPageRequest(values url.Values) (serverReviewPageRequest, e
 	if status != "pending" && status != "approved" && status != "rejected" {
 		return serverReviewPageRequest{}, errors.New("审核状态不正确")
 	}
-	limit := 50
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 100 {
-			return serverReviewPageRequest{}, errors.New("服务器审核分页大小不正确")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), 50, 100)
+	if !validLimit {
+		return serverReviewPageRequest{}, errors.New("服务器审核分页大小不正确")
 	}
 	scope := serverReviewPageScope(status, limit)
 	cursor, err := decodeServerReviewPageCursor(values.Get("cursor"), scope)
@@ -88,8 +82,7 @@ func decodeServerReviewPageCursor(raw, scope string) (*serverReviewPageCursor, e
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("服务器审核游标不正确")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != serverReviewCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != serverReviewCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("服务器审核游标不正确")
 	}

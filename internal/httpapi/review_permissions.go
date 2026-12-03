@@ -15,6 +15,17 @@ import (
 )
 
 var errWriteAccountBanned = errors.New("account is banned")
+var errWritePermissionDenied = errors.New("permission denied")
+
+// Account mutations can target another administrator or the caller itself.
+// Acquire the two user rows in the same order before locking the session.
+func lockAccountMutationUsers(w http.ResponseWriter, r *http.Request, tx pgx.Tx, target int64) bool {
+	if _, err := tx.Exec(r.Context(), `select id from users where id in ($1,$2) order by id for update`, currentClaims(r).Subject, target); err != nil {
+		writeCurrentWriteActorFailure(w, err)
+		return false
+	}
+	return true
+}
 
 // Read the current session and permission rules inside the transaction after
 // waiting for the target lock or completing external work.
@@ -65,7 +76,7 @@ func writeCurrentWriteActorFailure(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		writeError(w, http.StatusUnauthorized, "session is no longer active")
-	case errors.Is(err, errWriteAccountBanned):
+	case errors.Is(err, errWriteAccountBanned), errors.Is(err, errWritePermissionDenied):
 		writeError(w, http.StatusForbidden, "permission denied")
 	default:
 		writeError(w, http.StatusServiceUnavailable, "permissions are temporarily unavailable")

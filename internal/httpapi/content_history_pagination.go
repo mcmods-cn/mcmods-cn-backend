@@ -8,10 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -56,13 +54,9 @@ func parseContentHistoryPageRequest(values url.Values, target string, allowedExt
 			return contentHistoryPageRequest{}, errors.New("invalid content history query")
 		}
 	}
-	limit := contentHistoryDefaultLimit
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > contentHistoryMaxLimit {
-			return contentHistoryPageRequest{}, errors.New("invalid content history page size")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), contentHistoryDefaultLimit, contentHistoryMaxLimit)
+	if !validLimit {
+		return contentHistoryPageRequest{}, errors.New("invalid content history page size")
 	}
 	scope := contentHistoryPageScope(target, limit)
 	cursor, err := decodeContentHistoryPageCursor(values.Get("cursor"), scope)
@@ -105,8 +99,7 @@ func decodeContentHistoryPageCursor(raw, scope string) (*contentHistoryPageCurso
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid content history cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != contentHistoryCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != contentHistoryCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || (cursor.Origin != "manual" && cursor.Origin != "import") ||
 		strings.TrimSpace(cursor.ID) == "" || len(cursor.ID) > 256 {
 		return nil, errors.New("invalid content history cursor")

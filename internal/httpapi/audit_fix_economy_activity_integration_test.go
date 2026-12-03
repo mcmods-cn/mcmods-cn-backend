@@ -48,7 +48,7 @@ func TestAuditFixCMP003CheckinAndTransferActivityShareMoneyTransaction(t *testin
 				if err = f.db.QueryRow(f.ctx, `select public_id from users where id=$1`, f.userIDs[f.otherEditor]).Scan(&recipient); err != nil {
 					t.Fatal(err)
 				}
-				body = map[string]any{"recipientPublicId": recipient, "currency": "diamond", "amount": 100}
+				body = map[string]any{"idempotencyKey": newExportID(), "recipientPublicId": recipient, "currency": "diamond", "amount": 100}
 				action = activity.ActionTransfer
 			}
 			auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], true)

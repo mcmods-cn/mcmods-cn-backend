@@ -639,15 +639,22 @@ func validateModContentAdvancementLayout(resources []modContentLayoutResourceEdi
 		}
 		parentByResource[resource.ResourcePublicID] = parentID
 	}
+	const (
+		onPath   = 1
+		verified = 2
+	)
+	state := make(map[string]uint8, len(parentByResource))
 	for resourceID := range parentByResource {
 		current := resourceID
-		visited := make(map[string]struct{})
-		for current != "" {
-			if _, duplicate := visited[current]; duplicate {
-				return errCatalogEditorInvalid
-			}
-			visited[current] = struct{}{}
+		for current != "" && state[current] == 0 {
+			state[current] = onPath
 			current = parentByResource[current]
+		}
+		if current != "" && state[current] == onPath {
+			return errCatalogEditorInvalid
+		}
+		for current = resourceID; current != "" && state[current] == onPath; current = parentByResource[current] {
+			state[current] = verified
 		}
 	}
 	return nil

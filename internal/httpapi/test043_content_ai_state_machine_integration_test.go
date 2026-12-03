@@ -123,8 +123,43 @@ func TestTEST043ContentAIWorkerFailureSuccessAndDuplicateDeliveryIntegration(t *
 	}
 	completedTaskID := loadTEST043TaskID(t, ctx, pool, completedTaskUID)
 	completedMessage := marshalTEST043TaskMessage(t, completedTaskID, completedTaskUID)
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(ctx)
+	if _, err = holder.Exec(ctx, `select pg_advisory_xact_lock(hashtext(concurrency_key)) from ai_tasks where id=$1`, completedTaskID); err != nil {
+		t.Fatal(err)
+	}
+	replay := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		replay <- performTEST043Request(ctx, translationHandler, token, http.MethodPost, "/api/v1/community/posts/"+publicID+"/translations",
+			`{"targetLocale":"fr-FR"}`, map[string]string{"id": publicID})
+	}()
+	for {
+		var waiting bool
+		if err = pool.QueryRow(ctx, `select exists(select from pg_stat_activity where datname=current_database() and $1::int=any(pg_blocking_pids(pid)))`, holder.Conn().PgConn().PID()).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case response := <-replay:
+			t.Fatalf("replay did not wait for claim lock: %s", response.Body.String())
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
 	if err = worker.handleTask(ctx, completedMessage); err != nil {
 		t.Fatalf("successful worker delivery: %v", err)
+	}
+	if err = holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if response := <-replay; response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"cached":true`) {
+		t.Fatalf("completed-during-replay status=%d body=%s", response.Code, response.Body.String())
 	}
 	assertTEST043Task(t, ctx, pool, completedTaskUID, "completed", "", 17, 9)
 	assertTEST043Translation(t, ctx, pool, postID, sourceRevisionID, true)

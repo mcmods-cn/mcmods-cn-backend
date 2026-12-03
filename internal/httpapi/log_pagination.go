@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -75,7 +74,6 @@ func parseLogPageRequest(values url.Values) (logPageRequest, error) {
 		Query:    strings.TrimSpace(values.Get("q")),
 		Level:    strings.ToLower(strings.TrimSpace(values.Get("level"))),
 		Status:   strings.ToLower(strings.TrimSpace(values.Get("status"))),
-		Limit:    logPageDefaultLimit,
 	}
 	if request.Category == "" {
 		request.Category = "system"
@@ -92,13 +90,11 @@ func parseLogPageRequest(values url.Values) (logPageRequest, error) {
 	if len(request.Status) > 64 {
 		return logPageRequest{}, errors.New("invalid log status")
 	}
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		limit, err := strconv.Atoi(rawLimit)
-		if err != nil || limit <= 0 || limit > logPageMaximumLimit {
-			return logPageRequest{}, errors.New("invalid log page limit")
-		}
-		request.Limit = limit
+	limit, validLimit := parsePageLimit(values.Get("limit"), logPageDefaultLimit, logPageMaximumLimit)
+	if !validLimit {
+		return logPageRequest{}, errors.New("invalid log page limit")
 	}
+	request.Limit = limit
 	if rawFrom := strings.TrimSpace(values.Get("from")); rawFrom != "" {
 		from, ok := parseLogTime(rawFrom, false)
 		if !ok {
@@ -139,7 +135,8 @@ func validLogCategory(category string) bool {
 			return true
 		}
 	}
-	return category == "permission_change" || category == "login_security" || category == "file_upload"
+	// Security audit records are readable but are outside configurable log cleanup.
+	return category == "security" || category == "permission_change" || category == "login_security" || category == "file_upload"
 }
 
 func validateLogSourceFilters(request logPageRequest) error {
@@ -212,22 +209,14 @@ func decodeLogPageCursor(raw string, scope string) (logPageCursor, error) {
 	if err = decoder.Decode(&cursor); err != nil {
 		return logPageCursor{}, errors.New("invalid log page cursor")
 	}
-	if err = ensureLogCursorEOF(decoder); err != nil {
-		return logPageCursor{}, err
+	if ensureJSONEOF(decoder) != nil {
+		return logPageCursor{}, errors.New("invalid log page cursor")
 	}
 	if cursor.Version != logPageCursorVersion || cursor.Scope != scope || cursor.ID <= 0 || cursor.CreatedAt.IsZero() {
 		return logPageCursor{}, errors.New("log page cursor does not match this query")
 	}
 	cursor.CreatedAt = cursor.CreatedAt.UTC()
 	return cursor, nil
-}
-
-func ensureLogCursorEOF(decoder *json.Decoder) error {
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return errors.New("invalid log page cursor")
-	}
-	return nil
 }
 
 func logPageSQL(request logPageRequest) (string, []any) {
@@ -267,15 +256,23 @@ func logPageSQL(request logPageRequest) (string, []any) {
 			where = append(where, fmt.Sprintf("l.result = $%d", len(args)))
 		}
 	default:
-		selectClause = `select l.id, l.category, l.level, actor.public_id as actor_id,
+		selectClause = `select l.id, l.category, case when l.level='warning' then 'warn' else l.level end as level, actor.public_id as actor_id,
 		        actor.username as actor_username,
 		        l.action, l.target, l.ip, l.user_agent, l.method, l.path, l.status, l.latency_ms, l.payload, l.created_at`
 		fromClause = `from app_logs l left join users actor on actor.id = l.actor_id`
 		args = append(args, request.Category)
-		where = append(where, "l.category = $1")
+		if request.Category == "admin_operation" {
+			where = append(where, "(l.category = $1 or l.category = 'security')")
+		} else {
+			where = append(where, "l.category = $1")
+		}
 		if request.Level != "" {
 			args = append(args, request.Level)
-			where = append(where, fmt.Sprintf("l.level = $%d", len(args)))
+			if request.Level == "warn" {
+				where = append(where, fmt.Sprintf("(l.level = $%d or l.level = 'warning')", len(args)))
+			} else {
+				where = append(where, fmt.Sprintf("l.level = $%d", len(args)))
+			}
 		}
 		if request.Status != "" {
 			status, _ := strconv.Atoi(request.Status)
@@ -315,30 +312,8 @@ func (s *Server) loadLogPage(ctx context.Context, request logPageRequest) (logPa
 	if err != nil {
 		return logPage{}, err
 	}
-	defer rows.Close()
-
-	fields := rows.FieldDescriptions()
-	items := make([]map[string]any, 0, request.Limit+1)
-	for rows.Next() {
-		values, valuesErr := rows.Values()
-		if valuesErr != nil {
-			return logPage{}, valuesErr
-		}
-		item := make(map[string]any, len(values))
-		for index, value := range values {
-			if raw, ok := value.([]byte); ok {
-				var decoded any
-				if json.Unmarshal(raw, &decoded) == nil {
-					value = decoded
-				} else {
-					value = string(raw)
-				}
-			}
-			item[string(fields[index].Name)] = value
-		}
-		items = append(items, item)
-	}
-	if err = rows.Err(); err != nil {
+	items, err := collectSimpleRows(rows)
+	if err != nil {
 		return logPage{}, err
 	}
 

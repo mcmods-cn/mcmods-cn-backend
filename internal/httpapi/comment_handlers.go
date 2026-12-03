@@ -568,7 +568,7 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 			where $5::text<>'' and comment.public_id=$5::text
 			  and comment.target_type=$1::text and comment.target_id=$2::bigint
 			  and comment.target_version_id is not distinct from $3::bigint
-			  and comment.status in ('published','deleted')
+			  and comment.status='published'
 			for update
 		), floor_counter as (
 			insert into comment_floor_counters(target_type,target_id,target_version_key,last_floor)
@@ -594,15 +594,6 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 			join comment_closure path on path.descendant_id=inserted.parent_id
 			union all
 			select inserted.id,inserted.id,0 from inserted_comment inserted
-			returning ancestor_id,descendant_id,depth
-		), updated_counts as (
-			update comments comment
-			set descendant_count=comment.descendant_count+1,
-				child_count=comment.child_count+case when comment.id=inserted.parent_id then 1 else 0 end
-			from inserted_comment inserted
-			where inserted.parent_id is not null
-			  and comment.id in (select ancestor_id from inserted_path where depth>0)
-			returning comment.id
 		)
 		select inserted.id,inserted.public_id,inserted.parent_id,inserted.root_id,inserted.depth,
 			coalesce(parent.author_id,0)
@@ -764,15 +755,8 @@ func (s *Server) commentItem(w http.ResponseWriter, r *http.Request) {
 	var projectID, targetKind, previousBody string
 	var targetAuthorID int64
 	if err := s.db.QueryRow(r.Context(), `select comment.id,comment.author_id,comment.body,
-		coalesce(direct_mod.project_code,direct_modpack.public_id,direct_simple.public_id,resource_mod.project_code,''),coalesce(post.author_id,0),coalesce(post.kind,'')
-		from comments comment
-		left join mods direct_mod on comment.target_type='mod' and direct_mod.id=comment.target_id
-		left join modpacks direct_modpack on comment.target_type='modpack' and direct_modpack.id=comment.target_id
-		left join simple_projects direct_simple on comment.target_type=direct_simple.project_type and direct_simple.id=comment.target_id
-		left join mod_content_versions resource_version
-			on comment.target_type='mod_resource' and resource_version.id=comment.target_version_id
-		left join mods resource_mod on resource_mod.id=resource_version.mod_id
-		left join community_posts post on comment.target_type='community_post' and post.id=comment.target_id
+		`+commentOwnershipFieldsSQL+`
+		`+commentOwnershipJoinSQL+`
 		where comment.id=$1`, visible.ID).Scan(&commentID, &authorID, &previousBody, &projectID, &targetAuthorID, &targetKind); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "评论不存在")
@@ -781,15 +765,13 @@ func (s *Server) commentItem(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	moderator := claimsAllow(claims, "comment.moderate") ||
-		(projectID != "" && claimsAllow(claims, "project.comment.moderate."+projectID))
-	postAuthorModerator := communityPostAuthorModeratesComments(targetKind) && targetAuthorID == claims.Subject
-	if r.Method == http.MethodPatch && !moderator &&
+	access := commentModerationCapabilities(claims, projectID, targetKind, targetAuthorID)
+	if r.Method == http.MethodPatch && !access.Moderate &&
 		(authorID != claims.Subject || !claimsAllow(claims, "comment.edit.own")) {
 		writeError(w, http.StatusForbidden, "无权修改这条评论")
 		return
 	}
-	if r.Method == http.MethodDelete && !moderator && !postAuthorModerator &&
+	if r.Method == http.MethodDelete && !access.Moderate && !access.PostAuthor &&
 		(authorID != claims.Subject || !claimsAllow(claims, "comment.delete.own")) {
 		writeError(w, http.StatusForbidden, "无权删除这条评论")
 		return
@@ -939,15 +921,8 @@ func (s *Server) commentPin(w http.ResponseWriter, r *http.Request) {
 	var status, projectID, targetKind string
 	var targetAuthorID int64
 	if err := s.db.QueryRow(r.Context(), `select comment.id,comment.parent_id,comment.status,
-		coalesce(direct_mod.project_code,direct_modpack.public_id,direct_simple.public_id,resource_mod.project_code,''),coalesce(post.author_id,0),coalesce(post.kind,'')
-		from comments comment
-		left join mods direct_mod on comment.target_type='mod' and direct_mod.id=comment.target_id
-		left join modpacks direct_modpack on comment.target_type='modpack' and direct_modpack.id=comment.target_id
-		left join simple_projects direct_simple on comment.target_type=direct_simple.project_type and direct_simple.id=comment.target_id
-		left join mod_content_versions resource_version
-			on comment.target_type='mod_resource' and resource_version.id=comment.target_version_id
-		left join mods resource_mod on resource_mod.id=resource_version.mod_id
-		left join community_posts post on comment.target_type='community_post' and post.id=comment.target_id
+		`+commentOwnershipFieldsSQL+`
+		`+commentOwnershipJoinSQL+`
 		where comment.id=$1`, visible.ID).Scan(&commentID, &parentID, &status, &projectID, &targetAuthorID, &targetKind); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "评论不存在")
@@ -964,10 +939,8 @@ func (s *Server) commentPin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "当前评论不可置顶")
 		return
 	}
-	allowed := claimsAllow(claims, "comment.pin") ||
-		(projectID != "" && claimsAllow(claims, "project.comment.pin."+projectID)) ||
-		(communityPostAuthorModeratesComments(targetKind) && targetAuthorID == claims.Subject)
-	if !allowed {
+	access := commentModerationCapabilities(claims, projectID, targetKind, targetAuthorID)
+	if !access.Pin && !access.PostAuthor {
 		writeError(w, http.StatusForbidden, "无权置顶该评论")
 		return
 	}
@@ -979,20 +952,20 @@ func (s *Server) commentPin(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	pinned := r.Method == http.MethodPut
-	if pinned {
-		_, err := tx.Exec(r.Context(), `update comments set pinned_at=now(),pinned_by=$2,updated_at=now()
-			where id=$1 and status='published'`, commentID, claims.Subject)
-		if err != nil {
+	tag, err := tx.Exec(r.Context(), `update comments set pinned_at=case when $2 then now() end,
+		pinned_by=case when $2 then $3::bigint end,updated_at=now()
+		where id=$1 and status='published'`, commentID, pinned, claims.Subject)
+	if err != nil {
+		if pinned {
 			writeError(w, http.StatusInternalServerError, "置顶评论失败")
-			return
-		}
-	} else {
-		_, err := tx.Exec(r.Context(), `update comments set pinned_at=null,pinned_by=null,updated_at=now()
-			where id=$1`, commentID)
-		if err != nil {
+		} else {
 			writeError(w, http.StatusInternalServerError, "取消置顶失败")
-			return
 		}
+		return
+	}
+	if tag.RowsAffected() != 1 {
+		writeError(w, http.StatusConflict, "评论状态已变化")
+		return
 	}
 	annotateActivity(r, activity.ActionEdit, activity.ObjectComment, publicID, 0)
 	if err = enqueueRequestActivityTx(r, tx); err != nil {
@@ -1043,6 +1016,17 @@ func (s *Server) commentReaction(w http.ResponseWriter, r *http.Request) {
 		values($1,$2,$3) on conflict do nothing`
 	if r.Method == http.MethodDelete {
 		query = `delete from comment_reactions where comment_id=$1 and user_id=$2 and reaction=$3`
+	} else {
+		var writable bool
+		err = tx.QueryRow(r.Context(), `select status='published' from comments where id=$1 for share`, commentID).Scan(&writable)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !writable) {
+			writeAPIError(w, http.StatusConflict, "COMMENT_NOT_REACTABLE", "当前评论不可表态", 0, nil)
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "读取评论状态失败")
+			return
+		}
 	}
 	result, err := tx.Exec(r.Context(), query, commentID, claims.Subject, reaction)
 	if err != nil {

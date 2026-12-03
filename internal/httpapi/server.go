@@ -52,7 +52,7 @@ type Server struct {
 }
 
 const corsAllowedHeaders = "Authorization, Content-Type, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token"
-const corsExposedHeaders = "Retry-After, X-MCMods-API-Response, X-MCMods-Auth-State, X-MCMods-Permission-Version, X-MCMods-RBAC-Version"
+const corsExposedHeaders = "Retry-After, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
 
 func NewServer(ctx context.Context, cfg config.Config, db *pgxpool.Pool, queueClient *queue.Client, sharedCache *querycache.Cache, activityMonitor *activity.Monitor, searchClient *searchindex.Client) *Server {
 	if sharedCache == nil {
@@ -706,17 +706,21 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// SetCORSHeaders applies the browser contract to API and availability responses.
+func SetCORSHeaders(header http.Header, origin, frontendOrigin string) {
+	header.Add("Vary", "Origin")
+	if origin != "" && origin == frontendOrigin {
+		header.Set("Access-Control-Allow-Origin", origin)
+		header.Set("Access-Control-Allow-Credentials", "true")
+	}
+	header.Set("Access-Control-Allow-Headers", corsAllowedHeaders)
+	header.Set("Access-Control-Expose-Headers", corsExposedHeaders)
+	header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+}
+
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Add("Vary", "Origin")
-		origin := r.Header.Get("Origin")
-		if origin == s.cfg.FrontendOrigin {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
-		}
-		w.Header().Set("Access-Control-Allow-Headers", corsAllowedHeaders)
-		w.Header().Set("Access-Control-Expose-Headers", corsExposedHeaders)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		SetCORSHeaders(w.Header(), r.Header.Get("Origin"), s.cfg.FrontendOrigin)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
@@ -122,42 +121,6 @@ func parseUserStatisticsRange(value string, now time.Time) (userStatisticsRange,
 		result.StartDate = &start
 	}
 	return result, nil
-}
-
-func activeStreaks(dates []time.Time, now time.Time) (current int, longest int) {
-	if len(dates) == 0 {
-		return 0, 0
-	}
-	unique := make(map[int64]time.Time, len(dates))
-	for _, value := range dates {
-		day := value.UTC().Truncate(24 * time.Hour)
-		unique[day.Unix()] = day
-	}
-	dates = dates[:0]
-	for _, value := range unique {
-		dates = append(dates, value)
-	}
-	sort.Slice(dates, func(first, second int) bool { return dates[first].Before(dates[second]) })
-	run := 0
-	for index, value := range dates {
-		if index == 0 || value.Sub(dates[index-1]) != 24*time.Hour {
-			run = 1
-		} else {
-			run++
-		}
-		if run > longest {
-			longest = run
-		}
-	}
-	today := now.UTC().Truncate(24 * time.Hour)
-	last := dates[len(dates)-1]
-	if last.Equal(today) || last.Equal(today.AddDate(0, 0, -1)) {
-		current = 1
-		for index := len(dates) - 1; index > 0 && dates[index].Sub(dates[index-1]) == 24*time.Hour; index-- {
-			current++
-		}
-	}
-	return current, longest
 }
 
 func (s *Server) myUserStatistics(w http.ResponseWriter, r *http.Request) {
@@ -369,22 +332,33 @@ func loadUserActiveStreaks(ctx context.Context, query userStatisticsDateQuerier,
 	if err != nil {
 		return 0, 0, err
 	}
-	dates := make([]time.Time, 0)
+	defer rows.Close()
+	var previous time.Time
+	run, longest := 0, 0
 	for rows.Next() {
-		var value time.Time
-		if err = rows.Scan(&value); err != nil {
-			rows.Close()
+		var day time.Time
+		if err = rows.Scan(&day); err != nil {
 			return 0, 0, err
 		}
-		dates = append(dates, value)
+		day = day.UTC().Truncate(24 * time.Hour)
+		if day.Equal(previous) {
+			continue
+		}
+		if day.Sub(previous) != 24*time.Hour {
+			run = 0
+		}
+		run++
+		longest = max(longest, run)
+		previous = day
 	}
 	if err = rows.Err(); err != nil {
-		rows.Close()
 		return 0, 0, err
 	}
-	rows.Close()
-	current, longest := activeStreaks(dates, now)
-	return current, longest, nil
+	today := now.UTC().Truncate(24 * time.Hour)
+	if previous.Equal(today) || previous.Equal(today.AddDate(0, 0, -1)) {
+		return run, longest, nil
+	}
+	return 0, longest, nil
 }
 
 func loadUserLatestActivityTimes(ctx context.Context, query userStatisticsTotalsQuerier, userID int64) (*time.Time, *time.Time, error) {

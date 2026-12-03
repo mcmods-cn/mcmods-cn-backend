@@ -63,7 +63,7 @@ func TestBlueprintDerivedReadFailuresAreObservableIntegration(t *testing.T) {
 		create temp table catalog_import_binary_assets(revision_id text not null,asset_path text not null);
 		create temp table catalog_import_media(revision_id text not null,asset_path text not null);
 		create temp table oss_files(
-			id bigint primary key,object_key text not null,content_type text not null,status text not null,scan_status text not null
+			id bigint primary key,object_key text not null,source text not null default '',content_type text not null,status text not null,scan_status text not null
 		);
 		insert into users values(7,'arch019us','arch019-user','');
 		insert into blueprints values(

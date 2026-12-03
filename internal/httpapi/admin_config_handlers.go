@@ -199,8 +199,7 @@ func (s *Server) sendTestMail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	req.To = strings.TrimSpace(req.To)
-	if !strings.Contains(req.To, "@") {
+	if _, err := mailer.ParseMailbox(req.To); err != nil {
 		writeError(w, http.StatusBadRequest, "测试邮箱格式不正确")
 		return
 	}

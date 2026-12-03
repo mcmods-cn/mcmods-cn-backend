@@ -118,14 +118,16 @@ type Evaluation struct {
 }
 
 type Decision struct {
-	Outcome    Outcome        `json:"outcome"`
-	Code       string         `json:"code"`
-	Message    string         `json:"message"`
-	RiskScore  int            `json:"-"`
-	Rules      []string       `json:"-"`
-	RetryAfter time.Duration  `json:"-"`
-	Moderation bool           `json:"moderation,omitempty"`
-	Challenge  *ChallengeInfo `json:"challenge,omitempty"`
+	// A source ID is assigned only when evaluation issues a new restriction.
+	restrictionSource string
+	Outcome           Outcome        `json:"outcome"`
+	Code              string         `json:"code"`
+	Message           string         `json:"message"`
+	RiskScore         int            `json:"-"`
+	Rules             []string       `json:"-"`
+	RetryAfter        time.Duration  `json:"-"`
+	Moderation        bool           `json:"moderation,omitempty"`
+	Challenge         *ChallengeInfo `json:"challenge,omitempty"`
 }
 
 type FormToken struct {

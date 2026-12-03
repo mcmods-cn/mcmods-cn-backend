@@ -25,8 +25,6 @@ import urllib.request
 import uuid
 import zipfile
 
-from PIL import Image
-
 EXPECTED_SHA = '059b1c56921a3f70b934bd577fd940486982da03b24d2f6dca7c0efcfb5af2eb'
 EXPECTED_PRODUCER = '806214802c1e3447a9895fa5311e73f3be6edfcc'
 CORE_SETTLE_SECONDS = 120
@@ -45,7 +43,8 @@ def load(path):
 
 def instant(value):
     parsed = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
-    assert parsed.tzinfo is not None
+    if not (parsed.tzinfo is not None):
+        raise ValueError('Timestamp must include a time zone')
     return parsed
 
 
@@ -56,8 +55,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def origin(raw, scheme):
     parsed = urllib.parse.urlsplit(raw)
-    assert parsed.scheme == scheme and parsed.hostname == '127.0.0.1' and parsed.port
-    assert not parsed.username and not parsed.password and parsed.path in ('', '/') and not parsed.query and not parsed.fragment
+    if not (parsed.scheme == scheme and parsed.hostname == '127.0.0.1' and parsed.port):
+        raise ValueError('Invalid fixture loopback origin')
+    if not (not parsed.username and not parsed.password and parsed.path in ('', '/') and not parsed.query and not parsed.fragment):
+        raise ValueError('Expected a bare origin without credentials')
     return parsed.scheme + '://' + parsed.netloc
 
 
@@ -71,52 +72,70 @@ def main():
     runtime_path = opt.runtime.resolve()
     directory = runtime_path.parent
     output = opt.output.resolve()
-    assert output.parent == directory and not output.exists(), 'Use a fresh child evidence directory'
+    if not (output.parent == directory and not output.exists()):
+        raise ValueError('Use a fresh child evidence directory')
     output.mkdir(mode=0o700)
     report = {'status': 'IN_PROGRESS', 'recordedAt': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'readOnly': True, 'observerSHA256': sha(pathlib.Path(__file__).read_bytes()), 'checks': []}
 
     def check(name, condition):
         report['checks'].append({'name': name, 'result': 'PASS' if condition else 'FAIL'})
-        assert condition, name
+        if not condition:
+            raise ValueError(name)
 
     try:
         runtime = load(runtime_path)
-        assert runtime['owner'] == 'mcmods-final-game-journey' and runtime['state'] == 'READY'
+        if not (runtime['owner'] == 'mcmods-final-game-journey' and runtime['state'] == 'READY'):
+            raise ValueError('Runtime fixture must be owned and ready')
         check('Explicit owned new fixture, source namespace and default sample', runtime['sampleSha256'] == EXPECTED_SHA and runtime['sampleBytes'] == 18290 and runtime['sampleProducerCommit'] == EXPECTED_PRODUCER and runtime['namespace'] == 'auditfixture' and runtime['minecraftVersion'] == '1.20.1' and runtime['loader'] == 'fabric' and runtime['modVersion'] == '1.0.0')
         process = pathlib.Path('/proc') / str(runtime['pid'])
-        assert process.stat().st_uid == os.getuid()
-        assert b'TestAuditFinalGameJourneyFixture' in (process / 'cmdline').read_bytes()
-        assert (process / 'cwd').resolve() == pathlib.Path(runtime['testPackageWorkingDirectory']).resolve()
+        if not (process.stat().st_uid == os.getuid()):
+            raise ValueError('Fixture process owner mismatch')
+        if not (b'TestAuditFinalGameJourneyFixture' in (process / 'cmdline').read_bytes()):
+            raise ValueError('Fixture process identity mismatch')
+        if not ((process / 'cwd').resolve() == pathlib.Path(runtime['testPackageWorkingDirectory']).resolve()):
+            raise ValueError('Fixture working directory mismatch')
         owner_file = directory / 'OWNER'
-        assert owner_file.stat().st_uid == os.getuid() and owner_file.read_text().strip() == f"mcmods-final-game-journey pid={runtime['pid']}"
+        if not (owner_file.stat().st_uid == os.getuid() and owner_file.read_text().strip() == f"mcmods-final-game-journey pid={runtime['pid']}"):
+            raise ValueError('Fixture owner marker mismatch')
         auth_path = pathlib.Path(runtime['authPath']).resolve()
-        assert auth_path.parent == directory / '.private' and stat.S_IMODE(auth_path.stat().st_mode) == 0o600 and auth_path.stat().st_uid == os.getuid()
+        if not (auth_path.parent == directory / '.private' and stat.S_IMODE(auth_path.stat().st_mode) == 0o600 and auth_path.stat().st_uid == os.getuid()):
+            raise ValueError('Invalid private fixture credentials file')
         api = origin(runtime['apiOrigin'], 'http')
         gateway = origin(runtime['frontendOrigin'], 'https')
         oss = origin(runtime['ossOrigin'], 'https')
-        assert gateway == oss
+        if not (gateway == oss):
+            raise ValueError('Gateway and storage origins differ')
         tls = runtime['tls']
-        assert tls['verified'] is True and tls['insecureSkipVerify'] is False
+        if not (tls['verified'] is True and tls['insecureSkipVerify'] is False):
+            raise ValueError('Fixture TLS verification disabled')
         bundle = pathlib.Path(tls['trustedCABundlePath'])
-        assert bundle.is_absolute() and sha(bundle.read_bytes()) == tls['trustedCABundleSHA256']
+        if not (bundle.is_absolute() and sha(bundle.read_bytes()) == tls['trustedCABundleSHA256']):
+            raise ValueError('Trusted CA bundle mismatch')
         tls_context = ssl.create_default_context(cafile=str(bundle))
-        assert tls_context.check_hostname and tls_context.verify_mode == ssl.CERT_REQUIRED
+        if not (tls_context.check_hostname and tls_context.verify_mode == ssl.CERT_REQUIRED):
+            raise ValueError('TLS peer and hostname verification required')
         with socket.create_connection(('127.0.0.1', urllib.parse.urlsplit(gateway).port), timeout=5) as raw_tls_socket:
             with tls_context.wrap_socket(raw_tls_socket, server_hostname='127.0.0.1') as verified_socket:
                 check('Independent verified HTTPS chain and exact owned leaf certificate', sha(verified_socket.getpeercert(binary_form=True)) == tls['leafCertificateDERSHA256'])
         build = runtime['frontendProductionBuild']
         manifest_path = pathlib.Path(build['manifestPath'])
-        assert manifest_path.is_absolute() and sha(manifest_path.read_bytes()) == build['manifestSHA256']
+        if not (manifest_path.is_absolute() and sha(manifest_path.read_bytes()) == build['manifestSHA256']):
+            raise ValueError('Frontend build manifest digest mismatch')
         manifest = load(manifest_path)
-        assert manifest['sourceCommit'] == build['sourceCommit'] == runtime['repoRevisions']['mcmods-cn-frontend']['commit']
-        assert manifest['buildId'] == build['buildId'] and build['buildId'].strip()
-        assert manifest['embeddedSiteOrigin'] == build['embeddedSiteOrigin'] == gateway
+        if not (manifest['sourceCommit'] == build['sourceCommit'] == runtime['repoRevisions']['mcmods-cn-frontend']['commit']):
+            raise ValueError('Frontend source revision mismatch')
+        if not (manifest['buildId'] == build['buildId'] and build['buildId'].strip()):
+            raise ValueError('Frontend build ID mismatch')
+        if not (manifest['embeddedSiteOrigin'] == build['embeddedSiteOrigin'] == gateway):
+            raise ValueError('Embedded site origin mismatch')
         gateway_api = build['embeddedAPIOrigin']
-        assert manifest['embeddedApiOrigin'] == gateway_api and gateway_api in (gateway, gateway + '/service')
+        if not (manifest['embeddedApiOrigin'] == gateway_api and gateway_api in (gateway, gateway + '/service')):
+            raise ValueError('Embedded API origin mismatch')
         deploy = pathlib.Path(build['deploymentPath'])
         check('Actual pinned standalone production artifact, no runtime origin override', deploy.is_absolute() and (deploy / '.next/BUILD_ID').read_text().strip() == build['buildId'] and sha((deploy / 'server.js').read_bytes()) == build['serverSHA256'])
         before_seal = load(directory / 'pre-business-source-executable-seal.json')
-        assert before_seal['tls'] == tls and before_seal['frontendProductionBuild'] == build
+        if not (before_seal['tls'] == tls and before_seal['frontendProductionBuild'] == build):
+            raise ValueError('Runtime changed after the initial seal')
         check('Pre-business source/executable/sample seal retained', before_seal['repoRevisions'] == runtime['repoRevisions'] and before_seal['compiledExecutable'] == runtime['compiledExecutable'] and before_seal['sampleSha256'] == EXPECTED_SHA and before_seal['sampleBytes'] == 18290 and before_seal['settingsSHA256'] == runtime['initialSettingsSHA256'])
         actual_executable = hashlib.sha256()
         actual_size = 0
@@ -133,13 +152,16 @@ def main():
         source = pathlib.Path(runtime['samplePath']).read_bytes()
         check('Raw originally game-produced059b bytes unchanged', len(source) == 18290 and sha(source) == EXPECTED_SHA)
         archive = zipfile.ZipFile(io.BytesIO(source))
-        assert archive.testzip() is None
+        if not (archive.testzip() is None):
+            raise ValueError('Sample archive failed its integrity check')
         for name in archive.namelist():
-            assert not name.startswith('/') and '..' not in pathlib.PurePosixPath(name).parts
+            if not (not name.startswith('/') and '..' not in pathlib.PurePosixPath(name).parts):
+                raise ValueError('Invalid archive entry path')
         source_images = {name: archive.read(name) for name in archive.namelist() if name.endswith('.png')}
         archive.close()
         native_path = opt.native_report.resolve()
-        assert native_path.parent == directory and native_path.name.startswith('browser-journey-')
+        if not (native_path.parent == directory and native_path.name.startswith('browser-journey-')):
+            raise ValueError('Invalid native journey report path')
         native = load(native_path)
         check('Actual native chain and exact source triple', native['status'] == 'BROWSER_CHAIN_PASS_PENDING_DATABASE_QUEUE_POSTCONDITION_REVIEW' and native['apiInterception'] is False and not native['reactErrors'] and native['runtimeRevisions'] == runtime['repoRevisions'] and native['frontendCommit'] == runtime['repoRevisions']['mcmods-cn-frontend']['commit'] and native['sampleSha256'] == EXPECTED_SHA and native['sampleBytes'] == 18290)
         check('Ordinary creator and distinct independent reviewer', native['creatorId'] == runtime['creatorPublicId'] and native['reviewerId'] == runtime['reviewerPublicId'] and native['creatorId'] != native['reviewerId'])
@@ -148,10 +170,13 @@ def main():
         check('No earlier import/reward facts inherited', all(baseline[key] == 0 for key in ['jobs', 'revisions', 'recipes', 'activeTasks', 'taskProgress', 'experienceRows', 'experienceTransactions', 'currencyTransactions']))
 
         schema = runtime['ownedSchema']
-        assert re.fullmatch(r'mcmods_audit_[0-9a-f]{16}', schema)
-        assert re.fullmatch(r'[a-z0-9]{9}', runtime['projectPublicId']) and re.fullmatch(r'[a-z0-9]{9}', runtime['creatorPublicId'])
+        if not (re.fullmatch(r'mcmods_audit_[0-9a-f]{16}', schema)):
+            raise ValueError('Invalid owned schema name')
+        if not (re.fullmatch(r'[a-z0-9]{9}', runtime['projectPublicId']) and re.fullmatch(r'[a-z0-9]{9}', runtime['creatorPublicId'])):
+            raise ValueError('Invalid fixture public IDs')
         for key in ('jobId', 'revisionId'):
-            assert str(uuid.UUID(native[key])) == native[key]
+            if not (str(uuid.UUID(native[key])) == native[key]):
+                raise ValueError('Noncanonical journey identifier')
         environment = dict(os.environ)
         for key in ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_TLS', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH']:
             environment.pop(key, None)
@@ -159,19 +184,24 @@ def main():
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'testing'))
         import isolated_environment
         lab = pathlib.Path(os.environ['MCMODS_AUDIT_OWNED_ENV_DIR'])
-        assert lab.is_absolute()
+        if not (lab.is_absolute()):
+            raise ValueError('Lab path must be absolute')
         record = isolated_environment.read_resource_record(lab)
         container = record['containers']['postgres']
         description = isolated_environment.verify_container(container, record['owner'])
         binding = runtime['databaseBinding']
         ports = description['NetworkSettings']['Ports']['5432/tcp']
-        assert ports == [{'HostIp': '127.0.0.1', 'HostPort': str(binding['port'])}] and binding['host'] == '127.0.0.1'
+        if not (ports == [{'HostIp': '127.0.0.1', 'HostPort': str(binding['port'])}] and binding['host'] == '127.0.0.1'):
+            raise ValueError('Database port is not the bound loopback port')
         env_cfg = load(lab / 'environment.json')
         control = urllib.parse.urlsplit(env_cfg['DATABASE_URL'])
-        assert control.scheme in ('postgres', 'postgresql') and control.hostname == binding['host'] and control.port == binding['port']
-        assert control.username == binding['role'] == binding['owner'] and control.path == '/' + record['database']
+        if not (control.scheme in ('postgres', 'postgresql') and control.hostname == binding['host'] and control.port == binding['port']):
+            raise ValueError('Database connection endpoint mismatch')
+        if not (control.username == binding['role'] == binding['owner'] and control.path == '/' + record['database']):
+            raise ValueError('Database role or database name mismatch')
         database_name = binding['name']
-        assert database_name == record['database'] or re.fullmatch(r'test_mcmods_journey_[0-9a-f]{16}', database_name)
+        if not (database_name == record['database'] or re.fullmatch(r'test_mcmods_journey_[0-9a-f]{16}', database_name)):
+            raise ValueError('Unrecognized fixture database name')
         def sql(statement):
             run = subprocess.run(docker + ['exec', '-i', container, 'psql', '-U', binding['role'], '-d', database_name, '-X', '-qAt', '-v', 'ON_ERROR_STOP=1'], input=statement, capture_output=True, text=True, env=environment)
             if run.returncode:
@@ -179,25 +209,32 @@ def main():
             return run.stdout.strip()
 
         db_oid, db_owner, db_marker = sql("select oid,pg_get_userbyid(datdba),coalesce(shobj_description(oid,'pg_database'),'') from pg_database where datname=current_database()").split('|', 2)
-        assert int(db_oid) == binding['oid'] and db_owner == binding['owner']
+        if not (int(db_oid) == binding['oid'] and db_owner == binding['owner']):
+            raise ValueError('Database OID or owner mismatch')
         if database_name != record['database']:
-            assert re.fullmatch('owned-export-journey-' + database_name.removeprefix('test_mcmods_journey_') + '[0-9a-f]{16}', db_marker)
+            if not (re.fullmatch('owned-export-journey-' + database_name.removeprefix('test_mcmods_journey_') + '[0-9a-f]{16}', db_marker)):
+                raise ValueError('Export journey database ownership marker mismatch')
         owner, marker = sql(f"select pg_get_userbyid(nspowner),obj_description(oid,'pg_namespace') from pg_namespace where nspname='{schema}'").split('|', 1)
-        assert owner == binding['role'] and re.fullmatch('mcmods-owned-test:' + schema.removeprefix('mcmods_audit_') + '[0-9a-f]{16}', marker)
+        if not (owner == binding['role'] and re.fullmatch('mcmods-owned-test:' + schema.removeprefix('mcmods_audit_') + '[0-9a-f]{16}', marker)):
+            raise ValueError('Schema ownership marker mismatch')
 
         # Read-only JetStream API requests over the exact owned embedded broker.
         # No consumer delivery, ACK, message replay or business subject publish.
         def jetstream_request(subject):
             parsed = urllib.parse.urlsplit(runtime['natsURL'])
-            assert parsed.scheme == 'nats' and parsed.hostname == '127.0.0.1' and parsed.port and not parsed.username and not parsed.password
-            assert subject.startswith('$JS.API.STREAM.INFO.') or subject.startswith('$JS.API.CONSUMER.INFO.')
+            if not (parsed.scheme == 'nats' and parsed.hostname == '127.0.0.1' and parsed.port and not parsed.username and not parsed.password):
+                raise ValueError('Invalid owned NATS endpoint')
+            if not (subject.startswith('$JS.API.STREAM.INFO.') or subject.startswith('$JS.API.CONSUMER.INFO.')):
+                raise ValueError('Unexpected NATS information subject')
             inbox = '_INBOX.mcmods_final_readonly_' + uuid.uuid4().hex
             with socket.create_connection(('127.0.0.1', parsed.port), timeout=5) as connection:
                 stream = connection.makefile('rb')
                 info = stream.readline(65536)
-                assert info.startswith(b'INFO ')
+                if not (info.startswith(b'INFO ')):
+                    raise ValueError('Missing NATS INFO response')
                 server = json.loads(info[5:])
-                assert server['server_id'] == runtime['natsServerID'] and not server.get('auth_required', False)
+                if not (server['server_id'] == runtime['natsServerID'] and not server.get('auth_required', False)):
+                    raise ValueError('NATS server identity mismatch')
                 connection.sendall(('CONNECT {"verbose":false,"pedantic":false,"lang":"python","version":"audit-owned","name":"mcmods-final-readonly"}\r\nSUB ' + inbox + ' 1\r\nPUB ' + subject + ' ' + inbox + ' 0\r\n\r\n').encode())
                 for _ in range(16):
                     line = stream.readline(65536)
@@ -205,12 +242,18 @@ def main():
                         connection.sendall(b'PONG\r\n')
                     elif line.startswith(b'MSG '):
                         parts = line.decode().strip().split()
-                        assert parts[1] == inbox and 0 < int(parts[-1]) < 1 << 20
-                        body = stream.read(int(parts[-1])); assert stream.read(2) == b'\r\n'
-                        result = json.loads(body); assert 'error' not in result
+                        if not (parts[1] == inbox and 0 < int(parts[-1]) < 1 << 20):
+                            raise ValueError('Unexpected inbox or message size')
+                        body = stream.read(int(parts[-1]))
+                        if not (stream.read(2) == b'\r\n'):
+                            raise ValueError('Malformed NATS frame terminator')
+                        result = json.loads(body)
+                        if not ('error' not in result):
+                            raise ValueError('NATS returned an error')
                         return result
                     else:
-                        assert line in (b'+OK\r\n', b'PONG\r\n'), 'Unexpected owned broker protocol response'
+                        if not (line in (b'+OK\r\n', b'PONG\r\n')):
+                            raise ValueError('Unexpected owned broker protocol response')
             raise AssertionError('Owned JetStream read-only API response missing')
 
         def database():
@@ -251,19 +294,23 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
         action_rows = sql(f"begin read only; set local search_path={schema},pg_catalog; select code||'|'||id from activity_actions where code in ('upload','create'); commit;")
         action_ids = dict(line.split('|') for line in action_rows.splitlines())
         # The source contract currently assigns these IDs; fail clearly if changed.
-        assert action_ids == {'create': '2', 'upload': '7'}, 'Declared activity dictionary changed; update the frozen observer before business'
+        if not (action_ids == {'create': '2', 'upload': '7'}):
+            raise ValueError('Declared activity dictionary changed; update the frozen observer before business')
 
         settle = []
         observation_started = observer_started
         until = observation_started + CORE_SETTLE_SECONDS
         core_stream_name = runtime['natsStream']
-        assert core_stream_name == 'MCMODS_AUDIT_FINAL_GAME_JOURNEY'
+        if not (core_stream_name == 'MCMODS_AUDIT_FINAL_GAME_JOURNEY'):
+            raise ValueError('Unexpected activity stream name')
         core_log = output / 'core-settling.jsonl'
         core_log.touch(exist_ok=False)
         while True:
             data = database()
-            assert data['readOnly'] == 'on' and data['isolation'] == 'repeatable read'
-            assert len(data['jobs']) == 1
+            if not (data['readOnly'] == 'on' and data['isolation'] == 'repeatable read'):
+                raise ValueError('Snapshot must be repeatable-read and read-only')
+            if not (len(data['jobs']) == 1):
+                raise ValueError('Expected one import job')
             job = data['jobs'][0]
             keys = {job['upload_object_key'], job['sealed_source_key'], job['stored_object_key']}
             protected_source_keys = {job['sealed_source_key'], job['stored_object_key']}
@@ -271,12 +318,15 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
             raw_intents = [entry for entry in data['deletions'] if entry['key'] == job['upload_object_key'] and entry['rawBindingId'] == job['binding_id']]
             # A new supported upload must have pre-disclosure capability evidence.
             # Never substitute binding.created_at/current configuration for it.
-            assert job['raw_cap_max_expires_at'], 'Fresh source missing its typed actual issued-capability expiry'
-            assert len(raw_intents) == 1, 'Fresh consumed raw alias missing one exact binding-scoped durable retirement intent'
+            if not (job['raw_cap_max_expires_at']):
+                raise ValueError('Fresh source missing its typed actual issued-capability expiry')
+            if not (len(raw_intents) == 1):
+                raise ValueError('Fresh consumed raw alias missing one exact binding-scoped durable retirement intent')
             raw_intent = raw_intents[0]
             max_expiry = instant(job['raw_cap_max_expires_at'])
             raw_not_before = instant(raw_intent['nextAttemptAt'])
-            assert raw_not_before >= max_expiry + datetime.timedelta(seconds=1), 'Raw retirement intent precedes actual maximum capability expiry+1s'
+            if not (raw_not_before >= max_expiry + datetime.timedelta(seconds=1)):
+                raise ValueError('Raw retirement intent precedes actual maximum capability expiry+1s')
             queue_observations = [jetstream_request('$JS.API.CONSUMER.INFO.' + core_stream_name + '.' + name) for name in ['mcmods-export-import-workers', 'mcmods-notification-workers']]
             queue_ready = all(info['num_pending'] == info['num_ack_pending'] == info['num_redelivered'] == 0 and info['delivered']['consumer_seq'] == info['ack_floor']['consumer_seq'] == 1 for info in queue_observations)
             current_metrics = load(runtime_path)['activityMetrics']
@@ -287,7 +337,8 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
                 stream.write(json.dumps(settle[-1]) + '\n')
             if ready:
                 break
-            assert time.monotonic() < until, 'Declared120s core queue/activity/notification/sealed-source settling budget exceeded'
+            if not (time.monotonic() < until):
+                raise ValueError('Declared120s core queue/activity/notification/sealed-source settling budget exceeded')
             time.sleep(1)
         (output / 'core-settling.json').write_text(json.dumps(settle, indent=2) + '\n')
         check('Fresh typed raw retirement waits for actual maximum capability expiry', instant(data['databaseNow']) < raw_not_before and raw_intent['status'] == 'pending' and raw_intent['attempts'] == 0 and raw_intent['holdReason'] in ('', 'raw_capability_live') and raw_intent['failureClass'] == raw_intent['lastError'] == '')
@@ -314,7 +365,8 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
 
         def fetch(url, method='GET'):
             parsed = urllib.parse.urlsplit(url)
-            assert parsed.scheme + '://' + parsed.netloc in allowed_origins and not parsed.username and not parsed.password
+            if not (parsed.scheme + '://' + parsed.netloc in allowed_origins and not parsed.username and not parsed.password):
+                raise ValueError('Invalid media URL origin or credentials')
             request = urllib.request.Request(url, method=method, headers={'Accept-Encoding': 'identity', 'User-Agent': 'MCMods-owned-final-readonly'})
             try:
                 response = opener.open(request, timeout=10)
@@ -324,7 +376,8 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
             if response.status in (301, 302, 303, 307, 308):
                 location = urllib.parse.urljoin(url, response.headers['Location'])
                 next_url = urllib.parse.urlsplit(location)
-                assert next_url.scheme + '://' + next_url.netloc in allowed_origins
+                if not (next_url.scheme + '://' + next_url.netloc in allowed_origins):
+                    raise ValueError('Invalid media redirect origin')
                 try:
                     final = opener.open(urllib.request.Request(location, method=method, headers={'Accept-Encoding': 'identity'}), timeout=10)
                 except urllib.error.HTTPError as error:
@@ -340,24 +393,31 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
             check('Actual early source lifecycle ' + role, status == (200 if role == 'upload' else 404))
         status, raw, _ = fetch(api + '/api/v1/oss/files/' + job['source_public'] + '/content')
         check('Anonymous consumed source cannot become a public inline asset', status == 404 and json.loads(raw)['error'] == 'public OSS file does not exist')
+        from PIL import Image
+
         media_checks = []
         for media in data['media']:
-            assert media['fileStatus'] == 'active'
+            if not (media['fileStatus'] == 'active'):
+                raise ValueError('Expected an active media file')
             path = '/api/v1/export-revisions/' + native['revisionId'] + '/assets/content?' + urllib.parse.urlencode({'path': media['path']})
             status, body, _ = fetch(api + path)
             check('Actual derived media bytes ' + media['path'], status == 200 and len(body) == media['bytes'] and sha(body) == media['sha256'])
             item = {'path': media['path'], 'bytes': len(body), 'SHA256': sha(body), 'status': status}
             if media['type'] == 'image/png':
-                assert media['path'] in source_images
+                if not (media['path'] in source_images):
+                    raise ValueError('Media missing from source images')
                 original = source_images[media['path']]
-                assert original[:8] == b'\x89PNG\r\n\x1a\n' and original[24] == 8
+                if not (original[:8] == b'\x89PNG\r\n\x1a\n' and original[24] == 8):
+                    raise ValueError('Source image must be an 8-bit PNG')
                 source_image = Image.open(io.BytesIO(original)); actual_image = Image.open(io.BytesIO(body))
                 check('Source PNG dimensions/pixels/alpha survive actual public storage', source_image.size == actual_image.size == (496, 248) and source_image.convert('RGBA').tobytes() == actual_image.convert('RGBA').tobytes())
                 item['RGBA_SHA256'] = sha(actual_image.convert('RGBA').tobytes()); item['dimensions'] = list(actual_image.size)
             media_checks.append(item)
         check('Exactly three actual public media rows', len(media_checks) == 3)
 
-        stream_name = runtime['natsStream']; assert stream_name == 'MCMODS_AUDIT_FINAL_GAME_JOURNEY'
+        stream_name = runtime['natsStream']
+        if not (stream_name == 'MCMODS_AUDIT_FINAL_GAME_JOURNEY'):
+            raise ValueError('Unexpected journey stream name')
         stream = jetstream_request('$JS.API.STREAM.INFO.' + stream_name)
         check('Actual official file-backed JetStream', stream['config']['storage'] == 'file' and stream['config']['name'] == stream_name)
         consumers = []
@@ -379,7 +439,8 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
         check('Current actual settings unchanged from before business', sha(sql(f"begin read only; set local search_path={schema},pg_catalog; select coalesce(jsonb_agg(jsonb_build_array(key,value) order by key),'[]'::jsonb) from system_settings; commit;").encode()) == runtime['initialSettingsSHA256'])
         public_checks = []
         status, raw, _ = fetch(api + '/api/v1/recipe-types?canonicalId=minecraft%3Acrafting&limit=100')
-        assert status == 200
+        if not (status == 200):
+            raise ValueError('Expected successful HTTP response')
         recipe_type = next(entry for entry in json.loads(raw)['data']['items'] if entry['canonicalId'] == 'minecraft:crafting')
         paths = ['/api/v1/recipe-types?canonicalId=minecraft%3Acrafting&limit=100', '/api/v1/recipe-types/' + recipe_type['publicId'] + '/catalog?limit=100', '/api/v1/catalog/recipes/' + native['recipePublicId'] + '/render?locale=en-US&secondaryLocale=zh-CN']
         meaningful_headers = ['Content-Type', 'Cache-Control', 'Cross-Origin-Resource-Policy', 'X-Content-Type-Options', 'X-Frame-Options', 'Referrer-Policy', 'Permissions-Policy', 'Content-Security-Policy']
@@ -415,11 +476,14 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
         raw_log.touch(exist_ok=False)
         while True:
             final_data = database()
-            assert len(final_data['jobs']) == 1
+            if not (len(final_data['jobs']) == 1):
+                raise ValueError('Expected one final import job')
             final_job = final_data['jobs'][0]
-            assert final_job['raw_cap_max_expires_at'] == job['raw_cap_max_expires_at'], 'Unexpected new capability issuance outside declared direct-PUT native route set'
+            if not (final_job['raw_cap_max_expires_at'] == job['raw_cap_max_expires_at']):
+                raise ValueError('Unexpected new capability issuance outside declared direct-PUT native route set')
             current_raw = [entry for entry in final_data['deletions'] if entry['key'] == job['upload_object_key'] and entry['rawBindingId'] == job['binding_id']]
-            assert len(current_raw) == 1
+            if not (len(current_raw) == 1):
+                raise ValueError('Expected one raw deletion intent')
             current_raw = current_raw[0]
             db_now = instant(final_data['databaseNow'])
             actual_raw_status, _, _ = fetch(oss + '/' + urllib.parse.quote(job['upload_object_key'], safe='/'), 'HEAD')
@@ -427,13 +491,18 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
             with raw_log.open('a') as stream:
                 stream.write(json.dumps(raw_observations[-1]) + '\n')
             if db_now < raw_not_before:
-                assert current_raw['status'] == 'pending' and current_raw['attempts'] == 0 and actual_raw_status == 200, 'Live capability raw cleanup occurred early or eligibility consumed failure budget'
+                if not (current_raw['status'] == 'pending' and current_raw['attempts'] == 0 and actual_raw_status == 200):
+                    raise ValueError('Live capability raw cleanup occurred early or eligibility consumed failure budget')
             if current_raw['status'] == 'completed' and current_raw['deletedAt'] and actual_raw_status == 404:
-                assert db_now >= max_expiry + datetime.timedelta(seconds=1) and current_raw['attempts'] == 1 and current_raw['holdReason'] == current_raw['failureClass'] == current_raw['lastError'] == ''
-                assert instant(current_raw['deletedAt']) <= max_expiry + datetime.timedelta(seconds=1 + RAW_NORMAL_POLL_SECONDS + RAW_POLL_MARGIN_SECONDS), 'Actual raw retirement missed its normal expiry+poll/margin deadline'
+                if not (db_now >= max_expiry + datetime.timedelta(seconds=1) and current_raw['attempts'] == 1 and current_raw['holdReason'] == current_raw['failureClass'] == current_raw['lastError'] == ''):
+                    raise ValueError('Unexpected raw deletion time or result')
+                if not (instant(current_raw['deletedAt']) <= max_expiry + datetime.timedelta(seconds=1 + RAW_NORMAL_POLL_SECONDS + RAW_POLL_MARGIN_SECONDS)):
+                    raise ValueError('Actual raw retirement missed its normal expiry+poll/margin deadline')
                 break
-            assert current_raw['status'] in ('pending', 'processing'), 'Raw retirement entered a real failure/HOLD state'
-            assert time.monotonic() < raw_deadline, 'Predeclared actual maxExpiry+normal poll/margin raw physical window exceeded'
+            if not (current_raw['status'] in ('pending', 'processing')):
+                raise ValueError('Raw retirement entered a real failure/HOLD state')
+            if not (time.monotonic() < raw_deadline):
+                raise ValueError('Predeclared actual maxExpiry+normal poll/margin raw physical window exceeded')
             time.sleep(1)
         (output / 'raw-expiry-observations.json').write_text(json.dumps(raw_observations, indent=2) + '\n')
         check('Actual ready job/source receipt unchanged during real expiry phase', final_job == job)
@@ -461,6 +530,8 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
         (output / 'public-assets.json').write_text(json.dumps(media_checks, indent=2) + '\n')
         (output / 'gateway-cache.json').write_text(json.dumps(public_checks, indent=2) + '\n')
         check('Complete physical observation fits the predeclared61min ceiling', time.monotonic() <= observer_started + RAW_OBSERVATION_CEILING_SECONDS)
+        if not report['checks'] or any(item['result'] != 'PASS' for item in report['checks']):
+            raise ValueError('A completed passing result is required for every recorded check')
         report.update(status='PASS_FINAL_FIXED_COMBINATION_RAW059B_NATIVE_QUEUE_HTTP_PG', sampleSHA256=EXPECTED_SHA, backendCommit=runtime['repoRevisions']['mcmods-cn-backend']['commit'], sourceRevisions=runtime['repoRevisions'], nativeReport=native_path.name, nativeReportSHA256=sha(native_path.read_bytes()), nativeSourceCommit=runtime['repoRevisions']['mcmods-cn-frontend']['commit'], frontendProductionBuild=build, tls={'verified': True, 'leafCertificateDERSHA256': tls['leafCertificateDERSHA256'], 'trustedCABundleSHA256': tls['trustedCABundleSHA256']}, jobId=native['jobId'], revisionId=native['revisionId'], creatorPublicId=native['creatorId'], reviewerPublicId=native['reviewerId'], productionExecuted=False, remoteWrite=False, limits=['Original producer8062 raw Fabric1.20.1 sample reused unchanged; no newly generated game result.', 'Controlled synthetic OSS; actual production bucket ACL/lifecycle and official suppliers not certified.', 'Actual default Monitor/Progression with zero configured reward tasks correctly produces no XP/currency awards; positive reward branch remains separately tested.', 'Actual pinned standalone production frontend and owned verified HTTPS gateway; controlled OSS protocol, other loader profiles, cloud lifecycle/distributed cache faults and all175/release judgment remain separate.'])
         # The live fixture additionally checks actual PostgreSQL facts on normal
         # STOP. This file authorizes no production action and never sends STOP.

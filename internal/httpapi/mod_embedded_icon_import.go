@@ -547,72 +547,97 @@ func decodeEmbeddedIconCatalogForSource(raw []byte, source string) ([]embeddedIc
 	if source == "" {
 		return nil, errors.New("unsupported embedded icon catalog importer")
 	}
-	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}))
-	if len(raw) == 0 {
+	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return nil, catalogImportInputMessage("catalog import is empty")
 	}
-	entries := make([]embeddedIconCatalogEntry, 0)
-	if raw[0] == '[' {
-		if err := json.Unmarshal(raw, &entries); err != nil {
-			return nil, withCatalogImportHint(fmt.Errorf("decode catalog JSON array: %w", err), "Check the JSON catalog array.")
-		}
-	} else {
-		for lineIndex, line := range bytes.Split(raw, []byte{'\n'}) {
-			line = bytes.TrimSpace(line)
-			if len(line) == 0 {
-				continue
-			}
-			var entry embeddedIconCatalogEntry
-			if err := json.Unmarshal(line, &entry); err != nil {
-				return nil, withCatalogImportHint(fmt.Errorf("decode catalog JSON line %d: %w", lineIndex+1, err), fmt.Sprintf("Check the catalog JSON on line %d.", lineIndex+1))
-			}
-			entries = append(entries, entry)
-		}
-	}
-	if len(entries) == 0 {
-		return nil, catalogImportInputMessage("catalog import contains no entries")
-	}
-	if len(entries) > maxExportFileCount {
-		return nil, catalogImportInputMessage("catalog import contains too many entries")
-	}
-	seen := make(map[string]int, len(entries))
-	validated := make([]embeddedIconCatalogEntry, 0, len(entries))
-	for index := range entries {
-		entry := &entries[index]
+	validated := make([]embeddedIconCatalogEntry, 0)
+	seen := make(map[string]int)
+	count := 0
+	add := func(entry embeddedIconCatalogEntry) error {
+		count++
 		if source == irrImportSource {
-			normalizeIRRCatalogEntry(entry)
+			normalizeIRRCatalogEntry(&entry)
 		}
 		entry.RegisterName = strings.ToLower(strings.TrimSpace(entry.RegisterName))
 		entry.Type = strings.ToLower(strings.TrimSpace(entry.Type))
 		if source == iconRendererImportSource {
-			normalizeIconRendererCatalogEntry(entry)
+			normalizeIconRendererCatalogEntry(&entry)
 		}
 		if !embeddedIconResourceIDPattern.MatchString(entry.RegisterName) {
-			return nil, withCatalogImportHint(fmt.Errorf("entry %d has invalid registerName %q", index+1, entry.RegisterName), fmt.Sprintf("entry %d has invalid registerName", index+1))
+			return withCatalogImportHint(fmt.Errorf("entry %d has invalid registerName %q", count, entry.RegisterName), fmt.Sprintf("entry %d has invalid registerName", count))
 		}
 		if entry.Type != "item" && entry.Type != "block" && entry.Type != "entity" {
-			return nil, withCatalogImportHint(fmt.Errorf("entry %d has unsupported type %q", index+1, entry.Type), fmt.Sprintf("entry %d has unsupported type", index+1))
+			return withCatalogImportHint(fmt.Errorf("entry %d has unsupported type %q", count, entry.Type), fmt.Sprintf("entry %d has unsupported type", count))
 		}
 		if entry.Type == "entity" && source != irrImportSource && source != iconRendererImportSource {
-			return nil, withCatalogImportHint(fmt.Errorf("entry %d has unsupported type %q", index+1, entry.Type), fmt.Sprintf("entry %d has unsupported type", index+1))
+			return withCatalogImportHint(fmt.Errorf("entry %d has unsupported type %q", count, entry.Type), fmt.Sprintf("entry %d has unsupported type", count))
 		}
 		key := entry.Type + "\x00" + entry.RegisterName
 		if existingIndex, duplicate := seen[key]; duplicate {
 			if source == irrImportSource {
-				validated[existingIndex].IRRVariants = append(validated[existingIndex].IRRVariants, irrCatalogVariant(*entry))
-				continue
+				validated[existingIndex].IRRVariants = append(validated[existingIndex].IRRVariants, irrCatalogVariant(entry))
+				return nil
 			}
-			return nil, withCatalogImportHint(fmt.Errorf("entry %d duplicates %s", index+1, entry.RegisterName), fmt.Sprintf("entry %d duplicates an earlier resource", index+1))
+			return withCatalogImportHint(fmt.Errorf("entry %d duplicates %s", count, entry.RegisterName), fmt.Sprintf("entry %d duplicates an earlier resource", count))
 		}
 		seen[key] = len(validated)
 		if strings.TrimSpace(entry.SmallIcon) == "" && strings.TrimSpace(entry.LargeIcon) == "" &&
 			(entry.Type != "entity" || source != irrImportSource) {
-			return nil, catalogImportInputMessage(fmt.Sprintf("entry %d has no icon", index+1))
+			return catalogImportInputMessage(fmt.Sprintf("entry %d has no icon", count))
 		}
 		if source == irrImportSource {
-			entry.IRRVariants = []embeddedIconIRRVariant{irrCatalogVariant(*entry)}
+			entry.IRRVariants = []embeddedIconIRRVariant{irrCatalogVariant(entry)}
 		}
-		validated = append(validated, *entry)
+		validated = append(validated, entry)
+		return nil
+	}
+	if trimmed[0] == '[' {
+		decoder := json.NewDecoder(bytes.NewReader(trimmed))
+		if _, err := decoder.Token(); err != nil {
+			return nil, withCatalogImportHint(err, "Check the JSON catalog array.")
+		}
+		for decoder.More() {
+			if count >= maxExportFileCount {
+				return nil, catalogImportInputMessage("catalog import contains too many entries")
+			}
+			var entry embeddedIconCatalogEntry
+			if err := decoder.Decode(&entry); err != nil {
+				return nil, withCatalogImportHint(fmt.Errorf("decode catalog JSON array: %w", err), "Check the JSON catalog array.")
+			}
+			if err := add(entry); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil, withCatalogImportHint(err, "Check the JSON catalog array.")
+		}
+		if err := ensureJSONEOF(decoder); err != nil {
+			return nil, withCatalogImportHint(err, "Check the JSON catalog array.")
+		}
+	} else {
+		lineNumber := 0
+		for line := range bytes.Lines(raw) {
+			lineNumber++
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			if count >= maxExportFileCount {
+				return nil, catalogImportInputMessage("catalog import contains too many entries")
+			}
+			var entry embeddedIconCatalogEntry
+			if err := json.Unmarshal(line, &entry); err != nil {
+				return nil, withCatalogImportHint(fmt.Errorf("decode catalog JSON line %d: %w", lineNumber, err), fmt.Sprintf("Check the catalog JSON on line %d.", lineNumber))
+			}
+			if err := add(entry); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(validated) == 0 {
+		return nil, catalogImportInputMessage("catalog import contains no entries")
 	}
 	return validated, nil
 }

@@ -18,9 +18,12 @@ import (
 )
 
 const notificationTaskCode = "notifications"
+const broadcastEmailBatchSize = 128
 
 type notificationEvent struct {
 	Action         string            `json:"action"`
+	NotificationID int64             `json:"notificationId,omitempty"`
+	AfterUserID    int64             `json:"afterUserId,omitempty"`
 	RecipientID    int64             `json:"recipientId,omitempty"`
 	ActorID        int64             `json:"actorId,omitempty"`
 	Title          string            `json:"title,omitempty"`
@@ -60,6 +63,8 @@ func (worker *NotificationWorker) handleEvent(ctx context.Context, raw []byte) e
 	switch event.Action {
 	case "system":
 		return worker.createSystemNotification(ctx, event)
+	case "broadcast_email_batch":
+		return worker.sendBroadcastEmailBatch(ctx, event.NotificationID, event.AfterUserID)
 	case "direct":
 		return worker.createDirectNotification(ctx, event)
 	case "comment_watch":
@@ -95,24 +100,38 @@ func (worker *NotificationWorker) createSystemNotification(ctx context.Context, 
 		return err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(
+	claimed, err := claimProcessedEventTx(ctx, tx, "notifications.system")
+	if err != nil || !claimed {
+		return err
+	}
+	var noticeID int64
+	err = tx.QueryRow(
 		ctx,
 		`insert into notifications (recipient_id,kind,title,body,source_locale,data,source_event_id)
-		 values (null,'system',$1,$2,$3,$4::jsonb,nullif($5,'')) on conflict(source_event_id) where source_event_id is not null do nothing`,
+		 values (null,'system',$1,$2,$3,$4::jsonb,nullif($5,'')) on conflict(source_event_id) where source_event_id is not null do nothing returning id`,
 		event.Title,
 		event.Body,
 		event.SourceLocale,
 		string(rawData),
 		queue.EventIDFromContext(ctx),
-	)
+	).Scan(&noticeID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tx.Commit(ctx) // Remember a replay of a broadcast created by an older worker.
+	}
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return nil
-	}
 	if event.SendEmail {
-		if err = worker.sendBroadcastEmail(ctx, tx, event.Title, event.Body); err != nil {
+		// Capture the audience's upper ID boundary and the original content once.
+		sourceKey := "notice-" + strconv.FormatInt(noticeID, 10)
+		if eventID := queue.EventIDFromContext(ctx); eventID != "" {
+			sourceKey = "event-" + eventID
+		}
+		if _, err = tx.Exec(ctx, `insert into broadcast_email_fanouts(notification_id,source_event_key,through_user_id,title,body)
+			select $1,$2,coalesce(max(id),0),$3,$4 from users`, noticeID, sourceKey, event.Title, event.Body); err != nil {
+			return err
+		}
+		if err = enqueueBroadcastEmailBatchTx(ctx, tx, noticeID, 0); err != nil {
 			return err
 		}
 	}
@@ -192,7 +211,7 @@ func (worker *NotificationWorker) createDirectNotification(ctx context.Context, 
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
-	worker.cache.AdjustUnread(ctx, event.RecipientID, "notifications", 1)
+	worker.cache.InvalidateUnread(ctx, event.RecipientID)
 	worker.publishRealtime(event.RecipientID, "notification.created", map[string]any{"kind": event.Kind})
 	return nil
 }
@@ -399,36 +418,57 @@ func claimProcessedEventTx(ctx context.Context, tx pgx.Tx, consumer string) (boo
 	return err == nil && tag.RowsAffected() > 0, err
 }
 
-func (worker *NotificationWorker) sendBroadcastEmail(ctx context.Context, tx pgx.Tx, subject string, body string) error {
-	rows, err := tx.Query(
-		ctx,
-		`select u.id
-		 from user_notification_settings s
-		 join users u on u.id = s.user_id
-		 where s.email_enabled = true and u.email_verified = true and u.status = 'active'`,
-	)
+func enqueueBroadcastEmailBatchTx(ctx context.Context, tx pgx.Tx, notificationID, afterUserID int64) error {
+	return enqueueNotificationTaskTx(ctx, tx, "notification.broadcast_email.batch", "notification",
+		strconv.FormatInt(notificationID, 10), "", notificationEvent{
+			Action: "broadcast_email_batch", NotificationID: notificationID, AfterUserID: afterUserID,
+		})
+}
+
+func (worker *NotificationWorker) sendBroadcastEmailBatch(ctx context.Context, notificationID, afterUserID int64) error {
+	tx, err := worker.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	userIDs := make([]int64, 0)
-	for rows.Next() {
-		var userID int64
-		if err = rows.Scan(&userID); err != nil {
-			rows.Close()
-			return err
-		}
-		userIDs = append(userIDs, userID)
+	defer tx.Rollback(ctx)
+	var throughUserID int64
+	var sourceKey, title, body string
+	err = tx.QueryRow(ctx, `select through_user_id,source_event_key,title,body from broadcast_email_fanouts
+		where notification_id=$1 and last_user_id=$2 for update`, notificationID, afterUserID).Scan(&throughUserID, &sourceKey, &title, &body)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // A redelivered batch already advanced the cursor or finished the broadcast.
 	}
-	if err = finishRows(rows); err != nil {
+	if err != nil {
 		return err
 	}
-	for _, userID := range userIDs {
-		if err = enqueueUserEmailTx(ctx, tx, userID, subject, body); err != nil {
-			return err
+	var lastUserID int64
+	var count int
+	err = tx.QueryRow(ctx, `with page as materialized (
+		select id,status,email_verified from users where id>$1 and id<=$2 order by id limit $3
+	), queued as (
+		insert into nats_outbox(event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at)
+		select 'broadcast-'||$4::text||'-user-'||page.id::text,'notification.email.requested',1,$5,'user',page.id::text,'',
+			jsonb_build_object('action','email','recipientId',page.id,'title',$6::text,'body',$7::text),now(),'pending',now()
+		from page join user_notification_settings settings on settings.user_id=page.id
+		where page.status='active' and page.email_verified and settings.email_enabled
+		on conflict(event_id) do nothing
+	) select coalesce(max(id),$1),count(*) from page`,
+		afterUserID, throughUserID, broadcastEmailBatchSize, sourceKey, notificationTaskCode, title, body).Scan(&lastUserID, &count)
+	if err != nil {
+		return err
+	}
+	if count < broadcastEmailBatchSize || lastUserID == throughUserID {
+		_, err = tx.Exec(ctx, `delete from broadcast_email_fanouts where notification_id=$1`, notificationID)
+	} else {
+		_, err = tx.Exec(ctx, `update broadcast_email_fanouts set last_user_id=$2 where notification_id=$1`, notificationID, lastUserID)
+		if err == nil {
+			err = enqueueBroadcastEmailBatchTx(ctx, tx, notificationID, lastUserID)
 		}
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (worker *NotificationWorker) sendUserEmail(ctx context.Context, userID int64, subject string, body string) error {

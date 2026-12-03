@@ -96,6 +96,10 @@ func TestOCT02AIDeliveryRetryIsAtomicAndConcurrentIntegration(t *testing.T) {
 		t.Fatalf("retry atomicity: accepted/conflicts=%d/%d status=%s attempts=%d events=%d replayed=%d audit=%d usage=%d",
 			accepted, conflicts, eventStatus, attempts, events, replayed, audit, providerRequests)
 	}
+	var actorID int64
+	if err := pool.QueryRow(t.Context(), `select actor_id from app_logs where action='ai_delivery_retried'`).Scan(&actorID); err != nil || actorID != oct02AIDeliveryClaims().Subject {
+		t.Fatalf("retry audit actor=%d err=%v", actorID, err)
+	}
 }
 
 func TestOCT02AIDeliveryRetryNeverResendsStartedOrAccountedTasksIntegration(t *testing.T) {

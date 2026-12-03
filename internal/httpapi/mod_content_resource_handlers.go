@@ -48,7 +48,11 @@ func (s *Server) submitNewModContentSection(w http.ResponseWriter, r *http.Reque
 	}
 	snapshot := modContentSnapshot{Kind: "section", Operation: "create", ModID: identity.ID, ModSiteID: identity.SiteID, PublicID: publicID, Section: &edit}
 	result, err := s.createModContentRevisionTx(r, tx, identity, snapshot, nil)
-	if err != nil || tx.Commit(r.Context()) != nil {
+	if err != nil {
+		writeModContentSubmissionError(w, err)
+		return
+	}
+	if tx.Commit(r.Context()) != nil {
 		writeError(w, http.StatusInternalServerError, "failed to submit content section")
 		return
 	}
@@ -250,7 +254,7 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		log.Printf("submit new mod resource failed: site=%s public_id=%s canonical_id=%s: %v",
 			identity.SiteID, publicID, edit.CanonicalID, err)
-		writeError(w, http.StatusInternalServerError, "failed to submit resource detail")
+		writeModContentSubmissionError(w, err)
 		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {

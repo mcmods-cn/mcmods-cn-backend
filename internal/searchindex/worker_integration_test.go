@@ -3,6 +3,11 @@ package searchindex
 import (
 	"context"
 	"os"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
 	"testing"
 	"time"
 
@@ -76,4 +81,81 @@ func TestLoadServerDocumentsQueryIntegration(t *testing.T) {
 			t.Errorf("%s=%#v want %#v", field, document[field], expected)
 		}
 	}
+}
+
+func TestSearchProjectionBoundsMultilingualRowsBeforeTransfer(t *testing.T) {
+	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
+		t.Skip("requires PostgreSQL for the document queries")
+	}
+	ctx := t.Context()
+	conn, err := pgx.Connect(ctx, config.Load().DB.ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `
+		create temporary table community_posts(id bigint,kind text,title text,body_markdown text,minecraft_versions text[],review_status text,status text,author_id bigint,published_at timestamptz,created_at timestamptz);
+		create temporary table community_post_translations(post_id bigint,locale text,title text,body_markdown text);
+		create temporary table community_post_project_refs(id bigint,display_order int,target_type text,target_id bigint,post_id bigint);
+		create temporary table public_routes(public_id text,entity_type text,internal_id bigint);
+		create temporary table community_post_resource_refs(id bigint,display_order int,resource_id bigint,post_id bigint);
+		create temporary table catalog_entities(id bigint,public_id text);
+		create temporary table creators(id bigint,kind text,name text,description_markdown text,review_status text,created_by bigint,updated_at timestamptz);
+		create temporary table creator_claims(id bigint,user_id bigint,creator_id bigint,status text);
+		create temporary table content_localizations(subject_type text,subject_id bigint,locale text,content_markdown text);
+		insert into community_posts values(1,'issue','原文','首发',array['A','A','B'],'approved','active',1,now(),now());
+		insert into community_post_translations select 1,lpad(i::text,3,'0'),
+			case when i<70 then '　原文　' else '译文'||i::text end,
+			case when i<70 then '反复' else repeat('界',100000)||i::text end from generate_series(1,140) i;
+		insert into community_post_project_refs values(1,2,'mod',1,1),(2,0,'mod',2,1),(3,1,'mod',2,1);
+		insert into public_routes values('one','mod',1),('two','mod',2);
+		insert into creators values(2,'author','名字','首发','approved',1,now());
+		insert into content_localizations select 'creator',2,locale,body_markdown from community_post_translations;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &Worker{db: tx}
+	posts, err := worker.loadCommunityDocuments(ctx, []int64{1})
+	if err != nil || len(posts) != 1 {
+		t.Fatalf("community projection: %v %v", len(posts), err)
+	}
+	titles := posts[0]["title"].([]string)
+	bodies := posts[0]["body"].([]string)
+	wantBodies := compactStrings([]string{"首发", "反复", strings.Repeat("界", 100000)})
+	if len(titles) != searchDocumentArrayItemLimit || titles[0] != "原文" || titles[1] != "译文70" ||
+		!slices.Equal(bodies, wantBodies) || !utf8.ValidString(bodies[len(bodies)-1]) ||
+		!slices.Equal(posts[0]["project_ids"].([]string), []string{"two", "one"}) ||
+		!slices.Equal(posts[0]["minecraft_versions"].([]string), []string{"A", "B"}) {
+		t.Fatalf("incorrect projected titles, body lengths or references: titles=%v, body bytes=%d, refs=%v", titles, len(strings.Join(bodies, "")), posts[0]["project_ids"])
+	}
+	creators, err := worker.loadCreatorDocuments(ctx, []int64{2})
+	if err != nil || len(creators) != 1 || !slices.Equal(creators[0]["text"].([]string), wantBodies) {
+		t.Fatalf("creator projection mismatch: %v", err)
+	}
+
+	rows, err := tx.Query(ctx, communityDocumentsSQL, []int64{1}, searchDocumentArrayItemLimit, searchDocumentArrayByteLimit, searchTrimSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatalf("missing SQL row: %v", rows.Err())
+	}
+	wireBytes := 0
+	for _, field := range rows.RawValues() {
+		wireBytes += len(field)
+	}
+	rows.Close()
+	var sourceBytes int
+	if err = tx.QueryRow(ctx, `select sum(octet_length(body_markdown)) from community_post_translations`).Scan(&sourceBytes); err != nil {
+		t.Fatal(err)
+	}
+	if sourceBytes < 20<<20 || wireBytes >= 32<<10 {
+		t.Fatalf("source bytes=%d, projected SQL row bytes=%d", sourceBytes, wireBytes)
+	}
+	t.Logf("source body bytes=%d, projected SQL row bytes=%d", sourceBytes, wireBytes)
 }

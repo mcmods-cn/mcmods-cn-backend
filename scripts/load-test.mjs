@@ -3,7 +3,7 @@
 import { writeFile } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 
-import { classifyLoadResponse, summarizeLoadOutcomes } from "./load-test-lib.mjs";
+import { classifyLoadResponse, LoadLatency, round, summarizeLoadOutcomes } from "./load-test-lib.mjs";
 
 const baseURL = new URL(process.env.MCMODS_LOAD_BASE_URL ?? "http://127.0.0.1:8080");
 const localHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -32,7 +32,7 @@ const minimumSuccessfulResponses = boundedNumber(process.env.MCMODS_LOAD_MIN_SUC
 const minimumRiskRejects = boundedNumber(process.env.MCMODS_LOAD_MIN_RISK_REJECTS, scenarioName === "antiabuse" ? 1 : 0, 0, 1_000_000_000);
 const requiredCodes = splitValues(process.env.MCMODS_LOAD_REQUIRED_CODES ?? "");
 
-const results = [];
+const latency = new LoadLatency();
 let successfulResponses = 0;
 let expectedRejects = 0;
 let unexpectedResponses = 0;
@@ -40,7 +40,6 @@ const statusCounts = new Map();
 const scenarioCounts = new Map();
 const antiAbuseCodes = new Map();
 let networkErrors = 0;
-let completed = 0;
 let stopped = false;
 const startedAt = new Date();
 const started = performance.now();
@@ -50,15 +49,15 @@ if (!selectedRequests?.length) throw new Error(`Scenario ${scenarioName} has no 
 
 process.on("SIGINT", () => { stopped = true; });
 
-for (const stage of stages) {
+for (const [stageIndex, stage] of stages.entries()) {
   if (stopped) break;
   const deadline = performance.now() + stage.seconds * 1_000;
-  const workers = Array.from({ length: stage.concurrency }, (_, index) => worker(index, deadline));
+  const workers = Array.from({ length: stage.concurrency }, (_, index) => worker(index, deadline, stageIndex + 1));
   await Promise.all(workers);
 }
 
 const elapsedSeconds = Math.max(0.001, (performance.now() - started) / 1_000);
-const sorted = results.sort((left, right) => left - right);
+const completed = latency.count;
 const success = [...statusCounts.entries()].filter(([status]) => status >= 200 && status < 400).reduce((sum, [, count]) => sum + count, 0);
 const clientErrors = [...statusCounts.entries()].filter(([status]) => status >= 400 && status < 500).reduce((sum, [, count]) => sum + count, 0);
 const serverErrors = [...statusCounts.entries()].filter(([status]) => status >= 500).reduce((sum, [, count]) => sum + count, 0);
@@ -92,14 +91,7 @@ const report = {
   unexpectedResponses: outcomeSummary.unexpectedResponses,
   errorRate: outcomeSummary.failureRate,
   requestsPerSecond: round(completed / elapsedSeconds),
-  latencyMS: {
-    average: round(sorted.reduce((sum, value) => sum + value, 0) / Math.max(1, sorted.length)),
-    p50: percentile(sorted, 0.50),
-    p90: percentile(sorted, 0.90),
-    p95: percentile(sorted, 0.95),
-    p99: percentile(sorted, 0.99),
-    maximum: round(sorted.at(-1) ?? 0),
-  },
+  latencyMS: latency.summary(),
   statuses: Object.fromEntries([...statusCounts.entries()].sort(([left], [right]) => left - right)),
   requestsByScenario: Object.fromEntries([...scenarioCounts.entries()].sort()),
   antiAbuseCodes: Object.fromEntries([...antiAbuseCodes.entries()].sort()),
@@ -112,6 +104,7 @@ const report = {
     failureReasons: outcomeSummary.failureReasons,
   },
   notes: [
+    "Latency percentiles use a three-significant-digit histogram of rounded positive microseconds. Times are reported in milliseconds to two decimal places.",
     "This client does not infer backend CPU, memory, DB connections, locks, or cache hit rate; capture those from the test environment telemetry.",
     "The script never calls the destructive cleanup execute endpoint. Activity cleanup load covers preview only.",
     "errorRate counts network failures and responses outside each request's explicit contract; expected anti-abuse/crawler rejections are reported separately.",
@@ -123,7 +116,7 @@ process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 if (outputPath) await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 if (outcomeSummary.failureReasons.length) process.exitCode = 1;
 
-async function worker(workerID, deadline) {
+async function worker(workerID, deadline, stage) {
   let sequence = workerID;
   while (!stopped && performance.now() < deadline) {
     const request = chooseRequest(sequence++);
@@ -135,7 +128,7 @@ async function worker(workerID, deadline) {
     const timer = setTimeout(() => controller.abort(), requestTimeoutMS);
     const requestStarted = performance.now();
     try {
-      const body = request.bodyFactory ? request.bodyFactory(workerID, sequence) : request.body;
+      const body = request.bodyFactory ? request.bodyFactory(workerID, sequence, stage) : request.body;
       const response = await fetch(new URL(request.path, baseURL), {
         method: request.method ?? "GET",
         redirect: "manual",
@@ -168,8 +161,7 @@ async function worker(workerID, deadline) {
       networkErrors++;
     } finally {
       clearTimeout(timer);
-      results.push(performance.now() - requestStarted);
-      completed++;
+      latency.record(performance.now() - requestStarted);
       scenarioCounts.set(request.name, (scenarioCounts.get(request.name) ?? 0) + 1);
     }
   }
@@ -247,9 +239,9 @@ function commentRequests() {
       path: `/api/v1/comment-targets/${encodeURIComponent(commentTargetType)}/${encodeURIComponent(commentTargetID)}/comments`,
       method: "POST",
       token,
-      bodyFactory: (workerID, sequence) => ({
-        body: `[mcmods-load-test] worker=${workerID} sequence=${sequence}`,
-        idempotencyKey: fixedCommentIdempotencyKey || `mcmods-load-${workerID}-${sequence}-${startedAt.getTime()}`,
+      bodyFactory: (workerID, sequence, stage) => ({
+        body: `[mcmods-load-test] stage=${stage} worker=${workerID} sequence=${sequence}`,
+        idempotencyKey: fixedCommentIdempotencyKey || `mcmods-load-${stage}-${workerID}-${sequence}-${startedAt.getTime()}`,
       }),
     });
   }
@@ -311,9 +303,9 @@ function antiAbuseRequests() {
   ];
   return [
     { name: "spam-exact", path, method: "POST", token, expectedStatuses, expectedRiskCodes,
-      bodyFactory: (workerID, sequence) => ({ body: "[mcmods-anti-abuse-load] exact duplicate", idempotencyKey: `exact-${workerID}-${sequence}-${startedAt.getTime()}` }) },
+      bodyFactory: (workerID, sequence, stage) => ({ body: "[mcmods-anti-abuse-load] exact duplicate", idempotencyKey: `exact-${stage}-${workerID}-${sequence}-${startedAt.getTime()}` }) },
     { name: "spam-near", path, method: "POST", token, expectedStatuses, expectedRiskCodes,
-      bodyFactory: (workerID, sequence) => ({ body: `[mcmods-anti-abuse-load] repeated template number ${sequence % 5}`, idempotencyKey: `near-${workerID}-${sequence}-${startedAt.getTime()}` }) },
+      bodyFactory: (workerID, sequence, stage) => ({ body: `[mcmods-anti-abuse-load] repeated template number ${sequence % 5}`, idempotencyKey: `near-${stage}-${workerID}-${sequence}-${startedAt.getTime()}` }) },
     { name: "idempotent-replay", path, method: "POST", token, expectedStatuses, expectedRiskCodes,
       body: { body: "[mcmods-anti-abuse-load] idempotent replay", idempotencyKey: replayKey }, headers: { "Idempotency-Key": replayKey } },
     { name: "normal-comment-read", path: `${path}?sort=latest&limit=20`, token },
@@ -367,15 +359,6 @@ function interleave(groups) {
 function boundedNumber(value, fallback, minimum, maximum) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? Math.min(maximum, Math.max(minimum, Math.trunc(parsed))) : fallback;
-}
-
-function percentile(values, fraction) {
-  if (!values.length) return 0;
-  return round(values[Math.min(values.length - 1, Math.ceil(values.length * fraction) - 1)]);
-}
-
-function round(value) {
-  return Math.round(value * 100) / 100;
 }
 
 function delay(milliseconds) {

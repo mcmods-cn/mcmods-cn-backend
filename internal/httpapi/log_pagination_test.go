@@ -102,3 +102,21 @@ func TestLogCleanupStatementsDeleteOnlyOneStableIDBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveryAuditsAreReadableViaExistingAdminFilter(t *testing.T) {
+	for _, category := range []string{"admin_operation", "security"} {
+		request, err := parseLogPageRequest(url.Values{"category": {category}, "level": {"warn"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sql, _ := logPageSQL(request)
+		if !strings.Contains(sql, "l.level = 'warning'") || (category == "admin_operation" && !strings.Contains(sql, "l.category = 'security'")) {
+			t.Fatalf("historical audit filter missing: %s", sql)
+		}
+	}
+	for _, statement := range logCleanupStatements(defaultLogConfig(), 1) {
+		if statement.Label == "security" {
+			t.Fatal("read filter added security to cleanup")
+		}
+	}
+}

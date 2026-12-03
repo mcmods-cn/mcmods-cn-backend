@@ -116,8 +116,8 @@ func (s *Server) adminReplayOSSDeletion(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusConflict, "OSS deletion job is not dead")
 		return
 	}
-	_, err = tx.Exec(ctx, `insert into app_logs(category,level,action,target,payload)
-		values('security','warning','oss_deletion_replayed',$1::text,jsonb_build_object(
+	_, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,payload)
+		values('security','warn',$2,'oss_deletion_replayed',$1::text,jsonb_build_object(
 			'actorUserId',$2::bigint,'attempts',$3::integer,'maxAttempts',$4::integer,
 			'failureClass',$5::text,'lastError',$6::text))`,
 		strconv.FormatInt(id, 10), actor.Subject, attempts, maxAttempts, failureClass, lastError)

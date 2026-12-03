@@ -4,12 +4,16 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"mcmods-cn-backend/internal/database"
 )
 
 func TestFunctionBackupIsPrivateDurableAndCannotOverwrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX private mode bits and fsync on a directory descriptor")
+	}
 	path := filepath.Join(t.TempDir(), "original.json")
 	backup := database.ProjectionFunctionBackup{Version: 1, Database: "owned", Generation: 168,
 		Functions: map[string]string{"fixture": "definition"}}

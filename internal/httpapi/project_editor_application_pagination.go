@@ -7,9 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -43,13 +41,9 @@ func parseProjectEditorApplicationPageRequest(values url.Values) (projectEditorA
 	if status != "pending" && status != "approved" && status != "rejected" && status != "withdrawn" {
 		return projectEditorApplicationPageRequest{}, errors.New("invalid editor application status")
 	}
-	limit := 50
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 100 {
-			return projectEditorApplicationPageRequest{}, errors.New("invalid editor application page size")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), 50, 100)
+	if !validLimit {
+		return projectEditorApplicationPageRequest{}, errors.New("invalid editor application page size")
 	}
 	scope := projectEditorApplicationPageScope(status, limit)
 	cursor, err := decodeProjectEditorApplicationPageCursor(values.Get("cursor"), scope)
@@ -92,8 +86,7 @@ func decodeProjectEditorApplicationPageCursor(raw, scope string) (*projectEditor
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid editor application cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != projectEditorApplicationCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != projectEditorApplicationCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("invalid editor application cursor")
 	}

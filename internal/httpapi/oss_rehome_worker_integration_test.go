@@ -293,7 +293,7 @@ func openOSSRehomeStateTestDB(t *testing.T) *pgxpool.Pool {
 		create index idx_oss_rehome_jobs_recovery on oss_rehome_jobs(lease_expires_at,id) where status='processing' and attempts<max_attempts;
 		create index idx_oss_rehome_jobs_exhausted on oss_rehome_jobs(updated_at,id) where status in ('queued','processing') and attempts>=max_attempts;
 		create index idx_oss_rehome_jobs_dead on oss_rehome_jobs(dead_at desc,id desc) where status='dead';
-		create temp table app_logs(id bigserial primary key,category text not null,level text not null,action text not null,target text not null,payload jsonb not null default '{}'::jsonb)`); err != nil {
+		create temp table app_logs(id bigserial primary key,category text not null,level text not null,actor_id bigint,action text not null,target text not null,payload jsonb not null default '{}'::jsonb)`); err != nil {
 		pool.Close()
 		t.Fatal(err)
 	}

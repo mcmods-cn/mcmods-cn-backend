@@ -831,7 +831,11 @@ func (s *Server) submitNewModContentVersion(w http.ResponseWriter, r *http.Reque
 	}
 	snapshot := modContentSnapshot{Kind: "version", Operation: "create", ModID: identity.ID, ModSiteID: identity.SiteID, PublicID: publicID, Version: &edit}
 	result, err := s.createModContentRevisionTx(r, tx, identity, snapshot, nil)
-	if err != nil || tx.Commit(r.Context()) != nil {
+	if err != nil {
+		writeModContentSubmissionError(w, err)
+		return
+	}
+	if tx.Commit(r.Context()) != nil {
 		writeError(w, http.StatusInternalServerError, "failed to submit mod content version")
 		return
 	}
@@ -849,7 +853,7 @@ func (s *Server) submitExistingModContentMutation(w http.ResponseWriter, r *http
 	if err != nil {
 		log.Printf("submit mod content mutation failed: site=%s kind=%s operation=%s public_id=%s: %v",
 			identity.SiteID, snapshot.Kind, snapshot.Operation, snapshot.PublicID, err)
-		writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
+		writeModContentSubmissionError(w, err)
 		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
@@ -861,19 +865,23 @@ func (s *Server) submitExistingModContentMutation(w http.ResponseWriter, r *http
 	writeJSON(w, http.StatusOK, result)
 }
 
+type modContentAuthorizationError struct{ error }
+
+func writeModContentSubmissionError(w http.ResponseWriter, err error) {
+	var auth modContentAuthorizationError
+	if errors.As(err, &auth) {
+		writeCurrentWriteActorFailure(w, auth.error)
+		return
+	}
+	writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
+}
+
 func (s *Server) createModContentRevisionTx(r *http.Request, tx pgx.Tx, identity modIdentityRecord, snapshot modContentSnapshot, baseRevisionID *int64) (modContentMutationResult, error) {
 	snapshot.ModID = identity.ID
 	snapshot.ModPublicID = identity.UniqueID
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		return modContentMutationResult{}, err
-	}
-	claims := currentClaims(r)
-	config := loadReviewConfig(r.Context(), tx)
-	reviewRequired := modContentReviewRequired(config, snapshot)
-	status := "approved"
-	if reviewRequired && !catalogMutationBypassesReview(claims) && !canSkipProjectReview(claims, identity) {
-		status = "pending"
 	}
 	aggregateType := modContentAggregateVersion
 	if snapshot.Kind == "template" {
@@ -905,12 +913,30 @@ func (s *Server) createModContentRevisionTx(r *http.Request, tx pgx.Tx, identity
 		snapshot.PublicID, entityType).Scan(&entityID); err != nil {
 		return modContentMutationResult{}, fmt.Errorf("resolve mod content public identity: %w", err)
 	}
-	created, err := createContentRevisionTx(r.Context(), tx, createContentRevisionParams{
+	params := createContentRevisionParams{
 		EntityType: entityType, EntityID: entityID,
 		AggregateType: aggregateType, AggregateKey: aggregateKey, BaseRevision: baseRevisionID, Snapshot: raw,
-		Reason: reason, ActorID: claims.Subject, Source: "user", Status: status,
+		Reason: reason, Source: "user",
 		Metadata: map[string]any{"kind": snapshot.Kind, "operation": snapshot.Operation, "modId": identity.UniqueID, "siteId": identity.SiteID, "publicId": snapshot.PublicID}, Request: r,
-	})
+	}
+	if err = lockContentRevisionTx(r.Context(), tx, &params); err != nil {
+		return modContentMutationResult{}, err
+	}
+	claims, err := resolveCurrentWriteActorTx(r.Context(), tx, currentClaims(r))
+	if err != nil {
+		return modContentMutationResult{}, modContentAuthorizationError{err}
+	}
+	if !canEditMod(claims, identity) {
+		return modContentMutationResult{}, modContentAuthorizationError{errWritePermissionDenied}
+	}
+	config := loadReviewConfig(r.Context(), tx)
+	status := "approved"
+	if antiAbuseModerationRequired(r) || (modContentReviewRequired(config, snapshot) && !catalogMutationBypassesReview(claims) && !canSkipProjectReview(claims, identity)) {
+		status = "pending"
+	}
+	params.ActorID = claims.Subject
+	params.Status = status
+	created, err := insertLockedContentRevisionTx(r.Context(), tx, params)
 	if err != nil {
 		return modContentMutationResult{}, err
 	}
@@ -1070,7 +1096,11 @@ func (s *Server) submitNewModContentTemplate(w http.ResponseWriter, r *http.Requ
 	}
 	snapshot := modContentSnapshot{Kind: "template", Operation: "create", ModID: identity.ID, ModSiteID: identity.SiteID, PublicID: publicID, Template: &edit}
 	result, err := s.createModContentRevisionTx(r, tx, identity, snapshot, nil)
-	if err != nil || tx.Commit(r.Context()) != nil {
+	if err != nil {
+		writeModContentSubmissionError(w, err)
+		return
+	}
+	if tx.Commit(r.Context()) != nil {
 		writeError(w, http.StatusInternalServerError, "failed to submit content template")
 		return
 	}

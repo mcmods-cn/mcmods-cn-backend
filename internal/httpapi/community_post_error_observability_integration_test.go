@@ -76,8 +76,8 @@ func TestCommunityPostCorruptReferencesAndTranslationResultsFailClosedIntegratio
 		-- DGR-001 checks the current parent even when the translated task is
 		-- complete. These two parents are explicitly public so the existing
 		-- healthy/result-missing assertions reach their intended boundaries.
-		create temporary table community_posts(id bigint primary key,status text not null,review_status text not null);
-		insert into community_posts values(7,'active','approved'),(8,'active','approved');
+		create temporary table community_posts(id bigint primary key,status text not null,review_status text not null,published_revision_id bigint not null);
+		insert into community_posts values(7,'active','approved',9),(8,'active','approved',9);
 		create temporary table community_post_translations(
 			post_id bigint not null,locale text not null,title text not null,body_markdown text not null,
 			source_revision_id bigint not null
@@ -134,6 +134,12 @@ func TestCommunityPostCorruptReferencesAndTranslationResultsFailClosedIntegratio
 		})
 	}
 
+	if _, err = pool.Exec(ctx, `update community_posts set published_revision_id=10 where id=7`); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := invokeCommunityTranslationResult(server, ctx, "arch025good"); code != http.StatusOK || !strings.Contains(body, `"status":"expired"`) || strings.Contains(body, `"translation":`) {
+		t.Fatalf("old revision poll status=%d body=%s", code, body)
+	}
 	if _, err = pool.Exec(ctx, `alter table ai_tasks rename column task_type to arch025_broken_task_type`); err != nil {
 		t.Fatal(err)
 	}

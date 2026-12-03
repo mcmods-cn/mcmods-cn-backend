@@ -111,8 +111,8 @@ func (s *Server) adminReplayOSSRehome(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "OSS rehome job is not dead")
 		return
 	}
-	_, err = tx.Exec(ctx, `insert into app_logs(category,level,action,target,payload)
-		values('security','warning','oss_rehome_replayed',$1::text,jsonb_build_object(
+	_, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,payload)
+		values('security','warn',$2,'oss_rehome_replayed',$1::text,jsonb_build_object(
 			'actorUserId',$2::bigint,'modId',$3::bigint,'generation',$4::bigint,'attempts',$5::integer,
         'maxAttempts',$6::integer,'failureClass',$7::text,'lastError',$8::text))`,
 		strconv.FormatInt(id, 10), actor.Subject, modID, generation, attempts, maxAttempts, failureClass, lastError)

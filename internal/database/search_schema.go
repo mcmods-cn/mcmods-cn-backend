@@ -1,5 +1,11 @@
 package database
 
+const creatorProjectDocumentTypeSQL = `case when binding.subject_type='mod' then 'mod'
+					when binding.subject_type='modpack' then 'modpack' else 'simple_project' end`
+const creatorProjectTypesSQL = `binding.subject_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon')`
+const mergeProjectSearchIntentSQL = `on conflict(document_type,document_id) do update set operation='upsert',attempts=0,
+					available_at=now(),last_error='',updated_at=now()`
+
 // searchSchemaStatements installs the durable PostgreSQL side of the external
 // search projection. PostgreSQL remains authoritative: transactions only
 // enqueue a compact document identity and never wait for Typesense.
@@ -80,31 +86,25 @@ func searchSchemaStatements() []string {
 		begin
 			if TG_OP='INSERT' then
 				insert into search_index_queue(document_type,document_id,operation)
-				select distinct case when binding.subject_type='mod' then 'mod'
-					when binding.subject_type='modpack' then 'modpack' else 'simple_project' end,
+				select distinct ` + creatorProjectDocumentTypeSQL + `,
 					binding.subject_id,'upsert' from creator_binding_new binding
-				where binding.subject_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon')
-				on conflict(document_type,document_id) do update set operation='upsert',attempts=0,
-					available_at=now(),last_error='',updated_at=now();
+				where ` + creatorProjectTypesSQL + `
+				` + mergeProjectSearchIntentSQL + `;
 			elsif TG_OP='DELETE' then
 				insert into search_index_queue(document_type,document_id,operation)
-				select distinct case when binding.subject_type='mod' then 'mod'
-					when binding.subject_type='modpack' then 'modpack' else 'simple_project' end,
+				select distinct ` + creatorProjectDocumentTypeSQL + `,
 					binding.subject_id,'upsert' from creator_binding_old binding
-				where binding.subject_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon')
-				on conflict(document_type,document_id) do update set operation='upsert',attempts=0,
-					available_at=now(),last_error='',updated_at=now();
+				where ` + creatorProjectTypesSQL + `
+				` + mergeProjectSearchIntentSQL + `;
 			else
 				insert into search_index_queue(document_type,document_id,operation)
-				select distinct case when binding.subject_type='mod' then 'mod'
-					when binding.subject_type='modpack' then 'modpack' else 'simple_project' end,
+				select distinct ` + creatorProjectDocumentTypeSQL + `,
 					binding.subject_id,'upsert' from (
 						select subject_type,subject_id from creator_binding_old
 						union select subject_type,subject_id from creator_binding_new
 					) binding
-				where binding.subject_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon')
-				on conflict(document_type,document_id) do update set operation='upsert',attempts=0,
-					available_at=now(),last_error='',updated_at=now();
+				where ` + creatorProjectTypesSQL + `
+				` + mergeProjectSearchIntentSQL + `;
 			end if;
 			return null;
 		end;
@@ -184,5 +184,26 @@ func searchSchemaStatements() []string {
 		`create trigger trg_search_resource_snapshots after insert or update or delete on resource_import_snapshots for each row execute function enqueue_search_index_parent('resource','resource_id')`,
 		`create trigger trg_search_game_resources after insert or update or delete on game_resources for each row execute function enqueue_search_index_parent('resource','entity_id')`,
 		`create trigger trg_search_content_localizations after insert or update or delete on content_localizations for each row execute function enqueue_search_content_localization()`,
+	}
+}
+
+// Refresh retained bindings during the upgrade as earlier renames may already
+// have left project documents searchable only by their previous creator name.
+func creatorRenameSearchStatements() []string {
+	const queueProjects = `insert into search_index_queue(document_type,document_id,operation)
+		select distinct ` + creatorProjectDocumentTypeSQL + `,binding.subject_id,'upsert'
+		from content_creator_bindings binding where ` + creatorProjectTypesSQL
+	const merge = ` order by 1,2 ` + mergeProjectSearchIntentSQL
+	return []string{
+		`create or replace function enqueue_search_creator_renamed_projects() returns trigger as $$
+		begin
+			` + queueProjects + ` and binding.creator_id=new.id` + merge + `;
+			return new;
+		end;
+		$$ language plpgsql`,
+		`create or replace trigger trg_search_creator_renamed_projects after update of name on creators
+			for each row when (old.name is distinct from new.name)
+			execute function enqueue_search_creator_renamed_projects()`,
+		queueProjects + merge,
 	}
 }

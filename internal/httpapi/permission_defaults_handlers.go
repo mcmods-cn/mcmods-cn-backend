@@ -106,6 +106,9 @@ func (s *Server) updateUserStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if !lockAccountMutationUsers(w, r, tx, userID) {
+		return
+	}
 	var username, email string
 	if err = tx.QueryRow(r.Context(), `select username,email from users where id=$1 for update`, userID).Scan(&username, &email); err != nil {
 		if err == pgx.ErrNoRows {
@@ -113,6 +116,10 @@ func (s *Server) updateUserStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "修改用户状态失败")
+		return
+	}
+	actor, ok := requireCurrentWritePermission(w, r, tx, "user.write")
+	if !ok {
 		return
 	}
 	if !validSecurityManagedUserStatus(username, email, request.Status) {
@@ -137,7 +144,7 @@ func (s *Server) updateUserStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "移除封禁权限组失败")
 		return
 	}
-	if err := s.auditPermissionChangeTx(r.Context(), tx, currentClaims(r).Subject, &userID, "update_user_status", map[string]any{"status": request.Status}); err != nil {
+	if err := s.auditPermissionChangeTx(r.Context(), tx, actor.Subject, &userID, "update_user_status", map[string]any{"status": request.Status}); err != nil {
 		writeError(w, http.StatusInternalServerError, "记录用户状态变更失败")
 		return
 	}

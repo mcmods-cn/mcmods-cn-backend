@@ -342,6 +342,7 @@ func (s *Server) checkIn(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 	var request struct {
+		IdempotencyKey    string `json:"idempotencyKey"`
 		Recipient         string `json:"recipient"`
 		RecipientPublicID string `json:"recipientPublicId"`
 		Currency          string `json:"currency"`
@@ -366,6 +367,10 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "recipient, currency and an amount within the supported range are required")
 		return
 	}
+	key, ok := economyIdempotencyKey(w, r, request.IdempotencyKey)
+	if !ok {
+		return
+	}
 	senderID := currentClaims(r).Subject
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -374,6 +379,10 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
+	receiptID, ok := claimEconomyReceipt(w, r, tx, senderID, key, []any{"transfer", strings.ToLower(request.Recipient), request.RecipientPublicID, request.Currency, request.Amount})
+	if !ok {
+		return
+	}
 	var recipientID int64
 	if request.RecipientPublicID != "" {
 		err = tx.QueryRow(r.Context(), `select id from users where public_id=$1 and status='active'`, request.RecipientPublicID).Scan(&recipientID)
@@ -403,7 +412,8 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "currency is unavailable")
 		return
 	}
-	if err = lockCurrencyBalancesTx(r.Context(), tx, currencyID, senderID, recipientID); err != nil {
+	senderCurrent, recipientCurrent, err := lockCurrencyBalancesTx(r.Context(), tx, currencyID, senderID, recipientID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to lock balances")
 		return
 	}
@@ -412,9 +422,9 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "transfer amount is too small after tax")
 		return
 	}
-	referenceKey := fmt.Sprintf("%d:%d", senderID, time.Now().UTC().UnixNano())
-	senderBalance, err := changeCurrencyBalanceByIDTx(
-		r.Context(), tx, senderID, currencyID, -request.Amount, "transfer_out",
+	referenceKey := "operation:" + strconv.FormatInt(receiptID, 10)
+	senderBalance, err := applyLockedCurrencyBalanceChangeTx(
+		r.Context(), tx, senderID, currencyID, senderCurrent, -request.Amount, "transfer_out",
 		&recipientID, "transfer", referenceKey, map[string]any{"tax": tax, "received": received},
 	)
 	if err != nil {
@@ -425,8 +435,8 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to debit sender")
 		return
 	}
-	_, err = changeCurrencyBalanceByIDTx(
-		r.Context(), tx, recipientID, currencyID, received, "transfer_in",
+	_, err = applyLockedCurrencyBalanceChangeTx(
+		r.Context(), tx, recipientID, currencyID, recipientCurrent, received, "transfer_in",
 		&senderID, "transfer", referenceKey, map[string]any{"tax": tax, "sent": request.Amount},
 	)
 	if err != nil {
@@ -437,20 +447,22 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to persist economy activity")
 		return
 	}
-	if err = tx.Commit(r.Context()); err != nil {
+	response := map[string]any{
+		"currency": request.Currency, "amount": request.Amount, "tax": tax, "received": received,
+		"senderBalance": senderBalance,
+	}
+	if err = commitEconomyReceipt(r.Context(), tx, receiptID, response); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to commit transfer")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"currency": request.Currency, "amount": request.Amount, "tax": tax, "received": received,
-		"senderBalance": senderBalance,
-	})
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		ItemCode string `json:"itemCode"`
-		Quantity int    `json:"quantity"`
+		IdempotencyKey string `json:"idempotencyKey"`
+		ItemCode       string `json:"itemCode"`
+		Quantity       int    `json:"quantity"`
 	}
 	if decodeJSON(r, &request) != nil {
 		writeError(w, http.StatusBadRequest, "invalid purchase request")
@@ -464,6 +476,10 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "quantity is too large")
 		return
 	}
+	key, ok := economyIdempotencyKey(w, r, request.IdempotencyKey)
+	if !ok {
+		return
+	}
 	userID := currentClaims(r).Subject
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -471,6 +487,10 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	receiptID, ok := claimEconomyReceipt(w, r, tx, userID, key, []any{"purchase", request.ItemCode, request.Quantity})
+	if !ok {
+		return
+	}
 	var itemID, currencyID, unitPrice int64
 	var publicID, permission, itemType string
 	err = tx.QueryRow(r.Context(), `select item.id,item.public_id,item.price_currency_id,item.price_amount,
@@ -498,10 +518,6 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 	total, totalErr := calculateShopTotal(unitPrice, request.Quantity)
 	if totalErr != nil {
 		writeError(w, http.StatusBadRequest, "shop item price is outside the supported range")
-		return
-	}
-	if _, err = lockCurrencyBalanceTx(r.Context(), tx, userID, currencyID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to lock balance")
 		return
 	}
 	balance, err := changeCurrencyBalanceByIDTx(
@@ -539,14 +555,13 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to persist shop activity")
 		return
 	}
-	if err = tx.Commit(r.Context()); err != nil {
+	response := map[string]any{"itemCode": request.ItemCode, "quantity": inventoryQuantity, "balance": balance}
+	if err = commitEconomyReceipt(r.Context(), tx, receiptID, response); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to commit purchase")
 		return
 	}
 	skipRequestActivity(r)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"itemCode": request.ItemCode, "quantity": inventoryQuantity, "balance": balance,
-	})
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) useShopItem(w http.ResponseWriter, r *http.Request) {

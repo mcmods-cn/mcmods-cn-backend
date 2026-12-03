@@ -22,9 +22,11 @@ namespace = runpy.run_path(str(pathlib.Path(__file__).with_name("diagnose-geomet
 runtime = namespace["r"]
 output = namespace["out"]
 schema = namespace["schema"]
-assert runtime["assetsIncluded"] is True
+if not (runtime["assetsIncluded"] is True):
+    raise ValueError('Fixture must include assets')
 revision = runtime["revisionId"]
-assert re.fullmatch(r"[0-9a-f-]{36}", revision)
+if not (re.fullmatch(r"[0-9a-f-]{36}", revision)):
+    raise ValueError('Invalid revision identifier')
 
 # Query authoritative snapshot identities rather than accepting renderer IDs
 # as their own expected values. The prior driver validated schema ownership,
@@ -48,52 +50,71 @@ where snapshot.revision_id='{revision}';
 commit;
 """)
 resources = json.loads(raw)
-assert len(resources) == 3
+if not (len(resources) == 3):
+    raise ValueError('Expected three canonical resources')
 (output / "canonical-database.json").write_text(json.dumps(resources, indent=2) + "\n")
 
 expected_kinds = {"item": "minecraft.item", "fluid": "minecraft.fluid", "mekanism_gas": "mekanism.gas"}
 checks = []
 for case in runtime["gr010"]["cases"]:
     resource = next(row for row in resources if row["kind"] == expected_kinds[case["kind"]])
-    assert resource["active"] and resource["revisionId"] == revision
-    assert resource["publicId"] and resource["versionPublicId"] and resource["modSiteId"]
+    if not (resource["active"] and resource["revisionId"] == revision):
+        raise ValueError('Unexpected source revision or active state')
+    if not (resource["publicId"] and resource["versionPublicId"] and resource["modSiteId"]):
+        raise ValueError('Missing public resource identity')
     with urllib.request.urlopen(runtime["apiOrigin"] + "/api/v1/catalog/recipes/" + case["recipePublicId"] + "/render", timeout=15) as response:
         body = response.read()
     data = json.loads(body)["data"]
     slot = next(slot for slot in data["layout"]["slots"] if slot["role"] == "output")
-    assert len(slot["alternatives"]) == 1
+    if not (len(slot["alternatives"]) == 1):
+        raise ValueError('Expected one output alternative')
     reference = slot["alternatives"][0]
     for key in ("publicId", "kind", "iconPath"):
-        assert reference[key] == resource[key], (case["kind"], key)
-    assert reference["id"] == resource["canonicalId"]
-    assert reference["sourceRevisionId"] == resource["revisionId"]
-    assert reference["sourceVersionPublicId"] == resource["versionPublicId"]
-    assert reference["sourceModSiteId"] == resource["modSiteId"]
-    assert reference["amount"] == case["amount"]
+        if not (reference[key] == resource[key]):
+            raise ValueError((case["kind"], key))
+    if not (reference["id"] == resource["canonicalId"]):
+        raise ValueError('Canonical resource ID mismatch')
+    if not (reference["sourceRevisionId"] == resource["revisionId"]):
+        raise ValueError('Source revision mismatch')
+    if not (reference["sourceVersionPublicId"] == resource["versionPublicId"]):
+        raise ValueError('Source version mismatch')
+    if not (reference["sourceModSiteId"] == resource["modSiteId"]):
+        raise ValueError('Source mod mismatch')
+    if not (reference["amount"] == case["amount"]):
+        raise ValueError('Output amount mismatch')
     expected_icon = next(asset["path"] for asset in runtime["renderAssets"] if asset["purpose"] == case["kind"])
-    assert reference["iconPath"] == expected_icon
-    assert reference["detailUrl"] == "/mods/" + resource["modSiteId"] + "/resources/" + resource["publicId"] + "?version=" + resource["versionPublicId"]
+    if not (reference["iconPath"] == expected_icon):
+        raise ValueError('Icon path mismatch')
+    if not (reference["detailUrl"] == "/mods/" + resource["modSiteId"] + "/resources/" + resource["publicId"] + "?version=" + resource["versionPublicId"]):
+        raise ValueError('Resource detail URL mismatch')
     (output / (case["kind"] + "-render.json")).write_bytes(body)
     checks.append({"kind": case["kind"], "canonicalKind": resource["kind"], "publicId": resource["publicId"], "recipePublicId": case["recipePublicId"], "iconPath": expected_icon, "renderSHA256": hashlib.sha256(body).hexdigest()})
-assert len({check["publicId"] for check in checks}) == 3
+if not (len({check["publicId"] for check in checks}) == 3):
+    raise ValueError('Expected three distinct canonical resources')
 
 assets = []
 for expected in runtime["renderAssets"]:
     path = "/api/v1/export-revisions/" + revision + "/assets/content?path=" + urllib.parse.quote(expected["path"], safe="")
     # Follow the normal asset redirect. Do not persist its temporary location.
     with urllib.request.urlopen(runtime["apiOrigin"] + path, timeout=15) as response:
-        assert response.status == 200
+        if not (response.status == 200):
+            raise ValueError('Asset request failed')
         body = response.read()
-    assert body[:8] == b"\x89PNG\r\n\x1a\n"
+    if not (body[:8] == b"\x89PNG\r\n\x1a\n"):
+        raise ValueError('Unexpected PNG signature')
     offset = 8
     while offset < len(body):
         size = int.from_bytes(body[offset:offset + 4], "big")
-        assert body[offset + 4:offset + 8] not in (b"tEXt", b"iTXt", b"zTXt")
+        if not (body[offset + 4:offset + 8] not in (b"tEXt", b"iTXt", b"zTXt")):
+            raise ValueError('Unexpected PNG text chunk')
         offset += size + 12
-    assert offset == len(body)
+    if not (offset == len(body)):
+        raise ValueError('Truncated PNG chunk')
     image = Image.open(io.BytesIO(body)).convert("RGBA")
-    assert image.size == (expected["width"], expected["height"])
-    assert image.tobytes() == bytes(expected["rgba"]) * image.width * image.height
+    if not (image.size == (expected["width"], expected["height"])):
+        raise ValueError('Asset dimensions mismatch')
+    if not (image.tobytes() == bytes(expected["rgba"]) * image.width * image.height):
+        raise ValueError('Decoded asset pixels differ')
     (output / (expected["purpose"] + ".png")).write_bytes(body)
     assets.append({"path": expected["path"], "purpose": expected["purpose"], "sha256": hashlib.sha256(body).hexdigest(), "rgba": expected["rgba"], "width": image.width, "height": image.height, "status": 200})
 

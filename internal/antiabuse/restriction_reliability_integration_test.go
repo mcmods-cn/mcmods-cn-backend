@@ -57,7 +57,7 @@ func TestAutomaticRestrictionFailsClosedAndRollsBackIntegration(t *testing.T) {
 		events: make(chan queuedRiskEvent, 2), successes: make(chan queuedSuccessRecord, 2),
 	}
 	input := Evaluation{UserID: userID, Action: "comment.create", Now: time.Now().UTC()}
-	decision := Decision{Outcome: TempBlock, RiskScore: 90, Rules: []string{"arch007_injected"}}
+	decision := Decision{restrictionSource: "arch007-new-decision", Outcome: TempBlock, RiskScore: 90, Rules: []string{"arch007_injected"}}
 	if err = service.RecordDecision(ctx, input, decision, HumanCrawler); err == nil {
 		t.Fatal("automatic restriction state failure was hidden")
 	}
@@ -72,7 +72,39 @@ func TestAutomaticRestrictionFailsClosedAndRollsBackIntegration(t *testing.T) {
 	if err = service.RecordDecision(ctx, input, decision, HumanCrawler); err != nil {
 		t.Fatal(err)
 	}
+	var deadline time.Time
+	if err = pool.QueryRow(ctx, `select ends_at from anti_abuse_restrictions where decision_source=$1`, decision.restrictionSource).Scan(&deadline); err != nil {
+		t.Fatal(err)
+	}
+	input.Now = deadline.Add(-time.Second)
+	service.now = func() time.Time { return input.Now }
+	if err = service.RecordDecision(ctx, input, decision, HumanCrawler); err != nil {
+		t.Fatal(err)
+	}
+	enforced, err := service.Evaluate(ctx, input)
+	if err != nil || enforced.Code != "action_restricted" || enforced.RetryAfter != time.Second {
+		t.Fatalf("enforced decision = %+v, %v", enforced, err)
+	}
+	if err = service.RecordDecision(ctx, input, enforced, HumanCrawler); err != nil {
+		t.Fatal(err)
+	}
 	assertAutomaticRestrictionState(t, ctx, pool, userID, 1, 1)
+	var hits int
+	if err = pool.QueryRow(ctx, `select hit_count from anti_abuse_user_states where user_id=$1`, userID).Scan(&hits); err != nil || hits != 1 {
+		t.Fatalf("hits=%d err=%v", hits, err)
+	}
+	var originalDeadline bool
+	if err = pool.QueryRow(ctx, `update anti_abuse_restrictions set lifted_at=now(),lifted_by=$2,lift_reason='review override' where decision_source=$1 returning ends_at=$3 and lifted_at is not null`,
+		decision.restrictionSource, userID, deadline).Scan(&originalDeadline); err != nil || !originalDeadline {
+		t.Fatalf("restriction deadline changed on replay: %v %v", originalDeadline, err)
+	}
+	if err = service.RecordDecision(ctx, input, decision, HumanCrawler); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := service.account(ctx, userID, "", "", input.Action)
+	if err != nil || restrictionApplies(profile, input.Now) {
+		t.Fatalf("replayed restriction survived administrative lifting: %v %v", profile.RestrictionMode, err)
+	}
 }
 
 func assertAutomaticRestrictionState(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID int64, wantRestrictions, wantState int) {

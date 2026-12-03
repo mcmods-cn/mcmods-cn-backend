@@ -68,7 +68,8 @@ func oct02AITestPool(t *testing.T) *pgxpool.Pool {
 		 output_tokens bigint not null default 0,cost_micros bigint not null default 0,quota_reserved_tokens bigint not null default 100);
 		create table ai_task_logs(id bigint generated always as identity primary key,task_id bigint,level text,event text,message text,
 		 payload jsonb not null default '{}',created_at timestamptz not null default now());
-		create table app_logs(category text,level text,action text,target text,latency_ms bigint,payload jsonb);
+		create table app_logs(category text,level text,actor_id bigint references users(id) on delete set null,
+		 action text,target text,latency_ms bigint,payload jsonb);
 		create table system_settings(key text primary key,value jsonb);
 		create table notifications(id bigint primary key,recipient_id bigint,title text,body text,kind text,
             revision_xid xid8 not null default pg_current_xact_id());

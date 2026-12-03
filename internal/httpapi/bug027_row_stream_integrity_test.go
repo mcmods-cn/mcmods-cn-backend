@@ -28,7 +28,6 @@ func TestBug027LiveRowStreamsCheckEveryTerminalError(t *testing.T) {
 		{"server_probe_scheduler.go", []string{"probeDueMinecraftServersWithProbe"}},
 		{"project_update_events.go", []string{"appendReviewedProjectUpdateEventTx"}},
 		{"project_update_notification_worker.go", []string{"processPending", "process"}},
-		{"notification_worker.go", []string{"sendBroadcastEmail"}},
 	}
 	for _, file := range tests {
 		raw, err := os.ReadFile(file.file)

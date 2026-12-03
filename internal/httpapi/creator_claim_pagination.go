@@ -7,9 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -35,13 +33,9 @@ func parseCreatorClaimPageRequest(values url.Values) (creatorClaimPageRequest, e
 			return creatorClaimPageRequest{}, errors.New("invalid creator claim page")
 		}
 	}
-	limit := 50
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 100 {
-			return creatorClaimPageRequest{}, errors.New("invalid creator claim page size")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), 50, 100)
+	if !validLimit {
+		return creatorClaimPageRequest{}, errors.New("invalid creator claim page size")
 	}
 	scope := creatorClaimPageScope(limit)
 	cursor, err := decodeCreatorClaimPageCursor(values.Get("cursor"), scope)
@@ -84,8 +78,7 @@ func decodeCreatorClaimPageCursor(raw, scope string) (*creatorClaimPageCursor, e
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid creator claim cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != creatorClaimCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != creatorClaimCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("invalid creator claim cursor")
 	}

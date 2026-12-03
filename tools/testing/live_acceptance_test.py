@@ -211,7 +211,12 @@ class AcceptanceGuardTest(unittest.TestCase):
         live.SCOPE.mkdir()
         foreign = self.root / "foreign"
         foreign.mkdir()
-        (live.COPY / "components").symlink_to(foreign, target_is_directory=True)
+        try:
+            (live.COPY / "components").symlink_to(foreign, target_is_directory=True)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows account lacks the privilege to create symbolic links")
+            raise
         with self.assertRaisesRegex(RuntimeError, "symlinked frontend-copy"):
             live.frontend_sync()
         self.assertFalse((live.SCOPE / "frontend-source.json").exists())
@@ -230,7 +235,12 @@ class AcceptanceGuardTest(unittest.TestCase):
         (live.FE / "next.config.ts").write_text("export default {};\n")
         foreign = self.root / "foreign-config"
         foreign.write_text("synthetic file must stay intact")
-        (live.COPY / "next.config.ts").symlink_to(foreign)
+        try:
+            (live.COPY / "next.config.ts").symlink_to(foreign)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows account lacks the privilege to create symbolic links")
+            raise
         with self.assertRaisesRegex(RuntimeError, "symlinked frontend-copy"):
             live.frontend_sync()
         self.assertEqual(foreign.read_text(), "synthetic file must stay intact")
@@ -335,6 +345,7 @@ class AcceptanceGuardTest(unittest.TestCase):
             command.assert_not_called()
             start.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux /proc and pidfd process identity")
     def test_reaped_session_leader_does_not_hide_its_live_child(self):
         self.assertEqual(signal.getsignal(signal.SIGCHLD), signal.SIG_DFL)
         def require_no_children():
@@ -445,6 +456,7 @@ class AcceptanceGuardTest(unittest.TestCase):
         if first_failure is not None:
             raise first_failure.with_traceback(first_failure.__traceback__)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux /proc and pidfd process identity")
     def test_real_exit_between_pidfd_pin_and_environ_read_is_safe(self):
         owner = secrets.token_hex(16)
         process = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"],
@@ -473,6 +485,7 @@ class AcceptanceGuardTest(unittest.TestCase):
                 process.kill()
             process.wait(timeout=5)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux /proc and pidfd process identity")
     def test_live_kernel_permission_denial_remains_fail_closed(self):
         owner = secrets.token_hex(16)
         code = "import ctypes,time;assert ctypes.CDLL(None).prctl(4,0,0,0,0)==0;print('ready',flush=True);time.sleep(60)"
@@ -495,6 +508,7 @@ class AcceptanceGuardTest(unittest.TestCase):
             process.wait(timeout=5)
             process.stdout.close()
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux /proc and pidfd process identity")
     def test_live_process_with_another_nonce_is_never_authorized(self):
         process = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"],
                                    env=os.environ | {"MCMODS_LIVE_PROCESS_OWNER": secrets.token_hex(16)}, start_new_session=True)

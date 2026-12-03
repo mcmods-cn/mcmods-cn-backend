@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -39,12 +38,8 @@ func inspectOSSRawRetirementSchema(ctx context.Context, query schemaQueryer) (bo
 	if err := query.QueryRow(ctx, `select to_regclass('public.oss_upload_capabilities') is not null and exists(select 1 from information_schema.columns where table_schema='public' and table_name='oss_object_deletion_outbox' and column_name='raw_upload_binding_id') and exists(select 1 from information_schema.columns where table_schema='public' and table_name='oss_object_deletion_outbox' and column_name='raw_hold_reason')`).Scan(&present); err != nil || !present {
 		return false, err
 	}
-	var raw []byte
-	if err := query.QueryRow(ctx, `select coalesce(jsonb_object_agg(attribute.attname,jsonb_build_object('type',format_type(attribute.atttypid,attribute.atttypmod),'notNull',attribute.attnotnull,'default',coalesce(pg_get_expr(default_row.adbin,default_row.adrelid),''))),'{}'::jsonb) from pg_attribute attribute left join pg_attrdef default_row on default_row.adrelid=attribute.attrelid and default_row.adnum=attribute.attnum where attribute.attrelid='public.oss_upload_capabilities'::regclass and attribute.attnum>0 and not attribute.attisdropped`).Scan(&raw); err != nil {
-		return false, err
-	}
-	var columns map[string]ossUploadBindingColumn
-	if err := json.Unmarshal(raw, &columns); err != nil {
+	columns, err := readSchemaColumns(ctx, query, "public.oss_upload_capabilities")
+	if err != nil {
 		return false, err
 	}
 	types := map[string]string{"bucket": "text", "endpoint": "text", "object_key": "text", "last_actor_id": "bigint", "grant_kind": "text", "upload_id": "text", "max_expires_at": "timestamp with time zone", "first_issued_at": "timestamp with time zone", "last_issued_at": "timestamp with time zone", "grant_count": "bigint"}

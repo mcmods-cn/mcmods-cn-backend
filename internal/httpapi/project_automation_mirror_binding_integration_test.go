@@ -21,9 +21,9 @@ func TestProjectMirrorRetainsIndependentDownloadsWhenSourceReboundIntegration(t 
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/project/" + source:
-			test016MirrorJSON(w, map[string]string{"id": source, "status": "approved"})
+			test016MirrorJSON(w, map[string]string{"id": source, "status": "approved", "project_type": "mod"})
 		case "/project/" + replacement:
-			test016MirrorJSON(w, map[string]string{"id": replacement, "status": "approved"})
+			test016MirrorJSON(w, map[string]string{"id": replacement, "status": "approved", "project_type": "mod"})
 		case "/project/" + source + "/version":
 			test016MirrorJSON(w, []map[string]any{{
 				"id": "mirror-scope-v1", "status": "listed", "project_id": source, "name": "Mirror release", "version_number": "1.0",

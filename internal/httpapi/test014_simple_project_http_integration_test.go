@@ -561,3 +561,69 @@ func TestTEST014CatalogAssociationMidstreamErrorFailsClosedIntegration(t *testin
 		t.Fatalf("restored catalog total=%d items=%d", page.Total, len(page.Items))
 	}
 }
+
+func TestSimpleProjectParentBatchRevalidatesAtApprovalIntegration(t *testing.T) {
+	f := newTEST013Fixture(t)
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.create.*")
+	snapshot := test014Snapshot(f, "addon", "batch-parents", "Batch parents", "1.21.1")
+	snapshot.ParentProjects = []simpleProjectParent{
+		{Type: "mod", PublicID: f.otherModCode},
+		{Type: "plugin", Identifier: "Future-Plugin"},
+		{Type: "mod", PublicID: f.modCode},
+	}
+	addon := test014Create(t, f, snapshot)
+	var ids []int64
+	var sourceLabel string
+	if err := f.db.QueryRow(f.ctx, `select array_agg(coalesce(ref.target_id,0) order by ref.display_order),
+		max(catalog.source_label) from simple_projects p join simple_project_parent_refs ref on ref.project_id=p.id
+		left join unresolved_reference_catalog catalog on catalog.source_type='simple_project_parent' and catalog.source_id=ref.id
+		and catalog.raw_identifier='Future-Plugin' and catalog.source_public_id=p.public_id where p.public_id=$1`, addon.PublicID).Scan(&ids, &sourceLabel); err != nil ||
+		!reflect.DeepEqual(ids, []int64{f.otherModID, 0, f.modID}) || sourceLabel != "Batch parents" {
+		t.Fatalf("parent order=%v unresolved label=%q err=%v", ids, sourceLabel, err)
+	}
+	if _, err := f.db.Exec(f.ctx, `update mods set review_status='rejected' where id=$1`, f.modID); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/content-revisions/" + addon.SubmissionRevisionID
+	raw := f.require(t, f.reviewer, http.MethodPatch, path, map[string]string{"status": "approved"}, http.StatusConflict)
+	if !bytes.Contains(raw, []byte("selected parent project is not published")) {
+		t.Fatalf("unexpected parent conflict: %s", raw)
+	}
+	snapshot.SiteID += "-other"
+	f.require(t, f.editor, http.MethodPost, "/api/v1/content-projects/addon", snapshot, http.StatusBadRequest)
+	if _, err := f.db.Exec(f.ctx, `update mods set review_status='approved' where id=$1`, f.modID); err != nil {
+		t.Fatal(err)
+	}
+	test014Approve(t, f, addon.SubmissionRevisionID, f.editor)
+	// Simulate an immutable revision accepted by the generation before the
+	// site-ID validation existed. Build it through the normal revision store.
+	snapshot.SiteID = ""
+	rawSnapshot, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.db.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(f.ctx)
+	var projectID, baseRevisionID int64
+	if err = tx.QueryRow(f.ctx, `select id,published_revision_id from simple_projects where public_id=$1`, addon.PublicID).Scan(&projectID, &baseRevisionID); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := createContentRevisionTx(f.ctx, tx, createContentRevisionParams{
+		EntityType: "addon", EntityID: projectID, AggregateType: simpleProjectAggregate, AggregateKey: addon.PublicID,
+		Snapshot: rawSnapshot, BaseRevision: &baseRevisionID, ActorID: f.userIDs[f.editor], Source: "user", Status: "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	raw = f.require(t, f.reviewer, http.MethodPatch, "/api/v1/content-revisions/"+legacy.RevisionPublicID, map[string]string{"status": "approved"}, http.StatusConflict)
+	if !bytes.Contains(raw, []byte(errSimpleProjectRevisionSiteID.Error())) {
+		t.Fatalf("legacy snapshot: %s", raw)
+	}
+
+}

@@ -8,12 +8,10 @@ import (
 	"time"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/httpapi"
 )
 
-const (
-	availabilityCORSHeaders  = "Authorization, Content-Type, Idempotency-Key, X-Request-ID"
-	availabilityErrorMessage = "backend service is temporarily unavailable"
-)
+const availabilityErrorMessage = "backend service is temporarily unavailable"
 
 type runtimeHealthIssue struct {
 	Component string    `json:"component"`
@@ -105,15 +103,11 @@ func (h *availabilityHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		writeAvailabilityJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"status": "alive", "app": "mcmods-cn-backend"}})
 		return
 	}
-	if r.URL.Path == "/ready" || !snapshot.Ready {
+	if !snapshot.Ready || (r.URL.Path == "/ready" && r.Method == http.MethodOptions) {
 		h.setAvailabilityResponseHeaders(w, r)
 	}
 	if r.Method == http.MethodOptions && (r.URL.Path == "/ready" || !snapshot.Ready) {
 		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method == http.MethodGet && r.URL.Path == "/ready" && !snapshot.Ready {
-		writeAvailabilityJSON(w, http.StatusServiceUnavailable, map[string]any{"error": availabilityErrorMessage, "data": snapshot})
 		return
 	}
 	if !snapshot.Ready || handler == nil {
@@ -124,17 +118,14 @@ func (h *availabilityHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
+	if r.URL.Path == "/ready" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	handler.ServeHTTP(w, r)
 }
 
 func (h *availabilityHandler) setAvailabilityResponseHeaders(w http.ResponseWriter, r *http.Request) {
-	w.Header().Add("Vary", "Origin")
-	if origin := r.Header.Get("Origin"); origin != "" && origin == h.cfg.FrontendOrigin {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-	}
-	w.Header().Set("Access-Control-Allow-Headers", availabilityCORSHeaders)
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+	httpapi.SetCORSHeaders(w.Header(), r.Header.Get("Origin"), h.cfg.FrontendOrigin)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")

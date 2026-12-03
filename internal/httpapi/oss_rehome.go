@@ -21,6 +21,7 @@ type modGalleryObjectForRehome struct {
 	filePublicID    string
 	objectKey       string
 	originalName    string
+	restoreReceipt  bool
 }
 
 func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) error {
@@ -28,16 +29,25 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 	if err := s.db.QueryRow(ctx, `select project_code from mods where id=$1`, modID).Scan(&projectPublicID); err != nil {
 		return err
 	}
-	rows, err := s.db.Query(ctx, `select gallery.public_id,file.id,file.public_id,file.object_key,file.original_name
+	category := ossProjectTextCategory("mod", projectPublicID, projectPublicID, "gallery")
+	// The gallery row is the project alias for a sealed upload. Even if a
+	// gallery entry is later removed, historical relocations remain discoverable
+	// by their recorded destination category.
+	rows, err := s.db.Query(ctx, `select gallery.public_id,file.id,file.public_id,file.object_key,file.original_name,false
 		from mod_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id and file.status='active'
-		where gallery.mod_id=$1 order by gallery.id`, modID)
+		where gallery.mod_id=$1 and not exists(select 1 from oss_upload_byte_bindings b where b.file_id=file.id and b.status='committed')
+		union all
+		select '',file.id,file.public_id,file.object_key,file.original_name,true from oss_files file
+		where file.status='active' and file.category=$2 and exists(select 1 from oss_upload_byte_bindings b
+			where b.file_id=file.id and b.status='committed' and b.stored_object_key<>file.object_key)
+		order by 2`, modID, category)
 	if err != nil {
 		return err
 	}
 	items := make([]modGalleryObjectForRehome, 0)
 	for rows.Next() {
 		var item modGalleryObjectForRehome
-		if err = rows.Scan(&item.galleryPublicID, &item.fileID, &item.filePublicID, &item.objectKey, &item.originalName); err != nil {
+		if err = rows.Scan(&item.galleryPublicID, &item.fileID, &item.filePublicID, &item.objectKey, &item.originalName, &item.restoreReceipt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -56,7 +66,6 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 	if err != nil {
 		return err
 	}
-	category := ossProjectTextCategory("mod", projectPublicID, projectPublicID, "gallery")
 	targetPrefix := ossObjectPrefix(cfg.Prefix, category)
 	group, groupContext := errgroup.WithContext(ctx)
 	group.SetLimit(maxOSSRehomeConcurrency)
@@ -69,7 +78,13 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 			}
 			// The registered file owns its immutable bytes. Reordering or replacing a gallery entry must not reuse another file's object key.
 			targetKey := path.Join(targetPrefix, "by-file", item.filePublicID+extension)
-			if item.objectKey == targetKey {
+			if item.restoreReceipt {
+				if !historicalGalleryObject(item.objectKey, category, item.filePublicID) {
+					return errors.New("historical gallery location does not identify its registered file")
+				}
+				return s.restoreGalleryReceipt(groupContext, cfg, item.fileID, item.objectKey, category)
+			}
+			if isOSSSealedObjectKey(item.objectKey) || item.objectKey == targetKey {
 				return nil
 			}
 			if _, copyErr := client.CopyObject(groupContext, &aliyunoss.CopyObjectRequest{
@@ -99,7 +114,7 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 				return errors.Join(fmt.Errorf("lock gallery %s binding: %w", item.galleryPublicID, updateErr), rollbackErr, cleanupErr)
 			}
 			command, updateErr := tx.Exec(groupContext, `update oss_files set object_key=$2,category=$3,updated_at=now()
-				where id=$1 and object_key=$4 and status='active'`, item.fileID, targetKey, category, item.objectKey)
+				where id=$1 and object_key=$4 and status='active' and not exists(select 1 from oss_upload_byte_bindings b where b.file_id=$1 and b.status='committed')`, item.fileID, targetKey, category, item.objectKey)
 			if updateErr != nil {
 				rollbackErr := tx.Rollback(groupContext)
 				s.deleteOSSObjectIfUnregistered(groupContext, cfg, targetKey, "mod-gallery-rehome-record-failed")

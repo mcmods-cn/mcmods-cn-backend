@@ -111,6 +111,25 @@ func TestInsertCommentTreeIntegration(t *testing.T) {
 	if closureRows != 2 || childCount != 1 || descendantCount != 1 {
 		t.Fatalf("unexpected tree counters: closure=%d children=%d descendants=%d", closureRows, childCount, descendantCount)
 	}
+	pendingReply, err := insertCommentTree(ctx, tx, target, authorID, createCommentRequest{
+		Body: "awaiting approval", ParentID: child.PublicID, IdempotencyKey: key + "-pending", Status: "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, transition := range []struct {
+		status  string
+		visible int
+	}{{"pending", 0}, {"hidden", 0}, {"pending", 0}, {"published", 1}, {"deleted", 1}, {"hidden", 0}} {
+		if _, err = tx.Exec(ctx, `update comments set status=$2 where id=$1`, pendingReply.ID, transition.status); err != nil {
+			t.Fatal(err)
+		}
+		var parentChildren, rootDescendants int
+		if err = tx.QueryRow(ctx, `select parent.child_count,root.descendant_count from comments parent,comments root
+			where parent.id=$1 and root.id=$2`, child.ID, root.ID).Scan(&parentChildren, &rootDescendants); err != nil || parentChildren != transition.visible || rootDescendants != 1+transition.visible {
+			t.Fatalf("status=%s children=%d descendants=%d error=%v", transition.status, parentChildren, rootDescendants, err)
+		}
+	}
 
 	var watchID int64
 	if err = tx.QueryRow(ctx, `insert into comment_watches(user_id,comment_id)

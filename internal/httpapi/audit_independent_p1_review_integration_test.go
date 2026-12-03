@@ -42,7 +42,7 @@ func TestIndependentP1FID001EmailLookupAmbiguityHasZeroWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := "/api/v1/users/me/economy/transfer"
-	f.require(t, f.editor, http.MethodPost, path, map[string]any{"recipient": "INDEPENDENT@EXAMPLE.TEST", "currency": "diamond", "amount": 100}, 200)
+	f.require(t, f.editor, http.MethodPost, path, map[string]any{"idempotencyKey": newExportID(), "recipient": "INDEPENDENT@EXAMPLE.TEST", "currency": "diamond", "amount": 100}, 200)
 	assertTEST044Balances(t, f.ctx, f.db, currency, map[int64]int64{sender: 900, target: 100})
 	assertTEST044TransferLedger(t, f.ctx, f.db, currency, 2)
 	// This valid legacy DB state deliberately collides across two public lookup
@@ -50,13 +50,13 @@ func TestIndependentP1FID001EmailLookupAmbiguityHasZeroWrites(t *testing.T) {
 	if _, err := f.db.Exec(f.ctx, `update users set username='independent@example.test' where id=$1`, decoy); err != nil {
 		t.Fatal(err)
 	}
-	raw := f.require(t, f.editor, http.MethodPost, path, map[string]any{"recipient": "independent@example.test", "currency": "diamond", "amount": 100}, 409)
+	raw := f.require(t, f.editor, http.MethodPost, path, map[string]any{"idempotencyKey": newExportID(), "recipient": "independent@example.test", "currency": "diamond", "amount": 100}, 409)
 	if !bytes.Contains(raw, []byte("TRANSFER_RECIPIENT_AMBIGUOUS")) {
 		t.Fatalf("wrong conflict contract: %s", raw)
 	}
 	assertTEST044Balances(t, f.ctx, f.db, currency, map[int64]int64{sender: 900, target: 100})
 	assertTEST044TransferLedger(t, f.ctx, f.db, currency, 2)
-	f.require(t, f.editor, http.MethodPost, path, map[string]any{"recipientPublicId": "mailtarg1", "currency": "diamond", "amount": 100}, 200)
+	f.require(t, f.editor, http.MethodPost, path, map[string]any{"idempotencyKey": newExportID(), "recipientPublicId": "mailtarg1", "currency": "diamond", "amount": 100}, 200)
 	assertTEST044Balances(t, f.ctx, f.db, currency, map[int64]int64{sender: 800, target: 200})
 	var wrongBalance int64
 	if err := f.db.QueryRow(f.ctx, `select coalesce((select balance from user_currency_balances where user_id=$1 and currency_id=$2),0)`, decoy, currency).Scan(&wrongBalance); err != nil || wrongBalance != 0 {

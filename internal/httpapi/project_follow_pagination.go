@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -43,7 +41,7 @@ func parseProjectFollowPageRequest(values url.Values, userID int64) (projectFoll
 			return projectFollowPageRequest{}, fmt.Errorf("project follow query parameter %q must appear exactly once", key)
 		}
 	}
-	request := projectFollowPageRequest{Query: strings.ToLower(strings.TrimSpace(values.Get("q"))), Limit: 40}
+	request := projectFollowPageRequest{Query: strings.ToLower(strings.TrimSpace(values.Get("q")))}
 	if utf8.RuneCountInString(request.Query) > 200 || len(request.Query) > 800 {
 		return projectFollowPageRequest{}, errors.New("project follow search query is too long")
 	}
@@ -52,13 +50,11 @@ func parseProjectFollowPageRequest(values url.Values, userID int64) (projectFoll
 	if rawType != "" && request.TargetType == "" {
 		return projectFollowPageRequest{}, errors.New("invalid followed project type")
 	}
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 100 {
-			return projectFollowPageRequest{}, errors.New("invalid project follow page size")
-		}
-		request.Limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), 40, 100)
+	if !validLimit {
+		return projectFollowPageRequest{}, errors.New("invalid project follow page size")
 	}
+	request.Limit = limit
 	request.Scope = projectFollowPageScope(request, userID)
 	cursor, err := decodeProjectFollowPageCursor(values.Get("cursor"), request.Scope)
 	if err != nil {
@@ -114,8 +110,7 @@ func decodeProjectFollowPageCursor(raw, scope string) (*projectFollowPageCursor,
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid project follow cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != projectFollowPageCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != projectFollowPageCursorVersion ||
 		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.RouteID <= 0 {
 		return nil, errors.New("invalid project follow cursor")
 	}

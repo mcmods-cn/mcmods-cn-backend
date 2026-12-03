@@ -31,11 +31,6 @@ type localEntry struct {
 	expiresAt time.Time
 }
 
-type localLimit struct {
-	count     int
-	expiresAt time.Time
-}
-
 type localRealtimeLease struct {
 	userID    int64
 	sessionID string
@@ -57,6 +52,7 @@ type RealtimeLease struct {
 func (lease *RealtimeLease) ID() string { return lease.id }
 
 type unreadEntry struct {
+	loadID        uint64
 	notifications int64
 	messages      int64
 	epoch         int64
@@ -119,9 +115,12 @@ type Cache struct {
 	unread             map[int64]unreadEntry
 	unreadEpoch        int64
 	unreadSampleCursor int64
+	unreadLoadID       uint64
 	claims             map[string]time.Time
 	claimOwners        map[string]string
-	limits             map[string]localLimit
+	limitMu            sync.Mutex
+	limits             map[string]*localLimit
+	limitExpirations   localLimitHeap
 	realtimeLeases     map[string]localRealtimeLease
 	group              singleflight.Group
 	metrics            metricCounters
@@ -148,7 +147,7 @@ func New(cfg config.RedisConfig) *Cache {
 		local: make(map[string]localEntry), presence: make(map[string]time.Time), userPresence: make(map[int64]map[string]time.Time),
 		chatPresence: make(map[int64]chatPresenceEntry), unread: make(map[int64]unreadEntry), claims: make(map[string]time.Time),
 		claimOwners: make(map[string]string),
-		limits:      make(map[string]localLimit), realtimeLeases: make(map[string]localRealtimeLease), latencies: make([]time.Duration, 256),
+		limits:      make(map[string]*localLimit), realtimeLeases: make(map[string]localRealtimeLease), latencies: make([]time.Duration, 256),
 	}
 	if cache.ttl <= 0 {
 		cache.ttl = 2 * time.Minute
@@ -275,12 +274,14 @@ func (c *Cache) ConsumeRateLimitPolicy(ctx context.Context, key string, redisLim
 	if c == nil || key == "" || redisLimit <= 0 || window <= 0 {
 		return RateLimitResult{Allowed: true, Remaining: max(redisLimit-1, 0), Backend: "disabled"}
 	}
-	if localFallbackLimit <= 0 || localFallbackLimit > redisLimit {
-		localFallbackLimit = redisLimit
+	var localResult RateLimitResult
+	if !c.cfg.RateLimitFailClosed {
+		if localFallbackLimit <= 0 || localFallbackLimit > redisLimit {
+			localFallbackLimit = redisLimit
+		}
+		// A Redis outage must not reset attempts already seen on this replica.
+		localResult = c.consumeLocalRateLimit(key, localFallbackLimit, window)
 	}
-	// Keep the current replica's fallback window warm during healthy shared
-	// operation, and consume this attempt only once if Redis fails below.
-	localResult := c.consumeLocalRateLimit(key, localFallbackLimit, window)
 	if redisKey, valid := c.redisKey("limit:" + key); c.redis != nil && valid {
 		started := time.Now()
 		result, err := c.redis.Eval(ctx, `
@@ -305,35 +306,6 @@ return {count,ttl}
 	c.metrics.localFallbacks.Add(1)
 	c.metrics.rateLimitFallbacks.Add(1)
 	return localResult
-}
-
-func (c *Cache) consumeLocalRateLimit(key string, limit int, window time.Duration) RateLimitResult {
-	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, exists := c.limits[key]
-	if !exists || !now.Before(entry.expiresAt) {
-		entry = localLimit{expiresAt: now.Add(window)}
-	}
-	entry.count++
-	if len(c.limits) >= maxLocalLimits && !exists {
-		for existingKey, existing := range c.limits {
-			if !now.Before(existing.expiresAt) {
-				delete(c.limits, existingKey)
-			}
-		}
-		if len(c.limits) >= maxLocalLimits {
-			for existingKey := range c.limits {
-				delete(c.limits, existingKey)
-				break
-			}
-		}
-	}
-	c.limits[key] = entry
-	return RateLimitResult{
-		Allowed: entry.count <= limit, Remaining: max(limit-entry.count, 0),
-		RetryAfter: max(entry.expiresAt.Sub(now), 0), Backend: "local",
-	}
 }
 
 func (c *Cache) ConsumeLocalRateLimit(key string, limit int, window time.Duration) RateLimitResult {

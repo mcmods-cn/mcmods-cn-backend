@@ -648,6 +648,9 @@ func (s *Server) updateUserPermissions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
+	if !lockAccountMutationUsers(w, r, tx, userID) {
+		return
+	}
 	for _, role := range manualRoles {
 		if err := s.ensureRoleForBinding(r.Context(), tx, role.Code); err != nil {
 			if requestErr, ok := err.(*requestError); ok {
@@ -666,11 +669,14 @@ func (s *Server) updateUserPermissions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "保存权限节点失败")
 		return
 	}
+	claims, ok := requireCurrentWritePermission(w, r, tx, "permission.write")
+	if !ok {
+		return
+	}
 	if err = replaceManualUserAuthorizationTx(r.Context(), tx, userID, manualRoles, manualPermissions); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存用户权限失败")
 		return
 	}
-	claims := currentClaims(r)
 	if err := s.auditPermissionChangeTx(r.Context(), tx, claims.Subject, &userID, "update_user_permissions", map[string]any{
 		"permissions": req.Permissions,
 		"ip":          s.requestClientLocation(r).IP,

@@ -282,7 +282,15 @@ func TestTEST038ConcurrentFullHTTPEditCASAndDeletedBodyRemainVersionedIntegratio
 	f.require(t, f.editor, http.MethodPatch, "/api/v1/comments/"+root.ID, updateCommentRequest{Body: strings.Repeat("界", 10001), BaseUpdatedAt: winner.UpdatedAt}, 400)
 	f.require(t, f.otherEditor, http.MethodPatch, "/api/v1/comments/"+root.ID, updateCommentRequest{Body: "cross owner", BaseUpdatedAt: winner.UpdatedAt}, 403)
 	f.unchanged(t, before)
+	f.require(t, f.editor, http.MethodPut, "/api/v1/comments/"+root.ID+"/reaction", map[string]string{"reaction": "heart"}, 200)
 	f.require(t, f.editor, http.MethodDelete, "/api/v1/comments/"+root.ID, nil, 200)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/comment-targets/mod/"+f.modCode+"/comments", createCommentRequest{
+		Body: "reply after deletion", ParentID: root.ID, IdempotencyKey: "deleted-parent-reply",
+	}, 400)
+	if raw := f.require(t, f.editor, http.MethodPut, "/api/v1/comments/"+root.ID+"/reaction", map[string]string{"reaction": "eyes"}, 409); !bytes.Contains(raw, []byte("COMMENT_NOT_REACTABLE")) {
+		t.Fatalf("missing reaction conflict code: %s", raw)
+	}
+	f.require(t, f.editor, http.MethodDelete, "/api/v1/comments/"+root.ID+"/reaction?reaction=heart", nil, 200)
 	before = f.facts(t)
 	f.require(t, f.editor, http.MethodPatch, "/api/v1/comments/"+root.ID, updateCommentRequest{Body: "resurrect deleted", BaseUpdatedAt: winner.UpdatedAt}, 409)
 	f.unchanged(t, before)

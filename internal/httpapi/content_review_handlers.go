@@ -197,7 +197,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "mod content revision identity mismatch")
 			return
 		}
-		if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, aggregateType+":"+aggregateKey); err != nil {
+		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to lock mod content")
 			return
 		}
@@ -276,6 +276,13 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" {
+			if err = resolveCommunityPostCover(r.Context(), tx, submittedBy, postID, &snapshot); errors.Is(err, errCommunityPostCoverUnavailable) {
+				writeAPIError(w, http.StatusConflict, "COMMUNITY_POST_COVER_UNAVAILABLE", err.Error(), 0, nil)
+				return
+			} else if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to resolve community post cover")
+				return
+			}
 			if err = applyCommunityPostSnapshotTx(r.Context(), tx, postID, revisionID, snapshot, security.Claims{Subject: submittedBy}); errors.Is(err, errCommunityPostProjectReferenceNotVisible) {
 				writeError(w, http.StatusConflict, "community post project reference is no longer visible")
 				return
@@ -436,8 +443,21 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		if request.Status == "approved" {
 			canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
+			if !validModSiteID(snapshot.SiteID) {
+				writeError(w, http.StatusConflict, errSimpleProjectRevisionSiteID.Error())
+				return
+			}
+			parents, parentErr := resolveSimpleProjectParentsTx(r.Context(), tx, snapshot.ParentProjects)
+			if errors.Is(parentErr, errUnavailableSimpleProjectParent) {
+				writeError(w, http.StatusConflict, errUnavailableSimpleProjectParent.Error())
+				return
+			}
+			if parentErr != nil {
+				writeSimpleProjectParentValidationError(w, parentErr)
+				return
+			}
 			if err = applySimpleProjectSnapshotTx(r.Context(), tx, projectID, revisionID, claims.Subject,
-				canManageAuthors, canManageTeams, snapshot); err != nil {
+				canManageAuthors, canManageTeams, snapshot, parents); err != nil {
 				if errors.Is(err, errProjectModerationHidden) {
 					writeProjectModerationConflict(w, r, tx, changeRequestID, claims.Subject)
 					return
@@ -491,7 +511,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if catalogEditorAggregate(aggregateType) {
-		if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, aggregateType+":"+aggregateKey); err != nil {
+		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to lock catalog content")
 			return
 		}
@@ -546,7 +566,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to decode localization revision")
 			return
 		}
-		if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, aggregateType+":"+aggregateKey); err != nil {
+		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to lock localization")
 			return
 		}
@@ -711,7 +731,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to decode blueprint revision")
 			return
 		}
-		if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, aggregateType+":"+aggregateKey); err != nil {
+		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to lock blueprint")
 			return
 		}
@@ -772,7 +792,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to decode skin revision")
 			return
 		}
-		if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, aggregateType+":"+aggregateKey); err != nil {
+		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to lock skin revision")
 			return
 		}
@@ -846,7 +866,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "content resource not found")
 		return
 	}
-	if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, aggregateType+":"+aggregateKey); err != nil {
+	if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to lock content")
 		return
 	}

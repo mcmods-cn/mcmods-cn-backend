@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -75,13 +74,9 @@ func parseProjectChangelogPageRequest(values url.Values, target projectChangelog
 	if values.Has("page") || values.Has("offset") {
 		return projectChangelogPageRequest{}, errors.New("offset pagination is not supported")
 	}
-	limit := projectChangelogDefaultPageLimit
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > projectChangelogMaximumPageLimit {
-			return projectChangelogPageRequest{}, errors.New("changelog page limit is invalid")
-		}
-		limit = parsed
+	limit, validLimit := parsePageLimit(values.Get("limit"), projectChangelogDefaultPageLimit, projectChangelogMaximumPageLimit)
+	if !validLimit {
+		return projectChangelogPageRequest{}, errors.New("changelog page limit is invalid")
 	}
 	categoryID := strings.ToLower(strings.TrimSpace(values.Get("categoryId")))
 	if values.Has("categoryId") && !validCatalogPublicID(categoryID) {
@@ -132,8 +127,7 @@ func decodeProjectChangelogPageCursor(raw, scope string) (*projectChangelogPageC
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid changelog cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) || cursor.Version != projectChangelogCursorVersion ||
+	if ensureJSONEOF(decoder) != nil || cursor.Version != projectChangelogCursorVersion ||
 		cursor.Scope != scope || cursor.EventAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("invalid changelog cursor")
 	}

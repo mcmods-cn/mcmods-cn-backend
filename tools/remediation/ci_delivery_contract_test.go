@@ -15,7 +15,7 @@ func TestBackendCIDeliveryContract(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return string(raw)
+		return strings.ReplaceAll(string(raw), "\r\n", "\n")
 	}
 
 	ci := read(".github/workflows/ci.yml")

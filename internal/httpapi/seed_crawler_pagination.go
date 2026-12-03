@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -141,12 +140,8 @@ func parseSeedCrawlerCandidatePageRequest(values url.Values) (seedCrawlerCandida
 }
 
 func parseSeedCrawlerPageLimit(raw string) (int, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return seedCrawlerDefaultPageLimit, nil
-	}
-	limit, err := strconv.Atoi(raw)
-	if err != nil || limit < 1 || limit > seedCrawlerMaximumPageLimit {
+	limit, valid := parsePageLimit(raw, seedCrawlerDefaultPageLimit, seedCrawlerMaximumPageLimit)
+	if !valid {
 		return 0, errors.New("invalid seed crawler page limit")
 	}
 	return limit, nil
@@ -180,8 +175,7 @@ func decodeSeedCrawlerCursor(raw, scope string, target any) error {
 	if err = decoder.Decode(target); err != nil {
 		return errors.New("invalid seed crawler cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+	if ensureJSONEOF(decoder) != nil {
 		return errors.New("invalid seed crawler cursor")
 	}
 	switch cursor := target.(type) {

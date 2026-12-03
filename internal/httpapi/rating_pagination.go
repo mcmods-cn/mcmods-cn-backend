@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -60,14 +58,12 @@ func parseRatingReviewPageRequest(values url.Values, target rateableTarget) (rat
 			return ratingReviewPageRequest{}, fmt.Errorf("rating query parameter %q must appear exactly once", key)
 		}
 	}
-	request := ratingReviewPageRequest{Target: target, Limit: defaultRatingReviewPageLimit}
-	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > maximumRatingReviewPageLimit {
-			return ratingReviewPageRequest{}, errors.New("invalid rating page size")
-		}
-		request.Limit = parsed
+	request := ratingReviewPageRequest{Target: target}
+	limit, validLimit := parsePageLimit(values.Get("limit"), defaultRatingReviewPageLimit, maximumRatingReviewPageLimit)
+	if !validLimit {
+		return ratingReviewPageRequest{}, errors.New("invalid rating page size")
 	}
+	request.Limit = limit
 	request.Scope = ratingReviewPageScope(request)
 	cursor, err := decodeRatingReviewPageCursor(values.Get("cursor"), request.Scope)
 	if err != nil {
@@ -118,8 +114,7 @@ func decodeRatingReviewPageCursor(raw, scope string) (*ratingReviewPageCursor, e
 	if err = decoder.Decode(&cursor); err != nil {
 		return nil, errors.New("invalid rating cursor")
 	}
-	var extra json.RawMessage
-	if err = decoder.Decode(&extra); !errors.Is(err, io.EOF) ||
+	if ensureJSONEOF(decoder) != nil ||
 		cursor.Version != ratingReviewPageCursorVersion || cursor.Scope != scope ||
 		cursor.UpdatedAt.IsZero() || cursor.ID <= 0 {
 		return nil, errors.New("invalid rating cursor")

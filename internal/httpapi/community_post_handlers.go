@@ -276,7 +276,7 @@ func (s *Server) createCommunityPost(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	if err = s.resolveCommunityPostSnapshot(r.Context(), tx, claims, 0, &snapshot); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeCommunityPostSnapshotError(w, err)
 		return
 	}
 	reviewConfig := loadReviewConfig(r.Context(), tx)
@@ -469,7 +469,7 @@ func (s *Server) updateCommunityPost(w http.ResponseWriter, r *http.Request, pub
 		return
 	}
 	if err = s.resolveCommunityPostSnapshot(r.Context(), tx, claims, postID, &snapshot); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeCommunityPostSnapshotError(w, err)
 		return
 	}
 	if err = validateCommunityPostBountyEditTx(r.Context(), tx, postID, publicID, authorID, snapshot); err != nil {
@@ -902,23 +902,49 @@ func clearCommunityPostReferencePresentation(ref *communityPostReference) {
 	ref.InternalID = 0
 }
 
-func (s *Server) resolveCommunityPostSnapshot(ctx context.Context, tx pgx.Tx, claims security.Claims, postID int64, snapshot *communityPostSnapshot) error {
-	actorID := claims.Subject
+func resolveCommunityPostCover(ctx context.Context, tx pgx.Tx, actorID, postID int64, snapshot *communityPostSnapshot) error {
+	snapshot.CoverInternalID = nil
 	if snapshot.CoverFileID != "" {
+		scope := ossRasterBindingScope{UploaderID: actorID}
 		if postID > 0 {
-			var existingID int64
-			if tx.QueryRow(ctx, `select file.id from community_posts post join oss_files file on file.id=post.cover_file_id
-				where post.id=$1 and file.public_id=$2 and file.status='active'`, postID, snapshot.CoverFileID).Scan(&existingID) == nil {
-				snapshot.CoverInternalID = &existingID
-			}
-		}
-		if snapshot.CoverInternalID == nil {
-			file, err := resolveTrustedRasterOSSFilePublicID(ctx, tx, snapshot.CoverFileID, ossRasterBindingScope{UploaderID: actorID})
+			// Editors may keep another uploader's already-bound image. The
+			// ordinary raster, status and scan checks still apply under lock.
+			err := tx.QueryRow(ctx, `select exists(select 1 from community_posts post join oss_files file on file.id=post.cover_file_id
+				where post.id=$1 and file.public_id=$2)`, postID, snapshot.CoverFileID).Scan(&scope.AllowAnyUploader)
 			if err != nil {
-				return errors.New("cover image was not found")
+				return err
 			}
-			snapshot.CoverInternalID = &file.ID
 		}
+		file, err := resolveTrustedRasterOSSFilePublicID(ctx, tx, snapshot.CoverFileID, scope)
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errOSSFileNotBindable) {
+			return errCommunityPostCoverUnavailable
+		}
+		if err != nil {
+			return err
+		}
+		snapshot.CoverInternalID = &file.ID
+	}
+	return nil
+}
+
+var errCommunityPostCoverUnavailable = errors.New("cover image was not found")
+var errCommunityPostCoverRead = errors.New("failed to read community post cover")
+
+func writeCommunityPostSnapshotError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errCommunityPostCoverRead) {
+		logCommunityPostDataFailure("cover_lookup", "", err)
+		writeError(w, http.StatusInternalServerError, errCommunityPostCoverRead.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}
+
+func (s *Server) resolveCommunityPostSnapshot(ctx context.Context, tx pgx.Tx, claims security.Claims, postID int64, snapshot *communityPostSnapshot) error {
+	if err := resolveCommunityPostCover(ctx, tx, claims.Subject, postID, snapshot); err != nil {
+		if errors.Is(err, errCommunityPostCoverUnavailable) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", errCommunityPostCoverRead, err)
 	}
 	return resolveCommunityPostReferences(ctx, tx, claims, snapshot)
 }

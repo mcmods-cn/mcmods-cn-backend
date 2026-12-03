@@ -2,6 +2,7 @@ package querycache
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -45,6 +46,9 @@ func TestSEC003SharedRateLimitsFailClosedAcrossReplicasWhenRedisFails(t *testing
 		if result.Allowed || result.Backend != "unavailable" || result.RetryAfter <= 0 {
 			t.Fatalf("replica %d outage result = %+v, want fail-closed rejection", index+1, result)
 		}
+		if len(cache.limits) != 0 || len(cache.limitExpirations) != 0 {
+			t.Fatalf("shared-only limiter created local windows: %d / %d", len(cache.limits), len(cache.limitExpirations))
+		}
 		if got := cache.Metrics().RateLimitFailClosed; got != 1 {
 			t.Fatalf("replica %d fail-closed metric = %d, want 1", index+1, got)
 		}
@@ -62,4 +66,45 @@ func TestSEC003SingleReplicaMayUseBoundedLocalFallback(t *testing.T) {
 	if !result.Allowed || result.Backend != "local" || result.Remaining != 2 {
 		t.Fatalf("single-replica outage result = %+v, want bounded local fallback", result)
 	}
+}
+
+func TestLocalRateLimitKeepsActiveWindowsAtCapacity(t *testing.T) {
+	cache := New(config.RedisConfig{})
+	for i := 0; i < maxLocalLimits; i++ {
+		if result := cache.consumeLocalRateLimit(strconv.Itoa(i), 1, time.Hour); !result.Allowed {
+			t.Fatal(result)
+		}
+	}
+	if result := cache.consumeLocalRateLimit("new", 1, time.Hour); result.Allowed || result.RetryAfter <= 0 {
+		t.Fatal(result)
+	}
+	if result := cache.consumeLocalRateLimit("0", 1, time.Hour); result.Allowed {
+		t.Fatal("capacity pressure reset a live counter")
+	}
+	cache.limitExpirations[0].expiresAt = time.Now().Add(-time.Second)
+	if result := cache.consumeLocalRateLimit("new", 1, time.Hour); !result.Allowed {
+		t.Fatal(result)
+	}
+	if len(cache.limits) != maxLocalLimits || len(cache.limitExpirations) != maxLocalLimits {
+		t.Fatal("unbounded local windows")
+	}
+}
+
+func BenchmarkLocalRateLimitAtCapacity(b *testing.B) {
+	cache := New(config.RedisConfig{})
+	keys := make([]string, maxLocalLimits*2)
+	for i := range keys {
+		keys[i] = strconv.Itoa(i)
+		if i < maxLocalLimits {
+			cache.consumeLocalRateLimit(keys[i], 5, time.Hour)
+		}
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			cache.consumeLocalRateLimit(keys[i%len(keys)], 5, time.Hour)
+			i++
+		}
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -29,6 +30,7 @@ const (
 )
 
 var errBlueprintEntityDataWouldBeLost = errors.New("blueprint entity data cannot be represented without loss")
+var errBlueprintCoordinateConflict = errors.New("overlapping blueprint blocks have different states")
 
 type blueprintDocument struct {
 	SchemaVersion string           `json:"schemaVersion"`
@@ -70,7 +72,7 @@ func decodeBlueprint(data []byte, format, name string) (blueprintDocument, error
 			return blueprintDocument{}, fmt.Errorf("unsupported normalized blueprint schema %q", document.SchemaVersion)
 		}
 		document = finalizeBlueprint(document, name, format)
-		return document, validateBlueprintDocument(document)
+		return normalizeBlueprintCoordinates(document)
 	}
 	root, err := decodeNBTMap(data)
 	if err != nil {
@@ -94,7 +96,7 @@ func decodeBlueprint(data []byte, format, name string) (blueprintDocument, error
 	}
 	document.SourceFormat = format
 	document = finalizeBlueprint(document, name, format)
-	return document, validateBlueprintDocument(document)
+	return normalizeBlueprintCoordinates(document)
 }
 
 func finalizeBlueprint(document blueprintDocument, name, format string) blueprintDocument {
@@ -155,23 +157,47 @@ func decodeNBTMap(data []byte) (map[string]any, error) {
 }
 
 func validateBlueprintDocument(document blueprintDocument) error {
+	_, err := normalizeBlueprintCoordinates(document)
+	return err
+}
+
+func normalizeBlueprintCoordinates(document blueprintDocument) (blueprintDocument, error) {
 	if _, err := checkedBlueprintVolume(document.Size); err != nil {
-		return err
+		return blueprintDocument{}, err
 	}
 	if document.DataVersion < 0 || int64(document.DataVersion) > math.MaxInt32 {
-		return errors.New("blueprint data version is out of range")
+		return blueprintDocument{}, errors.New("blueprint data version is out of range")
 	}
 	if len(document.Blocks) > maxBlueprintNonAirBlockCount {
-		return errors.New("blueprint contains too many non-air blocks")
+		return blueprintDocument{}, errors.New("blueprint contains too many non-air blocks")
 	}
-	for _, block := range document.Blocks {
+	positions := make(map[[3]int]int, len(document.Blocks))
+	var unique []blueprintBlock
+	for index, block := range document.Blocks {
 		for axis, coordinate := range block.Position {
 			if coordinate < 0 || coordinate >= document.Size[axis] {
-				return errors.New("blueprint contains a block outside its declared dimensions")
+				return blueprintDocument{}, errors.New("blueprint contains a block outside its declared dimensions")
 			}
 		}
+		if previous, exists := positions[block.Position]; exists {
+			state := document.Blocks[previous].State
+			if state.ID != block.State.ID || !maps.Equal(state.Properties, block.State.Properties) {
+				return blueprintDocument{}, fmt.Errorf("%w at %v; conversion would lose data", errBlueprintCoordinateConflict, block.Position)
+			}
+			if unique == nil {
+				unique = append(make([]blueprintBlock, 0, len(document.Blocks)), document.Blocks[:index]...)
+			}
+			continue
+		}
+		positions[block.Position] = index
+		if unique != nil {
+			unique = append(unique, block)
+		}
 	}
-	return nil
+	if unique != nil {
+		document.Blocks = unique
+	}
+	return document, nil
 }
 
 func checkedBlueprintVolume(size [3]int) (int, error) {
@@ -361,8 +387,8 @@ func decodeLitematic(root map[string]any) (blueprintDocument, error) {
 		packed []int64
 	}
 	parsed := make([]regionData, 0, len(regions))
-	for _, raw := range regions {
-		region := anyMap(raw)
+	for _, name := range slices.Sorted(maps.Keys(regions)) {
+		region := anyMap(regions[name])
 		if err := rejectUnmappedBlueprintEntityData("Litematic region", region["TileEntities"], region["BlockEntities"], region["Entities"]); err != nil {
 			return blueprintDocument{}, err
 		}
@@ -487,7 +513,8 @@ func decodeLegacySchematic(root map[string]any) (blueprintDocument, error) {
 }
 
 func encodeBlueprint(document blueprintDocument, format string) ([]byte, string, error) {
-	if err := validateBlueprintDocument(document); err != nil {
+	document, err := normalizeBlueprintCoordinates(document)
+	if err != nil {
 		return nil, "", err
 	}
 	format = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), ".")

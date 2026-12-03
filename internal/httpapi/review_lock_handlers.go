@@ -35,7 +35,7 @@ func (s *Server) reviewLock(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	internalID, _, err := resolveReviewLockTarget(r.Context(), s.db, entityType, publicID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "review target not found")
+		writeProjectReadError(w, err, "review target")
 		return
 	}
 	if !canEditReviewTarget(r.Context(), s.db, currentClaims(r), entityType, internalID, publicID) {
@@ -78,7 +78,7 @@ func (s *Server) subscribeReviewCompletion(w http.ResponseWriter, r *http.Reques
 	defer tx.Rollback(r.Context())
 	internalID, canonicalPath, err := resolveReviewLockTarget(r.Context(), tx, entityType, publicID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "review target not found")
+		writeProjectReadError(w, err, "review target")
 		return
 	}
 	if !canEditReviewTarget(r.Context(), tx, currentClaims(r), entityType, internalID, publicID) {

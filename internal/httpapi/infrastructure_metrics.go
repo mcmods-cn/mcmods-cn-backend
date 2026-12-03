@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"runtime"
@@ -269,7 +268,7 @@ func decodeDeadLetterPageCursor(value string) (deadLetterPageCursor, error) {
 	if err = decoder.Decode(&cursor); err != nil {
 		return deadLetterPageCursor{}, err
 	}
-	if err = decoder.Decode(&struct{}{}); err != io.EOF || cursor.Version != 1 || len(cursor.Scope) != 64 {
+	if ensureJSONEOF(decoder) != nil || cursor.Version != 1 || len(cursor.Scope) != 64 {
 		return deadLetterPageCursor{}, errors.New("invalid dead-letter cursor payload")
 	}
 	return cursor, nil
@@ -331,8 +330,8 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := currentClaims(r)
 	if _, err = tx.Exec(r.Context(), `update dead_letter_events set replayed_at=now() where id=$1`, id); err == nil {
-		_, err = tx.Exec(r.Context(), `insert into app_logs(category,level,action,target,payload)
-			values('security','warning','dead_letter_replayed',$1,jsonb_build_object(
+		_, err = tx.Exec(r.Context(), `insert into app_logs(category,level,actor_id,action,target,payload)
+			values('security','warn',$2,'dead_letter_replayed',$1,jsonb_build_object(
 				'actorUserId',$2::bigint,'originalEventId',$3::text,'newEventId',$4::text))`,
 			strconv.FormatInt(id, 10), claims.Subject, eventID, newEventID)
 	}

@@ -12,12 +12,12 @@ import (
 	"mcmods-cn-backend/internal/config"
 )
 
-func TestUnreadDeltaKeepsGlobalInvalidation(t *testing.T) {
+func TestUnreadChangesKeepGlobalInvalidation(t *testing.T) {
 	cache, _ := redisStateTestCache(t)
-	assertUnreadDeltaKeepsGlobalInvalidation(t, cache)
+	assertUnreadChangesKeepGlobalInvalidation(t, cache)
 }
 
-func TestUnreadDeltaKeepsGlobalInvalidationWithRealRedis(t *testing.T) {
+func TestUnreadChangesKeepGlobalInvalidationWithRealRedis(t *testing.T) {
 	if os.Getenv("MCMODS_RUN_REDIS_INTEGRATION") != "1" {
 		t.Skip("requires a dedicated loopback Redis and MCMODS_RUN_REDIS_INTEGRATION=1")
 	}
@@ -49,11 +49,11 @@ func TestUnreadDeltaKeepsGlobalInvalidationWithRealRedis(t *testing.T) {
 	if err = cache.Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertUnreadDeltaKeepsGlobalInvalidation(t, cache)
+	assertUnreadChangesKeepGlobalInvalidation(t, cache)
 	assertUnreadSummaryFollowsPeerUpdates(t, cache)
 }
 
-func assertUnreadDeltaKeepsGlobalInvalidation(t *testing.T, cache *Cache) {
+func assertUnreadChangesKeepGlobalInvalidation(t *testing.T, cache *Cache) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -68,7 +68,7 @@ func assertUnreadDeltaKeepsGlobalInvalidation(t *testing.T, cache *Cache) {
 		t.Fatalf("initial unread data=%+v err=%v", got, err)
 	}
 	peer.BumpUnreadEpoch(ctx)
-	cache.AdjustUnread(ctx, 9, "messages", 1)
+	cache.InvalidateUnread(ctx, 9)
 
 	expected := UnreadSummary{Notifications: 2, Messages: 3}
 	loads := 0
@@ -80,11 +80,11 @@ func assertUnreadDeltaKeepsGlobalInvalidation(t *testing.T, cache *Cache) {
 	if err != nil || got != expected || loads != 1 {
 		t.Fatalf("after broadcast and message update unread=%+v want=%+v loads=%d err=%v", got, expected, loads, err)
 	}
-	peer.AdjustUnread(ctx, 9, "messages", 1)
+	peer.InvalidateUnread(ctx, 9)
 	expected.Messages++
 	got, err = cache.LoadUnread(ctx, 9, loadTruth)
-	if err != nil || got != expected || loads != 1 {
-		t.Fatalf("current-version delta unread=%+v want=%+v loads=%d err=%v", got, expected, loads, err)
+	if err != nil || got != expected || loads != 2 {
+		t.Fatalf("current-version unread unread=%+v want=%+v loads=%d err=%v", got, expected, loads, err)
 	}
 }
 
@@ -113,9 +113,9 @@ func assertUnreadSummaryFollowsPeerUpdates(t *testing.T, reader *Cache) {
 	}
 	check(1)
 	truth.Messages++
-	writer.AdjustUnread(ctx, 42, "messages", 1)
-	check(1)
-	truth.Notifications = 0
 	writer.InvalidateUnread(ctx, 42)
 	check(2)
+	truth.Notifications = 0
+	writer.InvalidateUnread(ctx, 42)
+	check(3)
 }

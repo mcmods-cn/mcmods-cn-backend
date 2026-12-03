@@ -801,14 +801,44 @@ func (worker *Worker) loadProjectDocuments(ctx context.Context, ids []int64, onl
 	return documents, nil
 }
 
+// PostgreSQL btrim takes a character set. Match strings.TrimSpace so blank
+// localizations and duplicates never consume a slot before the SQL limit.
+const searchTrimSpace = " \t\n\v\f\r\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000"
+
+// source is a fixed query returning text and its business-order ordinal.
+// Capping characters here bounds the wire size. compactStrings applies
+// the remaining UTF-8 byte budget across the entire array.
+func boundedSearchArraySQL(source string) string {
+	return `array(select value from (
+		select btrim(left(ltrim(item.raw,$4),$3),$4) collate "C" as value, item.ordinal
+		from (` + source + `) item(raw,ordinal)
+	) trimmed where value<>'' group by value order by min(ordinal),value limit $2)`
+}
+
+var communityDocumentsSQL = `select post.id,post.kind,` +
+	boundedSearchArraySQL(`select post.title,0 union all
+		select title,row_number() over(order by locale collate "C") from community_post_translations where post_id=post.id`) + `,` +
+	boundedSearchArraySQL(`select post.body_markdown,0 union all
+		select body_markdown,row_number() over(order by locale collate "C") from community_post_translations where post_id=post.id`) + `,` +
+	boundedSearchArraySQL(`select value,ordinal from unnest(post.minecraft_versions) with ordinality version(value,ordinal)`) + `,
+	post.review_status,post.status,post.author_id,coalesce(post.published_at,post.created_at),` +
+	boundedSearchArraySQL(`select route.public_id,row_number() over(order by ref.display_order,ref.id)
+		from community_post_project_refs ref join public_routes route on route.entity_type=ref.target_type and route.internal_id=ref.target_id
+		where ref.post_id=post.id`) + `,` +
+	boundedSearchArraySQL(`select entity.public_id,row_number() over(order by ref.display_order,ref.id)
+		from community_post_resource_refs ref join catalog_entities entity on entity.id=ref.resource_id where ref.post_id=post.id`) + `
+	from community_posts post where post.id=any($1::bigint[])`
+
+var creatorDocumentsSQL = `select creator.id,creator.kind,creator.name,` +
+	boundedSearchArraySQL(`select creator.description_markdown,0 union all
+		select content_markdown,row_number() over(order by locale collate "C") from content_localizations
+		where subject_type='creator' and subject_id=creator.id`) + `,
+	creator.review_status,coalesce(creator.created_by,0),coalesce((select claim.user_id from creator_claims claim
+		where claim.creator_id=creator.id and claim.status='approved' order by claim.id limit 1),0),creator.updated_at
+	from creators creator where creator.id=any($1::bigint[])`
+
 func (worker *Worker) loadCommunityDocuments(ctx context.Context, ids []int64) ([]map[string]any, error) {
-	rows, err := worker.db.Query(ctx, `select post.id,post.kind,
-		array_prepend(post.title,coalesce((select array_agg(translation.title) from community_post_translations translation where translation.post_id=post.id),'{}'::text[])),
-		array_prepend(post.body_markdown,coalesce((select array_agg(translation.body_markdown) from community_post_translations translation where translation.post_id=post.id),'{}'::text[])),post.minecraft_versions,
-		post.review_status,post.status,post.author_id,coalesce(post.published_at,post.created_at),
-		coalesce((select array_agg(route.public_id) from community_post_project_refs ref join public_routes route on route.entity_type=ref.target_type and route.internal_id=ref.target_id where ref.post_id=post.id),'{}'::text[]),
-		coalesce((select array_agg(entity.public_id) from community_post_resource_refs ref join catalog_entities entity on entity.id=ref.resource_id where ref.post_id=post.id),'{}'::text[])
-		from community_posts post where post.id=any($1::bigint[])`, ids)
+	rows, err := worker.db.Query(ctx, communityDocumentsSQL, ids, searchDocumentArrayItemLimit, searchDocumentArrayByteLimit, searchTrimSpace)
 	if err != nil {
 		return nil, err
 	}
@@ -831,10 +861,7 @@ func (worker *Worker) loadCommunityDocuments(ctx context.Context, ids []int64) (
 }
 
 func (worker *Worker) loadCreatorDocuments(ctx context.Context, ids []int64) ([]map[string]any, error) {
-	rows, err := worker.db.Query(ctx, `select creator.id,creator.kind,creator.name,creator.description_markdown,
-		coalesce((select array_agg(localization.content_markdown) from content_localizations localization where localization.subject_type='creator' and localization.subject_id=creator.id),'{}'::text[]),
-		creator.review_status,coalesce(creator.created_by,0),coalesce((select claim.user_id from creator_claims claim where claim.creator_id=creator.id and claim.status='approved' limit 1),0),creator.updated_at
-		from creators creator where creator.id=any($1::bigint[])`, ids)
+	rows, err := worker.db.Query(ctx, creatorDocumentsSQL, ids, searchDocumentArrayItemLimit, searchDocumentArrayByteLimit, searchTrimSpace)
 	if err != nil {
 		return nil, err
 	}
@@ -842,14 +869,14 @@ func (worker *Worker) loadCreatorDocuments(ctx context.Context, ids []int64) ([]
 	documents := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, createdBy, claimedBy int64
-		var kind, name, description, reviewStatus string
-		var localized []string
+		var kind, name, reviewStatus string
+		var descriptions []string
 		var updated time.Time
-		if err = rows.Scan(&id, &kind, &name, &description, &localized, &reviewStatus, &createdBy, &claimedBy, &updated); err != nil {
+		if err = rows.Scan(&id, &kind, &name, &descriptions, &reviewStatus, &createdBy, &claimedBy, &updated); err != nil {
 			return nil, err
 		}
 		documents = append(documents, map[string]any{"id": documentKey("creator", id), "internal_id": id,
-			"kind": kind, "name": name, "text": compactStrings(append([]string{description}, localized...)),
+			"kind": kind, "name": name, "text": compactStrings(descriptions),
 			"review_status": reviewStatus, "created_by": createdBy, "claimed_user_id": claimedBy, "updated_at": updated.Unix()})
 	}
 	return documents, rows.Err()
@@ -952,7 +979,7 @@ func (worker *Worker) loadServerDocuments(ctx context.Context, ids []int64) ([]m
 
 func compactStrings(values []string) []string {
 	result := make([]string, 0, min(len(values), searchDocumentArrayItemLimit))
-	seen := make(map[string]bool, len(values))
+	seen := make(map[string]bool, cap(result))
 	remainingBytes := searchDocumentArrayByteLimit
 	for _, value := range values {
 		value = strings.TrimSpace(value)

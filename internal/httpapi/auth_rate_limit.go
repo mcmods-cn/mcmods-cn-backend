@@ -4,13 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"net/netip"
 	"strings"
 	"time"
 )
-
-var errAuthRateLimited = errors.New("authentication rate limit exceeded")
 
 type authLimitDimension struct {
 	name, value          string
@@ -75,18 +72,19 @@ func (s *Server) registrationRateLimited(ctx context.Context, ip, clientID strin
 	), nil
 }
 
-func (s *Server) storeEmailVerificationCode(ctx context.Context, email, purpose, codeHash, ip, clientID string, expiresAt time.Time) (int64, error) {
+func (s *Server) emailCodeRateLimited(ctx context.Context, email, purpose, ip, clientID string) bool {
 	ip = normalizeIPAddress(ip)
-	if s.authenticationRateLimited(ctx, "email-code:"+purpose,
+	return s.authenticationRateLimited(ctx, "email-code:"+purpose,
 		authLimitDimension{"email", authRateDigest(email), 3, 2, 10 * time.Minute},
 		authLimitDimension{"ip", ip, 20, 8, 10 * time.Minute},
 		authLimitDimension{"network", authRateNetwork(ip), 30, 12, 10 * time.Minute},
 		authLimitDimension{"client", authRateDigest(clientID), 8, 4, 10 * time.Minute},
-	) {
-		return 0, errAuthRateLimited
-	}
+	)
+}
+
+func (s *Server) storeEmailVerificationCode(ctx context.Context, email, purpose, codeHash, ip string, expiresAt time.Time) (int64, error) {
 	var codeID int64
 	err := s.db.QueryRow(ctx, `insert into email_verification_codes(email,purpose,code_hash,request_ip,expires_at)
-		values($1,$2,$3,$4,$5) returning id`, email, purpose, codeHash, ip, expiresAt).Scan(&codeID)
+		values($1,$2,$3,$4,$5) returning id`, email, purpose, codeHash, normalizeIPAddress(ip), expiresAt).Scan(&codeID)
 	return codeID, err
 }

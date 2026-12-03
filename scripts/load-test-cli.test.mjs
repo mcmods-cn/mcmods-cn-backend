@@ -57,6 +57,45 @@ function failureMessage(result) {
   return result.report?.contract.failureReasons.join(", ") || result.stderr;
 }
 
+test("ordinary writes are distinct across stages and intentional replay keys are stable", async () => {
+  for (const scenario of ["comments", "antiabuse"]) {
+    const ordinary = [];
+    const replays = [];
+    await withLoadServer(async (request, response) => {
+      if (request.method === "POST") {
+        let raw = "";
+        for await (const chunk of request) raw += chunk;
+        const { body, idempotencyKey } = JSON.parse(raw);
+        if (body.endsWith("idempotent replay")) {
+          replays.push([idempotencyKey, request.headers["idempotency-key"]]);
+        } else {
+          ordinary.push(idempotencyKey);
+        }
+      }
+      response.writeHead(200);
+      response.end("{}");
+    }, async (baseURL) => {
+      const result = await runLoad(baseURL, {
+        MCMODS_LOAD_STAGES: "1x1,1x1",
+        MCMODS_LOAD_SCENARIO: scenario,
+        MCMODS_LOAD_ENABLE_MUTATIONS: "1",
+        MCMODS_LOAD_TOKEN: "test-token",
+        MCMODS_LOAD_COMMENT_TARGET_TYPE: "mod",
+        MCMODS_LOAD_COMMENT_TARGET_ID: "testmod01",
+        MCMODS_LOAD_MIN_RISK_REJECTS: "0",
+        ...(scenario === "antiabuse" ? { MCMODS_LOAD_COMMENT_IDEMPOTENCY_KEY: "explicit-replay" } : {}),
+      });
+      assert.equal(result.code, 0, failureMessage(result));
+      assert.ok(ordinary.length > 2);
+      assert.equal(new Set(ordinary).size, ordinary.length);
+      if (scenario === "antiabuse") {
+        assert.ok(replays.length > 1);
+        assert.ok(replays.every(([body, header]) => body === "explicit-replay" && header === body));
+      }
+    });
+  }
+});
+
 test("CLI accepts only responses in the selected request contract", async () => {
   await withLoadServer((_request, response) => {
     response.writeHead(200, { "Content-Type": "application/json" });

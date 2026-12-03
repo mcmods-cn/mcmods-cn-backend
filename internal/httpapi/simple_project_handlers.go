@@ -383,7 +383,8 @@ func (s *Server) createSimpleProject(w http.ResponseWriter, r *http.Request, pro
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if err = validateSimpleProjectParentsTx(r.Context(), tx, snapshot.ParentProjects); err != nil {
+	parents, err := resolveSimpleProjectParentsTx(r.Context(), tx, snapshot.ParentProjects)
+	if err != nil {
 		writeSimpleProjectParentValidationError(w, err)
 		return
 	}
@@ -450,7 +451,7 @@ func (s *Server) createSimpleProject(w http.ResponseWriter, r *http.Request, pro
 	canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 	if reviewStatus == "approved" {
 		if err = applySimpleProjectSnapshotTx(r.Context(), tx, projectID, created.RevisionID, claims.Subject,
-			canManageAuthors, canManageTeams, snapshot); err == nil {
+			canManageAuthors, canManageTeams, snapshot, parents); err == nil {
 			err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
 		}
 		if err != nil {
@@ -458,7 +459,7 @@ func (s *Server) createSimpleProject(w http.ResponseWriter, r *http.Request, pro
 			return
 		}
 	} else if err = replaceSimpleProjectAssociationsTx(r.Context(), tx, projectID, projectType, created.RevisionID,
-		claims.Subject, false, canManageAuthors, canManageTeams, snapshot); err != nil {
+		claims.Subject, false, canManageAuthors, canManageTeams, snapshot, parents); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save project relations")
 		return
 	}
@@ -519,6 +520,10 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !validModSiteID(request.Snapshot.SiteID) {
+		writeError(w, http.StatusBadRequest, errSimpleProjectRevisionSiteID.Error())
+		return
+	}
 	if err = ensureSimpleProjectSiteIDAvailable(r.Context(), s.db, projectType, request.Snapshot.SiteID, current.ID); err != nil {
 		if errors.Is(err, errSimpleProjectSiteIDTaken) {
 			writeError(w, http.StatusConflict, "project site ID is already used")
@@ -534,7 +539,8 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if err = validateSimpleProjectParentsTx(r.Context(), tx, request.Snapshot.ParentProjects); err != nil {
+	parents, err := resolveSimpleProjectParentsTx(r.Context(), tx, request.Snapshot.ParentProjects)
+	if err != nil {
 		writeSimpleProjectParentValidationError(w, err)
 		return
 	}
@@ -575,7 +581,7 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 	if status == "approved" {
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applySimpleProjectSnapshotTx(r.Context(), tx, current.ID, created.RevisionID, claims.Subject,
-			canManageAuthors, canManageTeams, request.Snapshot); err == nil {
+			canManageAuthors, canManageTeams, request.Snapshot, parents); err == nil {
 			err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
 		}
 	}
@@ -801,25 +807,87 @@ func defaultSimpleProjectLocalization(snapshot simpleProjectSnapshot) simpleProj
 
 var errUnavailableSimpleProjectParent = errors.New("selected parent project is not published")
 
-func validateSimpleProjectParentsTx(ctx context.Context, tx pgx.Tx, parents []simpleProjectParent) error {
-	for _, parent := range parents {
-		if parent.PublicID == "" {
-			continue
-		}
-		var available bool
-		err := tx.QueryRow(ctx, `select exists(select 1 from public_routes route
-			left join mods mod on route.entity_type='mod' and mod.id=route.internal_id and mod.review_status='approved'
-			left join modpacks pack on route.entity_type='modpack' and pack.id=route.internal_id and pack.review_status='approved'
-			left join simple_projects project on project.project_type=route.entity_type and project.id=route.internal_id and project.review_status='approved'
-			where route.public_id=$1 and route.entity_type=$2 and coalesce(mod.id,pack.id,project.id) is not null)`, parent.PublicID, parent.Type).Scan(&available)
-		if err != nil {
-			return err
-		}
-		if !available {
-			return errUnavailableSimpleProjectParent
+type simpleProjectParentBatch struct {
+	types       []string
+	targetIDs   []int64
+	identifiers []string
+}
+
+// Lock the published source rows until the surrounding submission or approval
+// commits. WITH ORDINALITY keeps raw references interleaved with resolved ones.
+func resolveSimpleProjectParentsTx(ctx context.Context, tx pgx.Tx, parents []simpleProjectParent) (simpleProjectParentBatch, error) {
+	batch := simpleProjectParentBatch{
+		types:       make([]string, len(parents)),
+		targetIDs:   make([]int64, len(parents)),
+		identifiers: make([]string, len(parents)),
+	}
+	publicIDs := make([]string, len(parents))
+	want := 0
+	for i, parent := range parents {
+		batch.types[i], batch.identifiers[i], publicIDs[i] = parent.Type, parent.Identifier, parent.PublicID
+		if parent.PublicID != "" {
+			want++
 		}
 	}
-	return nil
+	if want == 0 {
+		return batch, nil
+	}
+	rows, err := tx.Query(ctx, `with requested as (
+		select input.ordinal,route.entity_type,route.internal_id
+		from unnest($1::text[], $2::text[]) with ordinality input(kind,public_id,ordinal)
+		join public_routes route on route.entity_type=input.kind and route.public_id=input.public_id
+		where input.public_id<>''
+	), locked_mods as (
+		select req.ordinal, m.id from requested req join mods m on req.entity_type='mod' and m.id=req.internal_id
+		where m.review_status='approved' order by m.id for share of m
+	), locked_modpacks as (
+		select req.ordinal, p.id from requested req join modpacks p on req.entity_type='modpack' and p.id=req.internal_id
+		where p.review_status='approved' order by p.id for share of p
+	), locked_projects as (
+		select req.ordinal, p.id from requested req join simple_projects p on p.project_type=req.entity_type and p.id=req.internal_id
+		where p.review_status='approved' order by p.id for share of p
+	)
+	select * from locked_mods union all select * from locked_modpacks union all select * from locked_projects`, batch.types, publicIDs)
+	if err != nil {
+		return simpleProjectParentBatch{}, err
+	}
+	defer rows.Close()
+	resolved := 0
+	for rows.Next() {
+		var ordinal int
+		var id int64
+		if err = rows.Scan(&ordinal, &id); err != nil {
+			return simpleProjectParentBatch{}, err
+		}
+		batch.targetIDs[ordinal-1] = id
+		resolved++
+	}
+	if err = rows.Err(); err != nil {
+		return simpleProjectParentBatch{}, err
+	}
+	if resolved != want {
+		return simpleProjectParentBatch{}, errUnavailableSimpleProjectParent
+	}
+	return batch, nil
+}
+
+func (parents simpleProjectParentBatch) insertTx(ctx context.Context, tx pgx.Tx, projectID int64) error {
+	if len(parents.types) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `with inserted as (
+		insert into simple_project_parent_refs(project_id,target_type,target_id,raw_identifier,display_order)
+		select $1,kind,nullif(target_id,0),raw_identifier,ordinal-1
+		from unnest($2::text[], $3::bigint[], $4::text[]) with ordinality input(kind,target_id,raw_identifier,ordinal)
+		order by ordinal returning id,target_type,target_id,raw_identifier
+	)
+	insert into unresolved_references(source_type,source_id,field_path,reference_type,raw_identifier,normalized_identifier,metadata)
+	select 'simple_project_parent',id,'parentProjects',target_type,raw_identifier,lower(raw_identifier),jsonb_build_object('projectId',$1::bigint)
+	from inserted where target_id is null
+	on conflict(source_type,source_id,field_path,reference_type,normalized_identifier) do update set raw_identifier=excluded.raw_identifier,
+		status='pending',resolved_type='',resolved_id=null,resolved_at=null,metadata=excluded.metadata,updated_at=now()`,
+		projectID, parents.types, parents.targetIDs, parents.identifiers)
+	return err
 }
 
 func writeSimpleProjectParentValidationError(w http.ResponseWriter, err error) {
@@ -830,8 +898,13 @@ func writeSimpleProjectParentValidationError(w http.ResponseWriter, err error) {
 	}
 }
 
+var errSimpleProjectRevisionSiteID = errors.New("project revision requires a valid site ID")
+
 func applySimpleProjectSnapshotTx(ctx context.Context, tx pgx.Tx, projectID, revisionID, actorID int64,
-	canManageAuthors, canManageTeams bool, snapshot simpleProjectSnapshot) error {
+	canManageAuthors, canManageTeams bool, snapshot simpleProjectSnapshot, parents simpleProjectParentBatch) error {
+	if !validModSiteID(snapshot.SiteID) {
+		return errSimpleProjectRevisionSiteID
+	}
 	if err := checkProjectRevisionModerationTx(ctx, tx, simpleProjectAggregate, projectID); err != nil {
 		return err
 	}
@@ -849,7 +922,7 @@ func applySimpleProjectSnapshotTx(ctx context.Context, tx pgx.Tx, projectID, rev
 		return err
 	}
 	if err := replaceSimpleProjectAssociationsTx(ctx, tx, projectID, snapshot.ProjectType, revisionID, actorID,
-		true, canManageAuthors, canManageTeams, snapshot); err != nil {
+		true, canManageAuthors, canManageTeams, snapshot, parents); err != nil {
 		return err
 	}
 	return resolvePendingSimpleProjectReferencesTx(ctx, tx, projectID, snapshot.ProjectType)
@@ -897,7 +970,7 @@ func resolvePendingSimpleProjectReferencesTx(ctx context.Context, tx pgx.Tx, pro
 }
 
 func replaceSimpleProjectAssociationsTx(ctx context.Context, tx pgx.Tx, projectID int64, projectType string,
-	revisionID, actorID int64, projectApproved, canManageAuthors, canManageTeams bool, snapshot simpleProjectSnapshot) error {
+	revisionID, actorID int64, projectApproved, canManageAuthors, canManageTeams bool, snapshot simpleProjectSnapshot, parents simpleProjectParentBatch) error {
 	if _, err := tx.Exec(ctx, `delete from simple_project_localizations where project_id=$1`, projectID); err != nil {
 		return err
 	}
@@ -921,27 +994,8 @@ func replaceSimpleProjectAssociationsTx(ctx context.Context, tx pgx.Tx, projectI
 		projectApproved, canManageAuthors, canManageTeams, nil); err != nil {
 		return err
 	}
-	for index, parent := range snapshot.ParentProjects {
-		var targetID *int64
-		if parent.PublicID != "" {
-			var value int64
-			if err := tx.QueryRow(ctx, `select internal_id from public_routes where public_id=$1 and entity_type=$2`, parent.PublicID, parent.Type).Scan(&value); err != nil {
-				return errors.New("selected parent project does not exist")
-			}
-			targetID = &value
-		}
-		var referenceID int64
-		if err := tx.QueryRow(ctx, `insert into simple_project_parent_refs(project_id,target_type,target_id,raw_identifier,display_order) values($1,$2,$3,$4,$5) returning id`, projectID, parent.Type, targetID, parent.Identifier, index).Scan(&referenceID); err != nil {
-			return err
-		}
-		if targetID == nil {
-			if _, err := tx.Exec(ctx, `insert into unresolved_references(source_type,source_id,field_path,reference_type,raw_identifier,normalized_identifier,metadata)
-				values('simple_project_parent',$1,'parentProjects',$2,$3,lower($3),jsonb_build_object('projectId',$4::bigint))
-				on conflict(source_type,source_id,field_path,reference_type,normalized_identifier) do update set raw_identifier=excluded.raw_identifier,
-				status='pending',resolved_type='',resolved_id=null,resolved_at=null,metadata=excluded.metadata,updated_at=now()`, referenceID, parent.Type, parent.Identifier, projectID); err != nil {
-				return err
-			}
-		}
+	if err := parents.insertTx(ctx, tx, projectID); err != nil {
+		return err
 	}
 	return replaceSimpleProjectGalleryTx(ctx, tx, projectID, revisionID, actorID, snapshot.GalleryImages)
 }
@@ -1014,11 +1068,9 @@ func (s *Server) loadSimpleProjectCatalogAssociations(ctx context.Context, items
 		}
 		byID[id].Localizations = append(byID[id].Localizations, value)
 	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
+	if err = finishRows(rows); err != nil {
 		return err
 	}
-	rows.Close()
 	rows, err = s.db.Query(ctx, `select subject_id,name,role from (
 		select binding.subject_id,creator.name,coalesce(role.name,binding.role_snapshot) role,row_number() over(
 			partition by binding.subject_id order by binding.display_order,binding.id) position
@@ -1039,11 +1091,9 @@ func (s *Server) loadSimpleProjectCatalogAssociations(ctx context.Context, items
 		}
 		byID[id].Authors = append(byID[id].Authors, value)
 	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
+	if err = finishRows(rows); err != nil {
 		return err
 	}
-	rows.Close()
 	rows, err = s.db.Query(ctx, `select project_id,public_id,target_type,raw_identifier,site_id,name,target_id is null from (
 		select ref.project_id,coalesce(route.public_id,'') public_id,ref.target_type,ref.raw_identifier,
 			coalesce(mod.slug,modpack.slug,target.slug,'') site_id,
@@ -1068,8 +1118,7 @@ func (s *Server) loadSimpleProjectCatalogAssociations(ctx context.Context, items
 		}
 		byID[id].ParentProjects = append(byID[id].ParentProjects, value)
 	}
-	rows.Close()
-	return rows.Err()
+	return finishRows(rows)
 }
 
 func simpleProjectBySiteID(ctx context.Context, reader projectDetailReader, projectType, siteID string, viewerID int64, editor bool) (simpleProjectResponse, error) {

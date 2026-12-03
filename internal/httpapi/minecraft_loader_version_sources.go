@@ -649,6 +649,22 @@ func neoForgeMinecraftVersionCandidates(raw string) []string {
 		return nil
 	}
 	if major >= 26 {
+		if len(parts) >= 4 {
+			patch, err := strconv.Atoi(parts[2])
+			if err != nil || patch < 0 {
+				return nil
+			}
+			base := fmt.Sprintf("%d.%d", major, minor)
+			candidate := fmt.Sprintf("%s.%d", base, patch)
+			prefix, err := neoForgeArtifactPrefix(candidate)
+			if err != nil || !strings.HasPrefix(version, prefix) {
+				return nil
+			}
+			if patch == 0 {
+				return []string{base, candidate}
+			}
+			return []string{candidate}
+		}
 		return []string{fmt.Sprintf("%d.%d", major, minor), fmt.Sprintf("1.%d.%d", major, minor)}
 	}
 	if major < 20 {

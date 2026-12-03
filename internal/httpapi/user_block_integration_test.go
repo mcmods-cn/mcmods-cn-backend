@@ -39,7 +39,7 @@ func TestUserBlockRelationshipAndOwnedCommentTargetsIntegration(t *testing.T) {
 	}
 
 	server := &Server{db: db, cache: querycache.New(config.RedisConfig{})}
-	blocked, err := server.usersBlockEachOther(ctx, blockedID, ownerID)
+	blocked, err := usersBlockEachOther(ctx, server.db, blockedID, ownerID)
 	if err != nil || !blocked {
 		t.Fatalf("expected reverse relationship lookup to detect block: blocked=%v err=%v", blocked, err)
 	}

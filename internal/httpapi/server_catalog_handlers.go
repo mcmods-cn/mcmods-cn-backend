@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"mcmods-cn-backend/internal/activity"
+	"mcmods-cn-backend/internal/catalogpolicy"
 	"mcmods-cn-backend/internal/database"
 	"mcmods-cn-backend/internal/security"
 	"mcmods-cn-backend/internal/serverprobe"
@@ -638,7 +639,7 @@ func normalizeDeclaredServerMods(mods []createServerModRequest) []createServerMo
 	result := make([]createServerModRequest, 0, len(mods))
 	seen := make(map[string]struct{}, len(mods))
 	for _, mod := range mods {
-		mod.ID = normalizeCatalogModIdentifier(mod.ID)
+		mod.ID = catalogpolicy.NormalizeModIdentifier(mod.ID)
 		if mod.ID == "" {
 			continue
 		}
@@ -666,7 +667,7 @@ func mergeTrustedServerModEvidence(trusted []trustedServerModEvidence, declared 
 	result := make([]trustedServerModEvidence, 0, len(trusted)+len(declared))
 	byIdentityAndSource := make(map[string]int, len(trusted)+len(declared))
 	appendMod := func(mod trustedServerModEvidence) {
-		mod.ID = normalizeCatalogModIdentifier(mod.ID)
+		mod.ID = catalogpolicy.NormalizeModIdentifier(mod.ID)
 		if mod.ID == "" {
 			return
 		}

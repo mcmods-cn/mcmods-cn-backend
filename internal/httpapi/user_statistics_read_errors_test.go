@@ -74,14 +74,6 @@ func TestUserStatisticsReadsDoNotSilentlyReturnPartialFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(raw)
-	streakBody := goFunctionBody(t, source, "loadUserActiveStreaks")
-	streakQuery := strings.Index(streakBody, "select stat_date from user_statistics_daily")
-	streakResult := strings.Index(streakBody, "activeStreaks(dates")
-	streakRowsErr := strings.Index(streakBody, "rows.Err()")
-	if streakQuery < 0 || streakResult < 0 || streakRowsErr < streakQuery || streakRowsErr > streakResult {
-		t.Fatal("active streak calculation must reject a terminal row iterator error before using partial dates")
-	}
-
 	activityBody := goFunctionBody(t, source, "queryUserActivityStatistics")
 	latestBody := goFunctionBody(t, source, "loadUserLatestActivityTimes")
 	if strings.Contains(activityBody, "_ = s.db.QueryRow") {

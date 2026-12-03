@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/security"
@@ -53,10 +55,19 @@ func TestOCT02CreatorDirectoryAuthorizesImageURLsInOneBatchIntegration(t *testin
 	if _, err := f.db.Exec(f.ctx, `insert into creators(kind,name,normalized_name,avatar_url,review_status) select 'author','oct02-directory-'||n,'oct02-directory-'||n,'https://images.example.invalid/private-'||n||'.png','approved' from generate_series(1,100) n`); err != nil {
 		t.Fatal(err)
 	}
-	counter := &integrationQueryCounter{}
+	var snapshotBegins, commits, queries int
 	pc := f.db.Config()
 	pc.MaxConns = 1
-	pc.ConnConfig.Tracer = counter
+	pc.ConnConfig.Tracer = independentQueryStartHook(func(query pgx.TraceQueryStartData) {
+		switch strings.ToLower(strings.TrimSpace(query.SQL)) {
+		case "begin isolation level repeatable read read only":
+			snapshotBegins++
+		case "commit":
+			commits++
+		default:
+			queries++
+		}
+	})
 	pool, err := pgxpool.NewWithConfig(f.ctx, pc)
 	if err != nil {
 		t.Fatal(err)
@@ -71,12 +82,11 @@ func TestOCT02CreatorDirectoryAuthorizesImageURLsInOneBatchIntegration(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(f.ctx, `insert into system_settings(key,value) values('oss.aliyun',$1::jsonb) on conflict(key) do update set value=excluded.value`, string(sealed)); err != nil {
+	if _, err := f.db.Exec(f.ctx, `insert into system_settings(key,value) values('oss.aliyun',$1::jsonb) on conflict(key) do update set value=excluded.value`, string(sealed)); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(f.ctx, 3*time.Second)
 	defer cancel()
-	counter.queries.Store(0)
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/creators?q=oct02-directory-&limit=100&sort=published", nil).WithContext(ctx)
 	w := httptest.NewRecorder()
 	s.creators(w, r)
@@ -91,8 +101,11 @@ func TestOCT02CreatorDirectoryAuthorizesImageURLsInOneBatchIntegration(t *testin
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if len(response.Data.Items) != 100 || counter.queries.Load() > 4 {
-		t.Fatalf("items=%d queries=%d want100 <=4", len(response.Data.Items), counter.queries.Load())
+	if snapshotBegins != 1 || commits != 1 {
+		t.Fatalf("directory snapshot begins=%d commits=%d want 1 each", snapshotBegins, commits)
+	}
+	if len(response.Data.Items) != 100 || queries > 4 {
+		t.Fatalf("items=%d queries=%d want100 <=4", len(response.Data.Items), queries)
 	}
 	for _, item := range response.Data.Items {
 		if item.AvatarURL != "" {

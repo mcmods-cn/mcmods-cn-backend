@@ -70,7 +70,7 @@ func TestCORSExposesBackendResponseMarker(t *testing.T) {
 	for _, header := range strings.Split(response.Header().Get("Access-Control-Expose-Headers"), ",") {
 		exposed[strings.ToLower(strings.TrimSpace(header))] = true
 	}
-	for _, required := range []string{backendResponseHeader, authStateHeader, permissionVersionHeader, rbacVersionHeader} {
+	for _, required := range []string{backendResponseHeader, authStateHeader, permissionVersionHeader, rbacVersionHeader, projectACLVersionHeader} {
 		if !exposed[strings.ToLower(required)] {
 			t.Fatalf("response header %q is not exposed to browsers; got %q", required, response.Header().Get("Access-Control-Expose-Headers"))
 		}
