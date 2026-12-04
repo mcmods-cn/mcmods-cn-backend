@@ -494,6 +494,16 @@ func TestTEST013CrossVersionAndGlobalResourceHTTPBoundaries(t *testing.T) {
 	}
 }
 
+func TestModContentReadDistinguishesMissingVersionAndStoreFailureIntegration(t *testing.T) {
+	f := newTEST013Fixture(t)
+	path := "/api/v1/mods/test013-mod/content-versions/zzzzzzzzz"
+	f.require(t, f.editor, http.MethodDelete, path, nil, http.StatusNotFound)
+	if _, err := f.db.Exec(f.ctx, "alter table mod_content_versions rename to test013_versions_unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	f.require(t, f.editor, http.MethodDelete, path, nil, http.StatusInternalServerError)
+}
+
 func TestTEST013VersionListMidstreamDatabaseErrorFailsClosed(t *testing.T) {
 	f := newTEST013Fixture(t)
 	f.version(t, f.editor, "test013-mod", "healthy")

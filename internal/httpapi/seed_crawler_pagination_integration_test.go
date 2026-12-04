@@ -44,7 +44,7 @@ func TestSeedCrawlerKeysetPagesStayBoundedAtScaleIntegration(t *testing.T) {
 		create index idx_seed_crawler_runs_created on seed_crawler_runs(created_at desc,id desc);
 		create temporary table seed_crawler_candidates (
 			id bigint primary key,first_seen_run_id bigint,last_seen_run_id bigint,external_project_id text not null,project_type text not null,downloads bigint not null,
-			status text not null,payload jsonb not null,last_error text not null,created_at timestamptz not null,updated_at timestamptz not null
+			status text not null,payload jsonb not null,last_error text not null,created_at timestamptz not null,updated_at timestamptz not null,bound_draft_id text
 		);
 		create index idx_seed_crawler_candidates_downloads on seed_crawler_candidates(downloads desc,id desc);
 		create index idx_seed_crawler_candidates_status_downloads on seed_crawler_candidates(status,downloads desc,id desc);

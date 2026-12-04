@@ -29,7 +29,7 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: mcmods_test
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d mcmods_test"
           --health-interval 5s
@@ -52,6 +52,8 @@ jobs:
           python3 -B -m unittest discover -s tools/audit -p 'test_review_*.py' -v
       - name: Initialize the owned job database
         uses: ./.github/actions/initialize-test-database
+        with:
+          postgres-container: ${{ job.services.postgres.id }}
       - name: Test and enforce the coverage floor
         run: |
           go test ./... -count=1 -coverprofile=coverage.out
@@ -82,7 +84,7 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: mcmods_test
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d mcmods_test"
           --health-interval 5s
@@ -101,6 +103,8 @@ jobs:
           go-version-file: go.mod
       - name: Initialize the owned job database
         uses: ./.github/actions/initialize-test-database
+        with:
+          postgres-container: ${{ job.services.postgres.id }}
       - name: Restore a logical backup and check the current application baseline
         shell: bash
         env:
@@ -127,7 +131,7 @@ jobs:
       - name: Run every discovered test in isolated serial PostgreSQL batches
         run: |
           result=0
-          go run ./tools/testing/db_suite || result=$?
+          go run ./tools/testing/db_suite -race || result=$?
           printf 'DB_SUITE runner_exit=%d\n' "$result"
           exit "$result"
 
@@ -141,7 +145,7 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: mcmods_test
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d mcmods_test"
           --health-interval 5s
@@ -156,6 +160,8 @@ jobs:
           go-version-file: go.mod
       - name: Initialize the owned job database
         uses: ./.github/actions/initialize-test-database
+        with:
+          postgres-container: ${{ job.services.postgres.id }}
       - name: Run the Linux race detector
         env:
           CGO_ENABLED: "1"

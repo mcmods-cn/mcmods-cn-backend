@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,58 @@ import (
 func TestGeneration172UpgradeSourceDefinition(t *testing.T) {
 	if got := definitionFingerprint(generation172Statements()); got != generation172Definition {
 		t.Fatalf("prior generation fingerprint %s, want %s", got, generation172Definition)
+	}
+}
+
+func TestGeneration174UpgradesWithoutLosingRootInvariantsIntegration(t *testing.T) {
+	if got := definitionFingerprint(generation174Statements()); got != generation174Definition {
+		t.Fatalf("released generation changed: %s", got)
+	}
+	ctx := t.Context()
+	pool := newBaselineTestDatabase(t, ctx)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	installPriorSchema(t, ctx, tx, 174, generation174Definition, generation174Statements())
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Generation 174 allowed the two root rows because their parent IDs are null.
+	var modID, versionID, templateID int64
+	if err = pool.QueryRow(ctx, `insert into mods(project_code,slug,primary_name,review_status)
+		values(new_public_id(),'pr4-root-upgrade','Root upgrade','approved') returning id`).Scan(&modID); err != nil {
+		t.Fatal(err)
+	}
+	if err = pool.QueryRow(ctx, `insert into mod_content_versions(mod_id,label) values($1,'root upgrade') returning id`, modID).Scan(&versionID); err != nil {
+		t.Fatal(err)
+	}
+	if err = pool.QueryRow(ctx, `select id from mod_content_templates where builtin and status='active' limit 1`).Scan(&templateID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `insert into mod_content_sections(mod_id,version_id,template_id,display_mode,ordinal,status,system_key)
+		select $1,$2,$3,'compact',4,'active','test-root' from generate_series(1,2)`, modID, versionID, templateID); err != nil {
+		t.Fatal(err)
+	}
+	if err = InitializeOrUpgrade(ctx, pool); err == nil || !strings.Contains(err.Error(), "1 ordinal groups, 1 active system key groups") {
+		t.Fatalf("dirty schema preflight: %v", err)
+	}
+	var generation, duplicates int
+	if err = pool.QueryRow(ctx, `select generation,(select count(*) from mod_content_sections where version_id=$1) from schema_metadata`, versionID).Scan(&generation, &duplicates); err != nil || generation != 174 || duplicates != 2 {
+		t.Fatalf("failed upgrade changed source: generation=%d rows=%d error=%v", generation, duplicates, err)
+	}
+	if _, err = pool.Exec(ctx, `delete from mod_content_sections where id=(select max(id) from mod_content_sections where version_id=$1)`, versionID); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = InitializeOrUpgrade(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var indexes int
+	if err = pool.QueryRow(ctx, `select count(*) from pg_indexes where schemaname='public' and indexname in ('idx_mod_content_sections_root_ordinal','idx_mod_content_sections_root_key') and indexdef like 'CREATE UNIQUE INDEX%'`).Scan(&indexes); err != nil || indexes != 2 {
+		t.Fatalf("root indexes %d: %v", indexes, err)
 	}
 }
 

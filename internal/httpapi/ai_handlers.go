@@ -268,6 +268,8 @@ func logAITranslationFailure(stage, taskUID string, err error) {
 }
 
 func (worker *AIWorker) failTask(ctx context.Context, taskID int64, cause error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	message := ""
 	if cause != nil {
 		message = cause.Error()
@@ -369,7 +371,7 @@ func (s *Server) adminAITasks(w http.ResponseWriter, r *http.Request) {
 		`select t.task_uid as id, t.task_uid, t.task_type, t.provider, t.model, t.status, t.priority,
 		        t.concurrency_key, t.input_tokens, t.output_tokens, t.cost_micros, t.payload,
 		        t.result, t.error, u.public_id as created_by, u.username as created_by_username,
-		        t.created_at, t.queued_at, t.started_at, t.finished_at, t.updated_at, `+aiTaskDeliveryFailureProjectionSQL+`
+		        t.created_at, t.queued_at, t.started_at, t.finished_at, t.updated_at, `+aiTaskExecutionLinksSQL+`, `+aiTaskDeliveryFailureProjectionSQL+`
 		 from ai_tasks t
 		 left join users u on u.id = t.created_by
 		 where `+strings.Join(where, " and ")+`
@@ -393,7 +395,7 @@ func (s *Server) adminAITask(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.querySimpleRows(
 		r,
 		`select task_uid as id, task_uid, task_type, provider, model, status, input_tokens, output_tokens,
-		        cost_micros, result, error, created_at, started_at, finished_at, updated_at, `+aiTaskDeliveryFailureProjectionSQL+`
+		        cost_micros, result, error, created_at, started_at, finished_at, updated_at, `+aiTaskExecutionLinksSQL+`, `+aiTaskDeliveryFailureProjectionSQL+`
 		 from ai_tasks t
 		 where task_uid = $1
 		 limit 1`,
@@ -444,6 +446,7 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 	if req.Payload == nil {
 		req.Payload = map[string]any{}
 	}
+	freezeTranslationGlossary(req.Payload, cfg.Translation.Glossary)
 	rawPayload, err := json.Marshal(req.Payload)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "任务 Payload 格式不正确")

@@ -46,6 +46,17 @@ func (w *failingStreamWriter) SetWriteDeadline(deadline time.Time) error {
 
 func (*failingStreamWriter) FlushError() error { return errors.New("fixture stream closed") }
 
+type nonStreamingResponse struct{ http.ResponseWriter }
+
+func TestRealtimeRequiresTransportFlushBeforeAdmission(t *testing.T) {
+	w := httptest.NewRecorder()
+	s := &Server{}
+	s.realtimeEvents(nonStreamingResponse{w}, httptest.NewRequest("GET", "/events", nil))
+	if w.Code != http.StatusNotImplemented {
+		t.Fatalf("nonstreaming transport status=%d", w.Code)
+	}
+}
+
 func TestRealtimeFailedFlushReleasesAdmission(t *testing.T) {
 	for _, encoding := range []string{"identity", "gzip"} {
 		t.Run(encoding, func(t *testing.T) {

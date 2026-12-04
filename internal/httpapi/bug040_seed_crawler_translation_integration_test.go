@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/security"
 )
 
 func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t *testing.T) {
@@ -34,10 +36,14 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 			_, _ = response.Write([]byte(`{"id":"bug040-plugin-external","slug":"bug040-plugin","title":"English plugin","description":"English plugin summary","body":"English plugin body","project_type":"plugin","status":"approved","categories":["utility"],"game_versions":["1.20.1"],"loaders":["paper"],"license":{"id":"MIT"}}`))
 		case "/project/bug040-plugin-external/version":
 			_, _ = response.Write([]byte(`[]`))
-		case "/project/legacy-active", "/project/legacy-submitted":
+		case "/project/legacy-active", "/project/legacy-submitted", "/project/legacy-mod":
 			id := strings.TrimPrefix(request.URL.Path, "/project/")
-			_ = json.NewEncoder(response).Encode(map[string]any{"id": id, "slug": id, "title": id, "description": "English summary", "body": "English body", "project_type": "plugin", "status": "approved", "categories": []string{"utility"}, "game_versions": []string{"1.20.1"}, "loaders": []string{"paper"}, "license": map[string]string{"id": "MIT"}})
-		case "/project/legacy-active/version", "/project/legacy-submitted/version":
+			kind, loader := "plugin", "paper"
+			if id == "legacy-mod" {
+				kind, loader = "mod", "fabric"
+			}
+			_ = json.NewEncoder(response).Encode(map[string]any{"id": id, "slug": id, "title": id, "description": "English summary", "body": "English body", "project_type": kind, "status": "approved", "categories": []string{"utility"}, "game_versions": []string{"1.20.1"}, "loaders": []string{loader}, "license": map[string]string{"id": "MIT"}})
+		case "/project/legacy-active/version", "/project/legacy-submitted/version", "/project/legacy-mod/version":
 			_, _ = response.Write([]byte("[]"))
 		default:
 			http.NotFound(response, request)
@@ -158,6 +164,9 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 		t.Fatal(err)
 	}
 	ctx = withSeedCrawlerRunLease(ctx, crawlerRunID, leaseOwner)
+	if _, err = pool.Exec(ctx, `update seed_crawler_configs set enabled=true,ai_daily_token_budget=10000 where id`); err != nil {
+		t.Fatal(err)
+	}
 	var candidateID int64
 	if err = pool.QueryRow(ctx, `insert into seed_crawler_candidates(first_seen_run_id,last_seen_run_id,external_project_id,project_type,downloads,payload)
 		values($1,$1,'bug040-external','mod',1000,'{}') returning id`, crawlerRunID).Scan(&candidateID); err != nil {
@@ -171,8 +180,45 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 	if status, err := process(); err == nil || status != "" || aiCalls != wantTranslations {
 		t.Fatalf("incomplete candidate: status=%q calls=%d err=%v", status, aiCalls, err)
 	}
-	if _, err = pool.Exec(ctx, `update seed_crawler_translation_tasks set retry_at=now() where candidate_id=$1 and locale='fr-FR'`, candidateID); err != nil {
+	if _, err = process(); err == nil || aiCalls != wantTranslations {
+		t.Fatalf("paid language retried automatically: calls=%d error=%v", aiCalls, err)
+	}
+	adminID, _, token := createTEST044User(t, ctx, pool, loaded, "seed_retry_admin", "UTC")
+	grantTEST044Permissions(t, ctx, pool, adminID, "seed_crawler.run")
+	admin, err := security.ParseToken(loaded.JWTSecret, token)
+	if err != nil {
 		t.Fatal(err)
+	}
+	admin.Subject = adminID
+	req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(context.WithValue(ctx, claimsContextKey, admin))
+	req.SetPathValue("id", hit.ProjectID)
+	req.SetPathValue("locale", "fr-FR")
+	detail := httptest.NewRecorder()
+	worker.server.seedCrawlerCandidateDetail(detail, req)
+	var progress struct {
+		Data seedCrawlerCandidateDetailResponse
+	}
+	if detail.Code != 200 || json.Unmarshal(detail.Body.Bytes(), &progress) != nil {
+		t.Fatalf("candidate detail %d %s", detail.Code, detail.Body)
+	}
+	required := 0
+	for _, item := range progress.Data.Translations {
+		if item.RetryRequired {
+			required++
+			if item.Locale != "fr-FR" || item.Attempts != 1 {
+				t.Fatalf("unexpected paid attempt: %+v", item)
+			}
+		}
+	}
+	if required != 1 {
+		t.Fatalf("retry-required languages: %d", required)
+	}
+	for _, want := range []int{http.StatusAccepted, http.StatusConflict} {
+		rec := httptest.NewRecorder()
+		worker.server.retrySeedTranslation(rec, req)
+		if rec.Code != want {
+			t.Fatalf("explicit retry returned %d, want %d: %s", rec.Code, want, rec.Body)
+		}
 	}
 	if _, err = pool.Exec(ctx, `create function pg_temp.fail_translated_draft() returns trigger language plpgsql as $$
 	begin raise exception 'translated draft save interrupted'; end $$;
@@ -211,6 +257,11 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 		t.Error("auto-submitted draft has no submitted_at")
 	}
 
+	var generated, original int
+	if err = pool.QueryRow(ctx, `select count(*) filter(where provenance='ai' and source_locale='en-US'),count(*) filter(where provenance='human')
+		from content_localizations l join mods m on l.subject_id=m.id and l.subject_type='mod' where m.modrinth_project_id='bug040-external'`).Scan(&generated, &original); err != nil || generated != wantTranslations || original != 1 {
+		t.Fatalf("published seed provenance ai/human %d/%d: %v", generated, original, err)
+	}
 	var publishedLocalizations, snapshotLocalizations, completedTranslations int
 	var inputTokens, outputTokens int64
 	if err = pool.QueryRow(ctx, `select
@@ -281,13 +332,17 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 	}
 	// Generation 172 could already have staged or published the original
 	// language. Exercise recovery on both sides of that immutable receipt.
-	for _, ext := range []string{"legacy-active", "legacy-submitted"} {
+	for _, ext := range []string{"legacy-active", "legacy-submitted", "legacy-mod"} {
+		kind := "plugin"
+		if ext == "legacy-mod" {
+			kind = "mod"
+		}
 		hit := seedModrinthHit{ProjectID: ext, Slug: ext, Title: ext, Downloads: 2000}
-		candidate, err := worker.upsertSeedCrawlerCandidate(ctx, crawlerRunID, "plugin", hit, true)
+		candidate, err := worker.upsertSeedCrawlerCandidate(ctx, crawlerRunID, kind, hit, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = worker.createSeedDraft(ctx, candidate.ID, actor, "plugin", hit, seedCrawlerRuntimeConfig{AutoSubmitReview: ext == "legacy-submitted"}); err != nil {
+		if _, err = worker.createSeedDraft(ctx, candidate.ID, actor, kind, hit, seedCrawlerRuntimeConfig{AutoSubmitReview: ext != "legacy-active"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = pool.Exec(ctx, `insert into seed_crawler_translation_tasks(candidate_id,locale,status) values($1,'fr-FR','failed')`, candidate.ID); err != nil {
@@ -299,7 +354,7 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 		}
 	}
 	stats := map[string]int{}
-	if err = worker.recoverLegacySeedTranslations(ctx, actor, seedCrawlerRuntimeConfig{AIDailyTokenBudget: 10000, ProjectTypes: []string{"plugin"}, BatchSize: 2}, stats); err != nil || stats["failed"] != 0 {
+	if err = worker.recoverLegacySeedTranslations(ctx, actor, seedCrawlerRuntimeConfig{AIDailyTokenBudget: 10000, ProjectTypes: []string{"plugin", "mod"}, BatchSize: 3}, stats); err != nil || stats["failed"] != 0 {
 		var reasons []string
 		_ = pool.QueryRow(ctx, `select array_agg(last_error) from seed_crawler_candidates where external_project_id like 'legacy-%'`).Scan(&reasons)
 		t.Fatalf("legacy repair: %v, %v, %v", stats, err, reasons)
@@ -309,11 +364,77 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 		(select jsonb_array_length(payload->'localizations') from user_drafts where draft_key='seed-crawler:legacy-active'),
 		(select jsonb_array_length(payload->'localizations') from user_drafts where draft_key='seed-crawler:legacy-submitted'),
 		(select jsonb_array_length(rev.snapshot->'localizations') from change_requests req join content_revisions rev on rev.id=req.proposed_revision_id
-			where req.status='pending' and req.metadata ? 'seedCandidateId')`).Scan(&activeLocales, &receiptLocales, &proposedLocales); err != nil {
+			where req.status='pending' and req.entity_type='plugin' and req.metadata ? 'seedCandidateId')`).Scan(&activeLocales, &receiptLocales, &proposedLocales); err != nil {
 		t.Fatal(err)
 	}
 	if activeLocales != 8 || receiptLocales != 1 || proposedLocales != 8 {
 		t.Errorf("legacy locales active/receipt/proposal=%d/%d/%d", activeLocales, receiptLocales, proposedLocales)
 	}
-
+	var recoveredModID, proposalID int64
+	var snapshotBytes []byte
+	if err = pool.QueryRow(ctx, `select cr.entity_id,r.id,r.snapshot from change_requests cr join content_revisions r on r.id=cr.proposed_revision_id
+		where cr.status='pending' and cr.entity_type='mod' and cr.metadata ? 'seedCandidateId'`).Scan(&recoveredModID, &proposalID, &snapshotBytes); err != nil {
+		t.Fatal(err)
+	}
+	var proposal createModRequest
+	if err = json.Unmarshal(snapshotBytes, &proposal); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err = tx.Exec(ctx, `insert into content_localizations(subject_type,subject_id,locale,name,provenance,review_status) values('mod',$1,'fr-FR','Human before approval','human','approved')`, recoveredModID); err != nil {
+			t.Fatal(err)
+		}
+		if err = publishRecoveredModTranslationsTx(ctx, tx, recoveredModID, proposalID, actorID, proposal); err != nil {
+			t.Fatal(err)
+		}
+		var human, generated int
+		if err = tx.QueryRow(ctx, `select count(*) filter(where locale='fr-FR' and name='Human before approval' and provenance='human'),count(*) filter(where provenance='ai' and published_revision_id=$2)
+			from content_localizations where subject_type='mod' and subject_id=$1`, recoveredModID, proposalID).Scan(&human, &generated); err != nil || human != 1 || generated != wantTranslations-1 {
+			t.Fatalf("recovery provenance: human=%d generated=%d error=%v", human, generated, err)
+		}
+		if _, err = tx.Exec(ctx, "update content_localizations set name='changed source' where subject_type='mod' and subject_id=$1 and locale=$2", recoveredModID, proposal.DefaultLocale); err != nil {
+			t.Fatal(err)
+		}
+		if err = publishRecoveredModTranslationsTx(ctx, tx, recoveredModID, proposalID, actorID, proposal); !errors.Is(err, errSeedTranslationSourceChanged) {
+			t.Fatalf("approved stale source: %v", err)
+		}
+	}()
+	var attempts, requests int
+	if err = pool.QueryRow(ctx, `select count(distinct (payload->>'seedAttempt')::int),count(*) from ai_task_logs
+		where event=$1 and payload->>'seedCandidateId'=$2::bigint::text and payload->>'seedLocale'='fr-FR'`, aiRequestBudgetEvent, candidateID).Scan(&attempts, &requests); err != nil || attempts != 2 || requests != 2 {
+		t.Fatalf("paid French attempts must retain both distinct request receipts: %d/%d: %v", attempts, requests, err)
+	}
+	callsBeforeReplacement := aiCalls
+	var oldUID, newUID string
+	var oldCharges int64
+	var legacyID int64
+	if err = pool.QueryRow(ctx, `select c.id,c.bound_draft_id,(select sum(input_tokens+output_tokens+quota_reserved_tokens) from seed_crawler_translation_tasks where candidate_id=c.id)
+		from seed_crawler_candidates c where external_project_id='legacy-active'`).Scan(&legacyID, &oldUID, &oldCharges); err != nil {
+		t.Fatal(err)
+	}
+	if err = pool.QueryRow(ctx, `with original as (delete from user_drafts where public_id=$1 returning *)
+		insert into user_drafts(user_id,draft_key,project_key,project_title,kind,title,edit_url,payload,expires_at)
+		select user_id,draft_key,project_key,project_title,kind,title,edit_url,payload,expires_at from original returning public_id`, oldUID).Scan(&newUID); err != nil || newUID == oldUID {
+		t.Fatalf("replacement: %s %v", newUID, err)
+	}
+	for _, unbound := range []bool{false, true} {
+		if _, err = pool.Exec(ctx, `update seed_crawler_candidates c set translation_source=d.payload,translation_retry_at=now(),bound_draft_id=case when $3 then null else c.bound_draft_id end
+			from user_drafts d where c.id=$1 and d.public_id=$2`, legacyID, newUID, unbound); err != nil {
+			t.Fatal(err)
+		}
+		if err = worker.repairLegacySeedDraft(ctx, legacyID, actor, 10000); err != nil {
+			t.Fatal(err)
+		}
+		var closed bool
+		var retained int64
+		if err = pool.QueryRow(ctx, `select translation_source is null and translation_retry_at='infinity',(select sum(input_tokens+output_tokens+quota_reserved_tokens) from seed_crawler_translation_tasks where candidate_id=c.id)
+			from seed_crawler_candidates c where id=$1`, legacyID).Scan(&closed, &retained); err != nil || !closed || aiCalls != callsBeforeReplacement || retained != oldCharges {
+			t.Fatalf("replacement or unbound recovery crossed original receipt: closed=%v calls=%d charges=%d error=%v", closed, aiCalls, retained, err)
+		}
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -632,6 +633,10 @@ func (s *Server) claimCreator(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if (request.ProofMarkdown == "" && len(proofFiles) == 0) || utf8.RuneCountInString(request.ProofMarkdown) > 10000 {
+		writeError(w, http.StatusBadRequest, "provide a proof attachment or text of at most 10000 characters")
+		return
+	}
 	// Identity claims always require an independent review. Content-review
 	// preferences and administrator status must not self-grant derived project
 	// developer access.
@@ -821,6 +826,11 @@ func (s *Server) reviewCreatorClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.Status == "approved" {
+		if _, err = tx.Exec(r.Context(), `insert into permission_audit_logs(operator_id,target_user_id,action,payload)
+			values($1,$2,'author_claim.approve',jsonb_build_object('claimId',$3::text,'authorId',$4::text))`, claims.Subject, userID, claimPublicID, publicID); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to record author claim approval")
+			return
+		}
 		if _, err = tx.Exec(r.Context(), `update creator_claims set status='rejected',review_note='another claim was approved',
 			reviewed_by=$2,reviewed_at=now() where creator_id=$1 and id<>$3 and status='pending'`, creatorID, claims.Subject, claimID); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to close competing claims")

@@ -109,11 +109,11 @@ func (s *Server) resolveExportResources(ctx context.Context, keys []exportResour
 			select resource.entity_id,entity.public_id,snapshot.revision_id,mod.slug site_id,version.public_id version_public_id,
 				resource.kind_code,snapshot.registry,resource.canonical_id object_id,
 				snapshot.icon_path,snapshot.preview_path,snapshot.names,kind.family resource_kind,
-				revision.minecraft_version,revision.loader,revision.is_active,revision.status,
+				revision.minecraft_version,revision.loader,(`+publicImportRevisionSQL+`) public_source,
 				coalesce(revision.activated_at,revision.created_at) source_time,resource.namespace
 			from game_resources resource
 			join resource_kinds kind on kind.code=resource.kind_code
-			join catalog_entities entity on entity.id=resource.entity_id
+			join catalog_entities entity on entity.id=resource.entity_id and entity.status='active' and entity.archived_at is null
 			join resource_import_snapshots snapshot on snapshot.resource_id=resource.entity_id
 			join catalog_import_revisions revision on revision.id=snapshot.revision_id
 			join mods mod on mod.id=revision.mod_id and (mod.review_status='approved'
@@ -126,7 +126,7 @@ func (s *Server) resolveExportResources(ctx context.Context, keys []exportResour
             or (requested.resource_kind in ('gas','infusion','pigment','slurry')
                 and candidate.kind_code='mekanism.'||requested.resource_kind))
 			and (candidate.revision_id=requested.preferred_revision_id
-				or (candidate.is_active and candidate.status in ('ready','partial')))
+				or candidate.public_source)
 		order by (candidate.revision_id=requested.preferred_revision_id) desc,
             (candidate.kind_code='mekanism.'||requested.resource_kind) desc,
 			(candidate.resource_kind=requested.resource_kind) desc,

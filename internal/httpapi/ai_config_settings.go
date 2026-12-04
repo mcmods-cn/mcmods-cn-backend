@@ -175,6 +175,10 @@ func (s *Server) updateAIConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := normalizeAIConfig(update.aiConfigPayload)
+	if len(payload.Translation.Glossary) > maxAIGlossaryBytes {
+		writeError(w, http.StatusBadRequest, "AI glossary exceeds 1024 bytes")
+		return
+	}
 	if err := validateAIQuotas(payload.Quotas); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

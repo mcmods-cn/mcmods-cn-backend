@@ -783,7 +783,7 @@ func (s *Server) modContentVersion(w http.ResponseWriter, r *http.Request) {
 	var publishedRevisionID *int64
 	if err := s.db.QueryRow(r.Context(), `select status,published_revision_id from mod_content_versions where mod_id=$1 and public_id=$2`, identity.ID, publicID).
 		Scan(&status, &publishedRevisionID); err != nil {
-		writeError(w, http.StatusNotFound, "mod content version not found")
+		writeProjectReadError(w, err, "mod content version")
 		return
 	}
 	if status != "active" {
@@ -1118,7 +1118,7 @@ func (s *Server) modContentTemplate(w http.ResponseWriter, r *http.Request) {
 	var publishedRevisionID *int64
 	if err := s.db.QueryRow(r.Context(), `select builtin,status,published_revision_id from mod_content_templates
 		where public_id=$1 and owner_mod_id=$2`, publicID, identity.ID).Scan(&builtin, &status, &publishedRevisionID); err != nil {
-		writeError(w, http.StatusNotFound, "custom content template not found")
+		writeProjectReadError(w, err, "custom content template")
 		return
 	}
 	if builtin || status != "active" {
@@ -1454,4 +1454,12 @@ func (s *Server) modContentSectionResources(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"section": section, "versionLabel": versionLabel, "categories": categories, "items": resources, "total": total, "limit": limit,
 		"hasMore": hasMore, "nextCursor": nextCursor,
 		"capabilities": modContentCapabilitiesFor(currentClaims(r), identity)})
+}
+
+func writeModContentInputError(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errCatalogEditorInvalid) || errors.Is(err, errCatalogEditorReference) {
+		writeError(w, http.StatusUnprocessableEntity, message)
+		return
+	}
+	writeError(w, http.StatusInternalServerError, "failed to read mod content")
 }

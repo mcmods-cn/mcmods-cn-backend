@@ -25,6 +25,7 @@ func TestCookieMutationRequiresExactOrigin(t *testing.T) {
 			called = false
 			request := httptest.NewRequest(http.MethodPost, "/api/v1/comments", nil)
 			request.AddCookie(&http.Cookie{Name: authSessionCookieName, Value: "cookie"})
+			request.Header.Set("Authorization", " \t ")
 			request.Header.Set("Origin", test.origin)
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
@@ -53,24 +54,34 @@ func TestRequireAuthPreservesSessionWhenAuthenticationStoreUnavailable(t *testin
 		t.Fatal(err)
 	}
 	server := &Server{db: pool, cfg: config.Config{JWTSecret: secret}}
-	called := false
-	handler := server.requireAuth(func(http.ResponseWriter, *http.Request) { called = true })
-	request := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-	request.AddCookie(&http.Cookie{Name: authSessionCookieName, Value: token})
-	response := httptest.NewRecorder()
-	handler(response, request)
-	if response.Code != http.StatusServiceUnavailable || called {
-		t.Fatalf("status=%d called=%v body=%s; want 503 with no protected handler call", response.Code, called, response.Body.String())
-	}
-	if response.Header().Get(authStateHeader) != "" || len(response.Result().Cookies()) != 0 {
-		t.Fatal("temporary authentication storage failure must not invalidate or clear the session")
-	}
-	invalid := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-	invalid.AddCookie(&http.Cookie{Name: authSessionCookieName, Value: "invalid-token"})
-	invalidResponse := httptest.NewRecorder()
-	handler(invalidResponse, invalid)
-	if invalidResponse.Code != http.StatusUnauthorized || called {
-		t.Fatalf("invalid session status=%d called=%v; want 401", invalidResponse.Code, called)
+	for _, entry := range []struct {
+		name       string
+		middleware func(http.HandlerFunc) http.HandlerFunc
+	}{{"required", server.requireAuth}, {"optional", server.optionalAuth}} {
+		t.Run(entry.name, func(t *testing.T) {
+			called := false
+			handler := entry.middleware(func(http.ResponseWriter, *http.Request) { called = true })
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+			request.AddCookie(&http.Cookie{Name: authSessionCookieName, Value: token})
+			response := httptest.NewRecorder()
+			handler(response, request)
+			if response.Code != http.StatusServiceUnavailable || called {
+				t.Fatalf("status=%d called=%v body=%s; want 503 with no protected handler call", response.Code, called, response.Body.String())
+			}
+			if response.Header().Get(authStateHeader) != "" || len(response.Result().Cookies()) != 0 {
+				t.Fatal("temporary authentication storage failure must not invalidate or clear the session")
+			}
+			if entry.name == "optional" {
+				return
+			}
+			invalid := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+			invalid.AddCookie(&http.Cookie{Name: authSessionCookieName, Value: "invalid-token"})
+			invalidResponse := httptest.NewRecorder()
+			handler(invalidResponse, invalid)
+			if invalidResponse.Code != http.StatusUnauthorized || called {
+				t.Fatalf("invalid session status=%d called=%v; want 401", invalidResponse.Code, called)
+			}
+		})
 	}
 }
 

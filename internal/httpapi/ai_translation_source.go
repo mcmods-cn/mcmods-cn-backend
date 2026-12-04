@@ -42,6 +42,12 @@ func verifyClaimedTranslationSourceTx(ctx context.Context, tx pgx.Tx, actor secu
 		if err != nil {
 			return err
 		}
+		if _, _, err = loadEditableContentSubjectTx(ctx, tx, source.PublicID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errCatalogEditorNotFound) {
+				return errAIExecutionPolicy
+			}
+			return err
+		}
 		entityType, err := verifyCatalogTranslationVisibilityTx(ctx, tx, actor, source)
 		if err != nil {
 			return err
@@ -58,6 +64,10 @@ func verifyClaimedTranslationSourceTx(ctx context.Context, tx pgx.Tx, actor secu
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !matches) {
 			return errAIExecutionPolicy
 		}
+		if err != nil {
+			return err
+		}
+		_, err = lockTranslationTargetTx(ctx, tx, source, entityType)
 		return err
 	default:
 		return nil // UI and permission labels are supplied by the authorized enqueuer.
@@ -77,4 +87,37 @@ func verifyCatalogTranslationVisibilityTx(ctx context.Context, tx pgx.Tx, actor 
 		return "", errAIExecutionPolicy
 	}
 	return entity.EntityType, nil
+}
+
+// Use the original task identity and frozen source for both supplier admission and approval.
+// Lock the task before the subject, source and target rows.
+func verifyPendingCatalogTranslationTx(ctx context.Context, tx pgx.Tx, snapshot catalogLocalizationSnapshot) error {
+	var task preparedAITask
+	var status string
+	var actorID, reserved int64
+	err := tx.QueryRow(ctx, `select task_type,payload,status,coalesce(created_by,0),quota_reserved_tokens from ai_tasks
+        where ($1::text is not null and task_uid=$1 or $1::text is null and id=$2) and ($2::bigint is null or id=$2) for share`,
+		snapshot.AITaskPublicID, snapshot.AITaskID).Scan(&task.taskType, &task.rawPayload, &status, &actorID, &reserved)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errAIExecutionPolicy
+	}
+	if err != nil {
+		return err
+	}
+	if status != "completed" || task.taskType != aiTaskContentTranslation {
+		return errAIExecutionPolicy
+	}
+	source, err := decodeContentTranslationTaskPayload(task.rawPayload)
+	if err != nil {
+		return err
+	}
+	if source.EntityID != snapshot.EntityID || source.TargetLocale != snapshot.Locale || source.SourceLocale != snapshot.SourceLocale || source.SourceRevisionNo != snapshot.SourceRevisionNo ||
+		(snapshot.SubjectPublicID != "" && source.PublicID != snapshot.SubjectPublicID) || (source.EntityType != "" && source.EntityType != snapshot.SubjectType) {
+		return errAIExecutionPolicy
+	}
+	actor, err := authorizeAIRequesterTx(ctx, tx, actorID, task.taskType, max(reserved, 1))
+	if err != nil {
+		return err
+	}
+	return verifyClaimedTranslationSourceTx(ctx, tx, actor, task)
 }

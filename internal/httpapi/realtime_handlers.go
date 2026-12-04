@@ -98,8 +98,21 @@ func (hub *realtimeHub) connectionCount() (int, int) {
 	return connections, len(hub.users)
 }
 
+func supportsRealtimeFlush(w http.ResponseWriter) bool {
+	for range 32 {
+		if wrapper, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+			w = wrapper.Unwrap()
+			continue
+		}
+		_, flush := w.(http.Flusher)
+		_, flushError := w.(interface{ FlushError() error })
+		return flush || flushError
+	}
+	return false
+}
+
 func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
-	if _, ok := w.(http.Flusher); !ok {
+	if !supportsRealtimeFlush(w) {
 		writeError(w, http.StatusNotImplemented, "streaming is unavailable")
 		return
 	}
@@ -137,6 +150,7 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	// The ordinary HTTP server limits an entire response to 30 seconds.
 	// Bound each frame separately so waiting between frames consumes no write budget.
 	controller := http.NewResponseController(w)
+	defer func() { _ = controller.SetWriteDeadline(time.Now().Add(realtimeFrameWriteTimeout)) }()
 	writeFrame := func(format string, args ...any) error {
 		err := controller.SetWriteDeadline(time.Now().Add(realtimeFrameWriteTimeout))
 		if err != nil && !errors.Is(err, http.ErrNotSupported) {

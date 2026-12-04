@@ -161,7 +161,7 @@ func (s *Server) catalogRecipes(w http.ResponseWriter, r *http.Request) {
 		left join lateral (select snapshot.*,version.public_id as source_version_public_id from recipe_import_snapshots snapshot
 		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		 join mod_content_versions version on version.id=revision.target_version_id
-		 where snapshot.recipe_id=recipe.entity_id and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')
+		 where snapshot.recipe_id=recipe.entity_id and `+publicImportRevisionSQL+`
 		 order by coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc limit 1) observation on true
 		left join recipe_template_import_snapshots import_template on import_template.id=observation.template_id
 		left join catalog_entities imported_template_entity on imported_template_entity.id=import_template.canonical_template_id
@@ -375,7 +375,7 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 		left join lateral (select snapshot.*,version.public_id as source_version_public_id from recipe_import_snapshots snapshot
 		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		 join mod_content_versions version on version.id=revision.target_version_id
-			where snapshot.recipe_id=recipe.entity_id and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')
+			where snapshot.recipe_id=recipe.entity_id and `+publicImportRevisionSQL+`
 			order by coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc limit 1) observation on true
 		left join recipe_template_import_snapshots import_template on import_template.id=observation.template_id
 		left join catalog_entities imported_template_entity on imported_template_entity.id=import_template.canonical_template_id
@@ -626,9 +626,9 @@ func (s *Server) catalogTagMemberRows(ctx context.Context, tagID int64, primary,
 		left join lateral (select snapshot.registry,snapshot.names,snapshot.revision_id,snapshot.icon_path,mod.slug mod_site_id
 		 from resource_import_snapshots snapshot join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		 join mods mod on mod.id=revision.mod_id where snapshot.resource_id=resource.entity_id
-		 and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')
+		 and `+publicImportRevisionSQL+`
 		 order by (snapshot.icon_path<>'') desc,coalesce(revision.activated_at,revision.created_at) desc limit 1) imported on true
-		join catalog_entities entity on entity.id=resource.entity_id where member.tag_id=$1 and `+publicCatalogEntitySQL("entity", "resource")+` order by member.ordinal`, tagID)
+		join catalog_entities entity on entity.id=resource.entity_id where member.tag_id=$1 and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "resource")+` order by member.ordinal`, tagID)
 	if err != nil {
 		return nil, err
 	}
@@ -645,7 +645,7 @@ func (s *Server) catalogTagMemberRows(ctx context.Context, tagID int64, primary,
 	rows, err = s.db.Query(ctx, `with selected as (
 		select snapshot.id,snapshot.revision_id from tag_import_snapshots snapshot
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		where snapshot.tag_id=$1 and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')
+		where snapshot.tag_id=$1 and `+publicImportRevisionSQL+`
 	), selected_members as (
 		select distinct on(member.resource_id) selected.revision_id,member.resource_id,member.ordinal
 		from selected join tag_import_members member on member.tag_snapshot_id=selected.id
@@ -660,11 +660,11 @@ func (s *Server) catalogTagMemberRows(ctx context.Context, tagID int64, primary,
 	join game_resources resource on resource.entity_id=member.resource_id
 	join catalog_entities entity on entity.id=resource.entity_id
 	left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
-	left join lateral (select candidate.registry,candidate.names,candidate.revision_id,candidate.icon_path from resource_import_snapshots candidate join catalog_import_revisions source_revision on source_revision.id=candidate.revision_id join mods source_mod on source_mod.id=source_revision.mod_id and source_mod.review_status='approved' where source_revision.is_active and source_revision.status in ('ready','partial') and candidate.resource_id=resource.entity_id
+	left join lateral (select candidate.registry,candidate.names,candidate.revision_id,candidate.icon_path from resource_import_snapshots candidate join catalog_import_revisions revision on revision.id=candidate.revision_id where `+publicImportRevisionSQL+` and candidate.resource_id=resource.entity_id
 	 order by (candidate.revision_id=member.revision_id) desc,(candidate.icon_path<>'') desc,candidate.created_at desc limit 1) resource_snapshot on true
 	left join catalog_import_revisions revision on revision.id=resource_snapshot.revision_id
 	left join mods mod on mod.id=revision.mod_id
-	where `+publicCatalogEntitySQL("entity", "resource")+`
+	where entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "resource")+`
 	order by member.ordinal`, tagID)
 	if err != nil {
 		return nil, err
@@ -769,7 +769,7 @@ func (s *Server) catalogRecipeTypesCatalysts(ctx context.Context, typeIDs []int6
 	rows, err = s.db.Query(ctx, `select distinct on (snapshot.recipe_type_id)
 		snapshot.recipe_type_id,snapshot.catalysts,snapshot.revision_id from recipe_type_import_snapshots snapshot
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		where snapshot.recipe_type_id=any($1::bigint[]) and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')
+		where snapshot.recipe_type_id=any($1::bigint[]) and `+publicImportRevisionSQL+`
 		order by snapshot.recipe_type_id,coalesce(revision.activated_at,revision.created_at) desc,
 			revision.created_at desc,snapshot.id desc`, missing)
 	if err != nil {
@@ -833,13 +833,15 @@ func (s *Server) catalogRecipeBindingRows(ctx context.Context, recipeID int64) (
 		coalesce(candidate.definition,'{}'::jsonb),coalesce(icon_file.public_id,''),
 		coalesce(imported.revision_id,''),coalesce(imported.icon_path,'')
 		from recipe_bindings binding join recipe_template_slots slot on slot.id=binding.template_slot_id
-		left join recipe_binding_candidates candidate on candidate.binding_id=binding.id
-		left join game_resources resource on resource.entity_id=candidate.resource_id and exists(select 1 from catalog_entities public_entity where public_entity.id=resource.entity_id and `+publicCatalogEntitySQL("public_entity", "resource")+`)
+		left join recipe_binding_candidates candidate on candidate.binding_id=binding.id and (candidate.resource_id is null or exists(
+			select 1 from catalog_entities public_entity where public_entity.id=candidate.resource_id and public_entity.status='active'
+			and public_entity.archived_at is null and `+publicCatalogEntitySQL("public_entity", "resource")+`))
+		left join game_resources resource on resource.entity_id=candidate.resource_id
 		left join catalog_entities entity on entity.id=resource.entity_id
 		left join catalog_resource_definitions resource_definition on resource_definition.resource_id=resource.entity_id
 		left join oss_files icon_file on icon_file.id=resource_definition.icon_file_id and icon_file.status='active'
-		left join lateral (select source.revision_id,source.icon_path from resource_import_snapshots source join catalog_import_revisions source_revision on source_revision.id=source.revision_id join mods source_mod on source_mod.id=source_revision.mod_id and source_mod.review_status='approved'
-		 where source_revision.is_active and source_revision.status in ('ready','partial') and source.resource_id=resource.entity_id order by (source.icon_path<>'') desc,source.created_at desc limit 1) imported on true
+		left join lateral (select source.revision_id,source.icon_path from resource_import_snapshots source join catalog_import_revisions revision on revision.id=source.revision_id
+		 where `+publicImportRevisionSQL+` and source.resource_id=resource.entity_id order by (source.icon_path<>'') desc,source.created_at desc limit 1) imported on true
 		where binding.recipe_id=$1 order by binding.ordinal,binding.id,candidate.candidate_index`, recipeID)
 	if err != nil {
 		return nil, err
@@ -889,13 +891,15 @@ func (s *Server) catalogImportedRecipeBindingRows(ctx context.Context, snapshotI
 		coalesce(icon_file.public_id,''),coalesce(imported.revision_id,''),coalesce(imported.icon_path,'')
 		from recipe_import_bindings binding
 		join recipe_template_import_slots slot on slot.id=binding.template_slot_id
-		left join recipe_import_binding_candidates candidate on candidate.binding_id=binding.id
-		left join game_resources resource on resource.entity_id=candidate.resource_id and exists(select 1 from catalog_entities public_entity where public_entity.id=resource.entity_id and `+publicCatalogEntitySQL("public_entity", "resource")+`)
+		left join recipe_import_binding_candidates candidate on candidate.binding_id=binding.id and (candidate.resource_id is null or exists(
+			select 1 from catalog_entities public_entity where public_entity.id=candidate.resource_id and public_entity.status='active'
+			and public_entity.archived_at is null and `+publicCatalogEntitySQL("public_entity", "resource")+`))
+		left join game_resources resource on resource.entity_id=candidate.resource_id
 		left join catalog_entities resource_entity on resource_entity.id=resource.entity_id
 		left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
 		left join oss_files icon_file on icon_file.id=definition.icon_file_id and icon_file.status='active'
-		left join lateral (select source.revision_id,source.icon_path from resource_import_snapshots source join catalog_import_revisions source_revision on source_revision.id=source.revision_id join mods source_mod on source_mod.id=source_revision.mod_id and source_mod.review_status='approved'
-		 where source_revision.is_active and source_revision.status in ('ready','partial') and source.resource_id=resource.entity_id order by (source.icon_path<>'') desc,source.created_at desc limit 1) imported on true
+		left join lateral (select source.revision_id,source.icon_path from resource_import_snapshots source join catalog_import_revisions revision on revision.id=source.revision_id
+		 where `+publicImportRevisionSQL+` and source.resource_id=resource.entity_id order by (source.icon_path<>'') desc,source.created_at desc limit 1) imported on true
 		where binding.recipe_snapshot_id=$1 order by binding.ordinal,candidate.alternative_index`, snapshotID)
 	if err != nil {
 		return nil, err

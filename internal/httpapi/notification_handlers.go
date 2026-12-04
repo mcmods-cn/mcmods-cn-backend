@@ -206,6 +206,11 @@ func (s *Server) aiDailyBalance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, balance)
 }
 
+const notificationSourceFingerprintSQL = "sha256(convert_to(jsonb_build_array(n.source_locale,n.title,n.body)::text,'UTF8'))"
+const currentNotificationProjectionSQL = ` from notification_translations p join notifications n on n.id=p.notification_id
+	where n.id=$1 and p.user_id=$2 and (n.recipient_id is null or n.recipient_id=$2) and n.kind<>'system'
+	and p.locale=$3 and p.source_fingerprint=` + notificationSourceFingerprintSQL
+
 func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 	publicID, ok := notificationPublicID(w, r)
 	if !ok {
@@ -246,7 +251,7 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 	var cachedTitle, cachedBody string
 	if err := s.db.QueryRow(
 		r.Context(),
-		`select title, body from notification_translations where notification_id = $1 and user_id = $2 and locale = $3`,
+		`select p.title,p.body`+currentNotificationProjectionSQL,
 		notificationID,
 		claims.Subject,
 		req.TargetLocale,
@@ -281,6 +286,7 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		"targetLocale":   req.TargetLocale,
 		"items":          []map[string]string{{"key": "title", "text": title}, {"key": "body", "text": body}},
 	}
+	freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	rawPayload, _ := json.Marshal(payload)
 	reserved, err := aiTranslationReservationForPayload(aiTaskNotificationTranslation, binding, model, rawPayload)
 	if err != nil {
@@ -389,6 +395,24 @@ func (s *Server) notificationTranslationResult(w http.ResponseWriter, r *http.Re
 		if decodeErr != nil {
 			logAITranslationFailure("notification_result_decode", taskUID, decodeErr)
 			writeError(w, http.StatusInternalServerError, "翻译任务数据损坏")
+			return
+		}
+		var source notificationTranslationPayload
+		if err = json.Unmarshal(payloadRaw, &source); err != nil {
+			writeError(w, 500, "翻译任务数据损坏")
+			return
+		}
+		var current bool
+		err = s.db.QueryRow(r.Context(), `select exists(select 1`+currentNotificationProjectionSQL+` and p.title=$4 and p.body=$5
+			and $6::jsonb->>'sourceLocale'=n.source_locale and ($6::jsonb->'items') @> jsonb_build_array(
+			jsonb_build_object('key','title','text',n.title),jsonb_build_object('key','body','text',n.body)))`,
+			source.NotificationID, claims.Subject, source.TargetLocale, translated["title"], translated["body"], payloadRaw).Scan(&current)
+		if err != nil {
+			writeError(w, 500, "读取通知译文失败")
+			return
+		}
+		if !current {
+			writeAPIError(w, 409, "NOTIFICATION_TRANSLATION_STALE", "通知译文已失效", 0, nil)
 			return
 		}
 		response["translation"] = translated

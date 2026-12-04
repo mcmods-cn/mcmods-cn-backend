@@ -135,17 +135,11 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 	return result
 }
 
-// All enabled site locales receive a concrete seed value. Administrators can
-// replace each translation independently; English is the safe initial value
-// for locales whose product copy has not yet been curated.
 func defaultNotificationTranslations(zhTitle, zhBody, enTitle, enBody string) map[string]localizedNotificationTemplate {
-	result := make(map[string]localizedNotificationTemplate, len(supportedEditableContentLocales))
-	for _, locale := range supportedContentLocaleList() {
-		result[locale] = localizedNotificationTemplate{Title: enTitle, Body: enBody}
+	return map[string]localizedNotificationTemplate{
+		"zh-CN": {Title: zhTitle, Body: zhBody},
+		"en-US": {Title: enTitle, Body: enBody},
 	}
-	result["zh-CN"] = localizedNotificationTemplate{Title: zhTitle, Body: zhBody}
-	result["zh-TW"] = localizedNotificationTemplate{Title: zhTitle, Body: zhBody}
-	return result
 }
 
 func mergeNotificationTemplates(config notificationTemplateConfig) notificationTemplateConfig {
@@ -203,8 +197,38 @@ func loadNotificationTemplateConfig(ctx context.Context, db notificationTemplate
 	if err != nil {
 		return notificationTemplateConfig{}, fmt.Errorf("load notification templates: %w", err)
 	}
+	if _, err = decodeStoredJSONObject(raw, "notification templates"); err != nil {
+		return notificationTemplateConfig{}, err
+	}
 	if err = json.Unmarshal(raw, &config); err != nil {
 		return notificationTemplateConfig{}, fmt.Errorf("decode notification templates: %w", err)
+	}
+	var format struct {
+		Version int `json:"localeFormat"`
+	}
+	if err = json.Unmarshal(raw, &format); err != nil {
+		return notificationTemplateConfig{}, err
+	}
+	if format.Version < 2 {
+		for _, builtin := range defaultNotificationTemplateConfig().Templates {
+			for _, item := range config.Templates {
+				if item.Code != builtin.Code {
+					continue
+				}
+				for locale, value := range item.Translations {
+					if locale == "en-US" || locale == "zh-CN" {
+						continue
+					}
+					source := "en-US"
+					if locale == "zh-TW" {
+						source = "zh-CN"
+					}
+					if value == builtin.Translations[source] {
+						delete(item.Translations, locale)
+					}
+				}
+			}
+		}
 	}
 	return mergeNotificationTemplates(config), nil
 }
@@ -285,7 +309,11 @@ func selectNotificationTemplateForLocale(config notificationTemplateConfig, requ
 	}
 	selectedLocale := requestedLocale
 	selected := definition.Translations[selectedLocale]
-	for _, fallback := range []string{"zh-CN", "en-US"} {
+	fallbacks := []string{"en-US", "zh-CN"}
+	if strings.HasPrefix(requestedLocale, "zh") {
+		fallbacks = []string{"zh-CN", "en-US"}
+	}
+	for _, fallback := range fallbacks {
 		if strings.TrimSpace(selected.Title) != "" && strings.TrimSpace(selected.Body) != "" {
 			break
 		}
@@ -370,7 +398,10 @@ func (s *Server) updateNotificationTemplates(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	raw, _ := json.Marshal(request)
+	raw, _ := json.Marshal(struct {
+		notificationTemplateConfig
+		LocaleFormat int `json:"localeFormat"`
+	}{request, 2})
 	_, err = tx.Exec(r.Context(), `insert into system_settings(key,value,updated_by,updated_at)
 		values($1,$2::jsonb,$3,now())
 		on conflict(key) do update
@@ -428,7 +459,6 @@ func validateNotificationTemplateConfig(config notificationTemplateConfig) error
 	for _, definition := range defaultNotificationTemplateConfig().Templates {
 		producerVariables[definition.Code] = stringSet(definition.Variables...)
 	}
-	locales := supportedContentLocaleList()
 	for _, item := range config.Templates {
 		if item.Code == "" || len(item.Code) > 80 {
 			return errors.New("通知模板 Key 不正确")
@@ -446,9 +476,13 @@ func validateNotificationTemplateConfig(config notificationTemplateConfig) error
 			}
 			allowed[variable] = struct{}{}
 		}
-		for _, locale := range locales {
-			value, ok := item.Translations[locale]
-			if !ok || strings.TrimSpace(value.Title) == "" || strings.TrimSpace(value.Body) == "" {
+		if _, zh := item.Translations["zh-CN"]; !zh {
+			if _, en := item.Translations["en-US"]; !en {
+				return fmt.Errorf("模板 %s 缺少回退语言", item.Code)
+			}
+		}
+		for locale, value := range item.Translations {
+			if !isEditableContentLocale(locale) || strings.TrimSpace(value.Title) == "" || strings.TrimSpace(value.Body) == "" {
 				return fmt.Errorf("模板 %s 缺少 %s 文案", item.Code, locale)
 			}
 			for _, variable := range unresolvedNotificationVariables(value.Title + "\n" + value.Body) {

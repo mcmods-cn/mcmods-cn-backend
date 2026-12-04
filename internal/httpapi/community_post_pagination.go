@@ -196,7 +196,7 @@ func communityPostPageSQL(request communityPostPageRequest) (string, []any) {
 		post.bayesian_rating::text,post.rating_count,post.view_count::text,post.comment_count::text,
 		` + communityPostRelevanceExpression() + `::text
 		from community_post_catalog post join users author on author.id=post.author_id
-		left join oss_files file on file.id=post.cover_file_id and file.status='active'
+		left join oss_files file on file.id=post.cover_file_id and ` + trustedRasterFileSQL + `
 		left join comments accepted on accepted.id=post.accepted_comment_id
 		where post.kind=$1 and ` + communityPostVisibilityPredicateSQL(request) + `
 		and ($4='' or post.search_document @@ websearch_to_tsquery('simple',$4))
@@ -204,7 +204,8 @@ func communityPostPageSQL(request communityPostPageRequest) (string, []any) {
 			on route.internal_id=ref.target_id and route.entity_type=ref.target_type where ref.post_id=post.id
 			and route.public_id=$5 and ` + followProjectTargetVisibilitySQL("route", "$2", "$3") + `))
 		and ($6='' or exists(select 1 from community_post_resource_refs ref join catalog_entities entity
-			on entity.id=ref.resource_id where ref.post_id=post.id and entity.public_id=$6))
+			on entity.id=ref.resource_id where ref.post_id=post.id and entity.public_id=$6 and entity.status='active' and entity.archived_at is null
+			and ` + publicCatalogEntitySQL("entity", "resource") + `))
 		and ($7='' or post.category=$7)
 		and (cardinality($8::text[])=0 or $9='all' and post.minecraft_versions @> $8::text[]
 			or $9='any' and post.minecraft_versions && $8::text[])

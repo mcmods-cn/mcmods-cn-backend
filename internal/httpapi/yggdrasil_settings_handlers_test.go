@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"encoding/json"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +28,19 @@ func TestYggdrasilSettingsRequestDecodesEmbeddedFields(t *testing.T) {
 	}
 	if !request.Enabled || request.ServerName != "Example" || request.TokenTTLHours != 24 || !request.RotatePrivateKey {
 		t.Fatalf("unexpected decoded request: %#v", request)
+	}
+}
+
+func TestYggdrasilRejectsEachRuntimeSettingBeforeSaving(t *testing.T) {
+	for _, key := range []string{"hasPrivateKey", "persistentPrivateKey", "available", "disabledReason"} {
+		t.Run(key, func(t *testing.T) {
+			r := httptest.NewRequest("PUT", "/api/v1/admin/yggdrasil/config", strings.NewReader(`{"revision":"previous","`+key+`":true}`))
+			w := httptest.NewRecorder()
+			(&Server{}).updateYggdrasilConfig(w, r)
+			if w.Code != 400 {
+				t.Fatalf("read-only field %s returned %d", key, w.Code)
+			}
+		})
 	}
 }
 

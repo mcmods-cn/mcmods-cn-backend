@@ -1,6 +1,6 @@
 module mcmods-cn-backend
 
-go 1.26
+go 1.26.0
 
 toolchain go1.26.11
 
@@ -12,7 +12,7 @@ require (
 	github.com/nats-io/nats-server/v2 v2.14.3
 	github.com/nats-io/nats.go v1.52.0
 	github.com/redis/go-redis/v9 v9.17.3
-	golang.org/x/crypto v0.53.0
+	golang.org/x/crypto v0.56.0
 	golang.org/x/image v0.45.0
 	golang.org/x/sync v0.22.0
 	golang.org/x/sys v0.47.0

@@ -1,8 +1,30 @@
 name: Initialize owned CI test database
 description: Install the complete schema and seeds only in the job-local test service
+inputs:
+  postgres-container:
+    description: PostgreSQL service container ID of this job
+    required: true
 runs:
   using: composite
   steps:
+    - name: Register the job-local database for Go integration tests
+      shell: bash
+      env:
+        POSTGRES_CONTAINER: ${{ inputs.postgres-container }}
+      run: |
+        set -eu
+        test "$(docker port "$POSTGRES_CONTAINER" 5432/tcp)" = "127.0.0.1:5432"
+        python3 - <<'PY'
+        import json, os, secrets
+        from pathlib import Path
+        path = Path(os.environ["RUNNER_TEMP"]) / "postgres-test-target.json"
+        owner = secrets.token_hex(16)
+        with path.open("x") as stream:
+            path.chmod(0o600)
+            json.dump({k: os.environ.get(k,"") for k in ("DATABASE_URL", "MCMODS_TEST_DATABASE_URL")} | {"MCMODS_TEST_OWNER":owner,"MCMODS_TEST_PROVISIONER":"github-actions","MCMODS_TEST_POSTGRES_CONTAINER":os.environ["POSTGRES_CONTAINER"]}, stream)
+        with open(os.environ["GITHUB_ENV"], "a") as stream:
+            print(f"MCMODS_TEST_TARGET_FILE={path}", f"MCMODS_TEST_OWNER={owner}", "MCMODS_SKIP_DOTENV=true", sep="\n", file=stream)
+        PY
     - name: Install the supported baseline in the job database
       shell: bash
       env:

@@ -12,6 +12,38 @@ const generation172Definition = "9f860add623943cee7ee7376b8acadaa4de49ef38050b72
 
 const generation173Definition = "74b34a554c133d608e5da561ec4ee999c3e31482759c94cf1d69609e57b9589d"
 
+const generation174Definition = "118bc25e51ba1af11cc59a9bf395712bde07b660fffc52f086157a6ae93761fd"
+
+func generation175UpgradeStatements() []string {
+	return []string{
+		`alter table ai_tasks add column if not exists retry_of_task_uid text`,
+		`create unique index if not exists idx_ai_tasks_business_retry on ai_tasks(retry_of_task_uid) where retry_of_task_uid is not null`,
+		`alter table notification_translations add column if not exists source_fingerprint bytea`,
+		`alter table seed_crawler_candidates add column if not exists bound_draft_id text, add column if not exists processing_run_id bigint, add column if not exists processing_owner text, add column if not exists processing_day date,add column if not exists generated_translations jsonb,add column if not exists generated_source_locale text`,
+		`do $$ begin if not exists(select 1 from pg_attribute where attrelid='seed_crawler_translation_tasks'::regclass and attname='paid_attempt' and not attisdropped) then
+			alter table seed_crawler_translation_tasks add column paid_attempt integer not null default 0;
+			update seed_crawler_translation_tasks set paid_attempt=attempts where status in ('failed','running','completed') and attempts>0;
+			end if; end $$`,
+		`alter table seed_crawler_translation_tasks add column if not exists attempt_reserved_tokens bigint not null default 0 check(attempt_reserved_tokens>=0)`,
+		`create table if not exists seed_translation_receipts(
+			revision_id bigint not null references content_revisions(id) on delete cascade,locale text not null,
+			candidate_id bigint not null,source_locale text not null,source_hash text not null,attempt integer not null,translated jsonb not null,
+			primary key(revision_id,locale))`,
+		`lock table mod_content_sections in share row exclusive mode`,
+		`do $$ declare ordinal_groups bigint; key_groups bigint; begin
+			select count(*) into ordinal_groups from (select 1 from mod_content_sections where parent_id is null
+				group by version_id,ordinal having count(*)>1) duplicates;
+			select count(*) into key_groups from (select 1 from mod_content_sections where parent_id is null and status='active' and system_key<>''
+				group by version_id,system_key having count(*)>1) duplicates;
+			if ordinal_groups+key_groups>0 then
+				raise exception 'duplicate root sections: % ordinal groups, % active system key groups',ordinal_groups,key_groups;
+			end if;
+		end $$`,
+		`create unique index if not exists idx_mod_content_sections_root_ordinal on mod_content_sections(version_id,ordinal) where parent_id is null`,
+		`create unique index if not exists idx_mod_content_sections_root_key on mod_content_sections(version_id,system_key) where parent_id is null and status='active' and system_key<>''`,
+	}
+}
+
 func generation174UpgradeStatements() []string {
 	return []string{
 		`create index idx_comments_report_context_before on comments(target_type,target_id,coalesce(target_version_id,0),created_at desc,id)
@@ -55,6 +87,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	case 173:
 		expected = generation173Definition
 		statements = generation174UpgradeStatements()
+	case 174:
+		expected = generation174Definition
 	default:
 		// The ordinary baseline check handles current and unsupported versions.
 		return nil
@@ -69,6 +103,7 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	if current != recorded {
 		return fmt.Errorf("generation %d database catalog differs from its installed baseline", generation)
 	}
+	statements = append(statements, generation175UpgradeStatements()...)
 	for index, statement := range statements {
 		if _, err = tx.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("upgrade schema generation %d statement %d: %w", generation, index+1, err)

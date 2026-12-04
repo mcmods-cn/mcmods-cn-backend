@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/jackc/pgx/v5"
 
@@ -18,15 +19,19 @@ func (worker *SeedCrawlerWorker) recoverLegacySeedTranslations(ctx context.Conte
 	if cfg.AIDailyTokenBudget <= 0 {
 		return nil
 	}
-	rows, err := worker.server.db.Query(ctx, `with due as (select id from seed_crawler_candidates
+	var ids []int64
+	err := worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `with due as (select id from seed_crawler_candidates
 		where drafted_at is not null and translation_source is not null and project_type=any($1::text[])
 			and translation_retry_at<=now() order by translation_retry_at,id limit $2 for update skip locked)
 		update seed_crawler_candidates c set translation_retry_at=now()+interval '15 minutes'
 		from due where c.id=due.id returning c.id`, cfg.ProjectTypes, cfg.BatchSize)
-	if err != nil {
+		if err != nil {
+			return err
+		}
+		ids, err = pgx.CollectRows(rows, pgx.RowTo[int64])
 		return err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	})
 	if err != nil {
 		return err
 	}
@@ -38,8 +43,11 @@ func (worker *SeedCrawlerWorker) recoverLegacySeedTranslations(ctx context.Conte
 			return err
 		}
 		stats["failed"]++
-		if _, saveErr := worker.server.db.Exec(ctx, `update seed_crawler_candidates set last_error=$2,
-			translation_retry_at=now()+interval '5 minutes' where id=$1 and translation_source is not null`, id, truncateRunes(err.Error(), 1000)); saveErr != nil {
+		if saveErr := worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `update seed_crawler_candidates set last_error=$2,
+			translation_retry_at=now()+interval '5 minutes' where id=$1 and translation_source is not null`, id, truncateRunes(err.Error(), 1000))
+			return err
+		}); saveErr != nil {
 			return errors.Join(err, saveErr)
 		}
 	}
@@ -48,21 +56,23 @@ func (worker *SeedCrawlerWorker) recoverLegacySeedTranslations(ctx context.Conte
 
 func (worker *SeedCrawlerWorker) repairLegacySeedDraft(ctx context.Context, id int64, actor security.Claims, budget int64) error {
 	var draftID, projectType string
+	var original []byte
 	var raw []byte
 	var submitted bool
 	var requestID *int64
-	err := worker.server.db.QueryRow(ctx, `select d.public_id,c.project_type,d.payload,d.submitted_at is not null,d.change_request_id
-		from seed_crawler_candidates c join user_drafts d on d.draft_key='seed-crawler:'||c.external_project_id
+	err := worker.server.db.QueryRow(ctx, `select d.public_id,c.project_type,d.payload,c.translation_source,d.submitted_at is not null,d.change_request_id
+		from seed_crawler_candidates c join user_drafts d on d.public_id=c.bound_draft_id and d.draft_key='seed-crawler:'||c.external_project_id
 		where c.id=$1 and c.translation_source is not null and d.kind='seed_crawler_import' and d.user_id=$2
 		  and (d.submitted_at is not null)=(c.status='submitted') and (d.submitted_at is not null or d.expires_at>now())
 		order by (d.submitted_at is null) desc,d.updated_at desc,d.id desc limit 1`, id, actor.Subject).
-		Scan(&draftID, &projectType, &raw, &submitted, &requestID)
+		Scan(&draftID, &projectType, &raw, &original, &submitted, &requestID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return worker.finishMissingLegacySeedDraft(ctx, id, actor)
 	}
 	if err != nil {
 		return err
 	}
+	draftSnapshot := raw
 	var publicID, aggregate, status string
 	var entityID, baseRevision int64
 	if submitted {
@@ -85,17 +95,27 @@ func (worker *SeedCrawlerWorker) repairLegacySeedDraft(ctx context.Context, id i
 			return err
 		}
 	}
+	originalLocale, originalItems, err := seedDraftTranslationSource(original)
+	if err != nil {
+		return err
+	}
+	currentLocale, currentItems, err := seedDraftTranslationSource(raw)
+	if err != nil {
+		return err
+	}
+	if originalLocale != currentLocale || !reflect.DeepEqual(originalItems, currentItems) {
+		return worker.finishMissingLegacySeedDraft(ctx, id, actor)
+	}
+	sourceFields := make(map[string]string, len(originalItems))
+	for _, item := range originalItems {
+		sourceFields[item["key"]] = item["text"]
+	}
+	ctx = context.WithValue(ctx, seedRecoveryBindingKey{}, seedRecoveryBinding{draftID: draftID, original: original, draftSnapshot: draftSnapshot, revision: baseRevision, entityID: entityID, aggregate: aggregate, projectType: projectType, sourceLocale: originalLocale, sourceFields: sourceFields})
 	translations, err := worker.translateSeedDraft(ctx, id, raw, budget)
 	if err != nil {
 		return err
 	}
-	var added bool
-	for _, result := range translations {
-		if _, ok := result.(map[string]string); ok {
-			added = true
-			break
-		}
-	}
+	generated := generatedSeedTranslations(translations)
 	tx, err := worker.server.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -105,11 +125,14 @@ func (worker *SeedCrawlerWorker) repairLegacySeedDraft(ctx context.Context, id i
 		return err
 	}
 	var open bool
-	if err = tx.QueryRow(ctx, `select translation_source is not null from seed_crawler_candidates where id=$1 for update`, id).Scan(&open); err != nil || !open {
+	if err = tx.QueryRow(ctx, `select translation_source=$2::jsonb and bound_draft_id=$3 from seed_crawler_candidates where id=$1 for update`, id, original, draftID).Scan(&open); err != nil || !open {
 		return err
 	}
 	message := ""
-	if added {
+	if len(generated) > 0 {
+		if _, err = tx.Exec(ctx, `update seed_crawler_candidates set generated_source_locale=$2,generated_translations=coalesce(generated_translations,'{}'::jsonb)||$3::jsonb where id=$1`, id, originalLocale, generated); err != nil {
+			return err
+		}
 		localized, err := applySeedDraftTranslations(projectType, raw, translations)
 		if err != nil {
 			return err
@@ -145,12 +168,17 @@ func (worker *SeedCrawlerWorker) repairLegacySeedDraft(ctx context.Context, id i
 				if err = tx.QueryRow(ctx, `select jsonb_set(snapshot,'{localizations}',$2) from content_revisions where id=$1`, baseRevision, data.Localizations).Scan(&snapshot); err != nil {
 					return err
 				}
-				_, err = createContentRevisionTx(ctx, tx, createContentRevisionParams{EntityType: projectType, EntityID: entityID,
+				created, err := createContentRevisionTx(ctx, tx, createContentRevisionParams{EntityType: projectType, EntityID: entityID,
 					AggregateType: aggregate, AggregateKey: publicID, BaseRevision: &baseRevision, Snapshot: snapshot,
 					ActorID: actor.Subject, Source: "seed_crawler_import", Status: "pending", Reason: "Complete previously interrupted seed translations",
 					Metadata: map[string]any{"seedCandidateId": id}})
 				if err != nil {
 					return err
+				}
+				if projectType == "mod" {
+					if err = recordSeedTranslationsTx(ctx, tx, created.RevisionID, id, draftID); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -168,6 +196,116 @@ func (worker *SeedCrawlerWorker) finishMissingLegacySeedDraft(ctx context.Contex
 		return err
 	}
 	return completeLegacySeedRecovery(ctx, tx, id, "Original seed draft or its approved review is unavailable.")
+}
+
+type seedRecoveryBindingKey struct{}
+type seedRecoveryBinding struct {
+	draftID, aggregate, projectType, sourceLocale string
+	sourceFields                                  map[string]string
+	original, draftSnapshot                       []byte
+	revision, entityID                            int64
+}
+
+func verifySeedSourceForSpendTx(ctx context.Context, tx pgx.Tx, candidateID, actorID int64, locale string) error {
+	lease, _ := ctx.Value(seedCrawlerRunLeaseContextKey{}).(seedCrawlerRunLease)
+	var found bool
+	binding, legacy := ctx.Value(seedRecoveryBindingKey{}).(seedRecoveryBinding)
+	if !legacy {
+		err := tx.QueryRow(ctx, `select coalesce(processing_day=current_date and processing_run_id=$2 and processing_owner=$3,false) from seed_crawler_candidates
+		where id=$1 and drafted_at is null for share`, candidateID, lease.ID, lease.Owner).Scan(&found)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && !found {
+			return errSeedCrawlerLeaseOwnershipLost
+		}
+		return err
+	}
+	err := tx.QueryRow(ctx, `select true from seed_crawler_candidates c join user_drafts d on d.public_id=c.bound_draft_id
+		where c.id=$1 and d.public_id=$2 and c.translation_source=$3::jsonb and d.payload=$4::jsonb and d.user_id=$5
+		and d.kind='seed_crawler_import' and (d.submitted_at is not null or d.expires_at>clock_timestamp()) for share of c,d`,
+		candidateID, binding.draftID, binding.original, binding.draftSnapshot, actorID).Scan(&found)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errAIExecutionPolicy
+	}
+	if err != nil {
+		return err
+	}
+	if binding.revision != 0 {
+		target, err := lockProjectRevisionTargetTx(ctx, tx, binding.aggregate, binding.entityID)
+		if err != nil {
+			return err
+		}
+		if target.reviewStatus != "approved" || !sameRevision(target.publishedRevisionID, &binding.revision) {
+			return errAIExecutionPolicy
+		}
+		if binding.projectType == "mod" {
+			var matches bool
+			err = tx.QueryRow(ctx, `select name=$3 and summary=$4 and content_markdown=$5 and review_status='approved' and not exists(
+				select 1 from content_localizations target where target.subject_type='mod' and target.subject_id=$1 and target.locale=$6)
+				from content_localizations where subject_type='mod' and subject_id=$1 and locale=$2 for share`, binding.entityID, binding.sourceLocale,
+				binding.sourceFields["name"], binding.sourceFields["summary"], binding.sourceFields["bodyMarkdown"], locale).Scan(&matches)
+			if errors.Is(err, pgx.ErrNoRows) || err == nil && !matches {
+				return errAIExecutionPolicy
+			}
+			if err != nil {
+				return err
+			}
+		}
+		_, err = authorizeAutomationProject(ctx, tx, actorID, target.publicID, false, false)
+		return err
+	}
+	return nil
+}
+
+func generatedSeedTranslations(translations map[string]any) map[string]map[string]string {
+	generated := map[string]map[string]string{}
+	for locale, value := range translations {
+		if translated, ok := value.(map[string]string); ok {
+			generated[locale] = translated
+		}
+	}
+	return generated
+}
+
+func recordSeedTranslationsTx(ctx context.Context, tx pgx.Tx, revisionID, candidateID int64, draftID string) error {
+	_, err := tx.Exec(ctx, `insert into seed_translation_receipts(revision_id,locale,candidate_id,source_locale,source_hash,attempt,translated)
+			select $1,t.locale,c.id,c.generated_source_locale,t.source_hash,t.attempts,t.translation_result from seed_crawler_candidates c
+			join seed_crawler_translation_tasks t on t.candidate_id=c.id and t.status='completed' and t.translation_result=c.generated_translations->t.locale
+			where c.id=$2 and c.bound_draft_id=$3 and c.generated_source_locale<>t.locale and t.source_hash<>'' on conflict do nothing`, revisionID, candidateID, draftID)
+	return err
+}
+
+var errSeedTranslationSourceChanged = errors.New("seed translation source has changed")
+
+// Recovery proposes only missing translations. Independent human edits made after
+// the proposal must survive approval even when the parent revision is unchanged.
+func publishRecoveredModTranslationsTx(ctx context.Context, tx pgx.Tx, modID, revisionID, actorID int64, snapshot createModRequest) error {
+	for _, source := range snapshot.Localizations {
+		if source.Locale != snapshot.DefaultLocale {
+			continue
+		}
+		var current bool
+		err := tx.QueryRow(ctx, `select name=$3 and summary=$4 and content_markdown=$5 and review_status='approved'
+     from content_localizations where subject_type='mod' and subject_id=$1 and locale=$2 for share`, modID, source.Locale, source.Name, source.Summary, source.ContentMarkdown).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !current) {
+			return errSeedTranslationSourceChanged
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `insert into content_localizations(subject_type,subject_id,locale,name,summary,content_markdown,provenance,source_locale,revision_no,editable,review_status,published_revision_id,updated_by)
+   select 'mod',$1,r.locale,r.translated->>'name',coalesce(r.translated->>'summary',''),coalesce(r.translated->>'bodyMarkdown',''),'ai',r.source_locale,1,true,'approved',$2,$3
+   from seed_translation_receipts r where r.revision_id=$2 and r.source_locale=$4 order by r.locale
+   on conflict(subject_type,subject_id,locale) do nothing`, modID, revisionID, actorID, source.Locale)
+		return err
+	}
+	return errSeedTranslationSourceChanged
+}
+
+func markPublishedSeedTranslationsTx(ctx context.Context, tx pgx.Tx, modID, revisionID int64) error {
+	_, err := tx.Exec(ctx, `update content_localizations l set provenance='ai',source_locale=r.source_locale
+		from seed_translation_receipts r where r.revision_id=$2 and l.published_revision_id=r.revision_id
+		and l.subject_type='mod' and l.subject_id=$1 and l.locale=r.locale and l.revision_no=1 and l.provenance='human'
+		and l.name=r.translated->>'name' and l.summary=coalesce(r.translated->>'summary','') and l.content_markdown=coalesce(r.translated->>'bodyMarkdown','')`, modID, revisionID)
+	return err
 }
 
 func completeLegacySeedRecovery(ctx context.Context, tx pgx.Tx, id int64, message string) error {

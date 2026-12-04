@@ -54,6 +54,11 @@ func authorizeAITaskExecutionTx(ctx context.Context, tx pgx.Tx) (security.Claims
 	if status != "running" || started == nil || !started.Equal(run.Started) {
 		return actor, errAITaskExecutionLost
 	}
+	return authorizeAIRequesterTx(ctx, tx, actor.Subject, taskType, reserved)
+}
+
+func authorizeAIRequesterTx(ctx context.Context, tx pgx.Tx, actorID int64, taskType string, reserved int64) (security.Claims, error) {
+	actor := security.Claims{Subject: actorID}
 	err := tx.QueryRow(ctx, `select public_id from users where id=$1 and status='active' for share`, actor.Subject).Scan(&actor.PublicSubject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return actor, errAIExecutionPolicy
@@ -143,6 +148,14 @@ func recoverAITaskOutboxTx(ctx context.Context, tx pgx.Tx, staleAfter time.Durat
 	rows.Close()
 	for _, task := range tasks {
 		if task.Status == "running" {
+			tag, closeErr := tx.Exec(ctx, `update ai_tasks set status='failed',error='provider outcome unknown; explicit retry required',finished_at=now(),updated_at=now()
+				where id=$1 and (input_tokens+output_tokens>0 or exists(select 1 from ai_task_logs where event=$2 and payload->>'taskId'=$1::bigint::text))`, task.ID, aiRequestBudgetEvent)
+			if closeErr != nil {
+				return 0, closeErr
+			}
+			if tag.RowsAffected() == 1 {
+				continue
+			}
 			if _, err = tx.Exec(ctx, `update ai_tasks set status='retrying',started_at=null,finished_at=null,
 				error='',queued_at=now(),updated_at=now() where id=$1 and status='running'`, task.ID); err != nil {
 				return 0, err

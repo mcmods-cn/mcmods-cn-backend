@@ -65,6 +65,7 @@ func TestTEST043ContentAIWorkerFailureSuccessAndDuplicateDeliveryIntegration(t *
 	aiConfig.Providers[0].BaseURL = provider.URL
 	aiConfig.Providers[0].APIKey = "test043-provider-key"
 	aiConfig.Models[0].Enabled = true
+	aiConfig.Models[0].InputPricePerMillion, aiConfig.Models[0].OutputPricePerMillion = 1, 2
 	for index := range aiConfig.TaskModels {
 		if aiConfig.TaskModels[index].TaskType == aiTaskContentTranslation {
 			aiConfig.TaskModels[index].ModelKey = "openai/gpt-4.1-mini"

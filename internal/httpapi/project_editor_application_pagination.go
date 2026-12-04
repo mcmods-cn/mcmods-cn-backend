@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -29,16 +30,23 @@ type projectEditorApplicationPageCursor struct {
 }
 
 func parseProjectEditorApplicationPageRequest(values url.Values) (projectEditorApplicationPageRequest, error) {
+	return parseScopedEditorApplicationPage(values, 0, 0)
+}
+
+func parseScopedEditorApplicationPage(values url.Values, routeID, userID int64) (projectEditorApplicationPageRequest, error) {
+	if routeID != 0 && userID <= 0 {
+		return projectEditorApplicationPageRequest{}, errors.New("applicant required")
+	}
 	for key, entries := range values {
 		if (key != "status" && key != "limit" && key != "cursor") || len(entries) != 1 {
 			return projectEditorApplicationPageRequest{}, errors.New("invalid editor application page")
 		}
 	}
 	status := strings.ToLower(strings.TrimSpace(values.Get("status")))
-	if status == "" {
+	if status == "" && routeID == 0 {
 		status = "pending"
 	}
-	if status != "pending" && status != "approved" && status != "rejected" && status != "withdrawn" {
+	if status != "" && status != "pending" && status != "approved" && status != "rejected" && status != "withdrawn" {
 		return projectEditorApplicationPageRequest{}, errors.New("invalid editor application status")
 	}
 	limit, validLimit := parsePageLimit(values.Get("limit"), 50, 100)
@@ -46,6 +54,9 @@ func parseProjectEditorApplicationPageRequest(values url.Values) (projectEditorA
 		return projectEditorApplicationPageRequest{}, errors.New("invalid editor application page size")
 	}
 	scope := projectEditorApplicationPageScope(status, limit)
+	if routeID != 0 {
+		scope = projectEditorApplicationPageScope(fmt.Sprintf("applicant:%d:%d:%s", routeID, userID, status), limit)
+	}
 	cursor, err := decodeProjectEditorApplicationPageCursor(values.Get("cursor"), scope)
 	if err != nil {
 		return projectEditorApplicationPageRequest{}, err

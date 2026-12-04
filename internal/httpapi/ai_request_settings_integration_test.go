@@ -26,6 +26,7 @@ func TestAIProviderAdmissionUsesCurrentSettingsIntegration(t *testing.T) {
 	cfg := defaultAIConfig()
 	cfg.Providers[0].Enabled, cfg.Providers[0].BaseURL, cfg.Providers[0].APIKey = true, provider.URL, "fixture"
 	cfg.Models[0].Enabled = true
+	cfg.Models[0].InputPricePerMillion, cfg.Models[0].OutputPricePerMillion = 1, 2
 	cfg.TaskModels[1].ModelKey = "openai/" + cfg.Models[0].Model
 	save := func() {
 		t.Helper()

@@ -16,7 +16,7 @@ func TestSEC002GoDependencyAuditIsAnArchivedReleaseGate(t *testing.T) {
 	for _, required := range []string{
 		"pull_request:",
 		"schedule:",
-		"govulncheck@v1.7.0",
+		"govulncheck@v1.8.0",
 		"govulncheck -format json ./...",
 		"govulncheck -mode=convert < security-reports/govulncheck.json",
 		"continue-on-error: true",

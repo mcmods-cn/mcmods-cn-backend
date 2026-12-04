@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -120,12 +121,11 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 	}
 	claims := currentClaims(r)
 	if r.Method == http.MethodGet {
-		items, listErr := queryProjectEditorApplications(r.Context(), s.db, 0, target.RouteID, claims.Subject, "")
-		if listErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to load editor applications")
+		if claims.Subject <= 0 || target.RouteID <= 0 {
+			writeError(w, http.StatusForbidden, "authenticated applicant required")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		s.writeProjectEditorApplicationPage(w, r, target.RouteID, claims.Subject)
 		return
 	}
 	var request createProjectEditorApplicationRequest
@@ -135,7 +135,7 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 	}
 	request.ProofMarkdown = strings.TrimSpace(request.ProofMarkdown)
 	request.AttachmentIDs = uniquePublicIDs(request.AttachmentIDs)
-	if request.ProofMarkdown == "" || len(request.ProofMarkdown) > 10000 || len(request.AttachmentIDs) > 10 {
+	if request.ProofMarkdown == "" || utf8.RuneCountInString(request.ProofMarkdown) > 10000 || len(request.AttachmentIDs) > 10 {
 		writeError(w, http.StatusBadRequest, "proof is required and at most 10 attachments are allowed")
 		return
 	}
@@ -218,12 +218,16 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) adminProjectEditorApplications(w http.ResponseWriter, r *http.Request) {
-	request, err := parseProjectEditorApplicationPageRequest(r.URL.Query())
+	s.writeProjectEditorApplicationPage(w, r, 0, 0)
+}
+
+func (s *Server) writeProjectEditorApplicationPage(w http.ResponseWriter, r *http.Request, routeID, userID int64) {
+	request, err := parseScopedEditorApplicationPage(r.URL.Query(), routeID, userID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	items, hasMore, err := queryProjectEditorApplicationPage(r.Context(), s.db, request)
+	items, hasMore, err := queryProjectEditorApplicationsBounded(r.Context(), s.db, 0, routeID, userID, request.Status, request.Cursor, request.Limit+1, request.Limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load editor applications")
 		return
