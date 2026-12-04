@@ -164,7 +164,66 @@ func (s *Server) seedCrawlerCandidateDetail(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, "读取爬虫候选详情失败")
 		return
 	}
+	rows, err := s.db.Query(r.Context(), `select task.locale,task.status,task.attempts,
+		task.paid_attempt=task.attempts and task.paid_attempt>0 and (task.status='failed' or (task.status='running' and task.retry_at<=now()))
+		from seed_crawler_translation_tasks task join seed_crawler_candidates c on c.id=task.candidate_id
+		where c.external_project_id=$1 and task.locale=any($2::text[]) order by task.locale`, externalProjectID, supportedContentLocaleList())
+	if err == nil {
+		item.Translations, err = pgx.CollectRows(rows, pgx.RowToStructByPos[seedTranslationProgress])
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取翻译进度失败")
+		return
+	}
 	writeBoundedCatalogJSON(w, item)
+}
+
+func (s *Server) retrySeedTranslation(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, locale := r.PathValue("id"), r.PathValue("locale")
+	var actorErr error
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		actor, err := resolveCurrentWriteActorTx(ctx, tx, currentClaims(r))
+		if err != nil {
+			actorErr = err
+			return err
+		}
+		if !claimsAllow(actor, "seed_crawler.run") {
+			return errAIExecutionPolicy
+		}
+		var candidate int64
+		if err = tx.QueryRow(ctx, `select id from seed_crawler_candidates where external_project_id=$1 for update`, id).Scan(&candidate); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `update seed_crawler_translation_tasks set status='pending',retry_at=now(),updated_at=now()
+			where candidate_id=$1 and locale=$2 and paid_attempt=attempts and paid_attempt>0
+			and (status='failed' or (status='running' and retry_at<=now()))`, candidate, locale)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errAITaskDeliveryRetryUnavailable
+		}
+		if _, err = tx.Exec(ctx, `update seed_crawler_candidates set translation_retry_at=now() where id=$1`, candidate); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,payload) values('security','warn',$1,'seed_translation_retry',$2,jsonb_build_object('locale',$3::text))`, actor.Subject, id, locale)
+		return err
+	})
+	switch {
+	case actorErr != nil:
+		writeCurrentWriteActorFailure(w, actorErr)
+	case errors.Is(err, errAIExecutionPolicy):
+		writeError(w, 403, "缺少爬虫运行权限")
+	case errors.Is(err, pgx.ErrNoRows):
+		writeError(w, 404, "候选不存在")
+	case errors.Is(err, errAITaskDeliveryRetryUnavailable):
+		writeError(w, 409, "该语言尚无可重试的付费尝试")
+	case err != nil:
+		writeError(w, 500, "恢复候选翻译失败")
+	default:
+		writeJSON(w, 202, map[string]string{"externalProjectId": id, "locale": locale, "status": "pending"})
+	}
 }
 
 func (s *Server) adminSeedCrawlerCandidates(w http.ResponseWriter, r *http.Request) {

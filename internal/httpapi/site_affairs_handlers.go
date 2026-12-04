@@ -70,18 +70,18 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		var title, body, pageStatus, translationStatus string
 		var revision int64
-		err := s.db.QueryRow(r.Context(), `select translation.title,translation.body_markdown,page.status,translation.status,translation.revision
-			from site_pages page join site_page_translations translation on translation.page_id=page.id
-			where page.code='about' and translation.locale=$1`, locale).Scan(&title, &body, &pageStatus, &translationStatus, &revision)
+		err := s.db.QueryRow(r.Context(), `select coalesce(translation.title,''),coalesce(translation.body_markdown,''),page.status,coalesce(translation.status,'draft'),coalesce(translation.revision,0)
+			from site_pages page left join site_page_translations translation on translation.page_id=page.id and translation.locale=$1
+			where page.code='about'`, locale).Scan(&title, &body, &pageStatus, &translationStatus, &revision)
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "title": "", "bodyMarkdown": "", "status": "draft", "revision": 0})
+			writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "title": "", "bodyMarkdown": "", "status": "draft", "translationStatus": "draft", "pageStatus": "draft", "revision": 0})
 			return
 		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "读取站务页面失败")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "title": title, "bodyMarkdown": body, "status": pageStatus, "translationStatus": translationStatus, "revision": revision})
+		writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "title": title, "bodyMarkdown": body, "status": translationStatus, "pageStatus": pageStatus, "translationStatus": translationStatus, "revision": revision})
 		return
 	}
 	var request updateSitePageRequest
@@ -110,8 +110,8 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	var pageID int64
-	err = tx.QueryRow(r.Context(), `insert into site_pages(code,status,updated_by,published_revision) values('about','published',$1,case when $2::boolean then 1 else 0 end)
-		on conflict(code) do update set status='published',updated_by=excluded.updated_by,updated_at=now(),published_revision=site_pages.published_revision+case when $2::boolean then 1 else 0 end returning id`, currentClaims(r).Subject, request.Publish).Scan(&pageID)
+	err = tx.QueryRow(r.Context(), `insert into site_pages(code,status,updated_by,published_revision) values('about','draft',$1,case when $2::boolean then 1 else 0 end)
+		on conflict(code) do update set updated_by=excluded.updated_by,updated_at=now(),published_revision=site_pages.published_revision+case when $2::boolean then 1 else 0 end returning id`, currentClaims(r).Subject, request.Publish).Scan(&pageID)
 	var revision int64
 	if err == nil && *request.BaseRevision == 0 {
 		err = tx.QueryRow(r.Context(), `insert into site_page_translations(page_id,locale,title,body_markdown,status,revision,updated_by)
@@ -145,6 +145,10 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	var pageStatus string
+	if err == nil {
+		err = tx.QueryRow(r.Context(), `update site_pages set status=case when exists(select 1 from site_page_translations where page_id=$1 and status='published') then 'published' else 'draft' end where id=$1 returning status`, pageID).Scan(&pageStatus)
+	}
 	if err == nil {
 		if err = enqueueRequestActivityTx(r, tx); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to persist site affairs activity")
@@ -159,7 +163,7 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 	s.writeAppLog(r.Context(), "admin_operation", "info", "site_affairs.about.update", locale, currentClaims(r).Subject, r, 200, 0, map[string]any{
 		"published": request.Publish, "baseRevision": *request.BaseRevision, "revision": revision,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "status": status, "revision": revision})
+	writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "status": status, "translationStatus": status, "pageStatus": pageStatus, "revision": revision})
 }
 
 func (s *Server) publicSiteChangelogs(w http.ResponseWriter, r *http.Request) {

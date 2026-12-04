@@ -160,20 +160,16 @@ type activityStore interface {
 	DurableBacklog(context.Context) (int64, *time.Time, error)
 }
 
-type closeRequest struct {
-	ctx  context.Context
-	done chan error
-}
-
 type Monitor struct {
 	store    activityStore
 	options  Options
 	incoming chan Event
-	close    chan closeRequest
+	close    chan struct{}
 	wake     chan struct{}
 	stopped  chan struct{}
 
 	closeOnce sync.Once
+	closeErr  error // Published by closing stopped.
 	closed    atomic.Bool
 	metrics   monitorMetrics
 }
@@ -186,7 +182,7 @@ func newMonitor(store activityStore, options Options) *Monitor {
 	options = normalizeOptions(options)
 	monitor := &Monitor{
 		store: store, options: options, incoming: make(chan Event, options.QueueCapacity),
-		close: make(chan closeRequest, 1), wake: make(chan struct{}, 1), stopped: make(chan struct{}),
+		close: make(chan struct{}), wake: make(chan struct{}, 1), stopped: make(chan struct{}),
 	}
 	monitor.metrics.lastError.Store("")
 	if store == nil {
@@ -272,20 +268,16 @@ func (m *Monitor) Close(ctx context.Context) error {
 	if m == nil || m.store == nil {
 		return nil
 	}
-	var result error
 	m.closeOnce.Do(func() {
 		m.closed.Store(true)
-		done := make(chan error, 1)
-		// Queue the one shutdown request even when the caller's deadline has
-		// expired. A busy worker must still exit after its bounded write ends.
-		m.close <- closeRequest{ctx: ctx, done: done}
-		select {
-		case result = <-done:
-		case <-ctx.Done():
-			result = ctx.Err()
-		}
+		close(m.close)
 	})
-	return result
+	select {
+	case <-m.stopped:
+		return m.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *Monitor) run() {
@@ -319,13 +311,15 @@ func (m *Monitor) run() {
 			if !now.Before(durableRetryAt) {
 				durableRetryAt, durableRetryDelay = m.drainDurable(durableRetryDelay)
 			}
-		case request := <-m.close:
+		case <-m.close:
 			for {
 				select {
 				case event := <-m.incoming:
 					pending = append(pending, event)
 				default:
-					request.done <- m.flushAll(request.ctx, pending)
+					ctx, cancel := context.WithTimeout(context.Background(), m.options.WriteTimeout)
+					m.closeErr = m.flushAll(ctx, pending)
+					cancel()
 					return
 				}
 			}

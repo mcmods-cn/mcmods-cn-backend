@@ -233,7 +233,7 @@ func writeModContentLayoutPreparationError(w http.ResponseWriter, err error) {
 			})
 		return
 	}
-	writeError(w, http.StatusUnprocessableEntity, "invalid content category tree or resource assignment")
+	writeModContentInputError(w, err, "invalid content category tree or resource assignment")
 }
 
 func (s *Server) prepareModContentLayout(ctx context.Context, modID, versionID int64, edit *modContentLayoutEdit) error {
@@ -361,13 +361,13 @@ func (s *Server) prepareModContentLayout(ctx context.Context, modID, versionID i
 	if len(resourcePublicIDs) > 0 {
 		var templateDefinition []byte
 		if err = loadModContentSectionDefinition(ctx, s.db, modID, versionID, edit.RootSectionPublicID, &templateDefinition); err != nil {
-			return errCatalogEditorInvalid
+			return err
 		}
 		var template struct {
 			ResourceKinds []string `json:"resourceKinds"`
 		}
 		if err = json.Unmarshal(templateDefinition, &template); err != nil {
-			return errCatalogEditorInvalid
+			return err
 		}
 		allowedKinds := make(map[string]struct{}, len(template.ResourceKinds))
 		for _, kindCode := range template.ResourceKinds {
@@ -398,7 +398,7 @@ func (s *Server) prepareModContentLayout(ctx context.Context, modID, versionID i
 			where entity.public_id=any($1::text[]) and entity.status='active'`,
 			resourcePublicIDs, modID, versionID)
 		if queryErr != nil {
-			return errCatalogEditorInvalid
+			return queryErr
 		}
 		identities := make(map[string]modContentLayoutResourceIdentity, len(resourcePublicIDs))
 		for rows.Next() {
@@ -407,7 +407,7 @@ func (s *Server) prepareModContentLayout(ctx context.Context, modID, versionID i
 			if err = rows.Scan(&publicID, &identity.KindCode, &identity.CanonicalID,
 				&identity.BlockRepresentativeID, &identity.BlockRepresentativePublicID); err != nil {
 				rows.Close()
-				return errCatalogEditorInvalid
+				return err
 			}
 			if len(allowedKinds) > 0 {
 				if _, allowed := allowedKinds[identity.KindCode]; !allowed {
@@ -419,7 +419,7 @@ func (s *Server) prepareModContentLayout(ctx context.Context, modID, versionID i
 		}
 		if err = rows.Err(); err != nil {
 			rows.Close()
-			return errCatalogEditorInvalid
+			return err
 		}
 		rows.Close()
 		if len(identities) != len(resourcePublicIDs) {

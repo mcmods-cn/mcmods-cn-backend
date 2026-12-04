@@ -3,7 +3,6 @@ package activity
 import (
 	"context"
 	"database/sql"
-	"log"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -65,10 +64,15 @@ func (store *postgresStore) WriteBestEffort(ctx context.Context, events []Event)
 	if err = writeSiteActivityBatch(ctx, tx, events); err != nil {
 		return err
 	}
+	if err = store.processDurableProjections(ctx, tx, events); err != nil {
+		return err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
-	store.processBestEffortProjections(ctx, events)
+	if store.processor != nil {
+		store.processor.ActivityBatchCommitted(ctx, events)
+	}
 	return nil
 }
 
@@ -176,14 +180,6 @@ func (store *postgresStore) PoolSnapshot() PoolSnapshot {
 		MaxConns: stats.MaxConns(), TotalConns: stats.TotalConns(), AcquiredConns: stats.AcquiredConns(),
 		IdleConns: stats.IdleConns(), EmptyAcquireCount: stats.EmptyAcquireCount(),
 		CanceledAcquireCount: stats.CanceledAcquireCount(), AcquireDurationMs: stats.AcquireDuration().Milliseconds(),
-	}
-}
-
-func (store *postgresStore) processBestEffortProjections(ctx context.Context, events []Event) {
-	if store.processor != nil {
-		if err := store.processor.ProcessActivityBatch(ctx, events); err != nil {
-			log.Printf("process activity batch: %v", err)
-		}
 	}
 }
 

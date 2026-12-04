@@ -117,3 +117,41 @@ func (worker *ProjectAutomationWorker) recoverExpiredLeases(ctx context.Context)
 	}
 	return tx.Commit(ctx)
 }
+
+func (worker *ProjectAutomationWorker) startLeaseHeartbeat(parent context.Context, job projectAutomationJob, ttl time.Duration) (context.Context, func() error) {
+	ctx, cancel := context.WithCancelCause(parent)
+	done := make(chan error, 1)
+	go func() {
+		ticker := time.NewTicker(ttl / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				done <- context.Cause(ctx)
+				return
+			case <-ticker.C:
+				renew, stop := context.WithTimeout(ctx, ttl/3)
+				tag, err := worker.mutateProjectAutomationRun(renew, job, `update project_auto_update_runs run
+					set lease_expires_at=clock_timestamp()+$2::interval from project_auto_update_settings setting
+					where run.id=$1 and setting.id=run.setting_id and setting.updated_at=run.leased_configured_at`, job.RunID, pgInterval(ttl))
+				stop()
+				if err == nil && tag.RowsAffected() != 1 {
+					err = errProjectAutomationLeaseLost
+				}
+				if err != nil {
+					cancel(err)
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() error {
+		cancel(context.Canceled)
+		err := <-done
+		if errors.Is(err, context.Canceled) && parent.Err() == nil {
+			return nil
+		}
+		return err
+	}
+}

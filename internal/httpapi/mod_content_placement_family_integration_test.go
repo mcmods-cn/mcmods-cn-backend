@@ -9,7 +9,7 @@ func TestReviewedResourceMoveKeepsOtherResourceFamiliesIntegration(t *testing.T)
 	f := newTEST013Fixture(t)
 	version := f.version(t, f.editor, "test013-mod", "1.21.1 / NeoForge")
 	items := f.section(t, version.PublicID, f.builtin(t, "item_block"))
-	fluids := f.section(t, version.PublicID, f.builtin(t, "fluid"))
+	fluids := f.sectionAt(t, version.PublicID, f.builtin(t, "fluid"), 1)
 	const projectPath = "/api/v1/mods/test013-mod"
 	patch := modContentLayoutPatch{
 		VersionPublicID: version.PublicID, RootSectionPublicID: fluids.PublicID,

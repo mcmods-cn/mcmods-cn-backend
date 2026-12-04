@@ -27,6 +27,14 @@ func TestSeedCrawlerDailyImportsCountFirstCommittedDraftAcrossWorkers(t *testing
 	if _, err := pool.Exec(ctx, "update seed_crawler_configs set daily_limit=1 where id"); err != nil {
 		t.Fatal(err)
 	}
+	var actor int64
+	if err := pool.QueryRow(ctx, `insert into users(username,email,password_hash) values('slotowner','slotowner@example.invalid','fixture') returning id`).Scan(&actor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `update seed_crawler_runs set status='running',actor_id=$1,lease_owner='fixture',lease_expires_at=now()+interval '2 minutes' where id=$2`, actor, runID); err != nil {
+		t.Fatal(err)
+	}
+	ctx = withSeedCrawlerRunLease(ctx, runID, "fixture")
 	candidate := func(externalID string) int64 {
 		t.Helper()
 		item, err := worker.upsertSeedCrawlerCandidate(ctx, runID, "mod", seedModrinthHit{ProjectID: externalID, Title: "Example mod"}, true)

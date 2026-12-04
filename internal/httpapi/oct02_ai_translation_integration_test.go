@@ -65,7 +65,7 @@ func oct02AITestPool(t *testing.T) *pgxpool.Pool {
 		 provider text not null default 'openai',model text not null default 'fixture',status text not null default 'queued',payload jsonb not null default '{}',
 		 result jsonb not null default '{}',error text not null default '',created_by bigint default 42,started_at timestamptz,finished_at timestamptz,
 		 updated_at timestamptz not null default now(),created_at timestamptz not null default now(),input_tokens bigint not null default 0,
-		 output_tokens bigint not null default 0,cost_micros bigint not null default 0,quota_reserved_tokens bigint not null default 100);
+		 retry_of_task_uid text,output_tokens bigint not null default 0,cost_micros bigint not null default 0,quota_reserved_tokens bigint not null default 100);
 		create table ai_task_logs(id bigint generated always as identity primary key,task_id bigint,level text,event text,message text,
 		 payload jsonb not null default '{}',created_at timestamptz not null default now());
 		create table app_logs(category text,level text,actor_id bigint references users(id) on delete set null,
@@ -74,7 +74,7 @@ func oct02AITestPool(t *testing.T) *pgxpool.Pool {
 		create table notifications(id bigint primary key,recipient_id bigint,title text,body text,kind text,
             revision_xid xid8 not null default pg_current_xact_id());
 		create table notification_translations(notification_id bigint,user_id bigint,locale text,title text,body text,
-		 created_at timestamptz default now(),primary key(notification_id,user_id,locale));
+		 source_fingerprint bytea,created_at timestamptz default now(),primary key(notification_id,user_id,locale));
 		create table community_posts(id bigint primary key,published_revision_id bigint,status text,review_status text);
 		create table community_post_translations(post_id bigint,locale text,title text,body_markdown text,source_revision_id bigint,ai_task_id bigint,
 		 updated_at timestamptz default now(),primary key(post_id,locale));
@@ -207,6 +207,7 @@ func TestOCT02AIWorkerClaimAndNotificationPersistenceIntegration(t *testing.T) {
 	cfg.Models[0].Enabled = true
 	cfg.Models[0].Model = "fixture"
 	cfg.Models[0].MaxOutputTokens = 100
+	cfg.Models[0].InputPricePerMillion, cfg.Models[0].OutputPricePerMillion = 1, 2
 	for i := range cfg.TaskModels {
 		cfg.TaskModels[i].ModelKey = "openai/fixture"
 	}
@@ -222,7 +223,7 @@ func TestOCT02AIWorkerClaimAndNotificationPersistenceIntegration(t *testing.T) {
 	}
 	var taskID int64
 	if err = pool.QueryRow(context.Background(), `insert into ai_tasks(task_uid,task_type,payload,quota_reserved_tokens) values('ai-fixture',$1,
-	 '{"notificationId":17,"targetLocale":"zh-CN","items":[{"key":"title","text":"Hello {name}"},{"key":"body","text":"Body"}]}',5000) returning id`, aiTaskNotificationTranslation).Scan(&taskID); err != nil {
+	 '{"notificationId":17,"sourceLocale":"en-US","targetLocale":"zh-CN","items":[{"key":"title","text":"Hello {name}"},{"key":"body","text":"Body"}]}',5000) returning id`, aiTaskNotificationTranslation).Scan(&taskID); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(aiTaskMessage{TaskID: taskID, TaskUID: "ai-fixture", TaskType: aiTaskNotificationTranslation})
@@ -257,13 +258,13 @@ func TestAIQueuedCatalogSourceChecksVisibilityRevisionAndTextIntegration(t *test
 	if _, err := pool.Exec(ctx, `alter table public_routes add column canonical_path text;
 		alter table content_localizations add column summary text default '',add column content_markdown text default '';
 		create table blueprints(id bigint,status text,review_status text);
-		create table skin_assets(id bigint,status text,review_status text,visibility text);
+		create table skin_assets(id bigint,status text,review_status text,visibility text,owner_id bigint not null);
 		create table catalog_entities(id bigint,public_id text,status text,archived_at timestamptz);
 		create table recipe_layout_templates(entity_id bigint,recipe_type_id bigint);
 		create table recipes(entity_id bigint,recipe_type_id bigint);
 		insert into public_routes values(7,'s00000007','skin','/skins/s00000007');
 		insert into content_subjects values(7,'skin','en-US');
-		insert into skin_assets values(7,'active','approved','public');
+		insert into skin_assets(id,status,review_status,visibility,owner_id) values(7,'active','approved','public',77);
 		insert into content_localizations(subject_id,subject_type,locale,revision_no,review_status,name)
 		values(7,'skin','en-US',3,'approved','Example skin')`); err != nil {
 		t.Fatal(err)

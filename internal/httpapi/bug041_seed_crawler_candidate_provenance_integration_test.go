@@ -49,14 +49,21 @@ func TestBUG041SeedCrawlerCandidateTracksCurrentObservationRunIntegration(t *tes
 		t.Fatal(err)
 	}
 
+	var actor int64
+	if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash) values('observation','observation@example.invalid','fixture') returning id`).Scan(&actor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `update seed_crawler_runs set status='running',actor_id=$1,lease_owner='fixture',lease_expires_at=now()+interval '1 minute' where id=any($2)`, actor, []int64{firstRunID, secondRunID}); err != nil {
+		t.Fatal(err)
+	}
 	worker := NewSeedCrawlerWorker(loaded, pool)
-	first, err := worker.upsertSeedCrawlerCandidate(ctx, firstRunID, "mod", seedModrinthHit{
+	first, err := worker.upsertSeedCrawlerCandidate(withSeedCrawlerRunLease(ctx, firstRunID, "fixture"), firstRunID, "mod", seedModrinthHit{
 		ProjectID: "bug041-project", Slug: "bug041-old", Title: "Old observation", Downloads: 10,
 	}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := worker.upsertSeedCrawlerCandidate(ctx, secondRunID, "mod", seedModrinthHit{
+	second, err := worker.upsertSeedCrawlerCandidate(withSeedCrawlerRunLease(ctx, secondRunID, "fixture"), secondRunID, "mod", seedModrinthHit{
 		ProjectID: "bug041-project", Slug: "bug041-new", Title: "New observation", Downloads: 20,
 	}, true)
 	if err != nil {

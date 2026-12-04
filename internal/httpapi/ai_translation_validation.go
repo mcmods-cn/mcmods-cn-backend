@@ -11,7 +11,7 @@ import (
 
 // These are structural checks, not a claim about linguistic translation quality.
 // Tokens that carry executable or navigational meaning must survive translation.
-var aiProtectedTokens = regexp.MustCompile("(?s)```.*?```|`[^`\\n]+`|\\{\\{?[A-Za-z_][A-Za-z0-9_.-]*\\}?\\}|https?://[^\\s<>\\)\\]]+")
+var aiProtectedTokens = regexp.MustCompile("(?s)```.*?```|~~~.*?~~~|\\{\\{[^{}]+\\}\\}|`[^`\\n]+`|\\{\\{?[A-Za-z_][A-Za-z0-9_.-]*\\}?\\}|https?://[^\\s<>\\)\\]]+")
 
 func validateAITranslationResult(taskType string, rawPayload []byte, result map[string]any) error {
 	var payload struct {
@@ -59,7 +59,7 @@ func validateAITranslationResult(taskType string, rawPayload []byte, result map[
 		for _, field := range fields {
 			text, ok := item[field].(string)
 			original := source[field].(string)
-			if !ok || (strings.TrimSpace(original) != "" && strings.TrimSpace(text) == "") {
+			if !ok || len(text) > 1<<20 || (strings.TrimSpace(original) != "" && strings.TrimSpace(text) == "") {
 				return fmt.Errorf("AI translation result field %q is missing or empty", field)
 			}
 			if !sameAIProtectedTokens(original, text) {

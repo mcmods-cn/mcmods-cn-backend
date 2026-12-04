@@ -121,6 +121,14 @@ func TestAuditGR001ResumeExtendsActualCapabilityAndRetiredKeyRejectsWithoutSideE
 	ticket := f.ticket(t, f.editor, base+"presign", "resume.zip", "application/zip", "mcmods_exporter", raw)
 	initial := auditRawRequireCapability(t, f, ticket, 600, 1)
 	request := resumeModExportUploadRequest{ObjectKey: ticket.ObjectKey, OriginalName: ticket.OriginalName, ContentType: ticket.ContentType, SizeBytes: ticket.SizeBytes, SHA256: ticket.SHA256}
+	for _, size := range []int64{0, maxOSSUploadBytes + 1} {
+		request.SizeBytes = size
+		auditOSSRequire(t, f, f.editor, http.MethodPost, base+"resume", request, http.StatusBadRequest)
+		if issued := auditRawRequireCapability(t, f, ticket, 600, 1); !initial.Equal(issued) {
+			t.Fatal("rejected size extended write authority")
+		}
+	}
+	request.SizeBytes = maxOSSUploadBytes
 	resumed := decodeTEST022Data[test037Ticket](t, auditOSSRequire(t, f, f.editor, http.MethodPost, base+"resume", request, 200))
 	last := auditRawRequireCapability(t, f, resumed, 3600, 2)
 	if !last.After(initial) {

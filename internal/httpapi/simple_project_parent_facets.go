@@ -168,10 +168,14 @@ func (s *Server) simpleProjectParentFacets(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "failed to load parent project facets")
 		return
 	}
+	setPrivateProjectHeaders(w)
+	writeJSON(w, http.StatusOK, page)
+}
+
+func setPrivateProjectHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Add("Vary", "Authorization")
 	w.Header().Add("Vary", "Cookie")
-	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) loadSimpleProjectParentFacetPage(ctx context.Context, request simpleProjectParentFacetRequest) (simpleProjectParentFacetPage, error) {

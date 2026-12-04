@@ -76,18 +76,26 @@ type seedCrawlerCandidateSummary struct {
 	DraftID           *string   `json:"draftId"`
 }
 
+type seedTranslationProgress struct {
+	Locale        string `json:"locale"`
+	Status        string `json:"status"`
+	Attempts      int    `json:"attempts"`
+	RetryRequired bool   `json:"retryRequired"`
+}
+
 type seedCrawlerCandidateDetailResponse struct {
-	ExternalProjectID string          `json:"externalProjectId"`
-	ProjectType       string          `json:"projectType"`
-	Downloads         int64           `json:"downloads"`
-	Status            string          `json:"status"`
-	FirstSeenRunID    string          `json:"firstSeenRunId"`
-	LastSeenRunID     string          `json:"lastSeenRunId"`
-	Payload           json.RawMessage `json:"payload"`
-	LastError         string          `json:"lastError"`
-	CreatedAt         time.Time       `json:"createdAt"`
-	UpdatedAt         time.Time       `json:"updatedAt"`
-	DraftID           *string         `json:"draftId"`
+	Translations      []seedTranslationProgress `json:"translations"`
+	ExternalProjectID string                    `json:"externalProjectId"`
+	ProjectType       string                    `json:"projectType"`
+	Downloads         int64                     `json:"downloads"`
+	Status            string                    `json:"status"`
+	FirstSeenRunID    string                    `json:"firstSeenRunId"`
+	LastSeenRunID     string                    `json:"lastSeenRunId"`
+	Payload           json.RawMessage           `json:"payload"`
+	LastError         string                    `json:"lastError"`
+	CreatedAt         time.Time                 `json:"createdAt"`
+	UpdatedAt         time.Time                 `json:"updatedAt"`
+	DraftID           *string                   `json:"draftId"`
 }
 
 func parseSeedCrawlerRunPageRequest(values url.Values) (seedCrawlerRunPageRequest, error) {
@@ -223,7 +231,7 @@ func seedCrawlerCandidatePageSQL(request seedCrawlerCandidatePageRequest) (strin
 		join seed_crawler_runs first_seen on first_seen.id=candidate.first_seen_run_id
 		join seed_crawler_runs last_seen on last_seen.id=candidate.last_seen_run_id
 		left join lateral (select value.public_id from user_drafts value
-			where value.draft_key='seed-crawler:'||candidate.external_project_id and value.submitted_at is null
+			where value.public_id=candidate.bound_draft_id and value.draft_key='seed-crawler:'||candidate.external_project_id and value.submitted_at is null
 			order by value.updated_at desc,value.id desc limit 1) draft on true
 		where true`
 	args := make([]any, 0, 4)
@@ -247,6 +255,6 @@ const seedCrawlerCandidateDetailSQL = `select candidate.external_project_id,cand
 	join seed_crawler_runs first_seen on first_seen.id=candidate.first_seen_run_id
 	join seed_crawler_runs last_seen on last_seen.id=candidate.last_seen_run_id
 	left join lateral (select value.public_id from user_drafts value
-		where value.draft_key='seed-crawler:'||candidate.external_project_id and value.submitted_at is null
+		where value.public_id=candidate.bound_draft_id and value.draft_key='seed-crawler:'||candidate.external_project_id and value.submitted_at is null
 		order by value.updated_at desc,value.id desc limit 1) draft on true
 	where candidate.external_project_id=$1`

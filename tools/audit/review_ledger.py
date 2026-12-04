@@ -110,7 +110,7 @@ def covered(row, lines):
 
 def has_review_note(value):
     return (isinstance(value, str) and bool(value.strip())
-            and value.strip().lower().replace("_", " ") not in {"not reviewed", "not verified"})
+            and value.strip().lower().replace("_", " ") not in {"true", "false", "not reviewed", "not verified"})
 
 
 def semantic(row):

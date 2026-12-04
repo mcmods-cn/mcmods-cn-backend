@@ -192,6 +192,21 @@ func TestDurableOutboxProjectionFailureRollsBackAndReplaysIntegration(t *testing
 	if processor.attempts != 2 {
 		t.Fatalf("transactional processor called %d times after replay; want 2", processor.attempts)
 	}
+	t.Run("best effort view rolls back both facts and rewards", func(t *testing.T) {
+		events := []Event{{UserID: userID, ActionID: ActionView, ObjectTypeID: ObjectUser, OccurredAt: time.Now().UTC()}}
+		processor.fail = true
+		if err := store.WriteBestEffort(ctx, events); err == nil {
+			t.Fatal("view committed with failed projection")
+		}
+		assertDurableActivityState(t, ctx, pool, userID, 0, 1)
+		assertDurableProjectionState(t, ctx, pool, userID, 1)
+		processor.fail = false
+		if err := store.WriteBestEffort(ctx, events); err != nil {
+			t.Fatal(err)
+		}
+		assertDurableActivityState(t, ctx, pool, userID, 0, 2)
+		assertDurableProjectionState(t, ctx, pool, userID, 2)
+	})
 }
 
 func assertDurableActivityState(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID int64, wantOutbox, wantRaw int) {

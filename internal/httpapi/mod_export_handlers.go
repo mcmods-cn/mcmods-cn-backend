@@ -242,7 +242,7 @@ func (s *Server) resumeModExportUpload(w http.ResponseWriter, r *http.Request) {
 		!isAllowedObjectKey(request.ObjectKey, ossObjectPrefix(cfg.Prefix, expectedObjectCategory)) ||
 		request.OriginalName == "" ||
 		strings.ToLower(filepath.Ext(request.OriginalName)) != ".zip" ||
-		request.SizeBytes <= 0 ||
+		request.SizeBytes <= 0 || request.SizeBytes > maxOSSUploadBytes ||
 		request.SHA256 == "" ||
 		(request.MultipartUploadID != "" && !validOSSMultipartUploadID(request.MultipartUploadID)) {
 		writeError(w, http.StatusBadRequest, "Invalid upload task")

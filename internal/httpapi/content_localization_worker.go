@@ -91,21 +91,9 @@ func persistCatalogContentTranslationTx(
 		return err
 	}
 	revisionEntityID := entityID
-	var baseRevisionID *int64
-	var currentTargetRevisionID *string
-	var targetProvenance string
-	err = tx.QueryRow(ctx, `
-		select localization.published_revision_id,revision.public_id,localization.provenance from content_localizations localization
-		left join content_revisions revision on revision.id=localization.published_revision_id
-		where localization.subject_id=$1 and localization.subject_type=$2 and localization.locale=$3
-		for update of localization`, entityID, entityType, payload.TargetLocale).Scan(&baseRevisionID, &currentTargetRevisionID, &targetProvenance)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	baseRevisionID, err := lockTranslationTargetTx(ctx, tx, payload, entityType)
+	if err != nil {
 		return err
-	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		baseRevisionID = nil
-	} else if targetProvenance != "ai" || payload.TargetRevisionID == nil || currentTargetRevisionID == nil || *payload.TargetRevisionID != *currentTargetRevisionID {
-		return errors.New("target localization was edited while translation was running")
 	}
 	reviewStatus := "approved"
 	if loadReviewConfig(ctx, tx).AITranslation {
@@ -182,4 +170,26 @@ func verifyCatalogTranslationRevisionTx(ctx context.Context, tx pgx.Tx, source c
 		return errAIExecutionPolicy
 	}
 	return nil
+}
+
+func lockTranslationTargetTx(ctx context.Context, tx pgx.Tx, payload contentTranslationTaskPayload, entityType string) (*int64, error) {
+	var baseRevisionID *int64
+	var currentTargetRevisionID *string
+	var targetProvenance string
+	err := tx.QueryRow(ctx, `
+		select localization.published_revision_id,revision.public_id,localization.provenance from content_localizations localization
+		left join content_revisions revision on revision.id=localization.published_revision_id
+		where localization.subject_id=$1 and localization.subject_type=$2 and localization.locale=$3
+		for update of localization`, payload.EntityID, entityType, payload.TargetLocale).Scan(&baseRevisionID, &currentTargetRevisionID, &targetProvenance)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		if payload.TargetRevisionID != nil {
+			return nil, errAIExecutionPolicy
+		}
+	} else if targetProvenance != "ai" || payload.TargetRevisionID == nil || currentTargetRevisionID == nil || *payload.TargetRevisionID != *currentTargetRevisionID {
+		return nil, fmt.Errorf("target localization was edited while translation was running: %w", errAIExecutionPolicy)
+	}
+	return baseRevisionID, nil
 }

@@ -22,8 +22,8 @@ func RedactURL(raw string) string {
 			servers[index] = "[invalid NATS endpoint]"
 			continue
 		}
-		address.User, address.RawQuery, address.Fragment = nil, "", ""
-		servers[index] = address.String()
+		endpoint := url.URL{Scheme: address.Scheme, Host: address.Host}
+		servers[index] = endpoint.String()
 		if !schemed {
 			servers[index] = strings.TrimPrefix(servers[index], "nats://")
 		}

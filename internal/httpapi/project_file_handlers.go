@@ -703,9 +703,11 @@ func normalizeProjectFileType(value string) string {
 	switch value {
 	case "mod", "modpack", "plugin", "map", "resource_pack", "shader_pack", "datapack", "addon":
 		return value
-	case "resourcepack", "texture_pack", "texturepack":
+	case "mods", "modpacks", "plugins", "maps", "datapacks", "addons":
+		return strings.TrimSuffix(value, "s")
+	case "resourcepack", "resourcepacks", "resource_packs", "texture_pack", "texturepack":
 		return "resource_pack"
-	case "shader", "shaderpack":
+	case "shader", "shaderpack", "shaderpacks", "shader_packs", "shaders":
 		return "shader_pack"
 	default:
 		return ""

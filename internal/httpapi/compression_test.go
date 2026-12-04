@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"compress/gzip"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -86,5 +87,37 @@ func TestCompressionNegotiatesGzipQualityForCompressibleResponses(t *testing.T) 
 				t.Fatalf("Accept-Encoding %q compressed=%t, want %t", test.encoding, actual, test.compressed)
 			}
 		})
+	}
+}
+
+type compressionFlushErrorWriter struct {
+	*httptest.ResponseRecorder
+	writeError error
+	flushError error
+	flushCalls int
+}
+
+func (w *compressionFlushErrorWriter) Write(payload []byte) (int, error) {
+	if w.writeError != nil {
+		return 0, w.writeError
+	}
+	return w.ResponseRecorder.Write(payload)
+}
+
+func (w *compressionFlushErrorWriter) FlushError() error {
+	w.flushCalls++
+	return w.flushError
+}
+
+func TestCompressionFlushPropagatesGzipWriteErrors(t *testing.T) {
+	failure := errors.New("controlled compressed write failure")
+	underlying := &compressionFlushErrorWriter{ResponseRecorder: httptest.NewRecorder(), writeError: failure}
+	writer := &compressedResponseWriter{ResponseWriter: underlying, statusCode: http.StatusOK}
+	writer.Header().Set("Content-Type", "text/event-stream")
+	if err := http.NewResponseController(writer).Flush(); !errors.Is(err, failure) {
+		t.Fatalf("Flush error=%v, want controlled gzip write error", err)
+	}
+	if underlying.flushCalls != 0 {
+		t.Fatalf("gzip failure still called underlying FlushError %d times", underlying.flushCalls)
 	}
 }

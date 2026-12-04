@@ -136,9 +136,48 @@ func TestOCT02NotificationTranslationDeduplicationIncludesSourceSnapshotIntegrat
 	if same := invoke(); same != first {
 		t.Fatal("identical source snapshot created another task")
 	}
+	const resultJSON = `{"items":[{"key":"title","text":"English title"},{"key":"body","text":"English body"}]}`
+	var payload []byte
+	if err = pool.QueryRow(ctx, `update ai_tasks set status='completed',result=$2 where task_uid=$1 returning payload`, first, resultJSON).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err = json.Unmarshal([]byte(resultJSON), &result); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err = persistNotificationTranslationTx(ctx, tx, user, payload, result); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	poll := func(want int) {
+		t.Helper()
+		request := httptest.NewRequest("GET", "/translations/"+first, nil)
+		request.SetPathValue("id", first)
+		response := httptest.NewRecorder()
+		server.notificationTranslationResult(response, request.WithContext(context.WithValue(ctx, claimsContextKey, claims)))
+		if response.Code != want || want != 200 && strings.Contains(response.Body.String(), "English body") {
+			t.Fatalf("poll %d %s", response.Code, response.Body)
+		}
+	}
+	poll(200)
+	if _, err = pool.Exec(ctx, `update notification_translations set body='manual override' where user_id=$1`, user); err != nil {
+		t.Fatal(err)
+	}
+	poll(409)
+	if _, err = pool.Exec(ctx, `update notification_translations set body='English body' where user_id=$1`, user); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = pool.Exec(ctx, `update notifications set body='changed body',source_locale='en-US' where id=$1`, notification); err != nil {
 		t.Fatal(err)
 	}
+	poll(409)
 	if changed := invoke(); changed == first {
 		t.Fatal("changed source reused obsolete queued task")
 	}

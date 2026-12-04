@@ -1,9 +1,12 @@
 package progression
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -116,7 +119,12 @@ func (s *Service) ProcessActivityBatchTx(ctx context.Context, tx pgx.Tx, events 
 	if len(deltas) == 0 {
 		return nil
 	}
-	for key, delta := range deltas {
+	keys := slices.Collect(maps.Keys(deltas))
+	slices.SortFunc(keys, func(a, b progressKey) int {
+		return cmp.Or(cmp.Compare(a.UserID, b.UserID), cmp.Compare(a.TaskID, b.TaskID), cmp.Compare(a.PeriodKey, b.PeriodKey))
+	})
+	for _, key := range keys {
+		delta := deltas[key]
 		if err = s.applyTaskProgress(ctx, tx, key, delta); err != nil {
 			return err
 		}
@@ -326,7 +334,8 @@ func (s *Service) applyTaskProgress(ctx context.Context, tx pgx.Tx, key progress
 			return err
 		}
 	}
-	for currencyCode, amount := range delta.Task.Rewards.Currencies {
+	for _, currencyCode := range slices.Sorted(maps.Keys(delta.Task.Rewards.Currencies)) {
+		amount := delta.Task.Rewards.Currencies[currencyCode]
 		if amount <= 0 {
 			continue
 		}

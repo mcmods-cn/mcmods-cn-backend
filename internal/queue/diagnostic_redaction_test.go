@@ -18,6 +18,7 @@ func TestQueueStatusNeverReturnsEmbeddedOrExplicitCredentials(t *testing.T) {
 		{"token", "nats://synthetic-token@127.0.0.1:4222", "nats://127.0.0.1:4222"},
 		{"multiple", "nats://fixture-user:synthetic-password@127.0.0.1:4222,nats://synthetic-token@localhost:4223", "nats://127.0.0.1:4222,nats://localhost:4223"},
 		{"invalid", "nats://fixture-user:synthetic-password@invalid%host:4222", "[invalid NATS endpoint]"},
+		{"path", "127.0.0.1:4222/synthetic-token?,nats://localhost:4223/synthetic-password#test", "127.0.0.1:4222,nats://localhost:4223"},
 		{"query", "nats://127.0.0.1:4222?token=synthetic-token", "nats://127.0.0.1:4222"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {

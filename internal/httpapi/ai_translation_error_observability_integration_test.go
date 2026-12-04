@@ -27,7 +27,8 @@ func TestCatalogTranslationResultRejectsCorruptCompletedTasksIntegration(t *test
         insert into mods(id,project_code,slug,primary_name,review_status) values(7,'m00000007','arch026-source','Source','approved');
         insert into content_subjects(subject_type,subject_id,default_locale) values('mod',7,'en-US') on conflict do nothing;
         insert into content_localizations(subject_type,subject_id,locale,name,review_status) values('mod',7,'en-US','Source','approved') on conflict do nothing;
-        insert into notifications(id,recipient_id,kind,title,body) values(17,42,'system','Source','Body'),(18,42,'system','Source','Body');
+        insert into notifications(id,recipient_id,kind,title,body,source_locale) values
+		  (17,42,'reply_mention','Source','Body','en-US'),(18,42,'reply_mention','Source','Body','en-US');
 		insert into ai_tasks(task_uid,task_type,status,result,payload,error,created_by,input_tokens,output_tokens) values
 			('arch026good','content_translation_completion','completed','{"items":[{"key":"name","text":"名称"}]}'::jsonb,
 			 '{"internalEntityId":7,"publicId":"m00000007","sourceLocale":"en-US","sourceRevisionNo":3,"targetLocale":"zh-CN"}'::jsonb,'',42,10,20),
@@ -41,15 +42,15 @@ func TestCatalogTranslationResultRejectsCorruptCompletedTasksIntegration(t *test
 			('arch026other','content_translation_completion','completed','{"items":[{"key":"name","text":"名称"}]}'::jsonb,
 			 '{"internalEntityId":7,"publicId":"m00000007","sourceLocale":"en-US","sourceRevisionNo":3,"targetLocale":"zh-CN"}'::jsonb,'',77,10,20),
 			('arch026notifgood','notification_translation_completion','completed','{"items":[{"key":"title","text":"标题"},{"key":"body","text":"正文"}]}'::jsonb,
-			 '{"notificationId":18,"targetLocale":"zh-CN"}'::jsonb,'',42,5,7),
+			 '{"notificationId":18,"sourceLocale":"en-US","targetLocale":"zh-CN","items":[{"key":"title","text":"Source"},{"key":"body","text":"Body"}]}'::jsonb,'',42,5,7),
 			('arch026notifpayload','notification_translation_completion','completed','{"items":[{"key":"title","text":"标题"}]}'::jsonb,
 			 '"corrupt-payload"'::jsonb,'',42,5,7),
 			('arch026notifresult','notification_translation_completion','completed','"corrupt-result"'::jsonb,
 			 '{"notificationId":18,"targetLocale":"zh-CN"}'::jsonb,'',42,5,7),
 			('arch026notifitem','notification_translation_completion','completed','{"items":[{"key":"body","text":17}]}'::jsonb,
 			 '{"notificationId":18,"targetLocale":"zh-CN"}'::jsonb,'',42,5,7);
-		insert into notification_translations(notification_id,user_id,locale,title,body,created_at)
-			values(18,42,'zh-CN','标题','正文','2020-01-01T00:00:00Z');
+		insert into notification_translations(notification_id,user_id,locale,title,body,created_at,source_fingerprint)
+			select n.id,42,'zh-CN','标题','正文','2020-01-01T00:00:00Z',`+notificationSourceFingerprintSQL+` from notifications n where n.id=18;
 	`); err != nil {
 		t.Fatal(err)
 	}

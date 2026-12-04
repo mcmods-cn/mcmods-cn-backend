@@ -42,7 +42,7 @@ func TestOCT02PublicCatalogOmitsUnpublishedImportSourcesIntegration(t *testing.T
 	tagPublicID := newEntity("tag", &tagID)
 	templatePublicID := newEntity("recipe_template", &templateID)
 	recipePublicID := newEntity("recipe", &recipeID)
-	typeSnapshot, templateSnapshot := newExportID(), newExportID()
+	typeSnapshot, templateSnapshot, recipeSnapshot := newExportID(), newExportID(), newExportID()
 	for _, operation := range []struct {
 		query string
 		args  []any
@@ -59,12 +59,58 @@ func TestOCT02PublicCatalogOmitsUnpublishedImportSourcesIntegration(t *testing.T
 		{`insert into recipes(entity_id,recipe_type_id,canonical_source_id,semantic_fingerprint,owner_mod_id,identity_source)
 		 values($1,$2,'oct02:private_recipe','synthetic',$3,'generated_index')`, []any{recipeID, typeID, f.modID}},
 		{`insert into recipe_import_snapshots(id,recipe_id,revision_id,source_recipe_id,source_id_kind,source_recipe_key,recipe_collection_path)
-		 values($1,$2,$3,'oct02:private_recipe','generated_index','synthetic','recipes.json')`, []any{newExportID(), recipeID, revisionID}},
+		 values($1,$2,$3,'oct02:private_recipe','generated_index','synthetic','recipes.json')`, []any{recipeSnapshot, recipeID, revisionID}},
 	} {
 		if _, err := f.db.Exec(f.ctx, operation.query, operation.args...); err != nil {
 			t.Fatal(err)
 		}
 	}
+	t.Run("manual and imported bindings keep unresolved alternatives while hiding archived resources", func(t *testing.T) {
+		var unresolvedID int64
+		if err := f.db.QueryRow(f.ctx, `insert into catalog_entities(identity_key,entity_type) values('pr4-unresolved-alternative','resource') returning id`).Scan(&unresolvedID); err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range []struct {
+			sql  string
+			args []any
+		}{
+			{`insert into game_resources(entity_id,kind_code,canonical_id,namespace,resource_path,resolved) values($1,'minecraft.item','fixture:unresolved','fixture','unresolved',false)`, []any{unresolvedID}},
+			{`insert into recipe_template_slots(identity_key,template_id,slot_key,role,ordinal,x,y,width,height) values('pr4-template-slot',$1,'input','input',0,0,0,8,8)`, []any{templateID}},
+			{`insert into recipe_bindings(identity_key,recipe_id,template_slot_id,ordinal) select 'pr4-binding',$1,id,0 from recipe_template_slots where identity_key='pr4-template-slot'`, []any{recipeID}},
+			{`insert into recipe_binding_candidates(identity_key,binding_id,candidate_index,resource_id) select 'pr4-candidate-'||ix,b.id,ix,resource_id from recipe_bindings b cross join (values(0,$1::bigint),(1,$2::bigint)) v(ix,resource_id) where b.identity_key='pr4-binding'`, []any{resourceID, unresolvedID}},
+			{`insert into recipe_template_import_slots(id,template_id,source_slot_id,role,ordinal) values('pr4-import-slot',$1,'input','input',0)`, []any{templateSnapshot}},
+			{`insert into recipe_import_bindings(id,recipe_snapshot_id,template_slot_id,source_slot_id,ordinal) values('pr4-import-binding',$1,'pr4-import-slot','input',0)`, []any{recipeSnapshot}},
+			{`insert into recipe_import_binding_candidates(binding_id,alternative_index,resource_id,raw_resource_id,ingredient_kind,ingredient_type) values('pr4-import-binding',0,$1,'fixture:hidden','item','item'),('pr4-import-binding',1,null,'fixture:unresolved','item','item')`, []any{resourceID}},
+		} {
+			if _, err := f.db.Exec(f.ctx, op.sql, op.args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s := Server{db: f.db}
+		for _, archived := range []bool{false, true, false} {
+			if _, err := f.db.Exec(f.ctx, "update catalog_entities set archived_at=case when $2 then now() else null end where id=$1", resourceID, archived); err != nil {
+				t.Fatal(err)
+			}
+			for _, load := range []func() (map[string]any, error){func() (map[string]any, error) { return s.catalogRecipeBindingRows(f.ctx, recipeID) }, func() (map[string]any, error) { return s.catalogImportedRecipeBindingRows(f.ctx, recipeSnapshot) }} {
+				bindings, err := load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				slot, ok := bindings["input"].(map[string]any)
+				if !ok {
+					t.Fatalf("missing input slot: %v", bindings)
+				}
+				items := slot["candidates"].([]map[string]any)
+				want := 2
+				if archived {
+					want = 1
+				}
+				if len(items) != want || items[len(items)-1]["rawResourceId"] != "fixture:unresolved" {
+					t.Fatalf("archived=%t candidates=%#v", archived, items)
+				}
+			}
+		}
+	})
 	for _, subject := range []struct {
 		id   int64
 		kind string

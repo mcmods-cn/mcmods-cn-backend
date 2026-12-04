@@ -5,8 +5,22 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestCIRequiresRaceInFullPostgresAndRegisteredServiceBatches(t *testing.T) {
+	for _, check := range []struct{ path, expected string }{
+		{"../../../.github/workflows/ci.yml", "go run ./tools/testing/db_suite -race"},
+		{"../../../.github/workflows/real-services.yml", "go test -mod=readonly -race"},
+		{"../../../.github/workflows/real-services.yml", "tools/testing/real_service_cases.py verify"},
+	} {
+		raw, err := os.ReadFile(check.path)
+		if err != nil || !strings.Contains(string(raw), check.expected) {
+			t.Errorf("%s requires %q: %v", check.path, check.expected, err)
+		}
+	}
+}
 
 func TestPackageListSeparatesDiagnosticsAndRejectsFailedDiscovery(t *testing.T) {
 	for _, scenario := range []string{"success", "failure"} {

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -57,7 +58,7 @@ func TestOPS003CatalogImportArtifactsRegisterActivateAndCompensateAtomicallyInte
 		values('active-job','importing','active-run',now()),
 		      ('failed-job','importing','failed-run',now()),
 		      ('rollback-job','importing','rollback-run',now()),
-		      ('stale-job','importing','stale-run',now()-interval '10 minutes');
+		      ('stale-job','importing','stale-run',now());
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -99,6 +100,12 @@ func TestOPS003CatalogImportArtifactsRegisterActivateAndCompensateAtomicallyInte
 
 	if _, err = server.registerCatalogImportArtifacts(ctx, "stale-job", "stale-run", cfg, 7, "mcmods_exporter", []modExportUploadAsset{asset("stale")}); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `update catalog_import_jobs set heartbeat_at=now()-interval '10 minutes' where id='stale-job'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = server.registerCatalogImportArtifacts(ctx, "stale-job", "stale-run", cfg, 7, "mcmods_exporter", []modExportUploadAsset{asset("late")}); !errors.Is(err, errModExportLeaseLost) {
+		t.Fatalf("register artifact after lease expiry: got %v, want lease lost", err)
 	}
 	tx, err = pool.Begin(ctx)
 	if err != nil {

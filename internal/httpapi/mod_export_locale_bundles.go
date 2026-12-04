@@ -198,7 +198,7 @@ func (s *Server) loadExportLocaleBundle(ctx context.Context, revisionID, locale 
 	if !valid {
 		return map[string]string{}, nil
 	}
-	cacheKey := "export-locale-bundle:v1:" + revisionID + ":" + locale
+	cacheKey := "export-locale-bundle:v2:" + revisionID + ":" + locale
 	raw, err := s.cache.GetOrLoad(ctx, cacheKey, func(loadContext context.Context) ([]byte, error) {
 		var bucket, objectKey string
 		queryErr := s.db.QueryRow(loadContext, `select file.bucket,file.object_key
@@ -208,8 +208,7 @@ func (s *Server) loadExportLocaleBundle(ctx context.Context, revisionID, locale 
 			 and media.media_kind=$3
 			join oss_files file on file.id=media.oss_file_id
 			where imported_locale.revision_id=$1
-			  and (imported_locale.locale=$2 or split_part(imported_locale.locale,'-',1)=split_part($2,'-',1))
-			order by (imported_locale.locale=$2) desc,imported_locale.locale limit 1`,
+			  and imported_locale.locale=$2`,
 			revisionID, locale, exportLocaleBundleKind).Scan(&bucket, &objectKey)
 		if errors.Is(queryErr, pgx.ErrNoRows) {
 			return []byte("{}"), nil

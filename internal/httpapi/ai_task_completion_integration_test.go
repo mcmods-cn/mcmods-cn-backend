@@ -79,6 +79,7 @@ func TestAITranslationProjectionAndTaskCompletionCommitTogetherIntegration(t *te
 	aiConfig.Models[0].Enabled = true
 	aiConfig.Models[0].Model = "completion-fixture"
 	aiConfig.Models[0].MaxOutputTokens = 100
+	aiConfig.Models[0].InputPricePerMillion, aiConfig.Models[0].OutputPricePerMillion = 1, 2
 	for index := range aiConfig.TaskModels {
 		aiConfig.TaskModels[index].ModelKey = "openai/completion-fixture"
 	}

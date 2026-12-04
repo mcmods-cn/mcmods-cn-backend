@@ -192,7 +192,7 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 	}
 	var versionID int64
 	if err = tx.QueryRow(r.Context(), `select id from mod_content_versions where mod_id=$1 and status='active' and public_id=$2`, identity.ID, edit.VersionPublicID).Scan(&versionID); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "mod content version is invalid")
+		writeModContentInputError(w, err, "mod content version is invalid")
 		return
 	}
 	if err = validateModContentResourceSection(r.Context(), tx, identity.ID, versionID, edit.KindCode, edit.SectionPublicID); err != nil {
@@ -225,17 +225,17 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 	actorID := currentClaims(r).Subject
 	iconSmallFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.IconSmallFilePublicID, actorID, resourceID, versionID, false, "icon_32")
 	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "resource 32px icon is unavailable")
+		writeModContentInputError(w, err, "resource 32px icon is unavailable")
 		return
 	}
 	iconFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.IconFilePublicID, actorID, resourceID, versionID, false, "icon_128")
 	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "resource icon is unavailable")
+		writeModContentInputError(w, err, "resource icon is unavailable")
 		return
 	}
 	renderFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.RenderFilePublicID, actorID, resourceID, versionID, false, "render")
 	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "resource render image is unavailable")
+		writeModContentInputError(w, err, "resource render image is unavailable")
 		return
 	}
 	definition, _ := json.Marshal(edit.Definition)
@@ -490,10 +490,14 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 		 and render_file.scan_status in ('clean','trusted_generated')
 		where entity.public_id=$1 and version.public_id=$2 and version.mod_id=$3 and detail.status='active'`,
 		publicID, edit.VersionPublicID, identity.ID).Scan(&publishedRevisionID, &resourceID, &actualKindCode, &actualCanonicalID, &currentIconSmallFilePublicID, &currentIconFilePublicID, &currentRenderFilePublicID, &currentDefinition); err != nil {
-		writeError(w, http.StatusNotFound, "mod resource version detail not found")
+		writeProjectReadError(w, err, "mod resource version detail")
 		return
 	}
 	requestedBaseRevisionID, baseErr := resolveRevisionPublicID(r.Context(), s.db, edit.BaseRevisionID)
+	if baseErr != nil && !errors.Is(baseErr, pgx.ErrNoRows) && !errors.Is(baseErr, errCatalogEditorReference) {
+		writeError(w, 500, "failed to read base revision")
+		return
+	}
 	if baseErr != nil || !sameRevision(requestedBaseRevisionID, publishedRevisionID) {
 		writeError(w, http.StatusConflict, "mod resource version detail changed; reload the editor")
 		return
@@ -501,7 +505,7 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 	edit.KindCode, edit.CanonicalID = actualKindCode, actualCanonicalID
 	var versionID int64
 	if err := s.db.QueryRow(r.Context(), `select id from mod_content_versions where public_id=$1 and mod_id=$2 and status='active'`, edit.VersionPublicID, identity.ID).Scan(&versionID); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "mod content version is invalid")
+		writeModContentInputError(w, err, "mod content version is invalid")
 		return
 	}
 	existingDefaultLocale, existingLocalizations, err := loadModContentResourceLocalizationState(r.Context(), s.db, resourceID, versionID, false)
@@ -524,15 +528,15 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 	}
 	actorID := currentClaims(r).Subject
 	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.IconSmallFilePublicID, actorID, resourceID, versionID, false, "icon_32"); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "resource 32px icon is unavailable")
+		writeModContentInputError(w, err, "resource 32px icon is unavailable")
 		return
 	}
 	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.IconFilePublicID, actorID, resourceID, versionID, false, "icon_128"); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "resource icon is unavailable")
+		writeModContentInputError(w, err, "resource icon is unavailable")
 		return
 	}
 	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.RenderFilePublicID, actorID, resourceID, versionID, false, "render"); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "resource render image is unavailable")
+		writeModContentInputError(w, err, "resource render image is unavailable")
 		return
 	}
 	if err := validateModContentResourceSection(r.Context(), s.db, identity.ID, versionID, edit.KindCode, edit.SectionPublicID); err != nil {

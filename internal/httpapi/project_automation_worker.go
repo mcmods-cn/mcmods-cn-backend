@@ -203,7 +203,11 @@ func (worker *ProjectAutomationWorker) processOne(ctx context.Context) (bool, er
 		return true, worker.fail(ctx, job, "automation_actor_unavailable", actorErr, []byte(`{}`))
 	}
 
-	result, code, runErr := worker.execute(ctx, job)
+	workCtx, stopHeartbeat := worker.startLeaseHeartbeat(ctx, job, projectAutomationLease)
+	result, code, runErr := worker.execute(workCtx, job)
+	if leaseErr := stopHeartbeat(); leaseErr != nil {
+		return true, leaseErr
+	}
 	raw, _ := json.Marshal(result)
 	if runErr != nil {
 		return true, worker.fail(ctx, job, code, runErr, raw)

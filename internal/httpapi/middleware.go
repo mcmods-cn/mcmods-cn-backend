@@ -121,8 +121,12 @@ func setPermissionVersionHeaders(w http.ResponseWriter, user, rbac, projectACL i
 	w.Header().Set(projectACLVersionHeader, strconv.FormatInt(projectACL, 10))
 }
 
+func requestUsesCookieAuth(r *http.Request) bool {
+	return strings.TrimSpace(r.Header.Get("Authorization")) == ""
+}
+
 func authTokenFromRequest(r *http.Request) (string, error) {
-	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+	if !requestUsesCookieAuth(r) {
 		return security.BearerToken(r.Header.Get("Authorization"))
 	}
 	cookie, err := r.Cookie(authSessionCookieName)
@@ -133,7 +137,7 @@ func authTokenFromRequest(r *http.Request) (string, error) {
 }
 
 func requestHasAuthToken(r *http.Request) bool {
-	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+	if !requestUsesCookieAuth(r) {
 		return true
 	}
 	cookie, err := r.Cookie(authSessionCookieName)
