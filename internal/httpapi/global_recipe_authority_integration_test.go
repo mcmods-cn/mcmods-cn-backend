@@ -73,8 +73,9 @@ func TestPublicRecipeSelectionPrefersCanonicalAndKeepsImportFallbackIntegration(
 		insert into content_localizations(catalog_entity_id,locale,name,review_status) values(4,'en-US','Stone','approved'),(4,'zh-CN','石头','approved');
 		insert into recipe_binding_candidates(binding_id,candidate_index,resource_id,amount,probability,byproduct,definition)
 			values(20,0,4,2,0.5,false,'{}');
-		insert into catalog_import_revisions(id,mod_id,package_id,is_active,status,activated_at,created_at)
-			values('import-revision',50,'package-1',true,'ready',now(),now());
+		insert into mod_content_versions(id,mod_id) values(501,50);
+		insert into catalog_import_revisions(id,mod_id,target_version_id,package_id,is_active,status,activated_at,created_at)
+			values('import-revision',50,501,'package-1',true,'ready',now(),now());
 		insert into recipe_import_snapshots(id,recipe_id,revision_id,source_recipe_id,source_id_kind)
 			values('manual-observation',2,'import-revision','observed-manual','exported'),
 			('import-observation',3,'import-revision','observed-import','exported')`); err != nil {
@@ -160,7 +161,7 @@ func createGlobalRecipeAuthorityTestTables(t *testing.T, ctx context.Context, db
 		create temp table catalog_entities(id bigint primary key,public_id text not null,status text not null default 'placeholder',default_locale text not null default 'en-US',published_revision_id bigint,archived_at timestamptz);
 		create temp table content_revisions(id bigint primary key,public_id text not null);
 		create temp table catalog_import_revisions(
-			id text primary key,mod_id bigint not null,package_id text not null,is_active boolean not null,status text not null,
+			id text primary key,mod_id bigint not null,target_version_id bigint,package_id text not null,is_active boolean not null,status text not null,
 			activated_at timestamptz,created_at timestamptz not null);
 		create temp table recipe_types(entity_id bigint primary key,canonical_id text not null);
 		create temp table recipes(

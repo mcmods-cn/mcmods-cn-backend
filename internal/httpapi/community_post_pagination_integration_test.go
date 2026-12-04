@@ -51,7 +51,7 @@ func TestCommunityPostCatalogBoundsMillionRowsAndOmitsBodiesIntegration(t *testi
 		kind,review_status,published_at desc,updated_at desc,id desc);
 	create index idx_community_post_catalog_search on community_post_catalog using gin(search_document);
 	create temporary table users(id bigint primary key,public_id text not null,username text not null);
-	create temporary table oss_files(id bigint primary key,public_id text not null,object_key text not null,status text not null);
+	create temporary table oss_files(like public.oss_files including defaults);
 	create temporary table comments(id bigint primary key,public_id text not null);
 	create temporary table community_post_project_refs(
 		id bigint primary key,post_id bigint not null,target_id bigint,target_type text not null,

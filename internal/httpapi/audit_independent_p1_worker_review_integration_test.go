@@ -129,13 +129,15 @@ func TestIndependentP1CMP006CrawlerRechecksAuthorityAndLeaseAfterFetch(t *testin
 			worker := NewSeedCrawlerWorker(s.cfg, f.db)
 			locked := make(chan pgx.Tx, 1)
 			if strings.HasSuffix(mode, "before-publication") || mode == "wait-unmodified-row-past-expiry" {
-				// The first check protects the draft transaction. The second is
-				// inside the actual create/publish transaction, after its tentative
-				// domain writes, so this independently verifies final rollback.
+				// Arm the barrier after the worker starts writing the project. Earlier
+				// candidate and draft transactions also lock the run row.
 				cfg := f.db.Config()
-				var checks atomic.Int32
+				var creatingMod atomic.Bool
 				cfg.ConnConfig.Tracer = independentQueryStartHook(func(data pgx.TraceQueryStartData) {
-					if strings.Contains(data.SQL, "from seed_crawler_runs where id=$1 for update") && checks.Add(1) == 2 {
+					if strings.HasPrefix(strings.TrimSpace(data.SQL), "insert into mods (") {
+						creatingMod.Store(true)
+					}
+					if data.SQL == "select id from seed_crawler_runs where id=$1 for update" && creatingMod.CompareAndSwap(true, false) {
 						if mode == "wait-unmodified-row-past-expiry" {
 							lock, err := f.db.Begin(f.ctx)
 							if err == nil {

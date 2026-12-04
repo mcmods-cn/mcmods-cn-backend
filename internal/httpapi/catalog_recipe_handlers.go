@@ -883,6 +883,8 @@ func (s *Server) catalogRecipeBindingRows(ctx context.Context, recipeID int64) (
 }
 
 func (s *Server) catalogImportedRecipeBindingRows(ctx context.Context, snapshotID string) (map[string]any, error) {
+	// A published recipe can name an unresolved ingredient. For a placeholder
+	// expose the observation's raw ID and quantities without joining catalog metadata.
 	rows, err := s.db.Query(ctx, `select binding.id,binding.source_slot_id,coalesce(nullif(binding.semantic_role,''),slot.role,''),
 		candidate.alternative_index,coalesce(resource_entity.public_id,''),coalesce(candidate.raw_resource_id,''),
 		coalesce(resource.resolved,false),coalesce(resource.kind_code,''),coalesce(resource.canonical_id,''),
@@ -890,17 +892,22 @@ func (s *Server) catalogImportedRecipeBindingRows(ctx context.Context, snapshotI
 		coalesce(candidate.chance,candidate.chance_percent/100.0),candidate.byproduct,
 		coalesce(icon_file.public_id,''),coalesce(imported.revision_id,''),coalesce(imported.icon_path,'')
 		from recipe_import_bindings binding
+		join recipe_import_snapshots observation on observation.id=binding.recipe_snapshot_id
+		join catalog_import_revisions revision on revision.id=observation.revision_id
 		join recipe_template_import_slots slot on slot.id=binding.template_slot_id
 		left join recipe_import_binding_candidates candidate on candidate.binding_id=binding.id and (candidate.resource_id is null or exists(
-			select 1 from catalog_entities public_entity where public_entity.id=candidate.resource_id and public_entity.status='active'
-			and public_entity.archived_at is null and `+publicCatalogEntitySQL("public_entity", "resource")+`))
-		left join game_resources resource on resource.entity_id=candidate.resource_id
-		left join catalog_entities resource_entity on resource_entity.id=resource.entity_id
+			select 1 from catalog_entities public_entity join game_resources linked on linked.entity_id=public_entity.id
+			where public_entity.id=candidate.resource_id and public_entity.archived_at is null
+			and (public_entity.status='active' or (public_entity.status='placeholder' and not linked.resolved))
+			and `+publicCatalogEntitySQL("public_entity", "resource")+`))
+		left join catalog_entities resource_entity on resource_entity.id=candidate.resource_id and resource_entity.status='active'
+		left join game_resources resource on resource.entity_id=resource_entity.id
 		left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
 		left join oss_files icon_file on icon_file.id=definition.icon_file_id and icon_file.status='active'
 		left join lateral (select source.revision_id,source.icon_path from resource_import_snapshots source join catalog_import_revisions revision on revision.id=source.revision_id
 		 where `+publicImportRevisionSQL+` and source.resource_id=resource.entity_id order by (source.icon_path<>'') desc,source.created_at desc limit 1) imported on true
-		where binding.recipe_snapshot_id=$1 order by binding.ordinal,candidate.alternative_index`, snapshotID)
+		where binding.recipe_snapshot_id=$1 and `+publicImportRevisionSQL+`
+		order by binding.ordinal,candidate.alternative_index`, snapshotID)
 	if err != nil {
 		return nil, err
 	}

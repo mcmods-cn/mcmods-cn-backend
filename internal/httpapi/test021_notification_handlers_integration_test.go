@@ -171,8 +171,8 @@ func TestTEST021NotificationHandlersEnforceVisibilityReadStateAndCacheRepairInte
 	if err = pool.QueryRow(ctx, `select id from notifications where public_id=$1`, oldDirectID).Scan(&oldDirectInternalID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `insert into notification_translations(notification_id,user_id,locale,title,body)
-		values($1,$2,'en-US','Cached review','Cached body')`, oldDirectInternalID, userA); err != nil {
+	if _, err = pool.Exec(ctx, `insert into notification_translations(notification_id,user_id,locale,title,body,source_fingerprint)
+		select n.id,$2,'en-US','Cached review','Cached body',`+notificationSourceFingerprintSQL+` from notifications n where n.id=$1`, oldDirectInternalID, userA); err != nil {
 		t.Fatal(err)
 	}
 	canonicalLocale := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/"+oldDirectID+"/translate",

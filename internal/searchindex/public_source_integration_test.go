@@ -27,6 +27,7 @@ func TestPublicSearchDocumentsExcludeUnapprovedSourceMetadataIntegration(t *test
 	 insert into game_resources(entity_id,kind_code,canonical_id,namespace,resource_path,owner_mod_id) values
 	 (1001,'minecraft.item','r010:shared','r010','shared',101),
 	 (1002,'minecraft.item','r010:private','r010','private',102);
+	 insert into mod_content_versions(id,mod_id,status) values(1,101,'active'),(2,102,'active');
 	 insert into catalog_import_revisions(id,mod_id,package_id,job_id,target_version_id,revision_no,status,minecraft_version,loader,
 	 exporter_version,source_namespace,is_active) values
 	 ('r010-public',101,'synthetic-package','synthetic-job',1,1,'ready','1.21.1','fabric','synthetic','r010',true),

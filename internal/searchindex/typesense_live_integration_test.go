@@ -56,8 +56,9 @@ func TestRealTypesenseImportsAndFindsLocalizedTextIntegration(t *testing.T) {
 	if err = client.ImportDocuments(ctx, schema.Name, []map[string]any{document}); err != nil {
 		t.Fatal(err)
 	}
+	// updated_at is a required int64 in the projects collection schema.
 	invalid := maps.Clone(document)
-	invalid["id"], invalid["internal_id"] = "invalid", []string{"invalid"}
+	invalid["id"], invalid["updated_at"] = "invalid", []string{"invalid"}
 	if err = client.ImportDocuments(ctx, schema.Name, []map[string]any{invalid}); err == nil || !strings.HasPrefix(err.Error(), "typesense rejected a document: ") {
 		t.Fatalf("invalid field did not produce a per-document rejection: %v", err)
 	}

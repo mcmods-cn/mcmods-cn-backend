@@ -129,12 +129,12 @@ func TestPublishedImportedRecipeCandidatesKeepTheirResourceIdentity(t *testing.T
 			f := newAuditFixGRFixture(t)
 			_, rev := f.imported(t, tc.bundle(t))
 			f.reviewGR(t, rev, "approved")
-			var recipe, resource string
-			if err := f.db.QueryRow(f.ctx, `select r.public_id,e.public_id from recipe_import_snapshots s
+			var recipe, resource, snapshot string
+			if err := f.db.QueryRow(f.ctx, `select r.public_id,e.public_id,s.id from recipe_import_snapshots s
 				join catalog_entities r on r.id=s.recipe_id
 				join recipe_import_bindings b on b.recipe_snapshot_id=s.id
 				join recipe_import_binding_candidates c on c.binding_id=b.id
-				join catalog_entities e on e.id=c.resource_id where s.revision_id=$1 and c.raw_resource_id='example:plate'`, rev).Scan(&recipe, &resource); err != nil {
+				join catalog_entities e on e.id=c.resource_id where s.revision_id=$1 and c.raw_resource_id='example:plate'`, rev).Scan(&recipe, &resource, &snapshot); err != nil {
 				t.Fatal(err)
 			}
 			raw := f.require(t, "", http.MethodGet, "/api/v1/catalog/recipes/"+recipe, nil, http.StatusOK)
@@ -152,8 +152,17 @@ func TestPublishedImportedRecipeCandidatesKeepTheirResourceIdentity(t *testing.T
 			if tc.resolved && (c["resourcePublicId"] != resource || c["canonicalId"] != "example:plate" || c["rawResourceId"] != "") {
 				t.Fatalf("collected candidate=%+v", c)
 			}
-			if !tc.resolved && c["rawResourceId"] != "example:plate" {
+			if !tc.resolved && (c["rawResourceId"] != "example:plate" || c["resourcePublicId"] != "" || c["canonicalId"] != "" || c["iconUrl"] != nil) {
 				t.Fatalf("reference candidate=%+v", c)
+			}
+			// Withdrawal between selecting the recipe and loading its bindings
+			// must also suppress raw observations from that snapshot.
+			if _, err := f.db.Exec(f.ctx, `update catalog_import_revisions set is_active=false where id=$1`, rev); err != nil {
+				t.Fatal(err)
+			}
+			s := &Server{db: f.db}
+			if bindings, err := s.catalogImportedRecipeBindingRows(f.ctx, snapshot); err != nil || len(bindings) != 0 {
+				t.Fatalf("withdrawn snapshot returned bindings=%v err=%v", bindings, err)
 			}
 		})
 	}
