@@ -243,6 +243,9 @@ def create_services(state, go_binary, real_services):
             "MCMODS_RUN_TYPESENSE_INTEGRATION": "1", "MCMODS_TEST_TYPESENSE_URL": address,
             "MCMODS_TEST_TYPESENSE_API_KEY": typesense_key,
         })
+    environment["MCMODS_TEST_PROVISIONER"] = "docker"
+    environment["MCMODS_TEST_OWNER"] = owner
+    environment["MCMODS_TEST_TARGET_FILE"] = str((state / "environment.json").resolve())
     private_json(state / "environment.json", environment)
     write_private(state / "activate.sh", "".join(f"export {key}={shlex.quote(value)}\n" for key, value in environment.items()))
     # The entrypoint's temporary initialization server uses a Unix socket only.
@@ -337,10 +340,12 @@ def main():
     parser.add_argument("--go", default="go", help="installed project-compatible Go executable")
     parser.add_argument("--real-services", action="store_true", help="also provision Typesense and native test executables on Linux")
     parser.add_argument("--replacement", type=Path, help="new state directory for a rebuilt empty environment")
-    parser.add_argument("action", choices=("up", "run", "down", "rebuild"))
+    parser.add_argument("action", choices=("up", "run", "down", "rebuild", "verify"))
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if args.action == "up":
+    if args.action == "verify":
+        read_owned_state(args.state.resolve())
+    elif args.action == "up":
         up(args.state.resolve(), args.go, args.real_services)
     elif args.action == "down":
         down(args.state.resolve())

@@ -83,6 +83,31 @@ func lockSeedCrawlerRunLeaseTx(ctx context.Context, tx pgx.Tx, actorID int64) er
 	return err
 }
 
+func seedRunActorTx(ctx context.Context, tx pgx.Tx) (int64, error) {
+	lease, ok := ctx.Value(seedCrawlerRunLeaseContextKey{}).(seedCrawlerRunLease)
+	if !ok {
+		return 0, errSeedCrawlerLeaseOwnershipLost
+	}
+	var actorID int64
+	err := tx.QueryRow(ctx, `select coalesce(actor_id,0) from seed_crawler_runs where id=$1 for update`, lease.ID).Scan(&actorID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, errSeedCrawlerLeaseOwnershipLost
+	}
+	if err != nil {
+		return 0, err
+	}
+	return actorID, lockSeedCrawlerRunLeaseTx(ctx, tx, actorID)
+}
+
+func (worker *SeedCrawlerWorker) withOwnedRun(ctx context.Context, action func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, worker.server.db, func(tx pgx.Tx) error {
+		if _, err := seedRunActorTx(ctx, tx); err != nil {
+			return err
+		}
+		return action(tx)
+	})
+}
+
 func (worker *SeedCrawlerWorker) Start(ctx context.Context) {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return
@@ -386,7 +411,7 @@ func (worker *SeedCrawlerWorker) failRunWithStats(ctx context.Context, runID int
 	command, err := worker.server.db.Exec(ctx, `update seed_crawler_runs set status=case when attempts>=5 then 'failed' else 'pending' end,
 		stats=$2::jsonb,last_error=$3,lease_owner='',lease_expires_at=null,next_attempt_at=now()+make_interval(secs=>least(3600,(30*power(2,least(attempts,6)))::integer)),
 		finished_at=case when attempts>=5 then now() else null end
-		where id=$1 and status='running' and lease_owner=$4`, runID, stats, truncateRunes(runErr.Error(), 2000), leaseOwner)
+		where id=$1 and status='running' and lease_owner=$4 and lease_expires_at>clock_timestamp()`, runID, stats, truncateRunes(runErr.Error(), 2000), leaseOwner)
 	if err == nil && command.RowsAffected() != 1 {
 		return errSeedCrawlerLeaseOwnershipLost
 	}
@@ -482,6 +507,9 @@ func (worker *SeedCrawlerWorker) executeRun(ctx context.Context, runID int64, ac
 			}
 			stats["eligible"]++
 			candidate, err := worker.upsertSeedCrawlerCandidate(ctx, runID, projectType, hit, remaining > 0)
+			if errors.Is(err, errSeedCrawlerLeaseOwnershipLost) {
+				return stats, err
+			}
 			if errors.Is(err, pgx.ErrNoRows) {
 				continue
 			}
@@ -512,8 +540,11 @@ func (worker *SeedCrawlerWorker) executeRun(ctx context.Context, runID int64, ac
 					return stats, processErr
 				}
 				stats["failed"]++
-				if _, updateErr := worker.server.db.Exec(ctx, `update seed_crawler_candidates set status='failed',last_error=$2,updated_at=now(),
-					translation_retry_at=now()+interval '5 minutes' where id=$1 and status not in ('draft','submitted','existing','draft_unavailable')`, candidate.ID, truncateRunes(processErr.Error(), 2000)); updateErr != nil {
+				if updateErr := worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
+					_, err := tx.Exec(ctx, `update seed_crawler_candidates set status='failed',last_error=$2,updated_at=now(),
+					translation_retry_at=now()+interval '5 minutes' where id=$1 and status not in ('draft','submitted','existing','draft_unavailable')`, candidate.ID, truncateRunes(processErr.Error(), 2000))
+					return err
+				}); updateErr != nil {
 					return stats, errors.Join(processErr, fmt.Errorf("record failed seed crawler candidate %d: %w", candidate.ID, updateErr))
 				}
 				continue
@@ -552,14 +583,20 @@ func (worker *SeedCrawlerWorker) upsertSeedCrawlerCandidate(ctx context.Context,
 	if err != nil {
 		return candidate, fmt.Errorf("encode seed crawler candidate: %w", err)
 	}
-	err = worker.server.db.QueryRow(ctx, `insert into seed_crawler_candidates(first_seen_run_id,last_seen_run_id,external_project_id,project_type,downloads,payload)
+	lease, _ := ctx.Value(seedCrawlerRunLeaseContextKey{}).(seedCrawlerRunLease)
+	if runID != lease.ID {
+		return candidate, errSeedCrawlerLeaseOwnershipLost
+	}
+	err = worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `insert into seed_crawler_candidates(first_seen_run_id,last_seen_run_id,external_project_id,project_type,downloads,payload)
 		select $1,$1,$2,$3,$4,$5::jsonb where $6 or exists (
 			select 1 from seed_crawler_candidates where external_project_id=$2 and project_type=$3
 			and drafted_at is not null and status in ('failed','submitting','draft_unavailable'))
 		on conflict(external_project_id) do update set last_seen_run_id=excluded.last_seen_run_id,
 		downloads=excluded.downloads,payload=excluded.payload,updated_at=now()
 		returning id,status,drafted_at is not null,translation_source is null or (drafted_at is null and translation_retry_at<=now())`,
-		runID, hit.ProjectID, projectType, hit.Downloads, payload, allowNew).Scan(&candidate.ID, &candidate.Status, &candidate.Drafted, &candidate.Due)
+			runID, hit.ProjectID, projectType, hit.Downloads, payload, allowNew).Scan(&candidate.ID, &candidate.Status, &candidate.Drafted, &candidate.Due)
+	})
 	return candidate, err
 }
 
@@ -662,17 +699,33 @@ func seedCrawlerProjectExists(ctx context.Context, query databaseQuery, projectT
 	return exists, nil
 }
 
-func (worker *SeedCrawlerWorker) createSeedDraft(ctx context.Context, candidateID int64, actor security.Claims, projectType string, hit seedModrinthHit, cfg seedCrawlerRuntimeConfig) (string, error) {
+func (worker *SeedCrawlerWorker) createSeedDraft(ctx context.Context, candidateID int64, actor security.Claims, projectType string, hit seedModrinthHit, cfg seedCrawlerRuntimeConfig) (status string, resultErr error) {
 	exists, err := seedCrawlerProjectExists(ctx, worker.server.db, projectType, hit.ProjectID)
 	if err != nil {
 		return "", err
 	}
 	if exists {
-		if _, err = worker.server.db.Exec(ctx, `update seed_crawler_candidates set status='existing',last_error='',updated_at=now() where id=$1 and status not in ('draft','submitted')`, candidateID); err != nil {
+		if err = worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `update seed_crawler_candidates set status='existing',last_error='',updated_at=now() where id=$1 and status not in ('draft','submitted')`, candidateID)
+			return err
+		}); err != nil {
 			return "", fmt.Errorf("record existing seed crawler candidate: %w", err)
 		}
 		return "duplicates", nil
 	}
+	lease, _ := ctx.Value(seedCrawlerRunLeaseContextKey{}).(seedCrawlerRunLease)
+	if err = worker.reserveSeedDraftSlot(ctx, candidateID, actor.Subject); err != nil {
+		return "", err
+	}
+	defer func() {
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, releaseErr := worker.server.db.Exec(release, `update seed_crawler_candidates set processing_run_id=null,processing_owner=null,processing_day=null
+			where id=$1 and processing_run_id=$2 and processing_owner=$3`, candidateID, lease.ID, lease.Owner)
+		if releaseErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("release seed draft slot: %w", releaseErr))
+		}
+	}()
 	sourceURL := seedModrinthURL(projectType, hit.Slug)
 	result, err := worker.seedDraftImportSource(ctx, candidateID, actor.Subject, projectType, sourceURL)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -684,6 +737,34 @@ func (worker *SeedCrawlerWorker) createSeedDraft(ctx context.Context, candidateI
 	return worker.stageTranslatedSeedDraft(ctx, candidateID, actor, projectType, hit, cfg, sourceURL, result)
 }
 
+func (worker *SeedCrawlerWorker) reserveSeedDraftSlot(ctx context.Context, id, actorID int64) error {
+	lease, _ := ctx.Value(seedCrawlerRunLeaseContextKey{}).(seedCrawlerRunLease)
+	return pgx.BeginFunc(ctx, worker.server.db, func(tx pgx.Tx) error {
+		if err := authorizeSeedDraftStageTx(ctx, tx, actorID); err != nil {
+			return err
+		}
+		var limit, used int
+		if err := tx.QueryRow(ctx, `select daily_limit from seed_crawler_configs where id for no key update`).Scan(&limit); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `select count(*) from seed_crawler_candidates c left join seed_crawler_runs r on r.id=c.processing_run_id
+			where c.drafted_at>=current_date or (c.drafted_at is null and c.id<>$1 and c.processing_day=current_date
+			and r.status='running' and r.lease_owner=c.processing_owner and r.lease_expires_at>clock_timestamp())`, id).Scan(&used); err != nil {
+			return err
+		}
+		if used >= limit {
+			return errSeedCrawlerDailyImportLimit
+		}
+		tag, err := tx.Exec(ctx, `update seed_crawler_candidates c set processing_run_id=$2,processing_owner=$3,processing_day=current_date
+			where c.id=$1 and c.drafted_at is null and not exists(select 1 from seed_crawler_runs r where r.id=c.processing_run_id
+			and r.status='running' and r.lease_owner=c.processing_owner and c.processing_day=current_date and r.lease_expires_at>clock_timestamp())`, id, lease.ID, lease.Owner)
+		if err == nil && tag.RowsAffected() == 0 {
+			return errSeedCrawlerDailyImportLimit
+		}
+		return err
+	})
+}
+
 func (worker *SeedCrawlerWorker) seedDraftImportSource(ctx context.Context, candidateID, actorID int64, projectType, sourceURL string) ([]byte, error) {
 	var result []byte
 	if err := worker.server.db.QueryRow(ctx, `select translation_source from seed_crawler_candidates where id=$1 and drafted_at is null and status in ('candidate','failed')`, candidateID).Scan(&result); err != nil {
@@ -693,8 +774,10 @@ func (worker *SeedCrawlerWorker) seedDraftImportSource(ctx context.Context, cand
 		return result, nil
 	}
 	var jobID string
-	err := worker.server.db.QueryRow(ctx, `insert into mod_metadata_import_jobs(user_id,project_type,provider,source_url,status,progress)
+	err := worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `insert into mod_metadata_import_jobs(user_id,project_type,provider,source_url,status,progress)
 		values($1,$2,'modrinth',$3,'queued',0) returning public_id`, actorID, projectType, sourceURL).Scan(&jobID)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -715,9 +798,11 @@ func (worker *SeedCrawlerWorker) seedDraftImportSource(ctx context.Context, cand
 	}
 	// Pin the source snapshot before incurring translation costs. A new owner
 	// resumes the same work even if upstream metadata has since changed.
-	err = worker.server.db.QueryRow(ctx, `update seed_crawler_candidates
+	err = worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `update seed_crawler_candidates
 		set translation_source=coalesce(translation_source,$2::jsonb),translation_retry_at=now()+interval '5 minutes'
 		where id=$1 and drafted_at is null and status in ('candidate','failed') returning translation_source`, candidateID, result).Scan(&result)
+	})
 	return result, err
 }
 
@@ -766,10 +851,21 @@ func (worker *SeedCrawlerWorker) stageTranslatedSeedDraft(ctx context.Context, c
 	var draftID string
 	err = tx.QueryRow(ctx, `insert into user_drafts(user_id,draft_key,project_key,project_title,kind,title,edit_url,payload,expires_at)
 		values($1,$2,$3,$4,'seed_crawler_import',$4,$5,$6::jsonb,now()+interval '3 years')
-		on conflict(user_id,draft_key) where submitted_at is null do update set payload=excluded.payload,project_title=excluded.project_title,title=excluded.title,updated_at=now(),expires_at=excluded.expires_at returning public_id`,
+		on conflict(user_id,draft_key) where submitted_at is null do nothing returning public_id`,
 		actor.Subject, "seed-crawler:"+hit.ProjectID, projectType+":"+hit.ProjectID, hit.Title, editURL, finalPayload).Scan(&draftID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", errors.New("existing draft is not bound to this seed candidate")
+	}
 	if err != nil {
 		return "", fmt.Errorf("save seed crawler draft stage: %w", err)
+	}
+	sourceLocale, _, err := seedDraftTranslationSource(result)
+	if err != nil {
+		return "", err
+	}
+	generated := generatedSeedTranslations(translations)
+	if _, err = tx.Exec(ctx, `update seed_crawler_candidates set bound_draft_id=$2,generated_source_locale=$3,generated_translations=$4 where id=$1`, candidateID, draftID, sourceLocale, generated); err != nil {
+		return "", err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return "", fmt.Errorf("commit seed crawler draft stage: %w", err)
@@ -816,8 +912,8 @@ func (worker *SeedCrawlerWorker) resumeSeedDraft(ctx context.Context, candidateI
 		nextStatus = "existing"
 	} else {
 		err = tx.QueryRow(ctx, `select public_id,payload-'importOrigin'-'externalProjectId' from user_drafts
-			where user_id=$1 and draft_key=$2 and kind='seed_crawler_import'
-			and submitted_at is null and expires_at>now() for update`, actor.Subject, "seed-crawler:"+hit.ProjectID).Scan(&draftID, &payload)
+			where user_id=$1 and draft_key=$2 and kind='seed_crawler_import' and public_id=(select bound_draft_id from seed_crawler_candidates where id=$3)
+			and submitted_at is null and expires_at>now() for update`, actor.Subject, "seed-crawler:"+hit.ProjectID, candidateID).Scan(&draftID, &payload)
 		if errors.Is(err, pgx.ErrNoRows) {
 			if currentStatus == "draft_unavailable" {
 				return "duplicates", nil
@@ -947,6 +1043,10 @@ func (worker *SeedCrawlerWorker) translateSeedDraft(ctx context.Context, candida
 	if err != nil {
 		return nil, err
 	}
+	aiCfg := aiConfigFromDatabase(ctx, worker.server.db, worker.server.cfg.SettingsEncryptionKey)
+	if aiCfg.Translation.Glossary != "" {
+		encoded = append(encoded, []byte(glossaryFingerprint(aiCfg.Translation.Glossary))...)
+	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(encoded))
 	rows, err := worker.server.db.Query(ctx, `select locale,case when source_hash=$2 then translation_result end from seed_crawler_translation_tasks
 		where candidate_id=$1`, candidateID, hash)
@@ -979,7 +1079,6 @@ func (worker *SeedCrawlerWorker) translateSeedDraft(ctx context.Context, candida
 	if len(locales) == 0 {
 		return translations, nil
 	}
-	aiCfg := aiConfigFromDatabase(ctx, worker.server.db, worker.server.cfg.SettingsEncryptionKey)
 	binding, ok := findAITaskModel(aiCfg.TaskModels, aiTaskContentTranslation)
 	if budget <= 0 || !ok || strings.TrimSpace(binding.ModelKey) == "" {
 		if priorWork {
@@ -993,7 +1092,9 @@ func (worker *SeedCrawlerWorker) translateSeedDraft(ctx context.Context, candida
 	}
 	aiWorker := NewAIWorker(worker.server.db, nil, worker.server.cfg.SettingsEncryptionKey)
 	for _, locale := range locales {
-		payload, err := json.Marshal(map[string]any{"sourceLocale": sourceLocale, "targetLocale": locale, "items": items})
+		data := map[string]any{"sourceLocale": sourceLocale, "targetLocale": locale, "items": items}
+		freezeTranslationGlossary(data, aiCfg.Translation.Glossary)
+		payload, err := json.Marshal(data)
 		if err != nil {
 			return nil, fmt.Errorf("encode seed crawler translation %s: %w", locale, err)
 		}
@@ -1013,7 +1114,7 @@ func (worker *SeedCrawlerWorker) translateSeedDraft(ctx context.Context, candida
 			}
 			continue
 		}
-		result, usage, err := aiWorker.executePreparedTask(ctx, prepared)
+		result, usage, err := aiWorker.executePreparedTask(context.WithValue(ctx, seedPaidRequestKey{}, reservation), prepared)
 		if err != nil {
 			if settleErr := worker.settleSeedTranslationBudget(ctx, reservation, "failed", usage, err.Error(), nil); settleErr != nil {
 				return nil, errors.Join(err, fmt.Errorf("settle failed seed crawler translation %s: %w", locale, settleErr))
@@ -1039,6 +1140,8 @@ func (worker *SeedCrawlerWorker) translateSeedDraft(ctx context.Context, candida
 	}
 	return translations, nil
 }
+
+type seedPaidRequestKey struct{}
 
 type seedTranslationBudgetReservation struct {
 	candidateID    int64
@@ -1068,12 +1171,33 @@ func (worker *SeedCrawlerWorker) reserveSeedTranslationBudget(
 		return seedTranslationBudgetReservation{}, false, fmt.Errorf("begin seed crawler translation budget reservation: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	actorID, err := seedRunActorTx(ctx, tx)
+	if err != nil {
+		return seedTranslationBudgetReservation{}, false, err
+	}
+	if _, err = authorizeAutomationProject(ctx, tx, actorID, "", true, false); err != nil {
+		return seedTranslationBudgetReservation{}, false, err
+	}
+	var enabled bool
+	if err = tx.QueryRow(ctx, `select enabled,ai_daily_token_budget from seed_crawler_configs where id for share`).Scan(&enabled, &budget); err != nil {
+		return seedTranslationBudgetReservation{}, false, err
+	}
+	if !enabled || budget <= 0 {
+		return seedTranslationBudgetReservation{}, false, errAIExecutionPolicy
+	}
 	var usageDate time.Time
 	if err = tx.QueryRow(ctx, `select current_date`).Scan(&usageDate); err != nil {
 		return seedTranslationBudgetReservation{}, false, fmt.Errorf("read seed crawler translation budget date: %w", err)
 	}
 	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('seed-crawler-ai-budget:'||$1::date::text,0))`, usageDate); err != nil {
 		return seedTranslationBudgetReservation{}, false, fmt.Errorf("lock seed crawler translation budget: %w", err)
+	}
+	// Expiration can release only a reservation whose attempt never entered provider admission.
+	// Earlier unknown charges on the same candidate and language stay in the daily total.
+	if _, err = tx.Exec(ctx, `update seed_crawler_translation_tasks set
+		quota_reserved_tokens=quota_reserved_tokens-attempt_reserved_tokens,attempt_reserved_tokens=0,status='pending',updated_at=now()
+		where usage_date=$1 and status='running' and retry_at<=clock_timestamp() and paid_attempt<attempts and attempt_reserved_tokens>0`, usageDate); err != nil {
+		return seedTranslationBudgetReservation{}, false, err
 	}
 	var used int64
 	if err = tx.QueryRow(ctx, `select coalesce(sum(input_tokens+output_tokens+quota_reserved_tokens),0)
@@ -1090,10 +1214,10 @@ func (worker *SeedCrawlerWorker) reserveSeedTranslationBudget(
 		return reservation, false, err
 	}
 	var existingHash string
-	var running, due bool
-	err = tx.QueryRow(ctx, `select source_hash,translation_result,status='running',retry_at<=now()
+	var running, due, paid bool
+	err = tx.QueryRow(ctx, `select source_hash,translation_result,status='running',retry_at<=now(),status in ('running','failed') and paid_attempt=attempts and paid_attempt>0
 		from seed_crawler_translation_tasks where candidate_id=$1 and locale=$2 for update`, candidateID, locale).
-		Scan(&existingHash, &reservation.result, &running, &due)
+		Scan(&existingHash, &reservation.result, &running, &due, &paid)
 	if err != nil {
 		return reservation, false, err
 	}
@@ -1104,13 +1228,16 @@ func (worker *SeedCrawlerWorker) reserveSeedTranslationBudget(
 	if !due && (running || existingHash == sourceHash) {
 		return reservation, false, nil
 	}
+	if paid {
+		return reservation, false, tx.Commit(ctx)
+	}
 	if requestedTokens > budget || used > budget-requestedTokens {
 		return reservation, false, tx.Commit(ctx)
 	}
 	err = tx.QueryRow(ctx, `update seed_crawler_translation_tasks set status='running',attempts=attempts+1,
 		input_tokens=case when usage_date=$3 then input_tokens else 0 end,
 		output_tokens=case when usage_date=$3 then output_tokens else 0 end,
-		usage_date=$3,quota_reserved_tokens=case when usage_date=$3 then quota_reserved_tokens else 0 end+$4,
+		usage_date=$3,quota_reserved_tokens=case when usage_date=$3 then quota_reserved_tokens else 0 end+$4,attempt_reserved_tokens=$4,
 		source_hash=$5,translation_result=null,retry_at=now()+interval '15 minutes',last_error='',updated_at=now() where candidate_id=$1 and locale=$2 returning attempts`,
 		candidateID, locale, usageDate, requestedTokens, sourceHash).Scan(&reservation.attempt)
 	if err != nil {
@@ -1146,6 +1273,8 @@ func (worker *SeedCrawlerWorker) settleSeedTranslationBudget(
 	if actualTokens > reservation.reservedTokens {
 		return fmt.Errorf("AI provider usage %d exceeded the reserved %d tokens", actualTokens, reservation.reservedTokens)
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	remainingReservation := int64(0)
 	if actualTokens == 0 {
 		// A response can omit usage, and a transport failure can occur after the
@@ -1162,8 +1291,8 @@ func (worker *SeedCrawlerWorker) settleSeedTranslationBudget(
 		return fmt.Errorf("lock seed crawler translation budget settlement: %w", err)
 	}
 	command, err := tx.Exec(ctx, `update seed_crawler_translation_tasks set status=$5,input_tokens=input_tokens+$6,output_tokens=output_tokens+$7,
-		quota_reserved_tokens=quota_reserved_tokens-$4+$9,last_error=$8,translation_result=$10,
-		retry_at=case when $5='failed' then now()+interval '5 minutes' else now() end,updated_at=now()
+		quota_reserved_tokens=quota_reserved_tokens-$4+case when paid_attempt=attempts then $9 else 0 end,attempt_reserved_tokens=0,last_error=$8,translation_result=$10,
+		retry_at=case when $5='failed' and paid_attempt=attempts then 'infinity'::timestamptz when $5='failed' then now()+interval '5 minutes' else now() end,updated_at=now()
 		where candidate_id=$1 and locale=$2 and usage_date=$3 and status='running'
 			and quota_reserved_tokens>=$4 and source_hash=$11 and attempts=$12`,
 		reservation.candidateID, reservation.locale, reservation.usageDate, reservation.reservedTokens,
@@ -1391,6 +1520,21 @@ func (worker *SeedCrawlerWorker) submitSeedDraft(ctx context.Context, candidateI
 		}
 		if candidateUpdate.RowsAffected() != 1 {
 			return errors.New("seed crawler candidate is not in the submitting state")
+		}
+		if result.ProjectType == "mod" {
+			var revisionID int64
+			if err = tx.QueryRow(hookContext, `select proposed_revision_id from change_requests where id=$1`, result.ChangeRequestID).Scan(&revisionID); err != nil {
+				return err
+			}
+			err = recordSeedTranslationsTx(hookContext, tx, revisionID, candidateID, draftID)
+			if err != nil {
+				return err
+			}
+			if result.ReviewStatus == "approved" {
+				if err = markPublishedSeedTranslationsTx(hookContext, tx, result.ProjectID, revisionID); err != nil {
+					return err
+				}
+			}
 		}
 		finalizedStatus = result.ReviewStatus
 		return nil

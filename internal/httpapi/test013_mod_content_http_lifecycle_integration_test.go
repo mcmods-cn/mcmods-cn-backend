@@ -260,8 +260,13 @@ func (f test013Fixture) version(t *testing.T, token, slug, label string) modCont
 
 func (f test013Fixture) section(t *testing.T, version, template string) modContentMutationResult {
 	t.Helper()
+	return f.sectionAt(t, version, template, 0)
+}
+
+func (f test013Fixture) sectionAt(t *testing.T, version, template string, ordinal int) modContentMutationResult {
+	t.Helper()
 	result := f.submit(t, f.editor, http.MethodPost, "/api/v1/mods/test013-mod/content-sections", modContentSectionEdit{
-		VersionPublicID: version, TemplatePublicID: template, DefaultLocale: "en-US", DisplayMode: "compact",
+		VersionPublicID: version, TemplatePublicID: template, Ordinal: ordinal, DefaultLocale: "en-US", DisplayMode: "compact",
 		Localizations: []catalogLocalizationEdit{{Locale: "en-US", Name: "TEST013 section"}}, Reason: "test013 section"}, http.StatusCreated)
 	f.review(t, result, f.editor, "approved")
 	return result
@@ -338,7 +343,7 @@ func TestTEST013CustomTemplateDestructiveHTTPReviewLifecycle(t *testing.T) {
 	otherDisabledEdit := modContentTemplateEdit{Code: "other_machine", DefaultLocale: "en-US", DefaultDisplayMode: "compact", Definition: templateSchemaGuardMap(true, "number", false), Localizations: edit.Localizations}
 	otherDisabled := f.submit(t, f.editor, http.MethodPost, "/api/v1/mods/test013-mod/content-templates", otherDisabledEdit, http.StatusCreated)
 	f.review(t, otherDisabled, f.editor, "approved")
-	otherSection := f.section(t, version.PublicID, otherDisabled.PublicID)
+	otherSection := f.sectionAt(t, version.PublicID, otherDisabled.PublicID, 1)
 	existingEdit.SectionPublicID, existingEdit.BaseRevisionID = &otherSection.PublicID, &updated.RevisionID
 	before = f.facts(t)
 	f.require(t, f.editor, http.MethodPut, "/api/v1/mods/test013-mod/content-resources/"+resource.PublicID, existingEdit, http.StatusUnprocessableEntity)
@@ -492,6 +497,16 @@ func TestTEST013CrossVersionAndGlobalResourceHTTPBoundaries(t *testing.T) {
 	if bytes.Contains(listed, []byte(v1.PublicID)) || !bytes.Contains(listed, []byte(v2.PublicID)) {
 		t.Fatalf("version archive public visibility wrong: %s", listed)
 	}
+}
+
+func TestModContentReadDistinguishesMissingVersionAndStoreFailureIntegration(t *testing.T) {
+	f := newTEST013Fixture(t)
+	path := "/api/v1/mods/test013-mod/content-versions/zzzzzzzzz"
+	f.require(t, f.editor, http.MethodDelete, path, nil, http.StatusNotFound)
+	if _, err := f.db.Exec(f.ctx, "alter table mod_content_versions rename to test013_versions_unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	f.require(t, f.editor, http.MethodDelete, path, nil, http.StatusInternalServerError)
 }
 
 func TestTEST013VersionListMidstreamDatabaseErrorFailsClosed(t *testing.T) {

@@ -37,7 +37,7 @@ func TestOCT02AIAdminCreateDeduplicatesConcurrentSourceSnapshotsIntegration(t *t
 		t.Fatal(err)
 	}
 	invoke := func(text string) *httptest.ResponseRecorder {
-		body, _ := json.Marshal(map[string]any{"taskType": aiTaskI18nTranslation, "concurrencyKey": "same-client-key", "payload": map[string]any{"targetLocale": "zh-CN", "items": []any{map[string]any{"key": "title", "text": text}}}})
+		body, _ := json.Marshal(map[string]any{"taskType": aiTaskI18nTranslation, "concurrencyKey": "same-client-key", "payload": map[string]any{"sourceLocale": "en-US", "targetLocale": "zh-CN", "items": []any{map[string]any{"key": "title", "text": text}}}})
 		request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/ai/tasks", strings.NewReader(string(body)))
 		request = request.WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: 42}))
 		response := httptest.NewRecorder()

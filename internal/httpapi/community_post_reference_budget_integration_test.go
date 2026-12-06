@@ -55,7 +55,7 @@ func TestCommunityPostReferenceResolutionAndReplacementStayConstantAtMaximumInte
 	create temporary table game_resources(entity_id bigint primary key,kind_code text not null,owner_mod_id bigint,created_from_revision_id text);
 	create temporary table catalog_resource_definitions(resource_id bigint primary key);
 	create temporary table resource_import_snapshots(resource_id bigint,revision_id text);
-	create temporary table catalog_import_revisions(id text primary key,mod_id bigint,is_active boolean,status text);
+	create temporary table catalog_import_revisions(id text primary key,mod_id bigint,target_version_id bigint,is_active boolean,status text);
 	create temporary table mod_resource_version_details(resource_id bigint,version_id bigint,status text);
 	create temporary table mod_content_versions(id bigint primary key,mod_id bigint,status text);
 	create temporary table resource_kinds(code text primary key);

@@ -425,7 +425,7 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 	}
 	var quotaLimits ossUserQuotaLimits
 	deferStoredSizeCheck := false
-	if scope == "user" {
+	if usesUserUploadQuota(scope) {
 		quotaLimits, err = ossUserQuotaLimitsForRequest(r)
 		if err == nil {
 			err = quotaLimits.validateSingle(req.SizeBytes)
@@ -684,7 +684,7 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 				s.writeCompletedReportEvidence(w, r, existingFileID, req)
 				return
 			}
-			if scope == "user" {
+			if usesUserUploadQuota(scope) {
 				if releaseErr := s.releaseUserOSSUploadQuotaReservation(r.Context(), currentClaims(r).Subject, req.ObjectKey); releaseErr != nil {
 					writeError(w, http.StatusInternalServerError, "释放已完成上传额度预留失败")
 					return
@@ -763,7 +763,7 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 		return
 	}
 	var quotaLimits ossUserQuotaLimits
-	if scope == "user" {
+	if usesUserUploadQuota(scope) {
 		quotaLimits, err = ossUserQuotaLimitsForRequest(r)
 		if err == nil {
 			err = quotaLimits.validateSingle(head.ContentLength)
@@ -921,7 +921,7 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 		writeError(w, http.StatusInternalServerError, "锁定上传关联对象失败")
 		return
 	}
-	if scope == "user" {
+	if usesUserUploadQuota(scope) {
 		if wasRegistered {
 			// An already registered row is already included in quota buckets.
 			// Release only its reservation; never validate it as another file.
@@ -974,7 +974,7 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 	).Scan(&fileID, &filePublicID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		_ = registrationTx.Rollback(r.Context())
-		if scope == "user" {
+		if usesUserUploadQuota(scope) {
 			if releaseErr := s.releaseUserOSSUploadQuotaReservation(r.Context(), currentClaims(r).Subject, uploadObjectKey); releaseErr != nil {
 				writeError(w, http.StatusInternalServerError, "释放重复上传额度预留失败")
 				return

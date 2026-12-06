@@ -6,9 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"mcmods-cn-backend/internal/config"
+	"github.com/jackc/pgx/v5"
 )
 
 func TestModContentCategoryDepthInvariantCoversSubtreeMovesIntegration(t *testing.T) {
@@ -17,25 +15,11 @@ func TestModContentCategoryDepthInvariantCoversSubtreeMovesIntegration(t *testin
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	poolConfig, err := pgxpool.ParseConfig(config.Load().DB.ConnString())
-	if err != nil {
+	pool := newBaselineTestDatabase(t, ctx)
+	if err := InitializeOrUpgrade(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	poolConfig.MaxConns = 1
-	poolConfig.MinConns = 1
-	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	if err = InstallEphemeralSchema(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if dropErr := DropEphemeralSchema(context.Background(), pool); dropErr != nil {
-			t.Errorf("drop ephemeral schema: %v", dropErr)
-		}
-	}()
+	var err error
 
 	var actorID, modID, versionID, templateID int64
 	if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash,email_verified)
@@ -95,6 +79,58 @@ func TestModContentCategoryDepthInvariantCoversSubtreeMovesIntegration(t *testin
 		t.Fatal("direct fifth-level category insert unexpectedly succeeded")
 	}
 
+	t.Run("concurrent reciprocal moves", func(t *testing.T) {
+		deadline, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		left, right := insertSection(nil, 1), insertSection(nil, 2)
+		var path string
+		if err := pool.QueryRow(deadline, "show search_path").Scan(&path); err != nil {
+			t.Fatal(err)
+		}
+		other, err := pgx.ConnectConfig(deadline, pool.Config().ConnConfig.Copy())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Close(ctx)
+		if _, err = other.Exec(deadline, "select set_config('search_path',$1,false)", path); err != nil {
+			t.Fatal(err)
+		}
+		first, err := pool.Begin(deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer first.Rollback(ctx)
+		move := "update mod_content_sections set parent_id=$2,ordinal=0 where id=$1"
+		if _, err = first.Exec(deadline, move, left, right); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { _, err := other.Exec(deadline, move, right, left); done <- err }()
+		for {
+			var blocked bool
+			if err = first.QueryRow(deadline, "select pg_backend_pid()=any(pg_blocking_pids($1))", other.PgConn().PID()).Scan(&blocked); err != nil {
+				t.Fatal(err)
+			}
+			if blocked {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("peer completed before first commit: %v", err)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		if err = first.Commit(deadline); err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; err == nil || deadline.Err() != nil {
+			t.Fatalf("reciprocal move: %v (deadline %v)", err, deadline.Err())
+		}
+		var rooted bool
+		if err = pool.QueryRow(deadline, "select l.parent_id=r.id and r.parent_id is null from mod_content_sections l,mod_content_sections r where l.id=$1 and r.id=$2", left, right).Scan(&rooted); err != nil || !rooted {
+			t.Fatalf("invalid final tree: %v %v", rooted, err)
+		}
+	})
 	var maximumDepth int
 	if err = pool.QueryRow(ctx, `with recursive tree as (
 		select id,0 depth from mod_content_sections where id=$1

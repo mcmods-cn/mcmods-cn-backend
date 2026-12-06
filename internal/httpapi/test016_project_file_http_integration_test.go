@@ -142,8 +142,8 @@ func newTEST016FileFixture(t *testing.T) test016FileFixture {
 	if _, err = f.db.Exec(f.ctx, `insert into system_settings(key,value) values('oss.aliyun',$1::jsonb)`, sealed); err != nil {
 		t.Fatal(err)
 	}
-	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.download.upload."+f.modCode)
-	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.otherEditor], "project.download.upload."+f.otherModCode)
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.download.upload."+f.modCode, "user.file.single_limit.64", "user.file.daily_limit.256", "user.file.total_limit.256")
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.otherEditor], "project.download.upload."+f.otherModCode, "user.file.single_limit.64", "user.file.daily_limit.256", "user.file.total_limit.256")
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.reviewer], "oss.write")
 	return f
 }

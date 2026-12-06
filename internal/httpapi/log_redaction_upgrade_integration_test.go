@@ -66,7 +66,7 @@ func TestOCT02LegacyLogShareUpgradesAtomicallyBeforePublicReadIntegration(t *tes
 	if err = pool.QueryRow(ctx, `select redaction_version,redaction_applied_version,sanitized_text,byte_size,line_count,checksum from log_shares join log_share_entries on log_share_id=log_shares.id where log_shares.id=$1`, legacyID).Scan(&creation, &applied, &persisted, &bytes, &lines, &checksum); err != nil {
 		t.Fatal(err)
 	}
-	if creation != 1 || applied != 2 || strings.Contains(persisted, "synthetic-") || !strings.Contains(persisted, "previous=❄") {
+	if creation != 1 || applied != logRedactionVersion || strings.Contains(persisted, "synthetic-") || !strings.Contains(persisted, "previous=❄") {
 		t.Fatal("legacy upgrade did not preserve identity and remove current secret forms")
 	}
 	expected := makeLogShareEntry("legacy.log", "text/plain", persisted)

@@ -433,14 +433,18 @@ func (s *Server) catalogTags(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.db.Query(r.Context(), `select entity.id,entity.public_id,tag.registry,tag.canonical_id,entity.default_locale,
 		(select revision.public_id from content_revisions revision where revision.id=entity.published_revision_id),
-		case when entity.published_revision_id is null then greatest(
-		 (select count(*)::int from catalog_tag_members member where member.tag_id=tag.entity_id),
-		 coalesce((select count(distinct member.resource_id)::int from tag_import_snapshots snapshot
-		  join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		  join tag_import_members member on member.tag_snapshot_id=snapshot.id
-		  where snapshot.tag_id=tag.entity_id and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')),0))
-		else (select count(*)::int from catalog_tag_members member where member.tag_id=tag.entity_id) end,
-		coalesce(localization.locale,''),coalesce(localization.name,''),
+		coalesce(nullif((select count(*)::int from catalog_tag_members member
+            join catalog_entities member_entity on member_entity.id=member.resource_id
+            where member.tag_id=tag.entity_id and member_entity.status='active' and member_entity.archived_at is null
+            and `+publicCatalogEntitySQL("member_entity", "resource")+`),0),
+            case when entity.published_revision_id is null then
+            (select count(distinct member.resource_id)::int from tag_import_snapshots snapshot
+             join catalog_import_revisions revision on revision.id=snapshot.revision_id
+             join tag_import_members member on member.tag_snapshot_id=snapshot.id
+             join catalog_entities member_entity on member_entity.id=member.resource_id
+             where snapshot.tag_id=tag.entity_id and `+publicImportRevisionSQL+` and member_entity.status='active'
+             and member_entity.archived_at is null and `+publicCatalogEntitySQL("member_entity", "resource")+`) else 0 end),
+        coalesce(localization.locale,''),coalesce(localization.name,''),
 		coalesce((select jsonb_object_agg(candidate.locale,candidate.name) from content_localizations candidate
 		 where candidate.catalog_entity_id=entity.id and candidate.review_status='approved' and candidate.name<>''),'{}'::jsonb)
 		from catalog_tags tag join catalog_entities entity on entity.id=tag.entity_id

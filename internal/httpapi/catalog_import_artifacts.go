@@ -64,13 +64,7 @@ func (s *Server) registerCatalogImportArtifacts(
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	var ownedJobID string
-	if err = tx.QueryRow(ctx, `select id from catalog_import_jobs
-		where id=$1 and run_token=$2 and status in ('validating','importing') for update`, jobID, runToken).
-		Scan(&ownedJobID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, errModExportLeaseLost
-		}
+	if err = lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
 		return nil, err
 	}
 	for _, objectKey := range objectKeys {
@@ -243,8 +237,7 @@ func (s *Server) recoverOrphanedCatalogImportArtifacts(ctx context.Context) (boo
 
 func lockCatalogImportAttemptTx(ctx context.Context, tx pgx.Tx, jobID, runToken string) error {
 	var lockedJobID string
-	err := tx.QueryRow(ctx, `select id from catalog_import_jobs
-		where id=$1 and run_token=$2 and status in ('validating','importing') for update`, jobID, runToken).Scan(&lockedJobID)
+	err := tx.QueryRow(ctx, `with locked as materialized (select id,coalesce(heartbeat_at,updated_at) as last_seen from catalog_import_jobs where id=$1 and run_token=$2 and status in ('validating','importing') for update) select id from locked where last_seen>clock_timestamp()-$3::interval`, jobID, runToken, pgInterval(modExportStaleAfter)).Scan(&lockedJobID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errModExportLeaseLost
 	}
@@ -260,6 +253,9 @@ func (s *Server) catalogImportUploadGuard(jobID, runToken string) func(context.C
 			return err
 		}
 		defer tx.Rollback(context.Background())
+		if err = lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
+			return err
+		}
 		var fileID int64
 		err = tx.QueryRow(ctx, `select artifact.oss_file_id
 			from catalog_import_job_artifacts artifact

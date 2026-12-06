@@ -521,7 +521,7 @@ func bearerAuthorization(token string) string {
 
 func newProviderHTTPClient(timeout time.Duration, baseURL string) (*http.Client, error) {
 	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" || parsed.ForceQuery {
 		return nil, errors.New("invalid provider base URL")
 	}
 	allowLoopback := strings.EqualFold(parsed.Hostname(), "localhost")
@@ -546,7 +546,7 @@ func newProviderHTTPClient(timeout time.Duration, baseURL string) (*http.Client,
 			return nil, errors.New("provider host did not resolve")
 		}
 		for _, resolved := range addresses {
-			if isPrivateProviderAddress(resolved) && !(allowLoopback && resolved.IsLoopback()) {
+			if isPrivateProviderAddress(resolved) && !(allowLoopback && strings.EqualFold(host, parsed.Hostname()) && resolved.IsLoopback()) {
 				return nil, errors.New("provider host resolves to a private network")
 			}
 		}

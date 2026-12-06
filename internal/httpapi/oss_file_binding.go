@@ -9,6 +9,10 @@ import (
 
 var errOSSFileNotBindable = errors.New("OSS raster file is not bindable")
 
+// Read-side counterpart of the raster binding check, for queries that alias oss_files as file.
+const trustedRasterFileSQL = `file.status='active' and file.scan_status in ('clean','trusted_generated')
+	and lower(trim(split_part(file.content_type,';',1))) in ('image/png','image/apng','image/jpeg','image/jpg','image/gif','image/webp')`
+
 var safeRasterContentTypes = []string{
 	"image/png",
 	"image/apng",

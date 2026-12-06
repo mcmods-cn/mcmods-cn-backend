@@ -917,13 +917,17 @@ func sanitizeStickerImage(data []byte, declaredContentType string, limits config
 			return nil, 0, 0, errors.New("failed to encode sanitized PNG")
 		}
 	} else {
+		config, err := gif.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, 0, 0, errors.New("GIF header is invalid")
+		}
+		width, height = config.Width, config.Height
+		if width <= 0 || height <= 0 || width > limits.MaxEdge || height > limits.MaxEdge || int64(width)*int64(height) > limits.MaxPixels {
+			return nil, 0, 0, errors.New("sticker dimensions exceed the safety limit")
+		}
 		animation, err := decodeGIFAnimationWithBudget(data, limits.MaxGIFFrames, limits.MaxGIFDecodedPixels, limits.MaxGIFDuration)
 		if err != nil {
 			return nil, 0, 0, errors.New("GIF frame count is invalid")
-		}
-		width, height = animation.Config.Width, animation.Config.Height
-		if width <= 0 || height <= 0 || width > limits.MaxEdge || height > limits.MaxEdge || int64(width)*int64(height) > limits.MaxPixels {
-			return nil, 0, 0, errors.New("sticker dimensions exceed the safety limit")
 		}
 		totalPixels, duration := int64(0), 0
 		for index, frame := range animation.Image {

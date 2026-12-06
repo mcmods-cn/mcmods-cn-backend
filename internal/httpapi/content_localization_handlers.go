@@ -682,12 +682,13 @@ func (s *Server) enqueueCatalogContentTranslation(
 	if target, ok := entity.Localizations[targetLocale]; ok {
 		payload["targetRevisionId"] = target.PublishedRevisionID
 	}
+	glossaryKey := freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	rawPayload, _ := json.Marshal(payload)
 	reserved, err := aiTranslationReservationForPayload(aiTaskContentTranslation, binding, model, rawPayload)
 	if err != nil {
 		return enqueuedContentTranslation{}, fmt.Errorf("%w: %w", errContentTranslationSize, err)
 	}
-	concurrencyKey := contentTranslationConcurrencyKey(entity.EntityType, entity.EntityID, source, targetLocale, actorID)
+	concurrencyKey := contentTranslationConcurrencyKey(entity.EntityType, entity.EntityID, source, targetLocale, actorID) + glossaryKey
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return enqueuedContentTranslation{}, err

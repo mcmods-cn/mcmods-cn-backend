@@ -10,6 +10,13 @@ const PublishedImportHistorySQL = `revision.activated_at is not null and (
 		where source.id=revision.mod_id and source.review_status='approved'
 		and version.id=revision.target_version_id and version.status='active')`
 
+// ActiveImportSQL checks the publication state of a source aliased as revision.
+const ActiveImportSQL = `revision.is_active and revision.status in ('ready','partial')
+	and exists(select 1 from mods source_mod
+		join mod_content_versions source_version on source_version.id=revision.target_version_id
+			and source_version.mod_id=source_mod.id and source_version.status='active'
+		where source_mod.id=revision.mod_id and source_mod.review_status='approved')`
+
 // Only code-owned SQL aliases and entity types are accepted here. This is a
 // predicate builder for public projections, not a substitute for route ACLs.
 func EntitySQL(alias, entityType string) string {
@@ -17,12 +24,7 @@ func EntitySQL(alias, entityType string) string {
 	switch entityType {
 	case "resource", "structure", "document":
 		canonical = `exists(select 1 from catalog_resource_definitions public_definition where public_definition.resource_id=` + alias + `.id)`
-		observation = `exists(select 1 from resource_import_snapshots public_snapshot
-		 join catalog_import_revisions public_revision on public_revision.id=public_snapshot.revision_id
-		 join mods public_mod on public_mod.id=public_revision.mod_id
-		 where public_snapshot.resource_id=` + alias + `.id and public_revision.is_active
-		 and public_revision.status in ('ready','partial') and public_mod.review_status='approved')
-		 or exists(select 1 from mod_resource_version_details public_detail
+		observation = snapshotSQL(alias, "resource_import_snapshots", "resource_id") + ` or exists(select 1 from mod_resource_version_details public_detail
 		 join mod_content_versions public_version on public_version.id=public_detail.version_id
 		 join mods public_mod on public_mod.id=public_version.mod_id
 		 where public_detail.resource_id=` + alias + `.id and public_detail.status='active'
@@ -74,8 +76,6 @@ func EntitySQL(alias, entityType string) string {
 
 func snapshotSQL(alias, table, column string) string {
 	return `exists(select 1 from ` + table + ` public_snapshot
-	 join catalog_import_revisions public_revision on public_revision.id=public_snapshot.revision_id
-	 join mods public_mod on public_mod.id=public_revision.mod_id
-	 where public_snapshot.` + column + `=` + alias + `.id and public_revision.is_active
-	 and public_revision.status in ('ready','partial') and public_mod.review_status='approved')`
+	 join catalog_import_revisions revision on revision.id=public_snapshot.revision_id
+	 where public_snapshot.` + column + `=` + alias + `.id and ` + ActiveImportSQL + `)`
 }

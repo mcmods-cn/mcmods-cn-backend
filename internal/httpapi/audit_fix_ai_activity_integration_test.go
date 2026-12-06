@@ -54,7 +54,7 @@ func TestAuditFixCMP003AITaskActivityAndDeliveryCreationIdempotencyIntegration(t
 	if err := f.db.QueryRow(f.ctx, `insert into task_definitions(code,name,condition,rewards,status) values('audit_ai_create_once','AI actual creation once','{"action":"create","objectType":"task","metric":"count","target":1}','{"experience":7,"currencies":{"diamond":2}}','active') returning id`).Scan(&rewardTask); err != nil {
 		t.Fatal(err)
 	}
-	body := map[string]any{"taskType": aiTaskI18nTranslation, "concurrencyKey": "actual-business-create", "payload": map[string]any{"targetLocale": "zh-CN", "items": []map[string]string{{"key": "title", "text": "Synthetic source"}}}}
+	body := map[string]any{"taskType": aiTaskI18nTranslation, "concurrencyKey": "actual-business-create", "payload": map[string]any{"sourceLocale": "en-US", "targetLocale": "zh-CN", "items": []map[string]string{{"key": "title", "text": "Synthetic source"}}}}
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], true)
 	before := auditFixAIActivityFacts(t, f)
 	raw := f.require(t, f.editor, http.MethodPost, "/api/v1/admin/ai/tasks", body, 500)

@@ -102,12 +102,13 @@ func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID s
 	payload := map[string]any{"scope": "community_post", "postId": publicID, "postInternalId": postID,
 		"sourceRevisionId": revisionID, "sourceLocale": sourceLocale, "targetLocale": targetLocale,
 		"quotaBacked": true, "items": []map[string]string{{"key": "title", "text": title}, {"key": "bodyMarkdown", "text": body}}}
+	glossaryKey := freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	raw, _ := json.Marshal(payload)
 	reserved, err := aiTranslationReservationForPayload(aiTaskContentTranslation, binding, model, raw)
 	if err != nil {
 		return enqueuedContentTranslation{}, fmt.Errorf("%w: %w", errContentTranslationSize, err)
 	}
-	concurrencyKey := "community-post:" + publicID + ":" + targetLocale + ":" + strconv.FormatInt(revisionID, 10) + ":actor:" + strconv.FormatInt(actorID, 10)
+	concurrencyKey := "community-post:" + publicID + ":" + targetLocale + ":" + strconv.FormatInt(revisionID, 10) + ":actor:" + strconv.FormatInt(actorID, 10) + glossaryKey
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return enqueuedContentTranslation{}, err

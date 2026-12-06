@@ -54,9 +54,12 @@ func (s *Server) startModExportHeartbeat(parent context.Context, jobID, runToken
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				tag, err := s.db.Exec(ctx, `update catalog_import_jobs set heartbeat_at=now(),updated_at=now() where id=$1 and run_token=$2 and status in ('validating','importing')`, jobID, runToken)
-				if err == nil && tag.RowsAffected() == 0 {
-					cancel(errModExportLeaseLost)
+				err := s.runCatalogImportStagingTransaction(ctx, jobID, runToken, func(tx pgx.Tx) error {
+					_, err := tx.Exec(ctx, `update catalog_import_jobs set heartbeat_at=clock_timestamp(),updated_at=now() where id=$1`, jobID)
+					return err
+				})
+				if err != nil {
+					cancel(err)
 					return
 				}
 			}
@@ -69,17 +72,10 @@ func (s *Server) startModExportHeartbeat(parent context.Context, jobID, runToken
 }
 
 func (s *Server) updateModExportJob(ctx context.Context, jobID, runToken, status string, progress int, stage string) error {
-	tag, err := s.db.Exec(ctx, `
-		update catalog_import_jobs
-		set status=$3,progress=$4,current_stage=$5,heartbeat_at=now(),updated_at=now()
-		where id=$1 and run_token=$2`, jobID, runToken, status, progress, stage)
-	if err != nil {
+	return s.runCatalogImportStagingTransaction(ctx, jobID, runToken, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `update catalog_import_jobs set status=$2,progress=$3,current_stage=$4,heartbeat_at=clock_timestamp(),updated_at=now() where id=$1`, jobID, status, progress, stage)
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return errModExportLeaseLost
-	}
-	return nil
+	})
 }
 
 // Only caller-actionable, application-owned messages may enter user records.
@@ -143,6 +139,12 @@ func (s *Server) failModExportJob(jobID, runToken, code string, failure error) e
 	for attempt := 0; attempt < 4; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
+			if err := lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
+				if errors.Is(err, errModExportLeaseLost) {
+					return nil
+				}
+				return err
+			}
 			tag, err := tx.Exec(ctx, `update catalog_import_jobs
     set status='failed',error_code=$3,error_detail=$4::jsonb,finished_at=now(),heartbeat_at=now(),updated_at=now(),run_token=''
     where id=$1 and run_token=$2`, jobID, runToken, code, string(detail))

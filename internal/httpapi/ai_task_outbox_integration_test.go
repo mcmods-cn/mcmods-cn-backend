@@ -178,12 +178,14 @@ func TestAITaskRecoveryRequeuesOrphansAndStaleRunsOnce(t *testing.T) {
 	if _, err = connection.Exec(ctx, `create temp table ai_tasks(
 		id bigserial primary key,task_uid text not null unique,task_type text not null,status text not null default 'queued',
 		started_at timestamptz,finished_at timestamptz,error text not null default '',queued_at timestamptz,
+		input_tokens bigint not null default 0,output_tokens bigint not null default 0,
 		updated_at timestamptz not null default now());
 		create temp table nats_outbox(
 		id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 		subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',
 		payload jsonb not null,occurred_at timestamptz not null default now(),status text not null default 'pending',
 		available_at timestamptz not null default now(),created_at timestamptz not null default now());
+		create temp table ai_task_logs(event text,payload jsonb);
 		insert into ai_tasks(task_uid,task_type,status,updated_at) values
 			('ai-orphan','content_translation_completion','queued',now()),
 			('ai-covered','content_translation_completion','queued',now()),

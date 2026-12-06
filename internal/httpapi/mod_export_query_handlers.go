@@ -61,7 +61,7 @@ func (s *Server) modExportDataSummary(w http.ResponseWriter, r *http.Request) {
 		 from catalog_import_revisions r
 		 join mod_content_versions version on version.id=r.target_version_id
 		 left join catalog_import_revision_stats stats on stats.revision_id=r.id
-		 where r.mod_id=$1 and r.is_active and version.status='active'
+		 where r.mod_id=$1 and r.is_active and r.status in ('ready','partial') and version.status='active' and version.mod_id=r.mod_id
 		 order by r.minecraft_version desc,r.loader,r.source_kind,r.source_namespace,r.revision_no desc`, identity.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read export revisions")
@@ -820,7 +820,7 @@ func (s *Server) canReadModExportRevision(w http.ResponseWriter, r *http.Request
 	var active bool
 	var submittedBy int64
 	err := s.db.QueryRow(r.Context(), `select m.id,m.project_code,m.slug,m.submitted_by,
-		(e.is_active and version.status='active' and m.review_status='approved'),coalesce(e.submitted_by,job.created_by,0)
+		(e.is_active and e.status in ('ready','partial') and version.status='active' and version.mod_id=m.id and m.review_status='approved'),coalesce(e.submitted_by,job.created_by,0)
 		from catalog_import_revisions e
 		join mods m on m.id=e.mod_id
 		join catalog_import_jobs job on job.id=e.job_id

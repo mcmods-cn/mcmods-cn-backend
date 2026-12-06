@@ -23,9 +23,19 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-      - name: Initialize owned loopback services and copy native executables
+      - name: Verify the Go toolchain and download modules
+        shell: bash
         run: |
           test "$(go env GOVERSION)" = "$(awk '$1 == "toolchain" {print $2}' go.mod)"
+          for attempt in 1 2 3; do
+            if go mod download; then break; fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep "$((2 * attempt))"
+          done
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+      - name: Initialize owned loopback services and copy native executables
+        run: |
           python3 -B tools/testing/isolated_environment.py --state "$RUNNER_TEMP/mcmods-services" --real-services up
       - name: Verify every selected case against the real services
         shell: bash

@@ -89,6 +89,11 @@ func quotaAllows(active, reserved, requested, limit int64) bool {
 	return requested <= limit && active <= limit-requested && reserved <= limit-requested-active
 }
 
+func usesUserUploadQuota(scope string) bool {
+	_, _, project := parseOSSProjectDownloadScope(scope)
+	return scope == "user" || project
+}
+
 func (s *Server) loadOSSUserQuotaAdmissionSnapshots(ctx context.Context, userID int64) (ossUserQuotaSnapshot, ossUserQuotaSnapshot, error) {
 	var total, daily ossUserQuotaSnapshot
 	if err := s.db.QueryRow(ctx, `select active_source_bytes,active_stored_bytes,reserved_source_bytes,reserved_stored_bytes

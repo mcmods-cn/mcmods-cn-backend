@@ -184,16 +184,18 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		pageErr := s.db.QueryRow(r.Context(), `
 			select locale,content_markdown from knowledge_pages
 			where entity_id=$1 and locale=any($2::text[])
-			order by case locale when $3 then 0 when 'zh-CN' then 1 when 'zh-TW' then 2 when 'en-US' then 3 else 4 end limit 1`,
-			resourceID, []string{locale, "zh-CN", "zh-TW", "en-US"}, locale).Scan(&pageLocale, &pageMarkdown)
+			order by array_position($2::text[],locale) limit 1`,
+			resourceID, []string{primary, secondary, "zh-CN", "zh-TW", "en-US"}).Scan(&pageLocale, &pageMarkdown)
+		if pageErr != nil && !errors.Is(pageErr, pgx.ErrNoRows) {
+			writeError(w, http.StatusInternalServerError, "failed to read entry knowledge page")
+			return
+		}
 		if pageErr == nil && pageMarkdown != "" {
 			response.ContentMarkdown = pageMarkdown
-			if response.ContentLocale == "" {
-				response.ContentLocale = pageLocale
-			}
+			response.ContentLocale = pageLocale
 		}
 	}
-	versionCarrier := map[string]any{"entityId": publicID, "versions": []map[string]any{}}
+	versionCarrier := map[string]any{"publicId": publicID, "versions": []map[string]any{}}
 	if err = s.decorateResourceVersionRows(r.Context(), []map[string]any{versionCarrier}, primary, secondary); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve entry versions")
 		return

@@ -12,7 +12,7 @@ func TestExportResourceResolutionRequiresRequestedKindBeforeRevisionPreferenceIn
 		id text primary key,mod_id bigint not null,target_version_id bigint,minecraft_version text not null,loader text not null,
 		is_active boolean not null,status text not null,activated_at timestamptz,created_at timestamptz not null default now());
 		create temp table resource_kinds(code text primary key,family text not null);
-		create temp table catalog_entities(id bigint primary key,public_id text not null,status text not null default 'active');
+		create temp table catalog_entities(id bigint primary key,public_id text not null,status text not null default 'active',archived_at timestamptz);
 		create temp table game_resources(entity_id bigint primary key,kind_code text not null,canonical_id text not null,namespace text not null);
 		create temp table resource_import_snapshots(
 			resource_id bigint not null,revision_id text not null,registry text not null default '',icon_path text not null default '',

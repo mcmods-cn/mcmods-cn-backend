@@ -25,8 +25,9 @@ func TestBUG043NotificationTranslationAcceptsOnlyCanonicalSiteLocalesIntegration
 		values($1,'review','待审核','请查看','zh-CN') returning id,public_id`, userID).Scan(&notificationID, &publicID); err != nil {
 		t.Fatalf("create notification: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `insert into notification_translations(notification_id,user_id,locale,title,body) values
-		($1,$2,'pt-BR','Inútil','Sem consumidor'),($1,$2,'en-US','Review','Please review')`, notificationID, userID); err != nil {
+	if _, err := pool.Exec(ctx, `insert into notification_translations(notification_id,user_id,locale,title,body,source_fingerprint)
+		select n.id,$2,v.locale,v.title,v.body,`+notificationSourceFingerprintSQL+` from notifications n
+		cross join (values ('pt-BR','Inútil','Sem consumidor'),('en-US','Review','Please review')) v(locale,title,body) where n.id=$1`, notificationID, userID); err != nil {
 		t.Fatalf("create translation cache controls: %v", err)
 	}
 

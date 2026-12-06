@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	logRedactionVersion    = 2
+	logRedactionVersion    = 3
 	maxLogSourceBytes      = int64(20 << 20)
 	maxLogUncompressed     = int64(100 << 20)
 	maxLogArchiveFiles     = 200
@@ -57,7 +57,7 @@ var logRedactionRules = []struct {
 	pattern *regexp.Regexp
 }{
 	{"authorization", regexp.MustCompile(`(?im)(authorization\s*:\s*(?:bearer|basic)\s+)[^\s]+`)},
-	{"secret_field", regexp.MustCompile(`(?im)(["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|password|passwd|redis[_-]?password|nats[_-]?(?:token|creds))\b["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)`)},
+	{"secret_field", regexp.MustCompile(`(?im)((?:^|[^?&a-z0-9_])["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|password|passwd|redis[_-]?password|nats[_-]?(?:token|creds))\b["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)`)},
 	{"connection_userinfo", regexp.MustCompile(`(?i)((?:postgres(?:ql)?|mysql|redis|rediss|nats)://)[^/@\s]+@`)},
 	{"jwt", regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)},
 	{"github_token", regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,})\b`)},
@@ -69,7 +69,7 @@ var logRedactionRules = []struct {
 	{"mac", regexp.MustCompile(`(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b`)},
 	{"windows_home", regexp.MustCompile(`(?i)([A-Z]:\\Users\\)[^\\\r\n]+`)},
 	{"unix_home", regexp.MustCompile(`(?m)(/(?:home|Users)/)[^/\s]+`)},
-	{"url_secret", regexp.MustCompile(`(?i)([?&](?:token|key|secret|access_token|refresh_token)=)[^&#\s]+`)},
+	{"url_secret", regexp.MustCompile(`(?i)([?&](?:token|api[_-]?key|key|secret|password|passwd|redis[_-]?password|nats[_-]?(?:token|creds)|client[_-]?secret|access[_-]?token|refresh[_-]?token|session[_-]?(?:token|id)|code|state|signature|sig|x-amz-signature|x-goog-signature)=)[^&#\s]+`)},
 	{"cookie", regexp.MustCompile(`(?im)(cookie\s*:\s*)[^\r\n]+`)},
 }
 

@@ -16,17 +16,26 @@ import (
 
 const aiRequestBudgetEvent = "provider_request_usage"
 
+var errAIConcurrencyBusy = errors.New("AI task type at capacity")
+
+const aiConcurrentRequestsPerType = 2
+
 type aiRequestBudget struct {
-	TaskID             int64  `json:"taskId"`
-	Provider           string `json:"provider"`
-	Model              string `json:"model"`
-	User               string `json:"user"`
-	ReservedTokens     int64  `json:"reservedTokens"`
-	ReservedCostMicros int64  `json:"reservedCostMicros"`
-	InputTokens        int64  `json:"inputTokens"`
-	OutputTokens       int64  `json:"outputTokens"`
-	CostMicros         int64  `json:"costMicros"`
-	State              string `json:"state"`
+	SeedCandidateID    int64     `json:"seedCandidateId,omitempty"`
+	SeedLocale         string    `json:"seedLocale,omitempty"`
+	SeedAttempt        int       `json:"seedAttempt,omitempty"`
+	TaskType           string    `json:"taskType"`
+	LeaseUntil         time.Time `json:"leaseUntil"`
+	TaskID             int64     `json:"taskId"`
+	Provider           string    `json:"provider"`
+	Model              string    `json:"model"`
+	User               string    `json:"user"`
+	ReservedTokens     int64     `json:"reservedTokens"`
+	ReservedCostMicros int64     `json:"reservedCostMicros"`
+	InputTokens        int64     `json:"inputTokens"`
+	OutputTokens       int64     `json:"outputTokens"`
+	CostMicros         int64     `json:"costMicros"`
+	State              string    `json:"state"`
 }
 
 func validateAIQuotas(quotas []aiQuotaConfig) error {
@@ -57,7 +66,7 @@ func (worker *AIWorker) reserveProviderRequestBudget(ctx context.Context, prepar
 	if err := validateAIQuotas(prepared.quotas); err != nil {
 		return 0, aiRequestBudget{}, err
 	}
-	budget := aiRequestBudget{Provider: prepared.provider.Code, Model: prepared.provider.Code + "/" + prepared.model.Model,
+	budget := aiRequestBudget{TaskType: prepared.taskType, Provider: prepared.provider.Code, Model: prepared.provider.Code + "/" + prepared.model.Model,
 		ReservedTokens: prepared.reservationTokens, State: "reserved"}
 	// Reserve the most expensive possible split of the conservative token cap.
 	price := math.Max(prepared.model.InputPricePerMillion, prepared.model.OutputPricePerMillion)
@@ -97,6 +106,50 @@ func (worker *AIWorker) reserveProviderRequestBudget(ctx context.Context, prepar
 	if !bytes.Equal(prepared.settingsSnapshot, currentSettings) {
 		return 0, budget, fmt.Errorf("AI provider settings changed before request admission: %w", errAIExecutionPolicy)
 	}
+	if seed, ok := ctx.Value(seedPaidRequestKey{}).(seedTranslationBudgetReservation); ok {
+		seedActor, err := seedRunActorTx(ctx, tx)
+		if err != nil {
+			return 0, budget, err
+		}
+		if actor, err = authorizeAutomationProject(ctx, tx, seedActor, "", true, false); err != nil {
+			return 0, budget, err
+		}
+		budget.User = actor.PublicSubject
+		budget.SeedCandidateID, budget.SeedLocale, budget.SeedAttempt = seed.candidateID, seed.locale, seed.attempt
+		if err = verifySeedSourceForSpendTx(ctx, tx, seed.candidateID, seedActor, seed.locale); err != nil {
+			return 0, budget, err
+		}
+		var enabled bool
+		var limit int64
+		if err = tx.QueryRow(ctx, `select enabled,ai_daily_token_budget from seed_crawler_configs where id for share`).Scan(&enabled, &limit); err != nil {
+			return 0, budget, err
+		}
+		var used int64
+		if err = tx.QueryRow(ctx, `select coalesce(sum(input_tokens+output_tokens+quota_reserved_tokens),0) from seed_crawler_translation_tasks where usage_date=current_date`).Scan(&used); err != nil {
+			return 0, budget, err
+		}
+		if !enabled || limit <= 0 || used > limit {
+			return 0, budget, errAIExecutionPolicy
+		}
+		tag, err := tx.Exec(ctx, `update seed_crawler_translation_tasks set paid_attempt=attempts where candidate_id=$1 and locale=$2 and source_hash=$3
+			and status='running' and attempts=$4 and paid_attempt<attempts and usage_date=current_date and retry_at>clock_timestamp()`, seed.candidateID, seed.locale, seed.sourceHash, seed.attempt)
+		if err != nil {
+			return 0, budget, err
+		}
+		if tag.RowsAffected() != 1 {
+			return 0, budget, errAIExecutionPolicy
+		}
+	}
+	var active int
+	if err = tx.QueryRow(ctx, `select count(*),clock_timestamp()+$3::interval from ai_task_logs
+		where event=$1 and payload->>'taskType'=$2 and payload->>'state'='reserved'
+		and (payload->>'leaseUntil')::timestamptz>clock_timestamp()`, aiRequestBudgetEvent, prepared.taskType,
+		fmt.Sprintf("%f seconds", (prepared.timeout+10*time.Second).Seconds())).Scan(&active, &budget.LeaseUntil); err != nil {
+		return 0, budget, err
+	}
+	if active >= aiConcurrentRequestsPerType {
+		return 0, budget, errAIConcurrencyBusy
+	}
 	if budget.TaskID != 0 {
 		var attempts int64
 		if err = tx.QueryRow(ctx, `select count(*) from ai_task_logs where event=$1 and payload->>'taskId'=$2`, aiRequestBudgetEvent, strconv.FormatInt(budget.TaskID, 10)).Scan(&attempts); err != nil {
@@ -125,6 +178,9 @@ func (worker *AIWorker) reserveProviderRequestBudget(ctx context.Context, prepar
 				continue
 			}
 			filter, subject = " and payload->>'user'=$3", budget.User
+		}
+		if quota.CostLimitCNY > 0 && (prepared.model.InputPricePerMillion == 0 || prepared.model.OutputPricePerMillion == 0) {
+			return 0, budget, errors.New("AI cost quota requires positive input and output model prices")
 		}
 		args := []any{aiRequestBudgetEvent, quota.Period}
 		if filter != "" {

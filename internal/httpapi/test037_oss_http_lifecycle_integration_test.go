@@ -43,6 +43,8 @@ type test037Store struct {
 	failCopy, failAbort  atomic.Bool
 	waitForAbortDeadline atomic.Bool
 	failAfterPut         atomic.Bool
+	headSizeOverride     atomic.Int64
+	objectReads          atomic.Int64
 }
 
 type test037Fixture struct {
@@ -230,6 +232,12 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 			}
 			w.Header().Set("Content-Type", object.contentType)
 			w.Header().Set("Content-Length", strconv.Itoa(len(object.data)))
+			if size := f.store.headSizeOverride.Load(); size > 0 && r.Method == http.MethodHead {
+				w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+			}
+			if r.Method == http.MethodGet {
+				f.store.objectReads.Add(1)
+			}
 			w.Header().Set("x-oss-meta-sha256", object.hash)
 			w.Header().Set("Last-Modified", time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat))
 			if r.Method == http.MethodGet {
@@ -408,6 +416,23 @@ func (f test037Fixture) get(t *testing.T, location string, want int) []byte {
 		t.Fatalf("owned GET status=%d want=%d err=%v body=%s", response.StatusCode, want, err, raw)
 	}
 	return raw
+}
+
+func TestOSSCompletionWithoutDeclaredSizeRejectsOversizedHeadIntegration(t *testing.T) {
+	f := newTEST037Fixture(t)
+	data := []byte("recorded object")
+	ticket := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "oversize.zip", "application/octet-stream", "owned", data)
+	f.put(t, ticket, data)
+	body := ticket.completion()
+	delete(body, "sizeBytes")
+	before := f.facts(t)
+	reads := f.store.objectReads.Load()
+	f.store.headSizeOverride.Store(2<<30 + 1)
+	response := f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", body, 422)
+	if !strings.Contains(string(response), "OSS source bytes") || reads != f.store.objectReads.Load() {
+		t.Fatalf("unexpected size rejection %s (reads %d -> %d)", response, reads, f.store.objectReads.Load())
+	}
+	f.unchanged(t, before)
 }
 
 func TestTEST037PrivateDownloadFullHTTPRejectsCrossOwnerTamperingAndRealExpiryIntegration(t *testing.T) {
@@ -612,6 +637,48 @@ func (f test037Fixture) concurrent(t *testing.T, token, route string, bodies []m
 		result = append(result, row)
 	}
 	return result
+}
+
+func TestProjectAndPersonalUploadCompeteForOneUserQuotaIntegration(t *testing.T) {
+	f := newTEST037Fixture(t)
+	f.oneMiBQuota(t, f.editor)
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.download.upload."+f.modCode, "project.download.upload."+f.otherModCode)
+	paths := []string{"/api/v1/users/me/oss/uploads/presign", "/api/v1/projects/mod/" + f.modCode + "/files/uploads/presign", "/api/v1/projects/mod/" + f.otherModCode + "/files/uploads/presign"}
+	start := make(chan struct{})
+	done := make(chan test037HTTPResult, len(paths))
+	for i, route := range paths {
+		raw, err := json.Marshal(map[string]any{"originalName": "project.jar", "contentType": "application/octet-stream", "category": "test037", "source": "test037-quota", "sizeBytes": 600 << 10, "sha256": fmt.Sprintf("%064x", i+1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			<-start
+			code, body, err := test048HTTPRequest(f.ctx, f.origin.Client(), f.origin.URL, f.editor, "POST", route, string(raw))
+			done <- test037HTTPResult{code, body, err}
+		}()
+	}
+	close(start)
+	accepted := 0
+	for range paths {
+		r := <-done
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		switch r.status {
+		case 200:
+			accepted++
+		case 403:
+			if !strings.Contains(string(r.raw), "额度") {
+				t.Fatalf("unexpected permission rejection %s", r.raw)
+			}
+		default:
+			t.Fatalf("unexpected admission %d %s", r.status, r.raw)
+		}
+	}
+	var reserved int64
+	if err := f.db.QueryRow(f.ctx, "select reserved_source_bytes from oss_user_quota_usage where user_id=$1", f.userIDs[f.editor]).Scan(&reserved); err != nil || accepted != 1 || reserved != 600<<10 {
+		t.Fatalf("accepted %d, reserved %d: %v", accepted, reserved, err)
+	}
 }
 
 func TestTEST037ConcurrentReservationAndUnreservedSettlementRespectRealHTTPQuotaIntegration(t *testing.T) {

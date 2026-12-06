@@ -168,6 +168,7 @@ const simpleProjectCatalogFilter = `where project.project_type=$1
 		or $17<0 and project.updated_at<now()-make_interval(days=>abs($17)))`
 
 func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
+	setPrivateProjectHeaders(w)
 	projectType := normalizeSimpleProjectType(r.PathValue("projectType"))
 	if projectType == "" {
 		writeError(w, http.StatusNotFound, "project type not found")
@@ -283,6 +284,7 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) simpleProjectItem(w http.ResponseWriter, r *http.Request) {
+	setPrivateProjectHeaders(w)
 	projectType := normalizeSimpleProjectType(r.PathValue("projectType"))
 	siteID := normalizeModSiteID(r.PathValue("siteId"))
 	if projectType == "" || siteID == "" {
@@ -335,6 +337,7 @@ func (s *Server) simpleProjectIcon(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) simpleProjectEditor(w http.ResponseWriter, r *http.Request) {
+	setPrivateProjectHeaders(w)
 	item, err := simpleProjectBySiteID(r.Context(), s.db, normalizeSimpleProjectType(r.PathValue("projectType")),
 		normalizeModSiteID(r.PathValue("siteId")), currentClaims(r).Subject, true)
 	if err != nil {
@@ -1212,7 +1215,7 @@ func loadSimpleProjectAssociations(ctx context.Context, reader projectDetailRead
 		return err
 	}
 	rows, err = reader.Query(ctx, `select gallery.project_id,gallery.public_id,file.public_id,file.original_name,file.content_type,file.size_bytes
-		from simple_project_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id and file.status='active'
+		from simple_project_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id and `+trustedRasterFileSQL+`
 		where gallery.project_id=any($1) order by gallery.project_id,gallery.display_order,gallery.id`, ids)
 	if err != nil {
 		return err
@@ -1367,7 +1370,7 @@ func (s *Server) simpleProjectGalleryImage(w http.ResponseWriter, r *http.Reques
 		coalesce(project.review_status='approved' or project.submitted_by=0,false)
 		from simple_project_gallery_images gallery
 		join simple_projects project on project.id=gallery.project_id and project.project_type=$1 and project.slug=$2
-		join oss_files file on file.id=gallery.oss_file_id and file.status='active'
+		join oss_files file on file.id=gallery.oss_file_id and `+trustedRasterFileSQL+`
 		where gallery.public_id=$3 and (project.review_status='approved' or project.submitted_by=$4)`, projectType,
 		normalizeModSiteID(r.PathValue("siteId")), strings.ToLower(r.PathValue("publicId")), currentClaims(r).Subject).Scan(&objectKey, &contentType, &anonymousAllowed)
 	if err != nil {
@@ -1378,6 +1381,7 @@ func (s *Server) simpleProjectGalleryImage(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) simpleProjectHistory(w http.ResponseWriter, r *http.Request) {
+	setPrivateProjectHeaders(w)
 	projectType := normalizeSimpleProjectType(r.PathValue("projectType"))
 	siteID := normalizeModSiteID(r.PathValue("siteId"))
 	page, err := parseContentHistoryPageRequest(r.URL.Query(), contentHistoryScope("simple-project", projectType, siteID))

@@ -101,7 +101,7 @@ func (s *Server) persistOSSUploadTicket(r *http.Request, cfg ossConfigPayload, r
 			return err
 		}
 	}
-	if scope == "user" {
+	if usesUserUploadQuota(scope) {
 		stored := req.SizeBytes
 		if deferStored {
 			stored = 0

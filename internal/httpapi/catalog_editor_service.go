@@ -455,34 +455,43 @@ func materializeCatalogImportLocalizationsTx(ctx context.Context, tx pgx.Tx, sna
 }
 
 func publishCatalogLocalizationsTx(ctx context.Context, tx pgx.Tx, entityID int64, _ string, subjectType string, localizations []catalogLocalizationEdit, revisionID, actorID int64) error {
-	for _, localization := range localizations {
-		var existingProvenance string
-		var existingRevision int64
-		err := tx.QueryRow(ctx, `select provenance,revision_no from content_localizations where subject_type=$1 and subject_id=$2 and locale=$3 for update`, subjectType, entityID, localization.Locale).
-			Scan(&existingProvenance, &existingRevision)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		provenance := catalogHumanEditProvenance(existingProvenance)
-		if err = invalidateAIDerivedLocalizationsTx(ctx, tx, entityID, subjectType, localization.Locale); err != nil {
-			return err
-		}
-		if existingRevision == 0 {
-			existingRevision = 1
-		} else {
-			existingRevision++
-		}
-		if _, err = tx.Exec(ctx, `insert into content_localizations(subject_type,subject_id,catalog_entity_id,locale,name,summary,content_markdown,provenance,source_locale,ai_task_id,revision_no,editable,review_status,published_revision_id,updated_by)
-			values($1,$2,(select id from catalog_entities where id=$2 and entity_type=$1),$3,$4,$5,$6,$7,'',null,$8,true,'approved',$9,$10)
-			on conflict(subject_type,subject_id,locale) do update set catalog_entity_id=excluded.catalog_entity_id,name=excluded.name,summary=excluded.summary,
-			content_markdown=excluded.content_markdown,provenance=excluded.provenance,source_locale='',ai_task_id=null,
-			revision_no=excluded.revision_no,editable=true,review_status='approved',published_revision_id=excluded.published_revision_id,
-			updated_by=excluded.updated_by,updated_at=now()`, subjectType, entityID, localization.Locale, localization.Name, localization.Summary,
-			localization.ContentMarkdown, provenance, existingRevision, revisionID, nullableActorID(actorID)); err != nil {
+	changed, err := writeHumanLocalizationsTx(ctx, tx, subjectType, entityID, localizations, revisionID, actorID)
+	if err != nil {
+		return err
+	}
+	for _, locale := range changed {
+		if err = invalidateAIDerivedLocalizationsTx(ctx, tx, entityID, subjectType, locale); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Finish all human edits before invalidating derivatives. The upsert compares
+// against the published row under its row lock, including a competing insert.
+func writeHumanLocalizationsTx(ctx context.Context, tx pgx.Tx, subjectType string, subjectID int64, localizations []catalogLocalizationEdit, revisionID, actorID int64) ([]string, error) {
+	ordered := slices.Clone(localizations)
+	slices.SortFunc(ordered, func(a, b catalogLocalizationEdit) int { return strings.Compare(a.Locale, b.Locale) })
+	var changed []string
+	for _, item := range ordered {
+		tag, err := tx.Exec(ctx, `insert into content_localizations as previous
+			(subject_type,subject_id,catalog_entity_id,locale,name,summary,content_markdown,provenance,revision_no,editable,review_status,published_revision_id,updated_by)
+			values($1,$2,(select id from catalog_entities where id=$2 and entity_type=$1),$3,$4,$5,$6,'human',1,true,'approved',$7,$8)
+			on conflict(subject_type,subject_id,locale) do update set name=excluded.name,summary=excluded.summary,
+			content_markdown=excluded.content_markdown,editable=true,review_status='approved',
+			provenance=case when previous.provenance in ('ai','human_corrected') then 'human_corrected' else 'human' end,
+			revision_no=previous.revision_no+1,published_revision_id=excluded.published_revision_id,updated_by=excluded.updated_by,updated_at=now()
+			where (previous.name,previous.summary,previous.content_markdown,previous.review_status)
+				is distinct from (excluded.name,excluded.summary,excluded.content_markdown,excluded.review_status)`,
+			subjectType, subjectID, item.Locale, item.Name, item.Summary, item.ContentMarkdown, revisionID, nullableActorID(actorID))
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() != 0 {
+			changed = append(changed, item.Locale)
+		}
+	}
+	return changed, nil
 }
 
 func catalogHumanEditProvenance(existing string) string {
@@ -514,6 +523,9 @@ func publishCatalogLocalizationSnapshotTx(ctx context.Context, tx pgx.Tx, revisi
 	}
 	var subjectID int64
 	if err = tx.QueryRow(ctx, `select internal_id from public_routes where public_id=$1 and entity_type=$2`, publicID, subjectType).Scan(&subjectID); err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 		return errCatalogEditorReference
 	}
 	if snapshot.EntityID > 0 && snapshot.EntityID != subjectID {
@@ -523,14 +535,21 @@ func publishCatalogLocalizationSnapshotTx(ctx context.Context, tx pgx.Tx, revisi
 	if snapshot.AITaskPublicID != nil {
 		var aiTaskID int64
 		if err = tx.QueryRow(ctx, `select id from ai_tasks where task_uid=$1`, *snapshot.AITaskPublicID).Scan(&aiTaskID); err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
 			return errCatalogEditorReference
 		}
 		snapshot.AITaskID = &aiTaskID
 	}
 	var catalogEntityID *int64
-	_ = tx.QueryRow(ctx, `select id from catalog_entities where id=$1 and public_id=$2 and entity_type=$3 and status<>'archived'`,
-		subjectID, publicID, subjectType).Scan(&catalogEntityID)
-	_ = tx.QueryRow(ctx, `select revision_no+1 from content_localizations where subject_type=$1 and subject_id=$2 and locale=$3`, subjectType, subjectID, locale).Scan(&revisionNo)
+	if err = tx.QueryRow(ctx, `select id from catalog_entities where id=$1 and public_id=$2 and entity_type=$3 and status<>'archived'`,
+		subjectID, publicID, subjectType).Scan(&catalogEntityID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err = tx.QueryRow(ctx, `select revision_no+1 from content_localizations where subject_type=$1 and subject_id=$2 and locale=$3 for update`, subjectType, subjectID, locale).Scan(&revisionNo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
 	if revisionNo == 0 {
 		revisionNo = 1
 	}

@@ -531,6 +531,7 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/runs", s.requirePermission("seed_crawler.view", s.adminSeedCrawlerRuns))
 	s.mux.HandleFunc("POST /api/v1/admin/seed-crawler/runs", s.requirePermission("seed_crawler.run", s.adminSeedCrawlerRuns))
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/candidates", s.requirePermission("seed_crawler.view", s.adminSeedCrawlerCandidates))
+	s.mux.HandleFunc("POST /api/v1/admin/seed-crawler/candidates/{id}/translations/{locale}/retry", s.requirePermission("seed_crawler.run", s.retrySeedTranslation))
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/candidates/{id}", s.requirePermission("seed_crawler.view", s.seedCrawlerCandidateDetail))
 	s.mux.HandleFunc("GET /api/v1/admin/project-auto-updates", s.requirePermission("project.auto_update.view_logs", s.adminProjectAutomationOverview))
 	s.mux.HandleFunc("GET /api/v1/admin/site-affairs/about/{locale}", s.requirePermission("site_affairs.about.manage", s.adminAboutPage))
@@ -621,6 +622,8 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("PUT /api/v1/admin/ai/config", s.requirePermission("ai.write", s.updateAIConfig))
 	s.mux.HandleFunc("GET /api/v1/admin/ai/tasks", s.requirePermission("ai.read", s.adminAITasks))
 	s.mux.HandleFunc("GET /api/v1/admin/ai/tasks/{id}", s.requirePermission("ai.read", s.adminAITask))
+	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/retry", s.requirePermission("ai.read", s.requirePermission("ai.task.enqueue", s.changeAITaskExecution)))
+	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/cancel", s.requirePermission("ai.read", s.requirePermission("ai.task.enqueue", s.changeAITaskExecution)))
 	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/retry-delivery", s.requirePermission("ai.read", s.requirePermission("ai.task.enqueue", s.retryAITaskDelivery)))
 	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks", s.requirePermission("ai.task.enqueue", s.createAITask))
 	s.mux.HandleFunc("GET /api/v1/admin/ai/stats", s.requirePermission("ai.read", s.adminAIStats))
@@ -733,7 +736,7 @@ func (s *Server) cookieRequestOrigin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-			if _, err := r.Cookie(authSessionCookieName); err == nil && r.Header.Get("Authorization") == "" {
+			if _, err := r.Cookie(authSessionCookieName); err == nil && requestUsesCookieAuth(r) {
 				origin := r.Header.Get("Origin")
 				if origin != s.cfg.FrontendOrigin {
 					writeError(w, http.StatusForbidden, "request origin is not allowed")

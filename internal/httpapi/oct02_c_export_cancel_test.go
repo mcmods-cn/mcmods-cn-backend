@@ -36,3 +36,13 @@ func TestOCT02CExportRecipeParsingRejectsLateDecodedResult(t *testing.T) {
 		t.Fatalf("cancelled late result: err=%v decoded=%t consumed=%t", err, decoded, consumed)
 	}
 }
+
+func TestCanceledEmptyRecipeDirectoryKeepsCause(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cause := errors.New("import owner changed")
+	cancel(cause)
+	err := processExportRecipeJSONFiles(ctx, nil, "recipes/", func(raw []byte) ([]byte, error) { t.Fatal("unexpected parse"); return nil, nil }, func(string, []byte) error { t.Fatal("unexpected write"); return nil })
+	if !errors.Is(err, cause) {
+		t.Fatalf("empty import lost cancellation: %v", err)
+	}
+}

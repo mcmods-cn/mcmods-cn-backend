@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +31,16 @@ func startAuditRealRedis(t *testing.T, port int) func() {
 		t.Fatal(err)
 	}
 	var once sync.Once
-	stop := func() { once.Do(func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() }) }
+	stop := func() {
+		once.Do(func() {
+			if runtime.GOOS == "windows" {
+				_ = cmd.Process.Kill()
+			} else {
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+			}
+			_ = cmd.Wait()
+		})
+	}
 	t.Cleanup(stop)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

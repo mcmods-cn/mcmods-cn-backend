@@ -164,6 +164,10 @@ func (s *Server) submitModRevision(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusConflict, errProjectModerationHidden.Error())
 				return
 			}
+			if errors.Is(err, errSeedTranslationSourceChanged) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
 			if errors.Is(err, errModSiteIDTaken) {
 				writeError(w, http.StatusConflict, "mod site ID is already in use")
 				return
@@ -417,6 +421,10 @@ func (s *Server) reviewModRevision(w http.ResponseWriter, r *http.Request) {
 				writeProjectModerationConflict(w, r, tx, changeRequestID, claims.Subject)
 				return
 			}
+			if errors.Is(err, errSeedTranslationSourceChanged) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
 			if errors.Is(err, errModSiteIDTaken) {
 				writeError(w, http.StatusConflict, "mod site ID is already in use")
 				return
@@ -562,7 +570,8 @@ func applyModSnapshot(ctx context.Context, tx pgx.Tx, modID, revisionID, relatio
 	if err := tx.QueryRow(ctx, `select project_code,slug from mods where id=$1`, modID).Scan(&projectCode, &currentSiteID); err != nil {
 		return err
 	}
-	if err := tx.QueryRow(ctx, `select created_by from content_revisions where id=$1`, revisionID).Scan(&revisionActorID); err != nil {
+	var seedRecovery bool
+	if err := tx.QueryRow(ctx, `select created_by,exists(select 1 from change_requests where proposed_revision_id=$1 and metadata ? 'seedCandidateId') from content_revisions where id=$1`, revisionID).Scan(&revisionActorID, &seedRecovery); err != nil {
 		return err
 	}
 	actorID := int64(0)
@@ -599,7 +608,15 @@ func applyModSnapshot(ctx context.Context, tx pgx.Tx, modID, revisionID, relatio
 		where subject_id=$1 and subject_type=$2`, modID, "mod", snapshot.DefaultLocale); err != nil {
 		return err
 	}
-	if err = publishCatalogLocalizationsTx(ctx, tx, modID, projectCode, "mod", snapshot.Localizations, revisionID, actorID); err != nil {
+	if seedRecovery {
+		err = publishRecoveredModTranslationsTx(ctx, tx, modID, revisionID, actorID, snapshot)
+	} else {
+		err = publishCatalogLocalizationsTx(ctx, tx, modID, projectCode, "mod", snapshot.Localizations, revisionID, actorID)
+	}
+	if err != nil {
+		return err
+	}
+	if err = markPublishedSeedTranslationsTx(ctx, tx, modID, revisionID); err != nil {
 		return err
 	}
 	if err = replaceModGalleryImagesTx(ctx, tx, modID, revisionID, actorID, snapshot.GalleryImages); err != nil {

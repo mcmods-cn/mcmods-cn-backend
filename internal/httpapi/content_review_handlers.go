@@ -566,8 +566,34 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to decode localization revision")
 			return
 		}
+		approvedAI := request.Status == "approved" && snapshot.Provenance == "ai"
+		var taskCheck error
+		if approvedAI {
+			// Internal identifiers belong to the durable revision envelope.
+			snapshot.EntityID = revisionEntityID
+			taskCheck = verifyPendingCatalogTranslationTx(r.Context(), tx, snapshot)
+			if taskCheck != nil && !errors.Is(taskCheck, errAIExecutionPolicy) {
+				writeError(w, 500, "failed to verify translation task")
+				return
+			}
+		}
 		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to lock localization")
+			return
+		}
+		if taskCheck != nil {
+			if !authorizeAfterLock() {
+				return
+			}
+			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, "translation source changed after this request was submitted", r); err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to record localization source conflict")
+				return
+			}
+			if err = tx.Commit(r.Context()); err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to commit localization source conflict")
+				return
+			}
+			writeError(w, http.StatusConflict, "translation source or target changed after this request was submitted")
 			return
 		}
 		publicID := strings.ToLower(strings.TrimSpace(snapshot.SubjectPublicID))
@@ -579,16 +605,20 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err = tx.QueryRow(r.Context(), `select public_id,entity_type from catalog_entities where id=$1`, entityID).Scan(&publicID, &entityType); err != nil {
-				writeError(w, http.StatusNotFound, "localized content subject not found")
+				writeProjectReadError(w, err, "localized content subject not found")
 				return
 			}
 		}
-		var routedEntityID int64
-		if err = tx.QueryRow(r.Context(), `select internal_id from public_routes where public_id=$1 and entity_type=$2`, publicID, entityType).Scan(&routedEntityID); err != nil || (entityID > 0 && entityID != routedEntityID) {
-			writeError(w, http.StatusNotFound, "localized content subject not found")
+		entity, _, loadErr := loadEditableContentSubjectTx(r.Context(), tx, publicID)
+		if loadErr != nil && !errors.Is(loadErr, pgx.ErrNoRows) && !errors.Is(loadErr, errCatalogEditorNotFound) {
+			writeError(w, 500, "failed to load localization subject")
 			return
 		}
-		entityID = routedEntityID
+		if loadErr != nil || entity.EntityType != entityType || (entityID > 0 && entity.EntityID != entityID) {
+			writeError(w, http.StatusConflict, "localized content subject changed")
+			return
+		}
+		entityID = entity.EntityID
 		var publishedRevisionID *int64
 		err = tx.QueryRow(r.Context(), `select published_revision_id from content_localizations
 			where subject_id=$1 and subject_type=$2 and locale=$3 for update`, entityID, entityType, normalizeContentLocale(snapshot.Locale)).Scan(&publishedRevisionID)
@@ -601,24 +631,6 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		if !authorizeAfterLock() {
 			return
-		}
-		if request.Status == "approved" && snapshot.Provenance == "ai" && snapshot.SourceRevisionNo > 0 {
-			var sourceRevisionNo int64
-			sourceErr := tx.QueryRow(r.Context(), `select revision_no from content_localizations
-				where subject_id=$1 and subject_type=$2 and locale=$3 and review_status='approved'`,
-				entityID, entityType, normalizeContentLocale(snapshot.SourceLocale)).Scan(&sourceRevisionNo)
-			if sourceErr != nil || sourceRevisionNo != snapshot.SourceRevisionNo {
-				if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, "translation source changed after this request was submitted", r); err != nil {
-					writeError(w, http.StatusInternalServerError, "failed to record localization source conflict")
-					return
-				}
-				if err = tx.Commit(r.Context()); err != nil {
-					writeError(w, http.StatusInternalServerError, "failed to commit localization source conflict")
-					return
-				}
-				writeError(w, http.StatusConflict, "translation source changed after this request was submitted")
-				return
-			}
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
 			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {

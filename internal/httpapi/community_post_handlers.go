@@ -1237,7 +1237,7 @@ func (s *Server) loadCommunityPost(ctx context.Context, publicID string, claims 
 		coalesce(revision.public_id,''),post.created_at,post.updated_at,post.author_id,
 		post.resolution_status,coalesce(accepted.public_id,''),post.resolved_at
 		from community_posts post join users author on author.id=post.author_id
-		left join oss_files file on file.id=post.cover_file_id and file.status='active'
+		left join oss_files file on file.id=post.cover_file_id and `+trustedRasterFileSQL+`
 		left join content_revisions revision on revision.id=post.published_revision_id
 		left join comments accepted on accepted.id=post.accepted_comment_id
 		where post.public_id=$1 and post.status='active' and (post.review_status='approved' or post.author_id=$2 or $3)`,
