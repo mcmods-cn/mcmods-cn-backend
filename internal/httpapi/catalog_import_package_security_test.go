@@ -62,13 +62,8 @@ func TestCatalogImportSameSHAKeepsDistinctUserSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `create temp table catalog_import_packages(
-		id text primary key,sha256 text not null,archive_file_id bigint not null unique,archive_name text not null,
-		schema_version text not null,exporter_version text not null,minecraft_version text not null,loader text not null,
-		manifest jsonb not null,namespaces text[] not null,profile text not null,uploaded_by bigint not null,
-		content_verified_at timestamptz,uploaded_at timestamptz not null default now(),imported_at timestamptz) on commit drop;
-		create temp table catalog_import_jobs(
-		id text primary key,package_id text not null,status text not null) on commit drop`); err != nil {
+	if _, err = tx.Exec(ctx, `create temp table catalog_import_packages(like public.catalog_import_packages including all) on commit drop;
+		create temp table catalog_import_jobs(like public.catalog_import_jobs including all) on commit drop`); err != nil {
 		t.Fatal(err)
 	}
 	sharedHash := strings.Repeat("a", 64)
@@ -114,7 +109,8 @@ func TestCatalogImportSameSHAKeepsDistinctUserSources(t *testing.T) {
 	if err = markCatalogImportPackageContentVerified(ctx, tx, firstID, 202, sharedHash); !errors.Is(err, errCatalogImportPackageSourceChanged) {
 		t.Fatalf("mismatched verified source error = %v", err)
 	}
-	if _, err = tx.Exec(ctx, `insert into catalog_import_jobs(id,package_id,status) values('job-1',$1,'queued')`, firstID); err != nil {
+	if _, err = tx.Exec(ctx, `insert into catalog_import_jobs(id,mod_id,package_id,target_version_id,importer_version,status)
+		values('job-1',1,$1,1,$2,'queued')`, firstID, modExportImporterVersion); err != nil {
 		t.Fatal(err)
 	}
 	locked, err := catalogImportSourceHasActiveJob(ctx, tx, 101)

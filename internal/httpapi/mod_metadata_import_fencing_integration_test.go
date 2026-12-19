@@ -29,9 +29,8 @@ func TestMetadataImportLateWorkerCannotOverwriteReplacementAttemptIntegration(t 
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if _, err = pool.Exec(ctx, `create temp table system_settings(key text primary key,value jsonb not null);
-		create temp table mod_metadata_import_jobs(public_id text primary key,user_id bigint,project_type text,provider text,source_url text,
-		status text,progress integer,error text default '',run_token bigint not null default 0,started_at timestamptz,updated_at timestamptz,finished_at timestamptz,result jsonb)`); err != nil {
+	if _, err = pool.Exec(ctx, createTempMetadataImportJobsSQL+`
+		create temp table system_settings(key text primary key,value jsonb not null)`); err != nil {
 		t.Fatal(err)
 	}
 	server := &Server{db: pool, cfg: config.Config{SettingsEncryptionKey: "synthetic-test-only-settings-key-32"}}
