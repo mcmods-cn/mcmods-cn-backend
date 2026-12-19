@@ -69,6 +69,14 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 	if status == "active" && hasBindings == "" {
 		indexed = s.searchResourcePage(r.Context(), query, kindCode, namespaceFilter, limit, offset)
 	}
+	if !indexed.Used && query != "" {
+		bounded, release := searchSQLBudget(w, r)
+		if release == nil {
+			return
+		}
+		defer release()
+		r = bounded
+	}
 	databaseOffset := offset
 	if indexed.Used {
 		databaseOffset = 0
@@ -86,7 +94,7 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 		($2='' or entity.public_id=$2 or resource.canonical_id ilike '%'||$2||'%' or exists(select 1 from content_localizations localization
 		 where localization.catalog_entity_id=entity.id and localization.review_status='approved' and localization.name ilike '%'||$2||'%')
 		 or coalesce(imported.names,'{}'::jsonb)::text ilike '%'||$2||'%')`, kindCode, query, namespaceFilter, status, hasBindings).Scan(&total); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to count resources")
+		writeSearchError(w, r, "failed to count resources")
 		return
 	}
 	rows, err := s.db.Query(r.Context(), `with `+latestGlobalExportScopeCTE+`, `+latestGlobalResourceSnapshotCTE+`
@@ -116,7 +124,7 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 		order by case when $6 then array_position($7::bigint[],entity.id) end,resource.kind_code,resource.canonical_id
 		limit $8 offset $9`, kindCode, query, namespaceFilter, primary, secondary, indexed.Used, indexed.IDs, limit, databaseOffset, status, hasBindings)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read resources")
+		writeSearchError(w, r, "failed to read resources")
 		return
 	}
 	defer rows.Close()
@@ -131,7 +139,7 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 		var bindingCount int
 		if err = rows.Scan(&entityID, &publicID, &kind, &canonicalID, &namespace, &registry, &defaultLocale, &revisionID, &contentLocale, &name,
 			&iconID, &renderID, &names, &provenances, &ownerPublicID, &ownerSiteID, &ownerName, &importedIconPath, &bindingCount); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode resource")
+			writeSearchError(w, r, "failed to decode resource")
 			return
 		}
 		iconURL := catalogRecipeResourceIconURL(publicID, iconID.String, "", importedIconPath)
@@ -151,7 +159,7 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 			"source": map[string]any{"publicId": ownerPublicID, "siteId": ownerSiteID, "name": ownerName, "type": "mod", "version": ""}})
 	}
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read resources")
+		writeSearchError(w, r, "failed to read resources")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})

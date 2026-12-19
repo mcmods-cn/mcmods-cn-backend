@@ -1,0 +1,471 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg
+  namespace: mcmods-lab
+spec:
+  ports:
+  - name: main
+    port: 5432
+    targetPort: 5432
+  selector:
+    app: pg
+    zone: lab-a
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: mcmods-lab
+spec:
+  ports:
+  - name: main
+    port: 6379
+    targetPort: 6379
+  selector:
+    app: redis
+    zone: lab-a
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats
+  namespace: mcmods-lab
+spec:
+  ports:
+  - name: main
+    port: 4222
+    targetPort: 4222
+  selector:
+    app: nats
+    zone: lab-a
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: typesense
+  namespace: mcmods-lab
+spec:
+  ports:
+  - name: main
+    port: 8108
+    targetPort: 8108
+  selector:
+    app: typesense
+    zone: lab-a
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: mcmods-lab
+spec:
+  ports:
+  - name: main
+    port: 9000
+    targetPort: 9000
+  selector:
+    app: minio
+    zone: lab-a
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: mcmods-lab
+spec:
+  ports:
+  - name: main
+    port: 8080
+    targetPort: 8080
+  selector:
+    app: api
+    zone: lab-a
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: mcmods-lab
+spec:
+  ports:
+  - name: main
+    port: 3000
+    targetPort: 3000
+  selector:
+    app: web
+    zone: lab-a
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: mcmods-lab
+spec:
+  ports:
+  - name: main
+    port: 8443
+    targetPort: 8443
+    nodePort: 30443
+  selector:
+    app: gateway
+    zone: lab-a
+  type: NodePort
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app
+  namespace: mcmods-lab
+data:
+  APP_ENV: test
+  APP_ADDR: :8080
+  APP_REPLICA_COUNT: '4'
+  APP_SHARED_MODE: 'true'
+  DB_SCHEMA_MODE: verify
+  DB_PEAK_INSTANCES: '8'
+  METRICS_ADDR: :9090
+  LOG_FORMAT: json
+  REDIS_MODE: standalone
+  REDIS_DIAL_TIMEOUT_MS: '200'
+  REDIS_READ_TIMEOUT_MS: '200'
+  REDIS_WRITE_TIMEOUT_MS: '200'
+  NATS_JETSTREAM_REPLICAS: '1'
+  NATS_JETSTREAM_MAX_BYTES: '268435456'
+  NATS_JETSTREAM_MAX_AGE_SECONDS: '86400'
+  TMP_MAX_BYTES: '1610612736'
+  MCMODS_SKIP_DOTENV: 'true'
+  DB_HOST: pg
+  DB_NAME: mcmods
+  DB_USER: mcmods
+  DB_SSLMODE: disable
+  DB_MAX_CONNS: '8'
+  DB_MIN_CONNS: '1'
+  ACTIVITY_DB_MAX_CONNS: '2'
+  ACTIVITY_DB_MIN_CONNS: '1'
+  FRONTEND_ORIGIN: https://mcmods.test:8443
+  REDIS_ENABLED: 'true'
+  REDIS_REQUIRED: 'true'
+  REDIS_RATE_LIMIT_FAIL_CLOSED: 'true'
+  REDIS_AUTH_RATE_LIMIT_ENABLED: 'true'
+  REDIS_ADDR: redis:6379
+  REDIS_NAMESPACE: kind-lab
+  NATS_URL: nats://nats:4222
+  NATS_ENABLED: 'true'
+  NATS_JETSTREAM_ENABLED: 'true'
+  NATS_SUBJECT_PREFIX: mcmods_lab
+  NATS_JETSTREAM_ACK_WAIT_SECONDS: '12'
+  TYPESENSE_ENABLED: 'true'
+  TYPESENSE_URL: http://typesense:8108
+  YGGDRASIL_ENABLED: 'false'
+  SMTP_ENABLED: 'false'
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pg
+  namespace: mcmods-lab
+spec:
+  serviceName: pg
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pg
+      zone: lab-a
+  template:
+    metadata:
+      labels:
+        app: pg
+        zone: lab-a
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: pg
+        image: postgres@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 5432
+        readinessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - mcmods
+            - -d
+            - mcmods
+          periodSeconds: 3
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql
+        args:
+        - postgres
+        - -c
+        - max_locks_per_transaction=512
+        env:
+        - name: POSTGRES_DB
+          value: mcmods
+        - name: POSTGRES_USER
+          value: mcmods
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: DB_PASSWORD
+      securityContext:
+        fsGroup: 1000
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 4Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: mcmods-lab
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+      zone: lab-a
+  template:
+    metadata:
+      labels:
+        app: redis
+        zone: lab-a
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: redis
+        image: redis@sha256:c6eabf748fc7a61dbb5a705c78bcf3d6377b1127a97d0ce965c11c44ba46896f
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 6379
+        readinessProbe:
+          tcpSocket:
+            port: 6379
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 3
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        args:
+        - redis-server
+        - --dir
+        - /data
+        - --appendonly
+        - 'yes'
+        - --requirepass
+        - $(REDIS_PASSWORD)
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: REDIS_PASSWORD
+      securityContext:
+        fsGroup: 1000
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 4Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats
+  namespace: mcmods-lab
+spec:
+  serviceName: nats
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nats
+      zone: lab-a
+  template:
+    metadata:
+      labels:
+        app: nats
+        zone: lab-a
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: nats
+        image: nats@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 4222
+        - containerPort: 8222
+        readinessProbe:
+          tcpSocket:
+            port: 4222
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 3
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        args:
+        - -js
+        - -sd
+        - /data
+        - -m
+        - '8222'
+        - --user
+        - lab
+        - --pass
+        - $(NATS_PASSWORD)
+        env:
+        - name: NATS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: NATS_PASSWORD
+      securityContext:
+        fsGroup: 1000
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 4Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: typesense
+  namespace: mcmods-lab
+spec:
+  serviceName: typesense
+  replicas: 1
+  selector:
+    matchLabels:
+      app: typesense
+      zone: lab-a
+  template:
+    metadata:
+      labels:
+        app: typesense
+        zone: lab-a
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: typesense
+        image: typesense/typesense@sha256:316b7e71c21f7e5e5caa8daa150e1b3f2be8c876081ee1f77bc2d92cd7f137d0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8108
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8108
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 3
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        args:
+        - --thread-pool-size=2
+        - --num-collections-parallel-load=2
+        - --data-dir=/data
+        - --api-key=$(TYPESENSE_API_KEY)
+        - --listen-port=8108
+        env:
+        - name: TYPESENSE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: TYPESENSE_API_KEY
+      securityContext:
+        fsGroup: 1000
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 4Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: minio
+  namespace: mcmods-lab
+spec:
+  serviceName: minio
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+      zone: lab-a
+  template:
+    metadata:
+      labels:
+        app: minio
+        zone: lab-a
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: minio
+        image: mcmods-audit/minio:07c3a429bfed
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 9000
+        readinessProbe:
+          httpGet:
+            path: /minio/health/ready
+            port: 9000
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 3
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        args:
+        - server
+        - /data
+        env:
+        - name: MINIO_ROOT_USER
+          value: labstore
+        - name: MINIO_API_CORS_ALLOW_ORIGIN
+          value: https://mcmods.test:8443
+        - name: MINIO_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: MINIO_ROOT_PASSWORD
+      securityContext:
+        fsGroup: 1000
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 4Gi

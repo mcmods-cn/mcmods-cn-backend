@@ -68,6 +68,9 @@ func checkArchiveExpansion(files []*zip.File) error {
 	}
 	left := uint64(limit)
 	for _, f := range files {
+		if f == nil {
+			return errors.New("invalid ZIP entry")
+		}
 		if f.UncompressedSize64 > left {
 			return errors.New("archive expansion budget exceeded")
 		}

@@ -97,7 +97,10 @@ type metricCounters struct {
 }
 
 type Cache struct {
-	redis              *redis.Client
+	redis              redis.UniversalClient
+	loads              chan struct{}
+	queryRetryAt       atomic.Int64
+	unreadGroup        singleflight.Group
 	cfg                config.RedisConfig
 	prefix             string
 	ttl                time.Duration
@@ -128,6 +131,17 @@ func UserPermissionVersionKey(userID int64) string {
 }
 
 func New(cfg config.RedisConfig) *Cache {
+	c, err := NewChecked(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+func NewChecked(cfg config.RedisConfig) (*Cache, error) {
+	if cfg.LoadConcurrency <= 0 {
+		cfg.LoadConcurrency = 8
+	}
 	basePrefix := strings.Trim(strings.TrimSpace(cfg.Prefix), ":")
 	if basePrefix == "" {
 		basePrefix = "mcmods"
@@ -137,7 +151,7 @@ func New(cfg config.RedisConfig) *Cache {
 		namespace = "development"
 	}
 	cache := &Cache{
-		cfg: cfg, prefix: basePrefix + ":" + namespace + ":", ttl: cfg.TTL,
+		loads: make(chan struct{}, cfg.LoadConcurrency), cfg: cfg, prefix: basePrefix + ":" + namespace + ":", ttl: cfg.TTL,
 		local: make(map[string]localEntry), presence: make(map[string]time.Time), userPresence: make(map[int64]map[string]time.Time),
 		chatPresence: make(map[int64]chatPresenceEntry), unread: make(map[int64]unreadEntry), claims: make(map[string]time.Time),
 		claimOwners: make(map[string]string),
@@ -147,14 +161,18 @@ func New(cfg config.RedisConfig) *Cache {
 		cache.ttl = 2 * time.Minute
 	}
 	if cfg.Enabled {
-		cache.redis = redis.NewClient(&redis.Options{
-			Addr: cfg.Addr, Username: cfg.Username, Password: cfg.Password, DB: cfg.DB,
-			PoolSize: cfg.PoolSize, MinIdleConns: cfg.MinIdleConns,
-			ContextTimeoutEnabled: true, MaxRetries: -1, DialerRetries: 1,
-			DialTimeout: cfg.DialTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout,
-		})
+		if cfg.Mode == "cluster" {
+			// Deliberately one slot per data domain. Every Lua key, WATCH and
+			// batched DEL shares this tag, even when a suffix contains braces.
+			cache.prefix = "{" + basePrefix + ":" + namespace + "}:"
+		}
+		client, err := redisClient(cfg)
+		if err != nil {
+			return nil, err
+		}
+		cache.redis = client
 	}
-	return cache
+	return cache, nil
 }
 
 func (c *Cache) Enabled() bool { return c != nil && c.redis != nil }
@@ -640,24 +658,7 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 		c.metrics.hits.Add(1)
 		return value, nil
 	}
-	if redisKey, valid := c.redisKey(key); c.redis != nil && valid {
-		started := time.Now()
-		value, redisErr := c.redis.Get(ctx, redisKey).Bytes()
-		c.recordRedisResult(started, redisErr)
-		if redisErr == nil {
-			c.metrics.redisHits.Add(1)
-			c.metrics.hits.Add(1)
-			c.setLocalTTL(key, value, ttl)
-			return value, nil
-		}
-		if errors.Is(redisErr, redis.Nil) {
-			c.metrics.redisMisses.Add(1)
-		}
-		if !errors.Is(redisErr, redis.Nil) {
-			c.metrics.localFallbacks.Add(1)
-		}
-	}
-	c.metrics.misses.Add(1)
+	ttl = jitterTTL(ttl)
 	type lookupOnly []byte
 	ranLoader := false
 	loaded, err, _ := c.group.Do(key, func() (any, error) {
@@ -665,6 +666,24 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 		if value, ok := c.getLocal(key); ok {
 			return value, nil
 		}
+		if redisKey, valid := c.redisKey(key); c.canQueryRedis() && valid {
+			value, ok, lease := c.sharedFill(ctx, redisKey, ttl)
+			if ok {
+				c.metrics.hits.Add(1)
+				if lease > 0 {
+					c.setLocalTTL(key, value, lease)
+				}
+				return value, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		c.metrics.misses.Add(1)
+		if err := c.acquireLoad(ctx); err != nil {
+			return nil, err
+		}
+		defer c.releaseLoad()
 		c.metrics.postgresLoads.Add(1)
 		value, cacheable, loadErr := loader(ctx)
 		if loadErr != nil {
@@ -674,10 +693,11 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 			return lookupOnly(value), nil
 		}
 		c.setLocalTTL(key, value, ttl)
-		if redisKey, valid := c.redisKey(key); c.redis != nil && valid {
+		if redisKey, valid := c.redisKey(key); c.canQueryRedis() && valid {
 			started := time.Now()
-			setErr := c.redis.Set(context.Background(), redisKey, value, ttl).Err()
+			setErr := c.redis.Set(ctx, redisKey, value, ttl).Err()
 			c.recordRedisResult(started, setErr)
+			c.pauseQueries(setErr)
 		}
 		return value, nil
 	})
@@ -691,6 +711,10 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 		// A result valid only for its originating request may have expired while
 		// this caller waited. Obtain a fresh answer outside that singleflight.
 		c.metrics.postgresLoads.Add(1)
+		if err := c.acquireLoad(ctx); err != nil {
+			return nil, err
+		}
+		defer c.releaseLoad()
 		fresh, _, loadErr := loader(ctx)
 		return fresh, loadErr
 	}
@@ -854,20 +878,35 @@ func (c *Cache) InvalidatePrefix(ctx context.Context, prefix string) {
 	if c.redis == nil {
 		return
 	}
-	var cursor uint64
-	for {
-		keys, next, err := c.redis.Scan(ctx, cursor, c.prefix+prefix+"*", 100).Result()
-		if err != nil {
-			return
-		}
-		if len(keys) > 0 {
-			_ = c.redis.Del(ctx, keys...).Err()
-		}
-		cursor = next
-		if cursor == 0 {
-			return
+	scan := func(ctx context.Context, node *redis.Client) error {
+		var cursor uint64
+		literal := c.prefix + prefix
+		pattern := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[").Replace(literal) + "*"
+		for {
+			keys, next, err := node.Scan(ctx, cursor, pattern, 100).Result()
+			if err != nil {
+				return err
+			}
+			if len(keys) > 0 {
+				if err = c.redis.Del(ctx, keys...).Err(); err != nil {
+					return err
+				}
+			}
+			if next == 0 {
+				return nil
+			}
+			cursor = next
 		}
 	}
+	started := time.Now()
+	var err error
+	switch client := c.redis.(type) {
+	case *redis.ClusterClient:
+		err = client.ForEachMaster(ctx, scan)
+	case *redis.Client:
+		err = scan(ctx, client)
+	}
+	c.recordRedisResult(started, err)
 }
 
 func (c *Cache) getLocal(key string) ([]byte, bool) {

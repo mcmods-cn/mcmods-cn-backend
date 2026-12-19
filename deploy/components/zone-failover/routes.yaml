@@ -1,0 +1,56 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: site
+  namespace: mcmods-a
+spec:
+  parentRefs:
+  - name: public
+    sectionName: https
+  hostnames:
+  - mcmods.cn
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api/v1/realtime/events
+    timeouts:
+      request: 1900s
+      backendRequest: 1900s
+    backendRefs:
+    - name: edge
+      port: 8081
+      namespace: mcmods-b
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api/v1
+    timeouts:
+      request: 120s
+      backendRequest: 120s
+    backendRefs:
+    - name: edge
+      port: 8081
+      namespace: mcmods-b
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api/yggdrasil
+    timeouts:
+      request: 120s
+      backendRequest: 120s
+    backendRefs:
+    - name: edge
+      port: 8081
+      namespace: mcmods-b
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /
+    timeouts:
+      request: 120s
+      backendRequest: 120s
+    backendRefs:
+    - name: edge
+      port: 8081
+      namespace: mcmods-b

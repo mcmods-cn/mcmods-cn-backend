@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type WorkerConfig struct {
@@ -50,7 +51,7 @@ func (cfg *Config) loadRuntime() {
 		}
 		return n
 	}
-	for _, key := range []string{"APP_SHARED_MODE", "REDIS_ENABLED", "REDIS_REQUIRED", "REDIS_RATE_LIMIT_FAIL_CLOSED", "REDIS_AUTH_RATE_LIMIT_ENABLED"} {
+	for _, key := range []string{"REDIS_TLS_ENABLED", "REDIS_TLS_INSECURE_SKIP_VERIFY", "APP_SHARED_MODE", "REDIS_ENABLED", "REDIS_REQUIRED", "REDIS_RATE_LIMIT_FAIL_CLOSED", "REDIS_AUTH_RATE_LIMIT_ENABLED"} {
 		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
 		case "", "1", "0", "yes", "no", "true", "false", "on", "off":
 		default:
@@ -69,9 +70,27 @@ func (cfg *Config) loadRuntime() {
 	if cfg.OSSStartupPolicy != "strict" && cfg.OSSStartupPolicy != "capability" {
 		invalid("OSS_STARTUP_POLICY")
 	}
+	if format := getenv("LOG_FORMAT", "text"); format != "text" && format != "json" {
+		invalid("LOG_FORMAT")
+	}
 	cfg.Role = getenv("APP_ROLE", "all")
 	cfg.Shared = getenvBool("APP_SHARED_MODE", false)
 	cfg.ReplicaCount = positive("APP_REPLICA_COUNT", 1)
+	if v := strings.TrimSpace(os.Getenv("REDIS_ADDRS")); v != "" {
+		for _, addr := range strings.Split(v, ",") {
+			cfg.Redis.Addrs = append(cfg.Redis.Addrs, strings.TrimSpace(addr))
+		}
+	}
+	for _, k := range []string{"REDIS_DIAL_TIMEOUT_MS", "REDIS_READ_TIMEOUT_MS", "REDIS_WRITE_TIMEOUT_MS"} {
+		positive(k, 200)
+	}
+	cfg.Redis.DB = number("REDIS_DB", 0)
+	cfg.Redis.PoolTimeout = time.Duration(positive("REDIS_POOL_TIMEOUT_MS", 100)) * time.Millisecond
+	cfg.Redis.DialAttempts = positive("REDIS_DIAL_ATTEMPTS", 1)
+	cfg.Redis.LoadConcurrency = positive("CACHE_LOAD_CONCURRENCY", 8)
+	if cfg.Redis.LoadConcurrency > 256 {
+		invalid("CACHE_LOAD_CONCURRENCY")
+	}
 	cfg.Redis.RateLimitFailClosed = getenvBool("REDIS_RATE_LIMIT_FAIL_CLOSED", cfg.SharedMode())
 	cfg.Workers = WorkerConfig{
 		Tasks:        positive("WORKER_TASK_CONCURRENCY", 8),

@@ -27,7 +27,7 @@ func TestOSSMultipartPersistenceAndAdminRoutesStayWired(t *testing.T) {
 		},
 		"../app/runtime.go": {
 			"NewOSSMultipartCleanupWorker(cfg, db).Start(ctx)",
-			`Code: "oss_multipart_lifecycle_unavailable"`,
+			`Code: httpapi.OSSFailureState(err)`,
 		},
 	}
 	for file, required := range assertions {

@@ -552,7 +552,10 @@ func enqueueOSSObjectDeletionTx(ctx context.Context, tx pgx.Tx, target ossDeleti
 			reason=excluded.reason,
 			status=case when oss_object_deletion_outbox.status in ('completed','dead') then 'pending' else oss_object_deletion_outbox.status end,
 			attempts=case when oss_object_deletion_outbox.status in ('completed','dead') then 0 else oss_object_deletion_outbox.attempts end,
-			next_attempt_at=case when oss_object_deletion_outbox.status in ('completed','dead') then now() else oss_object_deletion_outbox.next_attempt_at end,
+			next_attempt_at=case when oss_object_deletion_outbox.status in ('completed','dead') then now()
+                when oss_object_deletion_outbox.status='pending' and oss_object_deletion_outbox.attempts=0
+                and oss_object_deletion_outbox.reason='generated-candidate' and excluded.reason='generated-object-registration-failed'
+                then now() else oss_object_deletion_outbox.next_attempt_at end,
 			locked_at=case when oss_object_deletion_outbox.status in ('completed','dead') then null else oss_object_deletion_outbox.locked_at end,
 			locked_by=case when oss_object_deletion_outbox.status in ('completed','dead') then '' else oss_object_deletion_outbox.locked_by end,
 			last_error=case when oss_object_deletion_outbox.status in ('completed','dead') then '' else oss_object_deletion_outbox.last_error end,

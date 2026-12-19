@@ -60,7 +60,10 @@ func TestAuditP2NEXT002RealTypesenseStaleIndexHTTPPostgresIntegration(t *testing
 	if err = client.Health(f.ctx); err != nil {
 		t.Fatal("task-owned Typesense health failed")
 	}
-	collection := client.VersionedCollection("projects", 6)
+	collection, err := client.VersionedCollection("projects", 6)
+	if err != nil {
+		t.Fatal(err)
+	}
 	alias := client.Alias("projects")
 	fields := []searchindex.Field{{Name: "internal_id", Type: "int64"}, {Name: "entity_type", Type: "string", Facet: true}, {Name: "updated_at", Type: "int64"}}
 	for _, name := range []string{"names", "identifiers", "creators", "keywords", "text"} {

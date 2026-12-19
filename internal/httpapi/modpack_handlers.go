@@ -248,6 +248,14 @@ func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 	if catalogSortUsesSearchIndex(sort) && !filtered && excludeSiteID == "" {
 		indexed = s.searchProjectPage(r.Context(), query, "modpack", "", "", "", claims, limit, offset)
 	}
+	if !indexed.Used && query != "" && catalogSortUsesSearchIndex(sort) {
+		bounded, release := searchSQLBudget(w, r)
+		if release == nil {
+			return
+		}
+		defer release()
+		r = bounded
+	}
 	databaseOffset := offset
 	if indexed.Used {
 		databaseOffset = 0
@@ -258,7 +266,7 @@ func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 	} else if err := s.db.QueryRow(r.Context(), `select count(*) from modpacks pack `+publicModpackCatalogFilter+` and ($17='' or pack.slug<>$17)`,
 		claims.Subject, query, false, []int64{}, versions, loaders, primaryCategories, tags, versionMode,
 		environments, statuses, sources, licenses, features, updatedDays, modFilters, excludeSiteID).Scan(&total); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to count modpacks")
+		writeSearchError(w, r, "failed to count modpacks")
 		return
 	}
 	orderSQL := catalogOrderSQL(sort, direction, indexed.Used, 4,
@@ -276,7 +284,7 @@ func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 		limit $18 offset $19`, claims.Subject, query, indexed.Used, indexed.IDs, versions, loaders,
 		primaryCategories, tags, versionMode, environments, statuses, sources, licenses, features, updatedDays, modFilters, excludeSiteID, limit, databaseOffset)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load modpacks")
+		writeSearchError(w, r, "failed to load modpacks")
 		return
 	}
 	defer rows.Close()
@@ -284,18 +292,18 @@ func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		item, scanErr := scanModpackCatalogCard(rows)
 		if scanErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode modpack")
+			writeSearchError(w, r, "failed to decode modpack")
 			return
 		}
 		items = append(items, item)
 	}
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load modpacks")
+		writeSearchError(w, r, "failed to load modpacks")
 		return
 	}
 	rows.Close()
 	if err = s.loadModpackCatalogAssociations(r.Context(), items); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load modpack relations")
+		writeSearchError(w, r, "failed to load modpack relations")
 		return
 	}
 	ossCfg := s.ossConfigFromSettings(r.Context())

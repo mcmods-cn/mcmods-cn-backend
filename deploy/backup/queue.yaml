@@ -1,0 +1,90 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-queue
+spec:
+  schedule: 20 1 * * *
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: backup-queue
+        spec:
+          serviceAccountName: maintenance
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          terminationGracePeriodSeconds: 75
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 4Gi
+          - name: vault
+            persistentVolumeClaim:
+              claimName: backup-vault
+          containers:
+          - name: backup-queue
+            image: natsio/nats-box:0.17.0
+            command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 077
+              stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+              cd /vault
+              case "$NATS_STREAM" in *[!A-Za-z0-9_-]*|'') exit 2 ;; esac
+              dir="streams-$stamp"
+              mkdir "$dir.partial"
+              for stream in "${NATS_STREAM:?}" "${NATS_STREAM}_DLQ"; do
+                nats stream info "$stream" --json > "$dir.partial/$stream.json"
+                nats stream backup "$stream" "$dir.partial/$stream" --check --no-progress
+              done
+              (cd "$dir.partial" && find . -type f ! -name CHECKSUMS -exec sha256sum {} + > CHECKSUMS)
+              mv "$dir.partial" "$dir"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 200m
+                memory: 256Mi
+                ephemeral-storage: 512Mi
+              limits:
+                cpu: '2'
+                memory: 2Gi
+                ephemeral-storage: 4Gi
+            envFrom:
+            - secretRef:
+                name: mcmods-backup-queue
+            env:
+            - name: HOME
+              value: /tmp
+            - name: AWS_PAGER
+              value: ''
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+              readOnly: false
+            - name: vault
+              mountPath: /vault
+              readOnly: false
+          nodeSelector:
+            mcmods.cn/lan: zone-a
+          restartPolicy: Never

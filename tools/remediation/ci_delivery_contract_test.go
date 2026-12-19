@@ -48,7 +48,7 @@ func TestBackendCIDeliveryContract(t *testing.T) {
 	}
 
 	release := read(".github/workflows/release-container.yml")
-	for _, required := range []string{"tags:", "packages: write", "docker login ghcr.io", "sha-${GITHUB_SHA}"} {
+	for _, required := range []string{"tags:", "packages: write", "docker login ghcr.io", "sha-${GITHUB_SHA}", "docker buildx build", "linux/amd64", "linux/arm64", "--sbom=true", "--provenance=mode=max", "smoke-image.sh", "imagetools create", "actions/upload-artifact@"} {
 		if !strings.Contains(release, required) {
 			t.Errorf("backend release workflow is missing %q", required)
 		}
@@ -60,7 +60,7 @@ func TestBackendCIDeliveryContract(t *testing.T) {
 		t.Fatal("go.mod must select the compiler used by the release image")
 	}
 	goVersion, _, _ := strings.Cut(toolchainLine, "\n")
-	for _, required := range []string{"FROM golang:" + goVersion + "-bookworm AS build", "CGO_ENABLED=0", "distroless/static-debian12:nonroot", "USER nonroot:nonroot"} {
+	for _, required := range []string{"FROM --platform=$BUILDPLATFORM golang:" + goVersion + "-bookworm AS build", "CGO_ENABLED=0", "distroless/static-debian12:nonroot", "USER 65532:65532", "go build -trimpath", "/out/db-initialize", "COPY --from=build /out/mcmods-cn-backend /out/db-initialize /app/", "Asia/Shanghai"} {
 		if !strings.Contains(dockerfile, required) {
 			t.Errorf("backend Dockerfile is missing %q", required)
 		}

@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+data:
+  APP_REPLICA_COUNT: '4'
+  DB_PEAK_INSTANCES: '10'
+  DB_CONNECTION_BUDGET: '120'

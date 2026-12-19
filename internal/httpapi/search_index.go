@@ -2,7 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"mcmods-cn-backend/internal/searchindex"
 	"mcmods-cn-backend/internal/security"
@@ -189,4 +192,36 @@ func (s *Server) currentVisibleIndexPage(ctx context.Context, request searchinde
 	start := min(offset, total)
 	end := min(start+limit, total)
 	return indexedSearchPage{IDs: ordered[start:end], Total: total, Used: true}
+}
+
+// One budget covers every catalogue and includes pool waits, count, page and
+// visibility lookups. A canceled pgx operation cannot leak session settings.
+var searchSQLSlots = make(chan struct{}, 4)
+var searchFallbacks, searchRejected, searchTimeouts atomic.Uint64
+
+func searchSQLBudget(w http.ResponseWriter, r *http.Request) (*http.Request, func()) {
+	select {
+	case searchSQLSlots <- struct{}{}:
+		searchFallbacks.Add(1)
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		return r.WithContext(ctx), func() {
+			if ctx.Err() == context.DeadlineExceeded {
+				searchTimeouts.Add(1)
+			}
+			cancel()
+			<-searchSQLSlots
+		}
+	default:
+		searchRejected.Add(1)
+		writeAPIError(w, 503, "search_busy", "search is temporarily busy", 1, nil)
+		return r, nil
+	}
+}
+
+func writeSearchError(w http.ResponseWriter, r *http.Request, message string) {
+	if r.Context().Err() == context.DeadlineExceeded {
+		writeAPIError(w, 503, "search_timeout", "search deadline exceeded", 1, nil)
+		return
+	}
+	writeError(w, http.StatusInternalServerError, message)
 }

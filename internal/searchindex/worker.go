@@ -66,9 +66,18 @@ func (worker *Worker) Start(ctx context.Context) {
 
 func (worker *Worker) run(ctx context.Context) {
 	worker.client.SetReady(false)
+	var nextCheck time.Time
 	for {
 		delay := searchPollInterval
 		if !lifecycle.Run(ctx, func() {
+			// An alias can disappear after startup, e.g. following a restore.
+			if worker.client.Ready() && time.Now().After(nextCheck) {
+				check, cancel := context.WithTimeout(ctx, 6*time.Second)
+				current, err := worker.projectionsCurrent(check)
+				cancel()
+				worker.client.SetReady(current && err == nil)
+				nextCheck = time.Now().Add(30 * time.Second)
+			}
 			if !worker.client.Ready() {
 				if err := worker.rebuild(ctx); err != nil {
 					log.Printf("Typesense rebuild failed; PostgreSQL fallback active: %v", err)
@@ -76,6 +85,7 @@ func (worker *Worker) run(ctx context.Context) {
 					return
 				}
 				worker.client.SetReady(true)
+				nextCheck = time.Now().Add(30 * time.Second)
 				return
 			}
 			if err := worker.drain(ctx); err != nil {
@@ -87,27 +97,44 @@ func (worker *Worker) run(ctx context.Context) {
 	}
 }
 
-// StartReader validates aliases and versioned projections independently. It
-// never takes the writer lease, mutates an index, or claims a queue record.
-func (worker *Worker) StartReader(ctx context.Context) {
-	if worker == nil || worker.pool == nil || worker.client == nil || !worker.client.Enabled() {
+// StartReader never starts a writer, acquires its lease or runs its queue.
+// Only a complete pass over all aliases and database versions renews readiness.
+func StartReader(ctx context.Context, db *pgxpool.Pool, client *Client) {
+	if db == nil || !client.Enabled() {
 		return
 	}
+	reader := NewWorker(db, client)
+	client.SetReady(false)
 	lifecycle.Go(ctx, func() {
+		defer client.SetReady(false)
 		for {
-			if !lifecycle.Run(ctx, func() {
-				check, cancel := context.WithTimeout(ctx, 10*time.Second)
-				defer cancel()
-				ready, err := worker.projectionsCurrent(check)
-				if err != nil {
-					log.Printf("Typesense reader verification: %v", err)
-				}
-				worker.client.SetReady(err == nil && ready)
-			}) || !waitSearchWorker(ctx, 15*time.Second) {
+			if !lifecycle.Run(ctx, func() { reader.checkReader(ctx) }) {
+				return
+			}
+			interval := 12 * time.Second
+			if !client.Ready() {
+				interval = 3 * time.Second
+			}
+			if !waitSearchWorker(ctx, interval) {
 				return
 			}
 		}
 	})
+}
+
+func (worker *Worker) checkReader(ctx context.Context) {
+	check, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	current, err := worker.projectionsCurrent(check)
+	if err != nil {
+		log.Printf("Typesense reader verification failed: %v", err)
+	}
+	if !current || err != nil || check.Err() != nil {
+		worker.client.SetReady(false)
+		return
+	}
+	worker.client.readerUntil.Store(time.Now().Add(25 * time.Second).UnixNano())
+	worker.client.SetReady(true)
 }
 
 func waitSearchWorker(ctx context.Context, duration time.Duration) bool {
@@ -418,7 +445,7 @@ func (worker *Worker) projectionCurrent(
 		return false, fmt.Errorf("%w: %s database version %d is newer than worker version %d",
 			errSearchProjectionVersionSuperseded, kind, storedVersion, worker.projectionVersion)
 	}
-	if storedVersion != worker.projectionVersion || storedCollection != collection {
+	if collection == "" || storedVersion != worker.projectionVersion || storedCollection != collection {
 		return false, nil
 	}
 	exists, err := worker.client.CollectionExists(ctx, collection)

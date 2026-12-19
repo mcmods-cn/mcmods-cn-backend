@@ -38,6 +38,8 @@ func TestIntegrationTargetsRejectChangedSingleServiceBeforeConnecting(t *testing
 	for _, tc := range []struct{ flag, changed, invalid string }{
 		{"MCMODS_RUN_DB_INTEGRATION", "DATABASE_URL", "postgres://fixture@127.0.0.1:5432/other?sslmode=disable"},
 		{"MCMODS_RUN_REDIS_INTEGRATION", "REDIS_PASSWORD", "other"},
+		{"MCMODS_RUN_REDIS_INTEGRATION", "REDIS_MODE", "sentinel"},
+		{"MCMODS_RUN_REDIS_INTEGRATION", "REDIS_ADDRS", "127.0.0.1:9"},
 		{"MCMODS_RUN_NATS_INTEGRATION", "NATS_TOKEN", "other"},
 		{"MCMODS_RUN_TYPESENSE_INTEGRATION", "MCMODS_TEST_TYPESENSE_URL", "http://127.0.0.1:19999"},
 	} {

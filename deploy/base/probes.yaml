@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+      - name: api
+        startupProbe:
+          httpGet:
+            path: /live
+            port: http
+          periodSeconds: 3
+          failureThreshold: 60
+          timeoutSeconds: 2
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          periodSeconds: 3
+          failureThreshold: 2
+          timeoutSeconds: 2
+        livenessProbe:
+          httpGet:
+            path: /live
+            port: http
+          periodSeconds: 10
+          failureThreshold: 3
+          timeoutSeconds: 2
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+      - name: web
+        startupProbe:
+          httpGet:
+            path: /api/live
+            port: http
+          periodSeconds: 3
+          failureThreshold: 60
+          timeoutSeconds: 2
+        readinessProbe:
+          httpGet:
+            path: /api/ready
+            port: http
+          periodSeconds: 3
+          failureThreshold: 2
+          timeoutSeconds: 2
+        livenessProbe:
+          httpGet:
+            path: /api/live
+            port: http
+          periodSeconds: 10
+          failureThreshold: 3
+          timeoutSeconds: 2

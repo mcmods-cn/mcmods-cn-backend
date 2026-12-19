@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mcmods-cn-backend/internal/diagnostic"
 	"strings"
 	"time"
 )
@@ -72,5 +73,5 @@ func OperationIDFromContext(ctx context.Context) string {
 	return EventIDFromContext(ctx)
 }
 func eventContext(ctx context.Context, e *EventEnvelope) context.Context {
-	return WithOperationID(WithEventID(ctx, e.EventID), e.OperationID)
+	return WithOperationID(WithEventID(diagnostic.WithTrace(ctx, e.TraceID, ""), e.EventID), e.OperationID)
 }

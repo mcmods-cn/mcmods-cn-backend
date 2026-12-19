@@ -133,11 +133,19 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !indexed && query != "" && catalogSortUsesSearchIndex(request.Sort) {
+		bounded, release := searchSQLBudget(w, r)
+		if release == nil {
+			return
+		}
+		defer release()
+		r = bounded
+	}
 	// Count and materialize against one visibility snapshot, including when a
 	// moderation change commits while the external index is serving candidates.
 	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load creators")
+		writeSearchError(w, r, "failed to load creators")
 		return
 	}
 	defer tx.Rollback(r.Context())
@@ -150,7 +158,7 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 	if err = tx.QueryRow(r.Context(), `
 		select count(*) filter(where creator.kind='author'), count(*) filter(where creator.kind='team')
 		from creators creator where `+matched, queryArguments...).Scan(&authorCount, &teamCount); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to count creators")
+		writeSearchError(w, r, "failed to count creators")
 		return
 	}
 	orderSQL := catalogOrderSQL(request.Sort, request.Direction, indexed, 5,
@@ -184,7 +192,7 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 		order by %s
 		limit $%d offset $%d`, matched, cursorPredicate, orderSQL, limitParameter, limitParameter+1), queryArguments...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load creators")
+		writeSearchError(w, r, "failed to load creators")
 		return
 	}
 	defer rows.Close()
@@ -197,18 +205,18 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 			&row.CreatedAt, &row.UpdatedAt, &row.SortName, &row.Heat, &row.Downloads, &row.Favorites,
 			&row.Rating, &row.RatingCount, &row.Views, &row.Comments,
 		); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode creators")
+			writeSearchError(w, r, "failed to decode creators")
 			return
 		}
 		pageRows = append(pageRows, row)
 	}
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load creators")
+		writeSearchError(w, r, "failed to load creators")
 		return
 	}
 	rows.Close()
 	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load creators")
+		writeSearchError(w, r, "failed to load creators")
 		return
 	}
 	hasMore := len(pageRows) > request.Limit

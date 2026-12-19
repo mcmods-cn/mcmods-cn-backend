@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"mcmods-cn-backend/internal/diagnostic"
 	"net/http"
 	"strings"
 	"sync"
@@ -157,6 +158,11 @@ func (ingestor *accessLogIngestor) Enqueue(record accessLogRecord) bool {
 	if ingestor == nil {
 		return false
 	}
+	record.Path, _, _ = strings.Cut(record.Path, "?")
+	record.Path = diagnostic.Safe(record.Path)
+	record.Target = record.Path
+	record.Payload = diagnostic.JSON(record.Payload)
+	record.UserAgent = ""
 	ingestor.lifecycleMu.Lock()
 	defer ingestor.lifecycleMu.Unlock()
 	if ingestor.closing {

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -859,9 +858,17 @@ func (s *Server) publicMinecraftServers(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusServiceUnavailable, "server catalog index is temporarily unavailable")
 			return
 		}
+		if request.Sort != catalogSortName {
+			bounded, release := searchSQLBudget(w, r)
+			if release == nil {
+				return
+			}
+			defer release()
+			r = bounded
+		}
 		pageRows, hasMore, loadErr := s.databaseServerCatalogPage(r.Context(), request)
 		if loadErr != nil {
-			writeError(w, http.StatusInternalServerError, "读取服务器列表失败")
+			writeSearchError(w, r, "读取服务器列表失败")
 			return
 		}
 		items := make([]minecraftServerListItem, 0, len(pageRows))
@@ -889,7 +896,7 @@ func (s *Server) publicMinecraftServers(w http.ResponseWriter, r *http.Request) 
 		where server.review_status='approved' and server.id=any($1::bigint[])
 		order by array_position($1::bigint[],server.id)`, ids)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取服务器列表失败")
+		writeSearchError(w, r, "读取服务器列表失败")
 		return
 	}
 	defer rows.Close()
@@ -901,7 +908,7 @@ func (s *Server) publicMinecraftServers(w http.ResponseWriter, r *http.Request) 
 			&item.Modded, &item.Loader, &item.Languages, &item.PrimaryTag,
 			&item.MinecraftVersions, &item.Online, &latency, &item.PlayersOnline,
 			&item.PlayersMax, &item.LastCheckedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, "解析服务器列表失败")
+			writeSearchError(w, r, "解析服务器列表失败")
 			return
 		}
 		if latency >= 0 {
@@ -910,7 +917,7 @@ func (s *Server) publicMinecraftServers(w http.ResponseWriter, r *http.Request) 
 		items = append(items, item)
 	}
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "读取服务器列表失败")
+		writeSearchError(w, r, "读取服务器列表失败")
 		return
 	}
 	nextCursor := ""

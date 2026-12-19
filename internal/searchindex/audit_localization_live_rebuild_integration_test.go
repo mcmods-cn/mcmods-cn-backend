@@ -156,6 +156,16 @@ func TestAuditGRR02RealTypesenseRebuildRemovesLegacyNonapprovedTermsIntegration(
 	if err != nil || target != current {
 		t.Fatalf("resource alias did not switch to committed v6 collection: %v", err)
 	}
+	// Exercise independent API discovery on the live Typesense fixture.
+	reader := New(client.config)
+	NewWorker(db, reader).checkReader(ctx)
+	if !reader.Ready() {
+		t.Fatal("independent API did not observe completed projection")
+	}
+	page, err := reader.Search(ctx, SearchRequest{Collection: "resources", Query: "approvedcobalt", QueryBy: []string{"names"}, Page: 1, PerPage: 10})
+	if err != nil || page.Found != 1 {
+		t.Fatal("independent API could not use alias", err)
+	}
 	search("approvedcobalt", 1)
 	search("legacyprivatequartz", 0)
 	search("legacyhiddenopal", 0)

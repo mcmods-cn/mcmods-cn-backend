@@ -9,3 +9,6 @@ coverage.out
 .audit-test-environment/
 __pycache__/
 *.py[cod]
+
+# Disposable local service state and database snapshots
+.wave*/

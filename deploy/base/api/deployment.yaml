@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    app.kubernetes.io/name: mcmods
+    app.kubernetes.io/component: api
+    mcmods.cn/lan: zone-a
+spec:
+  minReadySeconds: 10
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 4
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcmods
+      app.kubernetes.io/component: api
+      mcmods.cn/lan: zone-a
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mcmods
+        app.kubernetes.io/component: api
+        mcmods.cn/lan: zone-a
+    spec:
+      serviceAccountName: application
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 75
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 4Gi
+      containers:
+      - name: api
+        image: ghcr.io/mcmods-cn/mcmods-cn-backend:release-required
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: metrics
+          containerPort: 9090
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+          readOnly: false
+        envFrom:
+        - configMapRef:
+            name: backend-config
+        env:
+        - name: APP_ROLE
+          value: api
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: APP_ZONE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.labels['mcmods.cn/lan']
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 5
+      nodeSelector:
+        mcmods.cn/lan: zone-a
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: mcmods
+            app.kubernetes.io/component: api
+            mcmods.cn/lan: zone-a
+      - maxSkew: 1
+        topologyKey: mcmods.cn/rack
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: mcmods
+            app.kubernetes.io/component: api
+            mcmods.cn/lan: zone-a

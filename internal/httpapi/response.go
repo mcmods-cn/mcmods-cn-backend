@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 
 	"mcmods-cn-backend/internal/querycache"
 )
@@ -60,6 +61,8 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	writeAPIError(w, status, "", message, 0, nil)
 }
 
+var rateLimitRejected atomic.Uint64
+
 func writeRateLimitError(w http.ResponseWriter, limit querycache.RateLimitResult, code, message string) {
 	w.Header().Set("Cache-Control", "no-store")
 	retry := max(1, antiAbuseRetryAfterSeconds(limit.RetryAfter))
@@ -67,6 +70,7 @@ func writeRateLimitError(w http.ResponseWriter, limit querycache.RateLimitResult
 		writeAPIError(w, http.StatusServiceUnavailable, "rate_limit_unavailable", "rate limit service temporarily unavailable", retry, nil)
 		return
 	}
+	rateLimitRejected.Add(1)
 	writeAPIError(w, http.StatusTooManyRequests, code, message, retry, nil)
 }
 

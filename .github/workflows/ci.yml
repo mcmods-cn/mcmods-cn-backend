@@ -42,6 +42,15 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+      - name: Validate Kubernetes overlays and lab offline
+        run: |
+          if ! /usr/bin/python3 -B -c 'import yaml'; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y python3-yaml
+          fi
+          bash -n deploy/release/smoke-image.sh
+          python3 -B local-lab/lab.py render > "$RUNNER_TEMP/lab.json"
+          /usr/bin/python3 -B -m unittest discover -s deploy/tests -p '*_test.py' -v
       - name: Verify module files
         run: |
           go mod tidy

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"math/rand/v2"
 	"sync/atomic"
 	"time"
@@ -76,7 +77,7 @@ func waitForApplicationRuntime(ctx context.Context, cfg config.Config, availabil
 		failure := runtimeInitializationFailure(err)
 		availability.reportIssue(failure.Component, failure.Code, failure.PublicMessage)
 		delay := jitterRetry(runtimeRetryDelay(failedAttempts))
-		log.Printf("backend initialization attempt %d failed: %v; retrying in %s", failedAttempts, err, delay)
+		slog.Error("backend initialization failed", "component", failure.Component, "error_code", failure.Code, "attempt", failedAttempts, "retry", delay)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -152,7 +153,10 @@ func initializeApplicationRuntime(ctx context.Context, cfg config.Config) (*appl
 			return nil, databaseInitializationError("connect worker database", err)
 		}
 	}
-	r.cache = querycache.New(cfg.Redis)
+	r.cache, err = querycache.NewChecked(cfg.Redis)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.RequiresRedis() {
 		check, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		err = r.cache.CheckRateLimit(check)
@@ -245,7 +249,7 @@ func (r *applicationRuntime) registerWorkers(cfg config.Config, search *searchin
 		})
 	}
 	if !cfg.HasWorkers() {
-		schedule("search-reader", searchindex.NewWorker(r.db, search).StartReader)
+		schedule("search-reader", func(ctx context.Context) { searchindex.StartReader(ctx, r.db, search) })
 		return group
 	}
 	apiServer := httpapi.NewWorkerServices(cfg, db, queueClient, r.cache, r.activity, search)

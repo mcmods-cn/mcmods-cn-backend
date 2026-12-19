@@ -57,6 +57,9 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, taskCode, eventType, aggregateTyp
 	if taskCode == "" || eventType == "" || aggregateType == "" || aggregateID == "" {
 		return "", errors.New("outbox event identity is incomplete")
 	}
+	if trace := diagnostic.From(ctx); trace.ID != "" {
+		traceID = trace.ID
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return "", err

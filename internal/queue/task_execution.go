@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"log/slog"
+	"mcmods-cn-backend/internal/diagnostic"
 	"sync/atomic"
 	"time"
 )
@@ -43,6 +45,9 @@ func (c *Client) RunTask(ctx context.Context, code string, operation func(contex
 	err = operation(work)
 	if err != nil {
 		runs.failed.Add(1)
+		if tr := diagnostic.From(ctx); tr.ID != "" {
+			slog.Warn("task failed", "task", code, "trace_id", tr.ID, "span_id", tr.Span, "request_id", tr.Request, "error_code", "task_failed")
+		}
 	}
 	runs.millis.Add(uint64(time.Since(start).Milliseconds()))
 	runs.finished.Add(1)

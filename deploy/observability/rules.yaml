@@ -1,0 +1,110 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: mcmods
+spec:
+  groups:
+  - name: mcmods
+    interval: 15s
+    rules:
+    - record: mcmods:outbox_pending
+      expr: max by(data_domain) (mcmods_global_outbox_pending and on(namespace,pod) (mcmods_snapshot_up == 1))
+    - alert: McmodsZeroReady
+      expr: kube_deployment_spec_replicas{namespace=~"mcmods-a|mcmods-b",deployment=~"api|web|worker|edge"} >
+        0 and on(namespace,deployment) kube_deployment_status_replicas_available == 0
+      for: 0s
+      labels:
+        severity: critical
+      annotations:
+        summary: No available replica in {{ $labels.namespace }} for {{ $labels.deployment }}
+    - alert: McmodsNoEndpoint
+      expr: (kube_service_info{namespace=~"mcmods-a|mcmods-b",service=~"api|web|edge"} unless on(namespace,service)
+        label_replace(kube_endpoint_address_available > 0, "service", "$1", "endpoint", "(.+)"))
+      for: 0s
+      labels:
+        severity: critical
+      annotations:
+        summary: Service has no ready endpoint addresses
+    - alert: McmodsLastReady
+      expr: kube_deployment_status_replicas_available{namespace=~"mcmods-a|mcmods-b",deployment=~"api|web|worker"}
+        == 1
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: Protect last available replica in {{ $labels.namespace }}
+    - alert: McmodsSnapshotStale
+      expr: absent(mcmods_snapshot_up{data_domain="mcmods"} == 1) or time() - max by(data_domain) (mcmods_snapshot_last_success_seconds)
+        > 45
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: Global metrics sample unavailable or stale
+    - alert: McmodsNoWorker
+      expr: absent(mcmods_ready{role="worker"} == 1)
+      for: 30s
+      labels:
+        severity: critical
+      annotations:
+        summary: All task processors unavailable
+    - alert: McmodsQueueAge
+      expr: max by(data_domain) (mcmods_global_outbox_oldest_seconds and on(namespace,pod) (mcmods_snapshot_up
+        == 1)) > 300
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: Outbox delivery delayed
+    - alert: McmodsDeadLetters
+      expr: max by(data_domain) (mcmods_global_dead_letters and on(namespace,pod) (mcmods_snapshot_up == 1)) >
+        0
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: Review unresolved dead letters
+    - alert: McmodsStreamCapacity
+      expr: mcmods_global_stream_bytes / mcmods_global_stream_max_bytes > 0.8 and on(namespace,pod) mcmods_snapshot_up
+        == 1
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: JetStream storage above 80%
+    - alert: McmodsStreamCritical
+      expr: mcmods_global_stream_bytes / mcmods_global_stream_max_bytes > 0.95 and on(namespace,pod) mcmods_snapshot_up
+        == 1
+      for: 15s
+      labels:
+        severity: critical
+      annotations:
+        summary: JetStream storage above 95%
+    - alert: McmodsSearchFallback
+      expr: sum by(zone) (rate(mcmods_search_fallback_total[5m])) > 10
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: Check Typesense projections and SQL load
+    - alert: McmodsPoolPressure
+      expr: mcmods_db_primary_acquired / mcmods_db_primary_max > 0.85
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: Primary pool saturation
+    - alert: McmodsObjectBlocked
+      expr: mcmods_oss_blocked > 0
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: Object operations blocked
+    - alert: McmodsDroppedActivity
+      expr: increase(mcmods_activity_enqueue_failed_total[5m]) > 0
+      for: 0s
+      labels:
+        severity: critical
+      annotations:
+        summary: Investigate durable activity failure

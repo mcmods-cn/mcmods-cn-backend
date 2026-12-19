@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -194,7 +195,9 @@ func (s *Server) recordRequestActivity(r *http.Request, annotation *requestActiv
 	if activity.IsDurableAction(event.ActionID) {
 		// Request cancellation must not erase an already successful mutation.
 		// The monitor still applies its short configured enqueue deadline.
-		_ = s.activity.RecordDurable(context.Background(), event)
+		if err := s.activity.RecordDurable(context.Background(), event); err != nil {
+			slog.Error("activity enqueue failed", "error_code", "activity_enqueue_failed")
+		}
 		return
 	}
 	s.activity.RecordBestEffort(event)

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
+	"mcmods-cn-backend/internal/diagnostic"
 	"net"
 	"net/http"
 	"slices"
@@ -109,11 +111,31 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		r = r.WithContext(diagnostic.RequestTrace(r.Context(), r.Header.Get("traceparent"), r.Header.Get("X-Request-ID")))
+		tr := diagnostic.From(r.Context())
+		w.Header().Set("X-Request-ID", tr.Request)
+		r.Header = r.Header.Clone()
+		r.Header.Set("X-Request-ID", tr.Request)
 		annotation := &requestActivity{}
 		r = r.WithContext(context.WithValue(r.Context(), requestActivityContextKey, annotation))
 		started := time.Now()
 		recorder := &responseRecorder{ResponseWriter: w}
+		if s.Metrics != nil {
+			finish := s.Metrics.Begin()
+			defer func() {
+				status := recorder.status
+				if status == 0 {
+					status = 200
+				}
+				finish(status)
+			}()
+		}
 		next.ServeHTTP(recorder, r)
+		// Bot classification can attach a child context to a cloned request.
+		// Resolve the pattern without dispatching again or storing a raw path.
+		if r.Pattern == "" && s.mux != nil {
+			_, r.Pattern = s.mux.Handler(r)
+		}
 		// Runtime-log polling is intentionally absent from API access logs. The
 		// endpoint reads an in-memory ring buffer; recording every poll would turn
 		// observability into a continuous PostgreSQL write source.
@@ -123,6 +145,9 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 		status := recorder.status
 		if status == 0 {
 			status = http.StatusOK
+		}
+		if status >= 400 || r.Method != http.MethodGet {
+			slog.Info("request completed", "trace_id", tr.ID, "span_id", tr.Span, "request_id", tr.Request, "route", r.Pattern, "status", status, "duration_ms", time.Since(started).Milliseconds())
 		}
 		if s.accessLogs != nil {
 			s.accessLogs.Capture(r.Method, r.URL.Path, status, s.accessLogRecord(r, status, time.Since(started), recorder.bytes))
@@ -135,18 +160,22 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 
 func (s *Server) accessLogRecord(r *http.Request, status int, latency time.Duration, responseBytes int) accessLogRecord {
 	payload := struct {
+		diagnostic.Trace
 		QueryPresent bool `json:"queryPresent"`
 		Bytes        int  `json:"bytes"`
-	}{QueryPresent: r.URL.RawQuery != "", Bytes: responseBytes}
+	}{Trace: diagnostic.From(r.Context()), QueryPresent: r.URL.RawQuery != "", Bytes: responseBytes}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		raw = []byte(`{}`)
 	}
-	pathValue := boundedAccessLogText(r.URL.Path, 2048)
+	pathValue := strings.TrimPrefix(r.Pattern, r.Method+" ")
+	if pathValue == "" {
+		pathValue = "/api/unmatched"
+	}
 	return accessLogRecord{
 		Category: "api_access", Level: levelForStatus(status), Action: boundedAccessLogText(r.Method, 16),
 		Target: pathValue, IP: boundedAccessLogText(s.requestClientLocation(r).IP, 64),
-		UserAgent: boundedAccessLogText(r.UserAgent(), 512), Method: boundedAccessLogText(r.Method, 16),
+		UserAgent: "", Method: boundedAccessLogText(r.Method, 16),
 		Path: pathValue, Status: status, LatencyMS: latency.Milliseconds(), Payload: raw, CreatedAt: time.Now().UTC(),
 	}
 }
@@ -290,7 +319,8 @@ func (s *Server) writeAppLog(ctx context.Context, category string, level string,
 	if s.db == nil {
 		return
 	}
-	raw, _ := json.Marshal(payload)
+	raw := diagnostic.JSON(payload)
+	target = diagnostic.Safe(target)
 	var actor any
 	if actorID > 0 {
 		actor = actorID
@@ -298,9 +328,15 @@ func (s *Server) writeAppLog(ctx context.Context, category string, level string,
 	method, pathValue, ip, userAgent := "", "", "", ""
 	if r != nil {
 		method = r.Method
-		pathValue = r.URL.Path
+		pathValue = strings.TrimPrefix(r.Pattern, r.Method+" ")
+		if pathValue == "" && s.mux != nil {
+			_, pattern := s.mux.Handler(r)
+			pathValue = strings.TrimPrefix(pattern, r.Method+" ")
+		}
+		if target == r.URL.Path {
+			target = pathValue
+		}
 		ip = s.requestClientLocation(r).IP
-		userAgent = r.UserAgent()
 	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()

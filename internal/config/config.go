@@ -146,36 +146,42 @@ type JetStreamConfig struct {
 }
 
 type RedisConfig struct {
-	Enabled                  bool
-	Required                 bool
-	RateLimitFailClosed      bool
-	Addr                     string
-	Username                 string
-	Password                 string
-	DB                       int
-	Prefix                   string
-	Namespace                string
-	TTL                      time.Duration
-	PoolSize                 int
-	MinIdleConns             int
-	DialTimeout              time.Duration
-	ReadTimeout              time.Duration
-	WriteTimeout             time.Duration
-	AuthSessionCacheEnabled  bool
-	RBACCacheEnabled         bool
-	AuthRateLimitEnabled     bool
-	PresenceEnabled          bool
-	UnreadCounterEnabled     bool
-	SettingsCacheEnabled     bool
-	UserCardCacheEnabled     bool
-	SessionTTL               time.Duration
-	RBACCacheTTL             time.Duration
-	PresenceTTL              time.Duration
-	PresenceSnapshotInterval time.Duration
-	UnreadTTL                time.Duration
-	UnreadReconcileInterval  time.Duration
-	UnreadReconcileBatchSize int
-	UserCardTTL              time.Duration
+	Mode, MasterName, SentinelUsername, SentinelPassword string
+	Addrs                                                []string
+	TLS, InsecureSkipVerify                              bool
+	CAFile, CertFile, KeyFile, ServerName                string
+	PoolTimeout                                          time.Duration
+	DialAttempts, LoadConcurrency                        int
+	Enabled                                              bool
+	Required                                             bool
+	RateLimitFailClosed                                  bool
+	Addr                                                 string
+	Username                                             string
+	Password                                             string
+	DB                                                   int
+	Prefix                                               string
+	Namespace                                            string
+	TTL                                                  time.Duration
+	PoolSize                                             int
+	MinIdleConns                                         int
+	DialTimeout                                          time.Duration
+	ReadTimeout                                          time.Duration
+	WriteTimeout                                         time.Duration
+	AuthSessionCacheEnabled                              bool
+	RBACCacheEnabled                                     bool
+	AuthRateLimitEnabled                                 bool
+	PresenceEnabled                                      bool
+	UnreadCounterEnabled                                 bool
+	SettingsCacheEnabled                                 bool
+	UserCardCacheEnabled                                 bool
+	SessionTTL                                           time.Duration
+	RBACCacheTTL                                         time.Duration
+	PresenceTTL                                          time.Duration
+	PresenceSnapshotInterval                             time.Duration
+	UnreadTTL                                            time.Duration
+	UnreadReconcileInterval                              time.Duration
+	UnreadReconcileBatchSize                             int
+	UserCardTTL                                          time.Duration
 }
 
 type AntiAbuseConfig struct {
@@ -348,6 +354,10 @@ func Load() Config {
 			},
 		},
 		Redis: RedisConfig{
+			Mode: getenv("REDIS_MODE", "standalone"), MasterName: getenv("REDIS_MASTER_NAME", ""),
+			SentinelUsername: os.Getenv("REDIS_SENTINEL_USERNAME"), SentinelPassword: os.Getenv("REDIS_SENTINEL_PASSWORD"),
+			TLS: getenvBool("REDIS_TLS_ENABLED", false), InsecureSkipVerify: getenvBool("REDIS_TLS_INSECURE_SKIP_VERIFY", false),
+			CAFile: os.Getenv("REDIS_TLS_CA_FILE"), CertFile: os.Getenv("REDIS_TLS_CERT_FILE"), KeyFile: os.Getenv("REDIS_TLS_KEY_FILE"), ServerName: os.Getenv("REDIS_TLS_SERVER_NAME"),
 			Enabled:                  getenvBool("REDIS_ENABLED", false),
 			Required:                 getenvBool("REDIS_REQUIRED", false),
 			Addr:                     getenv("REDIS_ADDR", "127.0.0.1:6379"),
@@ -359,9 +369,9 @@ func Load() Config {
 			TTL:                      time.Duration(getenvInt("REDIS_QUERY_TTL_SECONDS", 120)) * time.Second,
 			PoolSize:                 getenvInt("REDIS_POOL_SIZE", 32),
 			MinIdleConns:             getenvInt("REDIS_MIN_IDLE_CONNS", 2),
-			DialTimeout:              time.Duration(getenvInt("REDIS_DIAL_TIMEOUT_MS", 1000)) * time.Millisecond,
-			ReadTimeout:              time.Duration(getenvInt("REDIS_READ_TIMEOUT_MS", 750)) * time.Millisecond,
-			WriteTimeout:             time.Duration(getenvInt("REDIS_WRITE_TIMEOUT_MS", 750)) * time.Millisecond,
+			DialTimeout:              time.Duration(getenvInt("REDIS_DIAL_TIMEOUT_MS", 200)) * time.Millisecond,
+			ReadTimeout:              time.Duration(getenvInt("REDIS_READ_TIMEOUT_MS", 200)) * time.Millisecond,
+			WriteTimeout:             time.Duration(getenvInt("REDIS_WRITE_TIMEOUT_MS", 200)) * time.Millisecond,
 			AuthSessionCacheEnabled:  getenvBool("REDIS_AUTH_SESSION_CACHE_ENABLED", true),
 			RBACCacheEnabled:         getenvBool("REDIS_RBAC_CACHE_ENABLED", true),
 			AuthRateLimitEnabled:     getenvBool("REDIS_AUTH_RATE_LIMIT_ENABLED", true),
@@ -487,7 +497,8 @@ func (cfg Config) Validate() error {
 		problems = append(problems, errors.New("REDIS_ENABLED must be true when REDIS_RATE_LIMIT_FAIL_CLOSED=true"))
 	}
 	if cfg.Redis.Enabled {
-		if strings.TrimSpace(cfg.Redis.Addr) == "" {
+		problems = append(problems, cfg.Redis.validateTopology((environment == "development" || environment == "test") && !cfg.SharedMode()))
+		if (cfg.Redis.Mode == "" || cfg.Redis.Mode == "standalone") && strings.TrimSpace(cfg.Redis.Addr) == "" {
 			problems = append(problems, errors.New("REDIS_ADDR is required when Redis is enabled"))
 		}
 		if cfg.Redis.PoolSize < 1 || cfg.Redis.PoolSize > 1000 || cfg.Redis.MinIdleConns < 0 || cfg.Redis.MinIdleConns > cfg.Redis.PoolSize {

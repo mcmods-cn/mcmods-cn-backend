@@ -23,9 +23,10 @@ import (
 var ErrUnavailable = errors.New("typesense search is unavailable")
 
 type Client struct {
-	config config.TypesenseConfig
-	http   *http.Client
-	ready  atomic.Bool
+	config      config.TypesenseConfig
+	http        *http.Client
+	ready       atomic.Bool
+	readerUntil atomic.Int64
 }
 
 type Field struct {
@@ -93,7 +94,11 @@ func (client *Client) Enabled() bool {
 }
 
 func (client *Client) Ready() bool {
-	return client.Enabled() && client.ready.Load()
+	if !client.Enabled() || !client.ready.Load() {
+		return false
+	}
+	until := client.readerUntil.Load()
+	return until == 0 || time.Now().UnixNano() < until
 }
 
 func (client *Client) SetReady(ready bool) {

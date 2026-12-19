@@ -26,12 +26,13 @@ import (
 const auditCommentProcessConfig = "MCMODS_AUDIT_COMMENT_PROCESS_CONFIG"
 
 type auditCommentProcessInput struct {
-	Connection  string
-	Database    string
-	Parameters  map[string]string
-	Application string
-	Config      config.Config
-	Consume     bool
+	Connection        string
+	Database          string
+	Parameters        map[string]string
+	Application       string
+	Config            config.Config
+	FixtureSigningKey string
+	Consume           bool
 }
 
 type auditCommentProcess struct {
@@ -80,6 +81,8 @@ func auditRunCommentProcess(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	// Config intentionally excludes credentials from JSON. This key belongs only to the owned child fixture.
+	input.Config.JWTSecret = input.FixtureSigningKey
 	api := NewServer(ctx, input.Config, db, nil, nil, nil, nil)
 	defer api.cache.Close()
 	defer func() {
@@ -122,6 +125,7 @@ func auditStartCommentProcess(t *testing.T, f test013Fixture, consume bool, suff
 	name := fmt.Sprintf("audit_cmp003_comment_%s_%d", suffix, time.Now().UnixNano())
 	connection := f.db.Config().ConnConfig
 	input := auditCommentProcessInput{Connection: connection.ConnString(), Database: connection.Database, Parameters: connection.RuntimeParams, Application: name, Config: f.origin.Config.Handler.(*Server).cfg, Consume: consume}
+	input.FixtureSigningKey = input.Config.JWTSecret
 	raw, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)

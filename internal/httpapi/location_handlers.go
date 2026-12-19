@@ -34,9 +34,13 @@ func (s *Server) requestClientLocation(r *http.Request) clientLocation {
 }
 
 func requestClientLocationFromProxy(r *http.Request, fallbackIP string, trustedProxies []*net.IPNet) clientLocation {
-	ip := firstHeaderValue(r, "Ali-Real-Client-Ip", "Ali-Cdn-Real-Ip", "True-Client-IP")
-	if ip == "" {
-		ip = clientIPFromForwardedChain(fallbackIP, r.Header.Get("X-Forwarded-For"), trustedProxies)
+	// Multiple XFF lines are one ordered chain. Never let a vendor header
+	// override the chain reconstructed by the ingress.
+	ip := fallbackIP
+	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
+		ip = clientIPFromForwardedChain(fallbackIP, strings.Join(values, ","), trustedProxies)
+	} else {
+		ip = firstHeaderValue(r, "Ali-Real-Client-Ip", "Ali-Cdn-Real-Ip", "True-Client-IP")
 	}
 	ip = normalizeIPAddress(ip)
 	if ip == "" {

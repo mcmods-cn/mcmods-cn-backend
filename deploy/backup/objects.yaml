@@ -1,0 +1,89 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-objects
+spec:
+  schedule: 10 1 * * *
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: backup-objects
+        spec:
+          serviceAccountName: maintenance
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          terminationGracePeriodSeconds: 75
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 4Gi
+          - name: vault
+            persistentVolumeClaim:
+              claimName: backup-vault
+          containers:
+          - name: backup-objects
+            image: amazon/aws-cli:2.22.35
+            command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 077
+              stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+              cd /vault
+              test "$(aws s3api get-bucket-versioning --bucket "$SOURCE_BUCKET" --query Status --output text)" = Enabled
+              test "$SOURCE_BUCKET" != "$BACKUP_BUCKET"
+              test "$(aws s3api get-bucket-versioning --bucket "$BACKUP_BUCKET" --query Status --output text)" = Enabled
+              aws s3api list-object-versions --bucket "$SOURCE_BUCKET" --output json > "versions-$stamp.partial"
+              aws s3api list-multipart-uploads --bucket "$SOURCE_BUCKET" --output json > "parts-$stamp.json"
+              aws s3 sync "s3://$SOURCE_BUCKET" "s3://$BACKUP_BUCKET/current" --only-show-errors
+              mv "versions-$stamp.partial" "versions-$stamp.json"
+              sha256sum "versions-$stamp.json" "parts-$stamp.json" > "objects-$stamp.sha256"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 200m
+                memory: 256Mi
+                ephemeral-storage: 512Mi
+              limits:
+                cpu: '2'
+                memory: 2Gi
+                ephemeral-storage: 4Gi
+            envFrom:
+            - secretRef:
+                name: mcmods-backup-objects
+            env:
+            - name: HOME
+              value: /tmp
+            - name: AWS_PAGER
+              value: ''
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+              readOnly: false
+            - name: vault
+              mountPath: /vault
+              readOnly: false
+          nodeSelector:
+            mcmods.cn/lan: zone-a
+          restartPolicy: Never

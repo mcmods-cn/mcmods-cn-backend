@@ -250,11 +250,25 @@ func (c *Cache) LoadUnread(ctx context.Context, userID int64, loader func(contex
 	if c == nil || userID <= 0 {
 		return loader(ctx)
 	}
-	value, err := c.unreadSnapshot(ctx, userID, loader)
+	leader := false
+	result, err, _ := c.unreadGroup.Do(strconv.FormatInt(userID, 10), func() (any, error) {
+		leader = true
+		return c.unreadSnapshot(ctx, userID, loader)
+	})
+	value, _ := result.(UnreadSummary)
+	if !leader && err == nil {
+		// A caller may have joined after a peer invalidated this snapshot.
+		// Recheck its generation before using the leader's answer.
+		current, check := c.unreadSnapshot(ctx, userID, nil)
+		if check == nil {
+			return current, nil
+		}
+		return c.loadUnreadTruth(ctx, loader)
+	}
 	if errors.Is(err, redis.TxFailedErr) {
 		// A writer changed the generation during the query. Read fresh facts
 		// without repopulating this contested entry.
-		return loader(ctx)
+		return c.loadUnreadTruth(ctx, loader)
 	}
 	return value, err
 }
@@ -263,6 +277,9 @@ var errUnreadCacheMiss = errors.New("unread summary is not cached")
 
 func (c *Cache) unreadSnapshot(ctx context.Context, userID int64, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
 	if c.redis != nil && c.cfg.UnreadCounterEnabled {
+		if loader != nil && !c.canQueryRedis() {
+			return c.loadUnreadTruth(ctx, loader)
+		}
 		return c.sharedUnreadSnapshot(ctx, userID, loader)
 	}
 	c.mu.Lock()
@@ -304,6 +321,10 @@ func (c *Cache) unreadSnapshot(ctx context.Context, userID int64, loader func(co
 func (c *Cache) loadUnreadTruth(ctx context.Context, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
 	c.metrics.misses.Add(1)
 	c.metrics.postgresLoads.Add(1)
+	if err := c.acquireLoad(ctx); err != nil {
+		return UnreadSummary{}, err
+	}
+	defer c.releaseLoad()
 	c.metrics.unreadRebuilds.Add(1)
 	value, err := loader(ctx)
 	value.Notifications = max(value.Notifications, 0)
@@ -350,7 +371,7 @@ func (c *Cache) sharedUnreadSnapshot(ctx context.Context, userID int64, loader f
 		}
 		_, err = tx.TxPipelined(ctx, func(batch redis.Pipeliner) error {
 			batch.HSet(ctx, key, "version", "2", "epoch", epoch, "notifications", value.Notifications, "messages", value.Messages)
-			batch.Expire(ctx, key, c.unreadTTL())
+			batch.PExpire(ctx, key, jitterTTL(c.unreadTTL()))
 			return nil
 		})
 		return err
@@ -360,6 +381,7 @@ func (c *Cache) sharedUnreadSnapshot(ctx context.Context, userID int64, loader f
 	}
 	c.recordRedisResult(started, err)
 	if err != nil {
+		c.pauseQueries(err)
 		// Without a shared generation, a process-local copy cannot observe a
 		// peer's commit. Serve the authoritative query during the outage.
 		if loader == nil {

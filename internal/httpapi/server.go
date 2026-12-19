@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"mcmods-cn-backend/internal/observability"
 	"net"
 	"net/http"
 	"strings"
@@ -22,6 +23,7 @@ import (
 )
 
 type Server struct {
+	Metrics                        *observability.Metrics
 	probeOnce                      sync.Once
 	probeMux                       *http.ServeMux
 	cfg                            config.Config
@@ -58,7 +60,7 @@ type Server struct {
 }
 
 const corsAllowedHeaders = "Authorization, Content-Type, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token"
-const corsExposedHeaders = "Retry-After, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
+const corsExposedHeaders = "X-Request-ID, Retry-After, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
 
 // NewWorkerServices provides business operations without HTTP middleware,
 // permission registration, realtime subscriptions or request log queues.

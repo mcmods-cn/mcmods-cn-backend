@@ -1,0 +1,463 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: mcmods-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: worker
+      zone: lab-a
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: worker
+        zone: lab-a
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: worker
+        image: mcmods-audit/api:working-tree
+        imagePullPolicy: Never
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        ports:
+        - containerPort: 8080
+        - containerPort: 9090
+          name: metrics
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+            ephemeral-storage: 128Mi
+          limits:
+            cpu: '2'
+            memory: 1Gi
+            ephemeral-storage: 3Gi
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        envFrom:
+        - configMapRef:
+            name: app
+        env:
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: DB_PASSWORD
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: REDIS_PASSWORD
+        - name: NATS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: NATS_PASSWORD
+        - name: TYPESENSE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: TYPESENSE_API_KEY
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: JWT_SECRET
+        - name: SETTINGS_ENCRYPTION_KEY
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: SETTINGS_ENCRYPTION_KEY
+        - name: ANTI_ABUSE_HMAC_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: ANTI_ABUSE_HMAC_SECRET
+        - name: ANTI_ABUSE_IP_HASH_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: ANTI_ABUSE_IP_HASH_SECRET
+        - name: NATS_USERNAME
+          value: lab
+        - name: TMPDIR
+          value: /tmp
+        - name: APP_ROLE
+          value: worker
+        livenessProbe:
+          httpGet:
+            path: /live
+            port: 8080
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8080
+          periodSeconds: 3
+          timeoutSeconds: 2
+          failureThreshold: 2
+        startupProbe:
+          httpGet:
+            path: /live
+            port: 8080
+          periodSeconds: 3
+          timeoutSeconds: 2
+          failureThreshold: 60
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 2Gi
+      securityContext:
+        fsGroup: 65532
+      terminationGracePeriodSeconds: 75
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: worker
+            zone: lab-a
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker
+  namespace: mcmods-lab
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: worker
+      zone: lab-a
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: mcmods-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+      zone: lab-a
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: api
+        zone: lab-a
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: api
+        image: mcmods-audit/api:working-tree
+        imagePullPolicy: Never
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        ports:
+        - containerPort: 8080
+        - containerPort: 9090
+          name: metrics
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+            ephemeral-storage: 128Mi
+          limits:
+            cpu: '2'
+            memory: 1Gi
+            ephemeral-storage: 3Gi
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        envFrom:
+        - configMapRef:
+            name: app
+        env:
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: DB_PASSWORD
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: REDIS_PASSWORD
+        - name: NATS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: NATS_PASSWORD
+        - name: TYPESENSE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: TYPESENSE_API_KEY
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: JWT_SECRET
+        - name: SETTINGS_ENCRYPTION_KEY
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: SETTINGS_ENCRYPTION_KEY
+        - name: ANTI_ABUSE_HMAC_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: ANTI_ABUSE_HMAC_SECRET
+        - name: ANTI_ABUSE_IP_HASH_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: lab-credentials
+              key: ANTI_ABUSE_IP_HASH_SECRET
+        - name: NATS_USERNAME
+          value: lab
+        - name: TMPDIR
+          value: /tmp
+        - name: APP_ROLE
+          value: api
+        livenessProbe:
+          httpGet:
+            path: /live
+            port: 8080
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8080
+          periodSeconds: 3
+          timeoutSeconds: 2
+          failureThreshold: 2
+        startupProbe:
+          httpGet:
+            path: /live
+            port: 8080
+          periodSeconds: 3
+          timeoutSeconds: 2
+          failureThreshold: 60
+      - name: readiness-switch
+        image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+        command:
+        - sh
+        - -c
+        - trap "exit 0" TERM INT; while :; do sleep 1 & wait $!; done
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 101
+          runAsGroup: 101
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - name: switch
+          mountPath: /tmp
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - test ! -f /tmp/lab-unready
+          periodSeconds: 2
+          failureThreshold: 1
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 2Gi
+      - name: switch
+        emptyDir: {}
+      securityContext:
+        fsGroup: 65532
+      terminationGracePeriodSeconds: 75
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: api
+            zone: lab-a
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+  namespace: mcmods-lab
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: api
+      zone: lab-a
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: mcmods-lab
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+      zone: lab-a
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: web
+        zone: lab-a
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: web
+        image: mcmods-audit/web:57098a5eccee
+        imagePullPolicy: Never
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1001
+          runAsGroup: 1001
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        ports:
+        - containerPort: 3000
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+            ephemeral-storage: 128Mi
+          limits:
+            cpu: '2'
+            memory: 1Gi
+            ephemeral-storage: 3Gi
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: cache
+          mountPath: /app/.next/cache
+        - name: ca
+          mountPath: /lab-ca
+          readOnly: true
+        env:
+        - name: HOSTNAME
+          value: 0.0.0.0
+        - name: NEXT_PUBLIC_API_BASE_URL
+          value: https://mcmods.test:8443
+        - name: NEXT_PUBLIC_SITE_URL
+          value: https://mcmods.test:8443
+        - name: NODE_EXTRA_CA_CERTS
+          value: /lab-ca/ca.crt
+        - name: INTERNAL_API_BASE_URL
+          value: http://api:8080
+        livenessProbe:
+          tcpSocket:
+            port: 3000
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
+        readinessProbe:
+          tcpSocket:
+            port: 3000
+          periodSeconds: 3
+          timeoutSeconds: 2
+          failureThreshold: 2
+        startupProbe:
+          tcpSocket:
+            port: 3000
+          periodSeconds: 3
+          timeoutSeconds: 2
+          failureThreshold: 60
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 2Gi
+      - name: cache
+        emptyDir:
+          sizeLimit: 512Mi
+      - name: ca
+        configMap:
+          name: lab-ca
+      securityContext:
+        fsGroup: 1001
+      terminationGracePeriodSeconds: 75
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: web
+            zone: lab-a
+      hostAliases:
+      - ip: 10.96.0.200
+        hostnames:
+        - mcmods.test
+        - objects.mcmods.test
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+  namespace: mcmods-lab
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: web
+      zone: lab-a

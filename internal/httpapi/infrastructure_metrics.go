@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"mcmods-cn-backend/internal/observability"
 
 	"mcmods-cn-backend/internal/queue"
 )
@@ -73,8 +75,13 @@ type infrastructureDurableMetrics struct {
 }
 
 func (s *Server) loadInfrastructureDurableMetrics(ctx context.Context) (infrastructureDurableMetrics, error) {
+	return durableMetrics(ctx, s.db)
+}
+func durableMetrics(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (infrastructureDurableMetrics, error) {
 	var metrics infrastructureDurableMetrics
-	err := s.db.QueryRow(ctx, `select
+	err := db.QueryRow(ctx, `select
 		count(*),count(*) filter(where status='publishing'),count(*) filter(where status='failed'),
 		coalesce(extract(epoch from now()-min(created_at)),0),
 		(select count(*) from dead_letter_events where replayed_at is null),
@@ -381,4 +388,50 @@ func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, kind, task, stage
 		return errReplayBlocked
 	}
 	return nil
+}
+
+func (s *Server) CollectGlobal(ctx context.Context, conn *pgxpool.Conn) (observability.Values, error) {
+	d, err := durableMetrics(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	var activity, search int64
+	var age float64
+	err = conn.QueryRow(ctx, "select (select count(*) from activity_event_outbox),count(*),coalesce(extract(epoch from now()-min(created_at)),0) from search_index_queue").Scan(&activity, &search, &age)
+	if err != nil {
+		return nil, err
+	}
+	v := observability.Values{"outbox_pending": float64(d.PendingOutbox), "outbox_oldest_seconds": d.OldestSeconds, "outbox_retry": float64(d.AwaitingRetry), "dead_letters": float64(d.DeadLetters), "oss_deletion_dead": float64(d.OSSDeletionDead), "oss_rehome_dead": float64(d.OSSRehomeDead), "oss_multipart_dead": float64(d.OSSMultipartDead), "activity_pending": float64(activity), "search_pending": float64(search), "search_oldest_seconds": age}
+	if stream := s.queue.StreamUsage(ctx); stream != nil {
+		v["stream_bytes"] = float64(stream.Bytes)
+		v["stream_max_bytes"] = float64(stream.MaxBytes)
+	}
+	return v, nil
+}
+
+func (s *Server) ProcessMetrics() observability.Values {
+	c := s.cache.Metrics()
+	a := s.activity.LocalSnapshot()
+	q := s.queue.Status()
+	var active, finished, failed float64
+	for _, run := range s.queue.TaskRuns() {
+		active += float64(run.Active)
+		finished += float64(run.Finished)
+		failed += float64(run.Failed)
+	}
+	connections, _ := s.realtime.connectionCount()
+	rejected, dropped := s.realtime.deliveryStats()
+	logs := s.accessLogs.Metrics()
+	return observability.Values{
+		"probe_live_total": float64(s.liveRequests.Load()), "probe_ready_total": float64(s.readyRequests.Load()),
+		"probe_pg_failures_total": float64(s.health.pg.failures.Load()), "probe_redis_failures_total": float64(s.health.redis.failures.Load()),
+		"ready": observability.Bool(s.DependenciesReady() && !s.Draining()), "pool_timeouts_total": float64(s.health.poolTimeouts.Load()),
+		"sse_connections": float64(connections), "sse_rejected_total": float64(rejected), "sse_dropped_total": float64(dropped),
+		"rate_limit_unavailable_total": float64(c.RateLimitFailClosed), "rate_limit_rejected_total": float64(rateLimitRejected.Load()),
+		"worker_active": active, "worker_finished_total": finished, "worker_failed_total": failed,
+		"cache_hits_total": float64(c.Hits), "cache_misses_total": float64(c.Misses), "cache_errors_total": float64(c.Errors), "cache_origin_total": float64(c.PostgresLoads), "unread_drift_total": float64(c.UnreadDrifts),
+		"search_ready": observability.Bool(s.search.Ready()), "search_fallback_total": float64(searchFallbacks.Load()), "search_busy_total": float64(searchRejected.Load()), "search_timeout_total": float64(searchTimeouts.Load()),
+		"queue_connected": observability.Bool(q.Connected), "queue_paused": observability.Bool(q.DispatchPaused), "queue_recovering": observability.Bool(q.Recovering),
+		"oss_blocked": observability.Bool(s.cfg.OSSGate.Blocked()), "access_dropped_total": float64(logs.OverflowDropped + logs.Failed), "activity_dropped_total": float64(a.DroppedBestEffort), "activity_enqueue_failed_total": float64(a.DurableEnqueueFailures),
+	}
 }

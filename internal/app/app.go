@@ -3,11 +3,14 @@ package app
 import (
 	"context"
 	"errors"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"log"
+	"mcmods-cn-backend/internal/observability"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,8 +21,8 @@ import (
 const shutdownBudget = 65 * time.Second
 
 func Run() {
-	runtimelog.Install()
 	cfg := config.Load()
+	runtimelog.Install()
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("invalid configuration: %v", err)
 	}
@@ -29,6 +32,39 @@ func Run() {
 	shutdownAt := make(chan time.Time, 1)
 	context.AfterFunc(signalCtx, func() { shutdownAt <- time.Now().Add(shutdownBudget) })
 	availability := newAvailabilityHandler(cfg)
+	var current atomic.Pointer[applicationRuntime]
+	metrics := &observability.Metrics{Local: func() observability.Values {
+		r := current.Load()
+		if r == nil {
+			return availability.startup.ProcessMetrics()
+		}
+		v := r.api.ProcessMetrics()
+		for name, pool := range map[string]*pgxpool.Pool{"primary": r.db, "activity": r.activityDB, "worker": r.workerDB} {
+			if pool == nil {
+				continue
+			}
+			stats := pool.Stat()
+			v["db_"+name+"_acquired"] = float64(stats.AcquiredConns())
+			v["db_"+name+"_max"] = float64(stats.MaxConns())
+			v["db_"+name+"_wait_seconds_total"] = stats.EmptyAcquireWaitTime().Seconds()
+		}
+		return v
+	}}
+	metricsAddr := os.Getenv("METRICS_ADDR")
+	if metricsAddr != "" {
+		ml, e := net.Listen("tcp", metricsAddr)
+		if e != nil {
+			log.Fatal("private metrics listen failed")
+		}
+		ms := &http.Server{Handler: metrics, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+		defer ms.Close()
+		go func() {
+			if e := ms.Serve(ml); e != nil && !errors.Is(e, http.ErrServerClosed) {
+				log.Print("metrics listener failed")
+				stop()
+			}
+		}()
+	}
 	listener, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
 		log.Fatalf("http listen: %v", err)
@@ -52,6 +88,11 @@ func Run() {
 	}()
 	r, _, ready := waitForApplicationRuntime(signalCtx, cfg, availability)
 	if ready {
+		if metricsAddr != "" {
+			r.api.Metrics = metrics
+			current.Store(r)
+			go metrics.Run(signalCtx, r.db, r.api.CollectGlobal)
+		}
 		availability.completeInitialization(r.api)
 		log.Printf("backend role=%s initialized", cfg.Role)
 		<-signalCtx.Done()
