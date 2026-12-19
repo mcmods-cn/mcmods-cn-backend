@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -395,9 +396,11 @@ func (c *Cache) AcquireRealtimeLease(ctx context.Context, userID int64, sessionI
 	if c == nil || userID <= 0 || sessionID == "" || len(sessionID) > 128 || totalLimit <= 0 || userLimit <= 0 || sessionLimit <= 0 || ttl <= 0 {
 		return nil, unavailableRateLimit(ttl)
 	}
-	lease := &RealtimeLease{
-		cache: c, id: newRealtimeLeaseID(), userID: userID, sessionID: sessionID, ttl: ttl,
+	id, err := newRealtimeLeaseID()
+	if err != nil {
+		return nil, unavailableRateLimit(ttl)
 	}
+	lease := &RealtimeLease{cache: c, id: id, userID: userID, sessionID: sessionID, ttl: ttl}
 	if allKey, allOK := c.redisKey("realtime:leases:all"); c.redis != nil && allOK {
 		userKey, userOK := c.redisKey("realtime:leases:user:" + strconv.FormatInt(userID, 10))
 		sessionKey, sessionOK := c.redisKey("realtime:leases:session:" + sessionID)
@@ -534,12 +537,12 @@ func (lease *RealtimeLease) Release(ctx context.Context) {
 	lease.cache.mu.Unlock()
 }
 
-func newRealtimeLeaseID() string {
+func newRealtimeLeaseID() (string, error) {
 	var random [16]byte
-	if _, err := rand.Read(random[:]); err == nil {
-		return fmt.Sprintf("%x", random[:])
+	if _, err := io.ReadFull(rand.Reader, random[:]); err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+	return fmt.Sprintf("%x", random[:]), nil
 }
 
 // TouchPresence records an opaque visitor fingerprint in the short-lived

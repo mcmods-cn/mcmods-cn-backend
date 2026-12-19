@@ -181,7 +181,10 @@ func (worker *Worker) rebuildProjections(ctx context.Context) error {
 		if err != nil && !isStatus(err, 404) {
 			return fmt.Errorf("read %s alias: %w", kind, err)
 		}
-		collection := worker.client.VersionedCollection(kind, worker.projectionVersion)
+		collection, err := worker.client.VersionedCollection(kind, worker.projectionVersion)
+		if err != nil {
+			return err
+		}
 		template.Name = collection
 		if err = worker.beginSearchRebuildProgress(ctx, kind, collection); err != nil {
 			return fmt.Errorf("begin %s search rebuild progress: %w", kind, err)

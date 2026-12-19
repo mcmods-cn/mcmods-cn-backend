@@ -286,11 +286,11 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	var eventID, eventType, subject, stage string
+	var eventID, eventType, subject, stage, operation string
 	var payload []byte
 	var replayedAt *time.Time
-	err = tx.QueryRow(r.Context(), `select event_id,event_type,subject,payload,failure_stage,replayed_at
-		from dead_letter_events where id=$1 for update`, id).Scan(&eventID, &eventType, &subject, &payload, &stage, &replayedAt)
+	err = tx.QueryRow(r.Context(), `select event_id,event_type,subject,payload,failure_stage,replayed_at,coalesce(operation_id,event_id)
+		from dead_letter_events where id=$1 for update`, id).Scan(&eventID, &eventType, &subject, &payload, &stage, &replayedAt, &operation)
 	if err == pgx.ErrNoRows {
 		writeError(w, http.StatusNotFound, "dead letter not found")
 		return
@@ -303,37 +303,21 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "dead letter was already replayed")
 		return
 	}
-	newEventID := eventID
-	if stage == "publish" {
-		tag, updateErr := tx.Exec(r.Context(), `update nats_outbox set status='pending',published_at=null,attempts=0,last_error='',
-			available_at=now(),locked_at=null,locked_by='',updated_at=now() where event_id=$1 and status='dead'`, eventID)
-		if updateErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to restore outbox event")
-			return
+	if err = restoreDeadLetter(r.Context(), tx, eventID, operation, eventType, subject, stage, payload); err != nil {
+		switch {
+		case errors.Is(err, errReplayBlocked):
+			writeAPIError(w, http.StatusConflict, "REPLAY_BLOCKED", "operation already handled, unverifiable or requires reconciliation", 0, nil)
+		default:
+			writeError(w, http.StatusInternalServerError, "replay verification unavailable")
 		}
-		if tag.RowsAffected() != 1 {
-			writeError(w, http.StatusConflict, "original outbox event cannot be replayed")
-			return
-		}
-	} else {
-		body, envelope, decodeErr := queue.UnwrapEvent(payload)
-		if decodeErr != nil || stage != "consumer:"+subject || envelope.EventID != eventID || envelope.EventType != eventType {
-			writeError(w, http.StatusConflict, "dead letter event schema is unsupported")
-			return
-		}
-		newEventID, err = queue.EnqueueTx(r.Context(), tx, subject, eventType, envelope.AggregateType, envelope.AggregateID,
-			envelope.TraceID, json.RawMessage(body))
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to enqueue dead letter replay")
-			return
-		}
+		return
 	}
 	claims := currentClaims(r)
 	if _, err = tx.Exec(r.Context(), `update dead_letter_events set replayed_at=now() where id=$1`, id); err == nil {
 		_, err = tx.Exec(r.Context(), `insert into app_logs(category,level,actor_id,action,target,payload)
 			values('security','warn',$2,'dead_letter_replayed',$1,jsonb_build_object(
 				'actorUserId',$2::bigint,'originalEventId',$3::text,'newEventId',$4::text))`,
-			strconv.FormatInt(id, 10), claims.Subject, eventID, newEventID)
+			strconv.FormatInt(id, 10), claims.Subject, eventID, eventID)
 	}
 	if err != nil {
 		slog.Error("failed to record dead letter replay", "dead_letter_id", id, "error", err)
@@ -345,5 +329,56 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to commit dead letter replay")
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"queued": true, "eventId": newEventID})
+	writeJSON(w, http.StatusAccepted, map[string]any{"queued": true, "eventId": eventID, "operationId": operation})
+}
+
+var errReplayBlocked = errors.New("operation cannot be replayed")
+
+func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, kind, task, stage string, payload []byte) error {
+	var handled bool
+	if err := tx.QueryRow(ctx, `select exists(select 1 from processed_events where event_id=any($1)
+ and (consumer like 'notifications.%' or (consumer='notification.email' and event_type<>'smtp.rejected'))) or
+ exists(select 1 from nats_outbox where subject=$2 and coalesce(operation_id,event_id)=$3 and (event_id<>$4 or consumed_at is not null))`, []string{id, op}, task, op, id).Scan(&handled); err != nil {
+		return err
+	}
+	if handled {
+		return errReplayBlocked
+	}
+	if stage == "publish" {
+		tag, err := tx.Exec(ctx, `update nats_outbox set status='pending',published_at=null,attempts=0,last_error='',
+ available_at=now(),locked_at=null,locked_by='',updated_at=now() where event_id=$1 and status='dead' and subject=$2 and event_type=$3
+ and consumed_at is null and coalesce(operation_id,event_id)=$4`, id, task, kind, op)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errReplayBlocked
+		}
+		return nil
+	}
+	body, e, err := queue.UnwrapEvent(payload)
+	if err != nil || stage != "consumer:"+task || e.EventID != id || e.OperationID != op || e.EventType != kind {
+		return errReplayBlocked
+	}
+	// Only the broker deduplication key changes. The immutable business operation
+	// and original event survive even if the broker dedup window is still open.
+	delivery, err := queue.NewID()
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `insert into nats_outbox(event_id,operation_id,delivery_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at)
+ values($1,$2,$3,$4,1,$5,$6,$7,$8,$9::jsonb,$10,'pending',now())
+ on conflict(event_id) do update set delivery_id=$3,status='pending',attempts=0,available_at=now(),published_at=null,
+ check_after=null,last_error='',locked_at=null,locked_by='',updated_at=now()
+ where nats_outbox.status in ('published','dead') and nats_outbox.consumed_at is null
+ and coalesce(nats_outbox.operation_id,nats_outbox.event_id)=$2 and coalesce(nullif(nats_outbox.delivery_id,''),nats_outbox.event_id)=$11
+ and nats_outbox.subject=$5 and nats_outbox.event_type=$4 and nats_outbox.aggregate_type=$6 and nats_outbox.aggregate_id=$7 and nats_outbox.payload=$9::jsonb`,
+		id, op, delivery, kind, task, e.AggregateType, e.AggregateID, e.TraceID, string(body), e.OccurredAt, e.DeliveryID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errReplayBlocked
+	}
+	return nil
 }

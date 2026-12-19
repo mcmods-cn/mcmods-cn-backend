@@ -88,6 +88,9 @@ func (worker *OSSDeletionWorker) run(ctx context.Context) {
 }
 
 func (worker *OSSDeletionWorker) drain(ctx context.Context) {
+	if worker.server.cfg.OSSGate.Blocked() {
+		return
+	}
 	if _, err := worker.deadLetterExhaustedLeases(ctx); err != nil {
 		log.Printf("dead-letter exhausted OSS deletion leases: %v", err)
 		return
@@ -159,7 +162,10 @@ func (worker *OSSDeletionWorker) complete(ctx context.Context, job ossDeletionJo
 }
 
 func (worker *OSSDeletionWorker) deleteObject(ctx context.Context, job ossDeletionJob) error {
-	cfg := worker.server.ossConfigFromSettings(ctx)
+	cfg, readErr := worker.server.ossConfigFromSettingsStrictWithQueryer(ctx, worker.server.db)
+	if readErr != nil {
+		return readErr
+	}
 	if err := worker.restoreDeletedGalleryReceipt(ctx, job, cfg); err != nil {
 		return err
 	}
@@ -179,7 +185,7 @@ func (worker *OSSDeletionWorker) deleteObject(ctx context.Context, job ossDeleti
 	defer tx.Rollback(ctx)
 	var ownedID int64
 	err = tx.QueryRow(ctx, `select id from oss_object_deletion_outbox
-		where id=$1 and status='processing' and locked_by=$2 for share`, job.ID, job.LockToken).Scan(&ownedID)
+		where id=$1 and status='processing' and locked_by=$2 and locked_at>clock_timestamp()-make_interval(secs=>$3) for share`, job.ID, job.LockToken, int(ossDeletionLeaseTimeout/time.Second)).Scan(&ownedID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errOSSDeletionLeaseLost
 	}
@@ -188,13 +194,13 @@ func (worker *OSSDeletionWorker) deleteObject(ctx context.Context, job ossDeleti
 	}
 	// Keep the current lease locked through the provider side effect. Fencing
 	// only complete() cannot stop an expired worker deleting a reused object key.
-	if job.FileID == nil {
+	{
 		var registered bool
 		if err := tx.QueryRow(ctx, `select exists(
 			select 1 from oss_files where object_key=$1 and status<>'deleted')
 			or exists(select 1 from oss_upload_byte_bindings b join oss_files f on f.id=b.file_id
-				where $4='mod-gallery-rehome' and b.status='committed' and f.status<>'deleted'
-				and b.bucket=$2 and b.endpoint=$3 and (b.stored_object_key=$1 or b.sealed_source_key=$1))`, job.ObjectKey, job.Bucket, job.Endpoint, job.Reason).Scan(&registered); err != nil {
+				where b.status='committed' and f.status<>'deleted'
+				and b.bucket=$2 and b.endpoint=$3 and (b.stored_object_key=$1 or b.sealed_source_key=$1))`, job.ObjectKey, job.Bucket, job.Endpoint).Scan(&registered); err != nil {
 			return fmt.Errorf("guard unregistered OSS object deletion: %w", err)
 		}
 		if registered {
@@ -556,4 +562,16 @@ func enqueueOSSObjectDeletionTx(ctx context.Context, tx pgx.Tx, target ossDeleti
 			updated_at=now()`,
 		target.FileID, target.Bucket, target.Endpoint, target.Region, target.UseCName, target.ObjectKey, target.Reason, target.RawUploadBindingID)
 	return err
+}
+
+func adoptOSSCandidate(ctx context.Context, tx pgx.Tx, id int64, key string) error {
+	tag, err := tx.Exec(ctx, `delete from oss_object_deletion_outbox where id=$1 and object_key=$2 and status='pending'
+ and attempts=0 and next_attempt_at>clock_timestamp() and oss_file_id is null and reason in ('generated-candidate','gallery-candidate','texture-candidate')`, id, key)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errOSSDeletionLeaseLost
+	}
+	return nil
 }

@@ -205,6 +205,9 @@ func sanitizeLogZip(raw []byte) ([]logShareEntryWrite, map[string]int, error) {
 	if err != nil || len(archive.File) > maxLogArchiveFiles {
 		return nil, nil, errors.New("ZIP 无效或文件数量过多")
 	}
+	if err = checkArchiveExpansion(archive.File); err != nil {
+		return nil, nil, err
+	}
 	entries := make([]logShareEntryWrite, 0, len(archive.File))
 	counts := map[string]int{}
 	seenNames := make(map[string]struct{}, len(archive.File))

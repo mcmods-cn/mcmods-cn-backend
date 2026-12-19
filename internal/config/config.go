@@ -18,6 +18,8 @@ const defaultDevelopmentAntiAbuseHMACSecret = "development-only-change-this-anti
 const defaultDevelopmentAntiAbuseIPSecret = "development-only-change-this-anti-abuse-ip-hash-secret"
 
 type Config struct {
+	OSSStartupPolicy              string
+	OSSGate                       *OSSAvailability
 	Role                          string
 	Shared                        bool
 	Workers                       WorkerConfig
@@ -124,15 +126,23 @@ type NATSConfig struct {
 	Realtime      bool             `json:"realtime"`
 }
 
-const DefaultNewStreamMaxBytes int64 = 256 << 20
+const DefaultNewStreamMaxBytes int64 = 4 << 30
+const DefaultDeadLetterMaxBytes int64 = 512 << 20
+const DefaultStreamMaxAge = 24 * time.Hour
+const DefaultDeadLetterMaxAge = 7 * 24 * time.Hour
 
 type JetStreamConfig struct {
-	NewStreamMaxBytes int64         `json:"newStreamMaxBytes"`
-	Enabled           bool          `json:"enabled"`
-	Stream            string        `json:"stream"`
-	MaxDeliver        int           `json:"maxDeliver"`
-	AckWait           time.Duration `json:"ackWait"`
-	PublishTimeout    time.Duration `json:"publishTimeout"`
+	Replicas           int           `json:"replicas"`
+	MaxAge             time.Duration `json:"maxAge"`
+	MaxBytes           int64         `json:"maxBytes"`
+	DeadLetterMaxAge   time.Duration `json:"deadLetterMaxAge"`
+	DeadLetterMaxBytes int64         `json:"deadLetterMaxBytes"`
+	NewStreamMaxBytes  int64         `json:"newStreamMaxBytes"`
+	Enabled            bool          `json:"enabled"`
+	Stream             string        `json:"stream"`
+	MaxDeliver         int           `json:"maxDeliver"`
+	AckWait            time.Duration `json:"ackWait"`
+	PublishTimeout     time.Duration `json:"publishTimeout"`
 }
 
 type RedisConfig struct {
@@ -290,12 +300,17 @@ func Load() Config {
 			OutboxEnabled: true,
 			Realtime:      getenvBool("REALTIME_ENABLED", true),
 			JetStream: JetStreamConfig{
-				Enabled:           getenvBool("NATS_JETSTREAM_ENABLED", true),
-				Stream:            getenv("NATS_JETSTREAM_STREAM", "MCMODS_TASKS"),
-				NewStreamMaxBytes: int64(getenvInt("NATS_JETSTREAM_NEW_STREAM_MAX_BYTES", int(DefaultNewStreamMaxBytes))),
-				MaxDeliver:        getenvInt("NATS_JETSTREAM_MAX_DELIVER", 8),
-				AckWait:           time.Duration(getenvInt("NATS_JETSTREAM_ACK_WAIT_SECONDS", 300)) * time.Second,
-				PublishTimeout:    time.Duration(getenvInt("NATS_JETSTREAM_PUBLISH_TIMEOUT_SECONDS", 5)) * time.Second,
+				Enabled:            getenvBool("NATS_JETSTREAM_ENABLED", true),
+				Stream:             getenv("NATS_JETSTREAM_STREAM", "MCMODS_TASKS"),
+				NewStreamMaxBytes:  int64(getenvInt("NATS_JETSTREAM_NEW_STREAM_MAX_BYTES", int(DefaultNewStreamMaxBytes))),
+				Replicas:           getenvInt("NATS_JETSTREAM_REPLICAS", 1),
+				MaxBytes:           int64(getenvInt("NATS_JETSTREAM_MAX_BYTES", getenvInt("NATS_JETSTREAM_NEW_STREAM_MAX_BYTES", int(DefaultNewStreamMaxBytes)))),
+				MaxAge:             time.Duration(getenvInt("NATS_JETSTREAM_MAX_AGE_SECONDS", 86400)) * time.Second,
+				DeadLetterMaxBytes: int64(getenvInt("NATS_JETSTREAM_DEAD_LETTER_MAX_BYTES", int(DefaultDeadLetterMaxBytes))),
+				DeadLetterMaxAge:   time.Duration(getenvInt("NATS_JETSTREAM_DEAD_LETTER_MAX_AGE_SECONDS", 604800)) * time.Second,
+				MaxDeliver:         getenvInt("NATS_JETSTREAM_MAX_DELIVER", 8),
+				AckWait:            time.Duration(getenvInt("NATS_JETSTREAM_ACK_WAIT_SECONDS", 300)) * time.Second,
+				PublishTimeout:     time.Duration(getenvInt("NATS_JETSTREAM_PUBLISH_TIMEOUT_SECONDS", 5)) * time.Second,
 			},
 			Tasks: []NATSTaskConfig{
 				{
@@ -490,6 +505,9 @@ func (cfg Config) Validate() error {
 			problems = append(problems, errors.New("REDIS_NAMESPACE may only contain letters, numbers, underscores, and hyphens"))
 		}
 	}
+	if err := cfg.NATS.JetStream.ValidateLimits(); err != nil {
+		problems = append(problems, err)
+	}
 	if cfg.NATS.JetStream.NewStreamMaxBytes < 0 {
 		problems = append(problems, errors.New("JetStream new stream byte limit must be positive"))
 	}
@@ -671,4 +689,19 @@ func loadDotEnvUpwards(name string) {
 		}
 		dir = parent
 	}
+}
+
+func (j JetStreamConfig) ValidateLimits() error {
+	if j.Replicas != 0 && j.Replicas != 1 && j.Replicas != 3 {
+		return errors.New("JetStream replicas must be 1 or 3")
+	}
+	if j.MaxBytes < 0 || j.DeadLetterMaxBytes < 0 || j.NewStreamMaxBytes < 0 {
+		return errors.New("JetStream capacity must be positive")
+	}
+	for _, age := range []time.Duration{j.MaxAge, j.DeadLetterMaxAge} {
+		if age != 0 && (age < 10*time.Minute || age > 365*24*time.Hour) {
+			return errors.New("JetStream retention must be 600..31536000 seconds")
+		}
+	}
+	return nil
 }

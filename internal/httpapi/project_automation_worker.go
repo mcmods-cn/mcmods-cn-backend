@@ -1091,10 +1091,11 @@ func providerFileHashSignature(file providerProjectFile) string {
 }
 
 type spooledProviderFile struct {
-	File   *os.File
-	Path   string
-	Size   int64
-	SHA256 string
+	release func()
+	File    *os.File
+	Path    string
+	Size    int64
+	SHA256  string
 }
 
 func (file *spooledProviderFile) Close() {
@@ -1106,6 +1107,9 @@ func (file *spooledProviderFile) Close() {
 	}
 	if file.Path != "" {
 		_ = os.Remove(file.Path)
+	}
+	if file.release != nil {
+		file.release()
 	}
 }
 
@@ -1195,11 +1199,26 @@ func spoolProviderFile(source io.Reader, file providerProjectFile, maximumBytes 
 	if maximumBytes < 1 || maximumBytes > projectAutomationMaxFileBytes {
 		return nil, errors.New("invalid provider file limit")
 	}
-	temporary, err := os.CreateTemp("", "mcmods-project-mirror-*")
+	root, release, err := reserveTemp(maximumBytes + 1)
 	if err != nil {
 		return nil, err
 	}
-	result := &spooledProviderFile{File: temporary, Path: temporary.Name()}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
+	temporary, err := os.CreateTemp(root, "mcmods-project-mirror-*")
+	if err != nil {
+		return nil, err
+	}
+	result := &spooledProviderFile{File: temporary, Path: temporary.Name(), release: release}
+	defer func() {
+		if !handedOff {
+			result.Close()
+		}
+	}()
 	fail := func(cause error) (*spooledProviderFile, error) {
 		result.Close()
 		return nil, cause
@@ -1233,6 +1252,7 @@ func spoolProviderFile(source io.Reader, file providerProjectFile, maximumBytes 
 	}
 	result.Size = written
 	result.SHA256 = hex.EncodeToString(sha256Hash.Sum(nil))
+	handedOff = true
 	return result, nil
 }
 

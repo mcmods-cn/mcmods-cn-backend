@@ -80,7 +80,7 @@ func (worker *BlueprintWorker) writePendingBlueprintArtifact(
 	uploaderID int64,
 	source string,
 ) (blueprintArtifact, error) {
-	client, cfg, err := currentOSSClient(ctx, worker.db, worker.cfg.SettingsEncryptionKey, worker.cfg.SettingsEncryptionKeyPrevious)
+	client, cfg, err := (&Server{db: worker.db, cfg: worker.cfg}).ossClient(ctx)
 	if err != nil {
 		return blueprintArtifact{}, err
 	}

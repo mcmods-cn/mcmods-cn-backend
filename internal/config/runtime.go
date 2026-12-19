@@ -57,6 +57,18 @@ func (cfg *Config) loadRuntime() {
 			invalid(key)
 		}
 	}
+	for _, key := range []string{"NATS_JETSTREAM_REPLICAS", "NATS_JETSTREAM_MAX_BYTES", "NATS_JETSTREAM_NEW_STREAM_MAX_BYTES", "NATS_JETSTREAM_MAX_AGE_SECONDS", "NATS_JETSTREAM_DEAD_LETTER_MAX_BYTES", "NATS_JETSTREAM_DEAD_LETTER_MAX_AGE_SECONDS"} {
+		if v := os.Getenv(key); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 || strings.HasSuffix(key, "_SECONDS") && n > 31536000 {
+				invalid(key)
+			}
+		}
+	}
+	cfg.OSSStartupPolicy = getenv("OSS_STARTUP_POLICY", "strict")
+	if cfg.OSSStartupPolicy != "strict" && cfg.OSSStartupPolicy != "capability" {
+		invalid("OSS_STARTUP_POLICY")
+	}
 	cfg.Role = getenv("APP_ROLE", "all")
 	cfg.Shared = getenvBool("APP_SHARED_MODE", false)
 	cfg.ReplicaCount = positive("APP_REPLICA_COUNT", 1)

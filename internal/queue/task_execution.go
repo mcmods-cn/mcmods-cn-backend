@@ -59,7 +59,7 @@ func (c *Client) acquireTaskSlot(ctx context.Context, code string) (*taskRunCoun
 			c.mu.Unlock()
 			return nil, 0, ErrUnavailable
 		}
-		if !c.canClaimLocked() {
+		if !c.canClaimLocked() || c.taskBlocked(code) {
 			c.mu.Unlock()
 			return nil, 0, ErrTaskDisabled
 		}

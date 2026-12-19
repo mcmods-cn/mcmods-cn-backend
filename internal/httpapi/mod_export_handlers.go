@@ -175,10 +175,12 @@ func (worker *ModExportWorker) StartContext(ctx context.Context) error {
 	}
 	// The local dispatcher also needs the handler if recovery fails.
 	err := worker.queue.SubscribeTask(modExportTaskCode, worker.handle)
-	if err != nil && !errors.Is(err, queue.ErrUnavailable) && !errors.Is(err, queue.ErrTaskDisabled) {
-		return err
+	if errors.Is(err, queue.ErrUnavailable) || errors.Is(err, queue.ErrTaskDisabled) {
+		err = nil
 	}
-	return lifecycle.StartRecovery(ctx, modExportTaskCode, 0, worker.server.recoverStaleModExportJobs)
+	// SubscribeTask keeps the definition on transport failure. Recovery must
+	// continue even while the broker is reconnecting.
+	return errors.Join(err, lifecycle.StartRecovery(ctx, modExportTaskCode, 30*time.Second, worker.server.recoverStaleModExportJobs))
 }
 
 func (worker *ModExportWorker) handle(ctx context.Context, raw []byte) error {
@@ -473,16 +475,6 @@ func (s *Server) getModExportJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取导入任务失败")
 		return
 	}
-	if stalled, markErr := s.markStalledModExportJob(r.Context(), jobID, identity.ID); markErr != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to inspect the import job")
-		return
-	} else if stalled {
-		job, err = s.modExportJobByIDForCreator(r.Context(), jobID, identity.ID, currentClaims(r).Subject)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "读取导入任务失败")
-			return
-		}
-	}
 	writeJSON(w, http.StatusOK, job)
 }
 
@@ -503,10 +495,6 @@ func (s *Server) getActiveModExportJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to inspect active import jobs")
-		return
-	}
-	if _, markErr := s.markStalledModExportJob(r.Context(), jobID, identity.ID); markErr != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to inspect the active import job")
 		return
 	}
 	job, err := s.modExportJobByIDForCreator(r.Context(), jobID, identity.ID, currentClaims(r).Subject)
@@ -748,12 +736,18 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 	if err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp("", "mcmods-export-*.zip")
+	root, release, err := reserveTemp(maxOSSUploadBytes + 1)
+	if err != nil {
+		return err
+	}
+	defer release()
+	temporary, err := os.CreateTemp(root, "mcmods-export-*.zip")
 	if err != nil {
 		return err
 	}
 	temporaryPath := temporary.Name()
 	defer os.Remove(temporaryPath)
+	defer temporary.Close()
 	getResult, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
 	if err != nil {
 		return errors.Join(fmt.Errorf("download export archive: %w", err), temporary.Close())

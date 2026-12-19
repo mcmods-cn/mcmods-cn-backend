@@ -283,7 +283,11 @@ func (worker *SeedCrawlerWorker) processOne(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	leaseOwner := "seed-worker:" + randomHex(16)
+	suffix, randomErr := secureHex(16)
+	if randomErr != nil {
+		return false, randomErr
+	}
+	leaseOwner := "seed-worker:" + suffix
 	if _, err = tx.Exec(ctx, `update seed_crawler_runs set status='running',lease_owner=$2,
 		lease_expires_at=now()+$3::interval,attempts=attempts+1,started_at=coalesce(started_at,now()) where id=$1`,
 		runID, leaseOwner, worker.effectiveLeaseDuration().String()); err != nil {

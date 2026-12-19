@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -443,9 +444,21 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "AI translation payload exceeds the model limits or has invalid source items")
 		return
 	}
+	requestID, keyErr := requestKey(r, "")
+	if keyErr != nil {
+		writeError(w, 400, keyErr.Error())
+		return
+	}
+	fingerprint, _ := json.Marshal(req)
+	digest := sha256.Sum256(fingerprint)
 	payloadHash := sha256.Sum256(rawPayload)
 	req.ConcurrencyKey = strings.Join([]string{req.TaskType, provider.Code, model.Model, req.ConcurrencyKey, hex.EncodeToString(payloadHash[:]), strconv.FormatInt(currentClaims(r).Subject, 10)}, ":")
-	taskUID := "ai_" + randomHex(16)
+	suffix, randomErr := secureHex(16)
+	if randomErr != nil {
+		writeError(w, 503, "random source unavailable")
+		return
+	}
+	taskUID := "ai_" + suffix
 	var taskID int64
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -453,6 +466,31 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	actor := currentClaims(r).Subject
+	if requestID != "" {
+		var previous string
+		var same bool
+		err = tx.QueryRow(r.Context(), `insert into ai_request_keys(actor_id,request_key,request_digest,task_uid) values($1,$2,$3,$4)
+ on conflict(actor_id,request_key) do update set request_key=excluded.request_key returning task_uid,request_digest=$3`, actor, requestID, digest[:], taskUID).Scan(&previous, &same)
+		if err != nil {
+			writeError(w, 503, "request ledger unavailable")
+			return
+		}
+		if !same {
+			writeAPIError(w, 409, "AI_IDEMPOTENCY_CONFLICT", "key already used for another request", 0, nil)
+			return
+		}
+		if previous != taskUID {
+			var status string
+			if err = tx.QueryRow(r.Context(), `select status from ai_tasks where task_uid=$1`, previous).Scan(&status); err != nil {
+				writeError(w, 409, "original task unavailable")
+				return
+			}
+			skipRequestActivity(r)
+			writeJSON(w, 202, map[string]any{"id": previous, "taskUid": previous, "status": status})
+			return
+		}
+	}
 	if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, req.ConcurrencyKey); err != nil {
 		writeError(w, http.StatusInternalServerError, "创建 AI 任务失败")
 		return
@@ -461,6 +499,12 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 	err = tx.QueryRow(r.Context(), `select task_uid,status from ai_tasks where task_type=$1 and concurrency_key=$2
 		and status in ('queued','running','retrying') order by created_at desc limit 1`, req.TaskType, req.ConcurrencyKey).Scan(&existingUID, &existingStatus)
 	if err == nil {
+		if requestID != "" {
+			if _, err = tx.Exec(r.Context(), `update ai_request_keys set task_uid=$3 where actor_id=$1 and request_key=$2`, actor, requestID, existingUID); err != nil {
+				writeError(w, 503, "request ledger unavailable")
+				return
+			}
+		}
 		skipRequestActivity(r) // Reusing an existing task is not a second business creation.
 		if err = tx.Commit(r.Context()); err != nil {
 			writeError(w, http.StatusInternalServerError, "创建 AI 任务失败")
@@ -716,10 +760,10 @@ func normalizeAIProtocol(value string) string {
 	return "openai-compatible"
 }
 
-func randomHex(bytesCount int) string {
+func secureHex(bytesCount int) (string, error) {
 	raw := make([]byte, bytesCount)
-	if _, err := rand.Read(raw); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	if _, err := io.ReadFull(rand.Reader, raw); err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(raw)
+	return hex.EncodeToString(raw), nil
 }

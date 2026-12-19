@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -37,6 +38,7 @@ type Server struct {
 	yggMu                          sync.RWMutex
 	yggPersisted                   *yggdrasilRuntime
 	natsConfigMu                   sync.Mutex
+	natsApplied, natsInstance      string
 	trustedProxies                 []*net.IPNet
 	serverProbe                    minecraftServerProbeFunc
 	realtime                       *realtimeHub
@@ -108,6 +110,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.handler == nil {
 		http.NotFound(w, r)
+		return
+	}
+	if s.cfg.OSSGate.Blocked() && requiresOSS(r.URL.Path) && r.Method != "OPTIONS" {
+		w.Header().Set("Retry-After", "15")
+		writeAPIError(w, 503, s.cfg.OSSGate.Health().State, "file operations temporarily unavailable", 0, nil)
 		return
 	}
 	s.handler.ServeHTTP(w, r)
@@ -589,6 +596,8 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("PUT /api/v1/admin/server-settings", s.requirePermission("admin.config.write", s.adminServerSettings))
 	s.mux.HandleFunc("GET /api/v1/admin/anti-abuse/overview", s.requirePermission("security.anti-abuse.read", s.adminAntiAbuseOverview))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/metrics", s.requirePermission("admin.config.read", s.infrastructureMetrics))
+	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/email-reconciliation", s.requirePermission("admin.config.read", s.emailReconciliation))
+	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/email-reconciliation/confirm-accepted", s.requirePermission("admin.config.write", s.confirmEmailAccepted))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/dead-letters", s.requirePermission("admin.config.read", s.adminDeadLetters))
 	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/dead-letters/{id}/replay", s.requirePermission("admin.config.write", s.adminReplayDeadLetter))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/oss-deletions", s.requirePermission("admin.config.read", s.adminOSSDeletionJobs))
@@ -727,4 +736,17 @@ func setSecurityHeaders(h http.Header) {
 	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 	h.Set("Cross-Origin-Resource-Policy", "same-site")
+}
+
+func requiresOSS(route string) bool {
+	if route == "/api/v1/admin/config/oss" {
+		return false
+	}
+	for _, segment := range strings.Split(route, "/") {
+		switch segment {
+		case "uploads", "oss", "export-imports", "imports", "presign", "file-upload", "modpack-exports", "attachments", "mirror", "downloads":
+			return true
+		}
+	}
+	return false
 }

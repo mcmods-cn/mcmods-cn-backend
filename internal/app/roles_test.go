@@ -29,7 +29,7 @@ func TestRoleRegistration(t *testing.T) {
 			cfg := config.Config{Role: role}
 			r := &applicationRuntime{api: httpapi.NewProbeServer(cfg)}
 			names := r.registerWorkers(cfg, nil).Names()
-			want := map[string]bool{"unread": role != "worker", "search-reader": role == "api"}
+			want := map[string]bool{"oss-health": true, "nats-reload": true, "unread": role != "worker", "search-reader": role == "api"}
 			for _, name := range []string{"multipart", "minecraft-versions", "server-probes", "popularity", "oss-deletion", "oss-rehome", "log-retention", "levels", "crawler", "automation", "activity-retention", "dead-letters", "outbox", "search-index", "maintenance"} {
 				want[name] = role != "api"
 			}

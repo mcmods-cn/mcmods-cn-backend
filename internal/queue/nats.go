@@ -7,7 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,16 +28,18 @@ var (
 const subscriptionFlushTimeout = 3 * time.Second
 
 type Status struct {
-	Enabled       bool                    `json:"enabled"`
-	Connected     bool                    `json:"connected"`
-	Realtime      bool                    `json:"realtime"`
-	RealtimeReady bool                    `json:"realtimeReady"`
-	Recovering    bool                    `json:"recovering"`
-	URL           string                  `json:"url"`
-	SubjectPrefix string                  `json:"subjectPrefix"`
-	Tasks         []config.NATSTaskConfig `json:"tasks"`
-	LastError     string                  `json:"lastError,omitempty"`
-	JetStream     bool                    `json:"jetStream"`
+	Generation     uint64                  `json:"generation"`
+	DispatchPaused bool                    `json:"dispatchPaused"`
+	Enabled        bool                    `json:"enabled"`
+	Connected      bool                    `json:"connected"`
+	Realtime       bool                    `json:"realtime"`
+	RealtimeReady  bool                    `json:"realtimeReady"`
+	Recovering     bool                    `json:"recovering"`
+	URL            string                  `json:"url"`
+	SubjectPrefix  string                  `json:"subjectPrefix"`
+	Tasks          []config.NATSTaskConfig `json:"tasks"`
+	LastError      string                  `json:"lastError,omitempty"`
+	JetStream      bool                    `json:"jetStream"`
 }
 
 type taskHandler func(context.Context, []byte) error
@@ -98,6 +101,7 @@ func (gate *activationGate) wait() bool {
 }
 
 type DeadLetter struct {
+	OperationID, DeliveryID                                                           string
 	EventID, EventType, TaskCode, FailureStage, LastError, AggregateType, AggregateID string
 	Payload                                                                           []byte
 	Attempts                                                                          int
@@ -106,6 +110,10 @@ type DeadLetter struct {
 type DeadLetterSink func(context.Context, DeadLetter) error
 
 type Client struct {
+	receipts                         *pgxpool.Pool
+	filesBlocked                     bool
+	frozen                           bool
+	startupErr                       error
 	workCtx                          context.Context
 	cancelWork                       context.CancelFunc
 	reevaluate                       chan struct{}
@@ -169,6 +177,7 @@ func NewWithOptions(ctx context.Context, cfg config.NATSConfig, options Options)
 		// Startup has no previous live connection to preserve. Keep the desired
 		// normalized configuration so the PostgreSQL dispatcher can continue to
 		// use registered local handlers while status exposes the connection error.
+		client.startupErr = err
 		client.setLastError(err)
 	}
 	go client.runRecovery(clientCtx)
@@ -240,6 +249,9 @@ func (c *Client) recoverRuntime() error {
 			c.mu.Unlock()
 		}
 		return nil
+	}
+	if c.taskBlocked("mod_export_import") != c.filesBlocked {
+		pending = true
 	}
 	if conn != nil && !conn.IsClosed() && (!conn.IsConnected() || !pending && !replay.failedOn(conn)) {
 		return nil // Do not compete with the library's active reconnect loop.
@@ -328,8 +340,25 @@ func NormalizeConfig(cfg config.NATSConfig) config.NATSConfig {
 	if strings.TrimSpace(cfg.JetStream.Stream) == "" {
 		cfg.JetStream.Stream = "MCMODS_TASKS"
 	}
-	if cfg.JetStream.NewStreamMaxBytes <= 0 {
-		cfg.JetStream.NewStreamMaxBytes = config.DefaultNewStreamMaxBytes
+	j := &cfg.JetStream
+	if j.MaxBytes == 0 {
+		j.MaxBytes = j.NewStreamMaxBytes
+	}
+	if j.MaxBytes == 0 {
+		j.MaxBytes = config.DefaultNewStreamMaxBytes
+	}
+	j.NewStreamMaxBytes = j.MaxBytes
+	if j.MaxAge == 0 {
+		j.MaxAge = config.DefaultStreamMaxAge
+	}
+	if j.DeadLetterMaxAge == 0 {
+		j.DeadLetterMaxAge = config.DefaultDeadLetterMaxAge
+	}
+	if j.DeadLetterMaxBytes == 0 {
+		j.DeadLetterMaxBytes = config.DefaultDeadLetterMaxBytes
+	}
+	if j.Replicas == 0 {
+		j.Replicas = 1
 	}
 	if cfg.JetStream.MaxDeliver <= 0 {
 		cfg.JetStream.MaxDeliver = 8
@@ -428,6 +457,9 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 	if connectErr == nil && nextConn != nil && cfg.JetStream.Enabled && !c.options.BroadcastOnly {
 		nextJetStream, connectErr = initializeJetStream(nextConn, cfg)
 	}
+	if connectErr == nil && nextConn != nil && cfg.JetStream.Enabled && c.options.BroadcastOnly {
+		_, connectErr = preflightJetStream(nextConn, cfg, false)
+	}
 	if connectErr != nil {
 		if nextConn != nil {
 			nextConn.Close()
@@ -486,6 +518,14 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 			}
 		}
 	}
+	if nextConn != nil {
+		if err := nextConn.FlushTimeout(subscriptionFlushTimeout); err != nil {
+			return discard(err)
+		}
+		if err := nextConn.LastError(); err != nil {
+			return discard(err)
+		}
+	}
 	if err := c.ctx.Err(); err != nil {
 		return discard(err)
 	}
@@ -501,6 +541,7 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 	c.push = gate.push
 	previousDeliveries := c.deliveries
 	c.deliveries = &sync.WaitGroup{}
+	c.filesBlocked = c.taskBlocked("mod_export_import")
 	c.cfg = cfg
 	c.notifyCapacityLocked()
 	c.conn = nextConn
@@ -619,7 +660,7 @@ func (c *Client) Status() Status {
 	connected := c.conn != nil && c.conn.IsConnected()
 	broadcastsConfigured := c.cfg.Realtime && len(c.broadcastSubscriptions) > 0
 	awaitingBroadcastReplay := connected && broadcastsConfigured && !c.replay.confirmedOn(c.conn)
-	return Status{
+	return Status{Generation: c.generation, DispatchPaused: c.frozen || c.options.BroadcastOnly,
 		Enabled:       c.cfg.Enabled,
 		Connected:     connected,
 		Realtime:      c.cfg.Realtime,
@@ -645,6 +686,9 @@ func (c *Client) PublishEvent(ctx context.Context, taskCode, eventID string, raw
 	conn, cfg, js := c.conn, c.cfg, c.jetStream
 	task, exists := findTask(cfg.Tasks, taskCode)
 	c.mu.RUnlock()
+	if c.DispatchFrozen() {
+		return errDeliveryModeChanged
+	}
 	if !exists {
 		return errors.New("unknown outbox task code")
 	}
@@ -662,7 +706,13 @@ func (c *Client) PublishEvent(ctx context.Context, taskCode, eventID string, raw
 	}
 	message := nats.NewMsg(fullSubject(cfg.SubjectPrefix, task.Subject))
 	message.Data = raw
-	message.Header.Set(nats.MsgIdHdr, eventID)
+	_, e, decodeErr := UnwrapEvent(raw)
+	if decodeErr != nil || e.EventID != eventID {
+		return ErrInvalidEventEnvelope
+	}
+	message.Header.Set(nats.MsgIdHdr, e.DeliveryID)
+	message.Header.Set("MCMods-Operation-ID", e.OperationID)
+	message.Header.Set("MCMods-Delivery-ID", e.DeliveryID)
 	message.Header.Set("MCMods-Event-ID", eventID)
 	publishCtx, cancel := context.WithTimeout(ctx, cfg.JetStream.PublishTimeout)
 	defer cancel()
@@ -698,8 +748,8 @@ func (c *Client) HandleLocally(ctx context.Context, taskCode, eventID string, ra
 	if err != nil {
 		return err
 	}
-	return c.RunTask(WithEventID(ctx, envelope.EventID), taskCode, func(work context.Context) error {
-		return definition.handler(work, payload)
+	return c.RunTask(eventContext(ctx, envelope), taskCode, func(work context.Context) error {
+		return c.handleOperation(work, taskCode, envelope, payload, definition.handler)
 	})
 }
 
@@ -843,12 +893,12 @@ func (c *Client) SubscribeTask(taskCode string, handler taskHandler) error {
 	return err
 }
 
-func randomEventID() string {
-	value := make([]byte, 16)
-	if _, err := rand.Read(value); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 36)
+func NewID() (string, error) {
+	var buf [16]byte
+	if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(value)
+	return hex.EncodeToString(buf[:]), nil
 }
 
 func cleanDurable(value string) string {

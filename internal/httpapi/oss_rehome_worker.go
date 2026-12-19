@@ -23,6 +23,7 @@ const (
 
 var errOSSRehomeLeaseLost = errors.New("OSS rehome job lease was lost")
 
+type rehomeClaimKey struct{}
 type ossRehomeJob struct {
 	ID          int64
 	ModID       int64
@@ -67,6 +68,9 @@ func (worker *OSSRehomeWorker) run(ctx context.Context) {
 }
 
 func (worker *OSSRehomeWorker) drain(ctx context.Context) {
+	if worker.server.cfg.OSSGate.Blocked() {
+		return
+	}
 	if _, err := worker.deadLetterExpiredBudget(ctx); err != nil {
 		log.Printf("dead-letter exhausted OSS rehome leases: %v", err)
 		return
@@ -84,7 +88,7 @@ func (worker *OSSRehomeWorker) drain(ctx context.Context) {
 			return
 		}
 		runContext, cancel := context.WithTimeout(ctx, ossRehomeRunTimeout)
-		err = worker.processFn(runContext, job.ModID)
+		err = worker.processFn(context.WithValue(runContext, rehomeClaimKey{}, job), job.ModID)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {

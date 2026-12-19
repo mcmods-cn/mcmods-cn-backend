@@ -111,7 +111,7 @@ func TestOPS003CatalogImportArtifactsRegisterActivateAndCompensateAtomicallyInte
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = server.compensateStaleCatalogImportArtifactsTx(ctx, tx); err != nil {
+	if _, err = server.visitStaleAttempts(ctx, tx, false); err != nil {
 		_ = tx.Rollback(ctx)
 		t.Fatal(err)
 	}

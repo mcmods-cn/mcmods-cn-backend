@@ -342,7 +342,12 @@ func (s *Server) createMinecraftServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hash := sha256.Sum256([]byte(probe.NormalizedAddress))
-	slug := "server-" + hex.EncodeToString(hash[:6]) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	suffix, randomErr := secureHex(12)
+	if randomErr != nil {
+		writeError(w, 503, "random source unavailable")
+		return
+	}
+	slug := "server-" + hex.EncodeToString(hash[:6]) + "-" + suffix
 	var serverID int64
 	var publicID string
 	err = tx.QueryRow(r.Context(), `insert into minecraft_servers(

@@ -170,51 +170,16 @@ func (s *Server) failModExportJob(jobID, runToken, code string, failure error) e
 }
 
 func (s *Server) recoverStaleModExportJobs(ctx context.Context) error {
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
+		_, err := s.recoverStaleModExportJobsTx(ctx, tx)
 		return err
-	}
-	defer tx.Rollback(ctx)
-	if err = s.compensateStaleCatalogImportArtifactsTx(ctx, tx); err != nil {
-		return err
-	}
-	if _, err = recoverStaleModExportJobsTx(ctx, tx); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	})
 }
 
-func recoverStaleModExportJobsTx(ctx context.Context, tx pgx.Tx) (int, error) {
-	rows, err := tx.Query(ctx, `
-		update catalog_import_jobs
-		set status='queued',progress=0,current_stage='recovery',run_token='',heartbeat_at=null,
-			started_at=null,finished_at=null,error_code='',error_detail='{}'::jsonb,updated_at=now()
-		where status in ('validating','importing')
-		  and coalesce(heartbeat_at,updated_at) < now() - $1::interval
-		returning id`, pgInterval(modExportStaleAfter))
-	if err != nil {
-		return 0, err
-	}
-	jobIDs := make([]string, 0)
-	for rows.Next() {
-		var jobID string
-		if err = rows.Scan(&jobID); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		jobIDs = append(jobIDs, jobID)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return 0, err
-	}
-	rows.Close()
-	for _, jobID := range jobIDs {
-		if err = enqueueModExportAttemptTx(ctx, tx, jobID, "mod.catalog_import.recovered"); err != nil {
-			return 0, err
-		}
-	}
-	return len(jobIDs), nil
+func (s *Server) recoverStaleModExportJobsTx(ctx context.Context, tx pgx.Tx) (int, error) {
+	return s.visitStaleAttempts(ctx, tx, true)
 }
 
 func (s *Server) markStalledModExportJob(ctx context.Context, jobID string, modID int64) (bool, error) {
@@ -363,13 +328,13 @@ func (s *Server) cleanupModExportStaging(ctx context.Context, jobID, runToken st
 	})
 }
 
-func (s *Server) compensateStaleCatalogImportArtifactsTx(ctx context.Context, tx pgx.Tx) error {
+func (s *Server) visitStaleAttempts(ctx context.Context, tx pgx.Tx, requeue bool) (int, error) {
 	rows, err := tx.Query(ctx, `select id,run_token from catalog_import_jobs
-		where status in ('validating','importing') and run_token<>''
+		where status in ('validating','importing') 
 		  and coalesce(heartbeat_at,updated_at) < now() - $1::interval
-		order by id for update`, pgInterval(modExportStaleAfter))
+		order by coalesce(heartbeat_at,updated_at),id limit 16 for update skip locked`, pgInterval(modExportStaleAfter))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	type staleAttempt struct {
 		jobID    string
@@ -380,26 +345,44 @@ func (s *Server) compensateStaleCatalogImportArtifactsTx(ctx context.Context, tx
 		var attempt staleAttempt
 		if err = rows.Scan(&attempt.jobID, &attempt.runToken); err != nil {
 			rows.Close()
-			return err
+			return 0, err
 		}
 		attempts = append(attempts, attempt)
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return 0, err
 	}
 	rows.Close()
 	for _, attempt := range attempts {
-		if err = s.compensateCatalogImportArtifactsTx(
-			ctx, tx, attempt.jobID, attempt.runToken, "catalog-import-stale-attempt",
-		); err != nil {
-			return err
+		if attempt.runToken != "" {
+			if err = s.compensateCatalogImportArtifactsTx(
+				ctx, tx, attempt.jobID, attempt.runToken, "catalog-import-stale-attempt",
+			); err != nil {
+				return 0, err
+			}
+			if err = deleteCatalogImportStagingTx(ctx, tx, attempt.jobID, attempt.runToken); err != nil {
+				return 0, err
+			}
 		}
-		if err = deleteCatalogImportStagingTx(ctx, tx, attempt.jobID, attempt.runToken); err != nil {
-			return err
+		if requeue {
+			tag, err := tx.Exec(ctx, `update catalog_import_jobs
+                set status='queued',progress=0,current_stage='recovery',run_token='',heartbeat_at=null,
+                started_at=null,finished_at=null,error_code='',error_detail='{}'::jsonb,updated_at=now()
+                where id=$1 and run_token=$2 and status in ('validating','importing')
+                and coalesce(heartbeat_at,updated_at)<now()-$3::interval`, attempt.jobID, attempt.runToken, pgInterval(modExportStaleAfter))
+			if err != nil {
+				return 0, err
+			}
+			if tag.RowsAffected() != 1 {
+				return 0, errModExportLeaseLost
+			}
+			if err = enqueueModExportAttemptTx(ctx, tx, attempt.jobID, "mod.catalog_import.recovered"); err != nil {
+				return 0, err
+			}
 		}
 	}
-	return nil
+	return len(attempts), nil
 }
 
 func pgInterval(value time.Duration) string {

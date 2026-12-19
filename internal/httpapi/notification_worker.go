@@ -114,7 +114,7 @@ func (worker *NotificationWorker) createSystemNotification(ctx context.Context, 
 		event.Body,
 		event.SourceLocale,
 		string(rawData),
-		queue.EventIDFromContext(ctx),
+		queue.OperationIDFromContext(ctx),
 	).Scan(&noticeID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tx.Commit(ctx) // Remember a replay of a broadcast created by an older worker.
@@ -125,7 +125,7 @@ func (worker *NotificationWorker) createSystemNotification(ctx context.Context, 
 	if event.SendEmail {
 		// Capture the audience's upper ID boundary and the original content once.
 		sourceKey := "notice-" + strconv.FormatInt(noticeID, 10)
-		if eventID := queue.EventIDFromContext(ctx); eventID != "" {
+		if eventID := queue.OperationIDFromContext(ctx); eventID != "" {
 			sourceKey = "event-" + eventID
 		}
 		if _, err = tx.Exec(ctx, `insert into broadcast_email_fanouts(notification_id,source_event_key,through_user_id,title,body)
@@ -189,7 +189,7 @@ func (worker *NotificationWorker) createDirectNotification(ctx context.Context, 
 		strings.TrimSpace(event.Body),
 		defaultString(event.SourceLocale, "zh-CN"),
 		string(rawData),
-		queue.EventIDFromContext(ctx),
+		queue.OperationIDFromContext(ctx),
 		event.TemplateKey,
 		templateVersion,
 		defaultString(string(templateParams), "{}"),
@@ -406,11 +406,15 @@ func (worker *NotificationWorker) publishRealtime(userID int64, eventType string
 	if worker == nil || worker.queue == nil || userID <= 0 {
 		return
 	}
-	_ = worker.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), realtimeEvent{ID: randomHex(12), Type: eventType, Data: data})
+	broadcastID, randomErr := secureHex(12)
+	if randomErr != nil {
+		return
+	}
+	_ = worker.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), realtimeEvent{ID: broadcastID, Type: eventType, Data: data})
 }
 
 func claimProcessedEventTx(ctx context.Context, tx pgx.Tx, consumer string) (bool, error) {
-	eventID := queue.EventIDFromContext(ctx)
+	eventID := queue.OperationIDFromContext(ctx)
 	if eventID == "" {
 		return true, nil
 	}
@@ -496,7 +500,7 @@ func (worker *NotificationWorker) sendUserEmail(ctx context.Context, userID int6
 		if err != nil {
 			return err
 		}
-		return active.SendEvent(ctx, email, subject, body, queue.EventIDFromContext(ctx))
+		return active.SendEvent(ctx, email, subject, body, queue.OperationIDFromContext(ctx))
 	})
 }
 

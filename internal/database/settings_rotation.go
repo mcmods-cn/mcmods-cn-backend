@@ -56,6 +56,10 @@ func inspectSettings(ctx context.Context, reader settingsReader, cfg config.Conf
 		if err := rows.Scan(&name, &envelope); err != nil {
 			return SettingsKeyUsage{}, nil, RedactedError("scan encrypted setting", err)
 		}
+		// OSS has a dedicated typed startup check. Rotation still scans all ciphertexts.
+		if name == "oss.aliyun" && cfg.OSSGate != nil && cfg.OSSStartupPolicy == "capability" && !reseal {
+			continue
+		}
 		raw, err := security.DecryptSetting(cfg.SettingsEncryptionKey, envelope)
 		old := err != nil
 		if old && cfg.SettingsEncryptionKeyPrevious != "" {

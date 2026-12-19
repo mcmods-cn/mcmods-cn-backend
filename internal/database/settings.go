@@ -38,16 +38,38 @@ func ReadNATSConfig(ctx context.Context, db interface {
 	if err != nil {
 		return NATSConfigSetting{}, err
 	}
-	cfg, err := decodeNATSConfig(plaintext)
+	cfg, err := decodeNATSConfig(plaintext, fallback)
 	if err != nil {
 		return NATSConfigSetting{}, err
 	}
 	return NATSConfigSetting{Config: cfg, Encrypted: stored}, nil
 }
 
-func decodeNATSConfig(raw []byte) (config.NATSConfig, error) {
+func decodeNATSConfig(raw []byte, fallback ...config.NATSConfig) (config.NATSConfig, error) {
 	var stored config.NATSConfig
 	if err := json.Unmarshal(raw, &stored); err != nil {
+		return config.NATSConfig{}, err
+	}
+	if len(fallback) > 0 {
+		defaults := queue.NormalizeConfig(fallback[0]).JetStream
+		j := &stored.JetStream
+		if j.Replicas == 0 {
+			j.Replicas = defaults.Replicas
+		}
+		if j.MaxAge == 0 {
+			j.MaxAge = defaults.MaxAge
+		}
+		if j.MaxBytes == 0 && j.NewStreamMaxBytes == 0 {
+			j.MaxBytes = defaults.MaxBytes
+		}
+		if j.DeadLetterMaxAge == 0 {
+			j.DeadLetterMaxAge = defaults.DeadLetterMaxAge
+		}
+		if j.DeadLetterMaxBytes == 0 {
+			j.DeadLetterMaxBytes = defaults.DeadLetterMaxBytes
+		}
+	}
+	if err := stored.JetStream.ValidateLimits(); err != nil {
 		return config.NATSConfig{}, err
 	}
 	return queue.NormalizeConfig(stored), nil

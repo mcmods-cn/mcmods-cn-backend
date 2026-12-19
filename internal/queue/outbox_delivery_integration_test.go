@@ -122,11 +122,11 @@ func TestFullStreamPreservesOutboxUntilCapacityReturns(t *testing.T) {
 	}
 	defer js.DeleteStream(cfg.JetStream.Stream)
 	sample := client.StreamUsage(ctx)
-	if sample == nil || sample.MaxBytes != 1600 || sample.MaxAgeSeconds != 0 || sample.Discard != nats.DiscardNew.String() {
+	if sample == nil || sample.MaxBytes != 1600 || sample.MaxAgeSeconds != 86400 || sample.Discard != nats.DiscardNew.String() {
 		t.Fatalf("bootstrap policy: %+v", sample)
 	}
 	original := strings.Repeat("b", 1240)
-	first, err := js.Publish(cfg.SubjectPrefix+".owned-backlog", []byte(original))
+	first, err := js.Publish(cfg.SubjectPrefix+".ai.tasks", []byte(original))
 	if err != nil {
 		t.Fatal(err)
 	}

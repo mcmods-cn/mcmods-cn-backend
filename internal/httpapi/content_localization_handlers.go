@@ -747,7 +747,11 @@ func insertQuotaBackedTranslationTx(ctx context.Context, tx pgx.Tx, input quotaB
 	if err := reserveAITaskQuotaTx(ctx, tx, input.actorID, input.tokenLimit, input.reserved); err != nil {
 		return enqueuedContentTranslation{}, err
 	}
-	task := enqueuedContentTranslation{TaskUID: "ai_" + randomHex(16), Status: "queued"}
+	suffix, randomErr := secureHex(16)
+	if randomErr != nil {
+		return enqueuedContentTranslation{}, randomErr
+	}
+	task := enqueuedContentTranslation{TaskUID: "ai_" + suffix, Status: "queued"}
 	err := tx.QueryRow(ctx, `insert into ai_tasks(
 		task_uid,task_type,provider,model,status,priority,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens)
 		values($1,$2,$3,$4,'queued',0,$5,$6::jsonb,$7,now(),$8) returning id`,

@@ -14,13 +14,14 @@ import (
 // Options are process policy. A settings reload cannot turn an API instance
 // into a consumer or override the process-wide task budget.
 type Options struct {
+	FileBlocked   func() bool
 	BroadcastOnly bool
 	MaxConcurrent int
 	CanClaim      func() bool
 }
 
 func (c *Client) canClaimLocked() bool {
-	return !c.closed && !c.stopping && !c.options.BroadcastOnly &&
+	return !c.frozen && !c.closed && !c.stopping && !c.options.BroadcastOnly &&
 		(c.options.CanClaim == nil || c.options.CanClaim())
 }
 
@@ -184,4 +185,12 @@ func stopPush(subscriptions []*nats.Subscription) {
 			slog.Warn("stop queue deliveries", "error", err)
 		}
 	}
+}
+
+func (c *Client) taskBlocked(code string) bool {
+	switch code {
+	case "mod_export_import", "mod_metadata_import", "blueprint_convert", "favorite_modpack_export", "comment_log_attachment":
+		return c.options.FileBlocked != nil && c.options.FileBlocked()
+	}
+	return false
 }

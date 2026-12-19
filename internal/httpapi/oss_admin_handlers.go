@@ -3,7 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -844,7 +844,12 @@ func (s *Server) ossDownloadStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ossClient(ctx context.Context) (*aliyunoss.Client, ossConfigPayload, error) {
-	return currentOSSClient(ctx, s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, s.db)
+	if err != nil {
+		return nil, ossConfigPayload{}, err
+	}
+	client, err := configuredOSSClient(cfg, cfg.UseCName)
+	return client, cfg, err
 }
 
 func currentOSSClient(ctx context.Context, db ossConfigQueryRower, encryptionKey string, previous ...string) (*aliyunoss.Client, ossConfigPayload, error) {
@@ -857,6 +862,9 @@ func currentOSSClient(ctx context.Context, db ossConfigQueryRower, encryptionKey
 }
 
 func configuredOSSClient(cfg ossConfigPayload, useCName bool) (*aliyunoss.Client, error) {
+	if cfg.failure != nil {
+		return nil, cfg.failure
+	}
 	if !cfg.Enabled {
 		return nil, fmt.Errorf("OSS 尚未启用: %w", errOSSConfigurationUnavailable)
 	}
@@ -1285,12 +1293,7 @@ func (s *Server) persistImageAsWebP(ctx context.Context, client *aliyunoss.Clien
 	}, nil
 }
 
-func randomObjectName() string {
-	random := make([]byte, 16)
-	_, _ = rand.Read(random)
-	hexValue := hex.EncodeToString(random)
-	return hexValue[0:8] + "-" + hexValue[8:12] + "-" + hexValue[12:16] + "-" + hexValue[16:20] + "-" + hexValue[20:32]
-}
+func randomObjectName() string { return newExportID() }
 
 func normalizeObjectPrefix(value string) string {
 	parts := strings.Split(strings.Trim(value, "/ "), "/")

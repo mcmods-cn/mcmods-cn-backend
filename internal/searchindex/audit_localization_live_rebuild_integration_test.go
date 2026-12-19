@@ -112,7 +112,11 @@ func TestAuditGRR02RealTypesenseRebuildRemovesLegacyNonapprovedTermsIntegration(
 		t.Fatal(err)
 	}
 	oldSchema := collectionSchemas()["resources"]
-	oldSchema.Name = client.VersionedCollection("resources", 5)
+	generated, genErr := client.VersionedCollection("resources", 5)
+	if genErr != nil {
+		t.Fatal(genErr)
+	}
+	oldSchema.Name = generated
 	owned[oldSchema.Name] = true
 	if err := client.CreateCollection(ctx, oldSchema); err != nil {
 		t.Fatal(err)

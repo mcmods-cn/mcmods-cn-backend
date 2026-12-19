@@ -93,6 +93,9 @@ func nonEmptyJSON(value json.RawMessage, fallback string) string {
 }
 
 func validateExportZIP(files []*zip.File) (map[string]*zip.File, error) {
+	if err := checkArchiveExpansion(files); err != nil {
+		return nil, err
+	}
 	if len(files) == 0 || len(files) > maxExportFileCount {
 		return nil, errors.New("export ZIP file count is invalid")
 	}

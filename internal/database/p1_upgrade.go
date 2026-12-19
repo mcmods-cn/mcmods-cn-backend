@@ -89,6 +89,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 		statements = generation174UpgradeStatements()
 	case 174:
 		expected = generation174Definition
+	case 175:
+		expected = "0abc51409db422697e4e350450e4293c6dcdaf84c3d04eda1d6791515471c988"
 	default:
 		// The ordinary baseline check handles current and unsupported versions.
 		return nil
@@ -103,7 +105,10 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	if current != recorded {
 		return fmt.Errorf("generation %d database catalog differs from its installed baseline", generation)
 	}
-	statements = append(statements, generation175UpgradeStatements()...)
+	if generation < 175 {
+		statements = append(statements, generation175UpgradeStatements()...)
+	}
+	statements = append(statements, generation176UpgradeStatements()...)
 	for index, statement := range statements {
 		if _, err = tx.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("upgrade schema generation %d statement %d: %w", generation, index+1, err)

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -104,8 +106,12 @@ func (client *Client) Alias(kind string) string {
 	return strings.TrimSpace(client.config.CollectionPrefix) + "_" + kind
 }
 
-func (client *Client) VersionedCollection(kind string, schemaVersion int) string {
-	return client.Alias(kind) + "_v" + strconv.Itoa(schemaVersion) + "_" + strconv.FormatInt(time.Now().UTC().UnixNano(), 36)
+func (client *Client) VersionedCollection(kind string, schemaVersion int) (string, error) {
+	var id [12]byte
+	if _, err := io.ReadFull(rand.Reader, id[:]); err != nil {
+		return "", err
+	}
+	return client.Alias(kind) + "_v" + strconv.Itoa(schemaVersion) + "_" + hex.EncodeToString(id[:]), nil
 }
 
 func (client *Client) Health(ctx context.Context) error {

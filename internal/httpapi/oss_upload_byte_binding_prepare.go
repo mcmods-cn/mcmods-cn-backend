@@ -9,6 +9,7 @@ import (
 var errOSSRawUploadRetired = errors.New("original OSS upload has been retired")
 
 func (s *Server) persistOSSByteBindingPreparation(ctx context.Context, b *ossUploadByteBinding, req ossCompleteUploadRequest, owner, sourceSize int64) error {
+	b.Owner = owner
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err

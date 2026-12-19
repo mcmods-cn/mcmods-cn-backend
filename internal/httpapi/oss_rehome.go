@@ -18,6 +18,8 @@ const maxOSSRehomeConcurrency = 4
 type modGalleryObjectForRehome struct {
 	galleryPublicID string
 	fileID          int64
+	owner, size     int64
+	sha             string
 	filePublicID    string
 	objectKey       string
 	originalName    string
@@ -33,11 +35,11 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 	// The gallery row is the project alias for a sealed upload. Even if a
 	// gallery entry is later removed, historical relocations remain discoverable
 	// by their recorded destination category.
-	rows, err := s.db.Query(ctx, `select gallery.public_id,file.id,file.public_id,file.object_key,file.original_name,false
+	rows, err := s.db.Query(ctx, `select gallery.public_id,file.id,file.public_id,file.object_key,file.original_name,coalesce(file.uploader_id,0),file.size_bytes,coalesce(nullif(file.stored_sha256,''),file.sha256),false
 		from mod_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id and file.status='active'
 		where gallery.mod_id=$1 and not exists(select 1 from oss_upload_byte_bindings b where b.file_id=file.id and b.status='committed')
 		union all
-		select '',file.id,file.public_id,file.object_key,file.original_name,true from oss_files file
+		select '',file.id,file.public_id,file.object_key,file.original_name,coalesce(file.uploader_id,0),file.size_bytes,coalesce(nullif(file.stored_sha256,''),file.sha256),true from oss_files file
 		where file.status='active' and file.category=$2 and exists(select 1 from oss_upload_byte_bindings b
 			where b.file_id=file.id and b.status='committed' and b.stored_object_key<>file.object_key)
 		order by 2`, modID, category)
@@ -47,7 +49,7 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 	items := make([]modGalleryObjectForRehome, 0)
 	for rows.Next() {
 		var item modGalleryObjectForRehome
-		if err = rows.Scan(&item.galleryPublicID, &item.fileID, &item.filePublicID, &item.objectKey, &item.originalName, &item.restoreReceipt); err != nil {
+		if err = rows.Scan(&item.galleryPublicID, &item.fileID, &item.filePublicID, &item.objectKey, &item.originalName, &item.owner, &item.size, &item.sha, &item.restoreReceipt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -77,24 +79,34 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 				extension = strings.ToLower(filepath.Ext(item.originalName))
 			}
 			// The registered file owns its immutable bytes. Reordering or replacing a gallery entry must not reuse another file's object key.
-			targetKey := path.Join(targetPrefix, "by-file", item.filePublicID+extension)
+			base := path.Join(targetPrefix, "by-file", item.filePublicID)
+			targetKey := path.Join(base, newExportID()+extension)
 			if item.restoreReceipt {
 				if !historicalGalleryObject(item.objectKey, category, item.filePublicID) {
 					return errors.New("historical gallery location does not identify its registered file")
 				}
 				return s.restoreGalleryReceipt(groupContext, cfg, item.fileID, item.objectKey, category)
 			}
-			if isOSSSealedObjectKey(item.objectKey) || item.objectKey == targetKey {
+			if isOSSSealedObjectKey(item.objectKey) || item.objectKey == base+extension || path.Dir(item.objectKey) == base {
 				return nil
+			}
+			// Commit cleanup intent before COPY. The winning transaction must still
+			// own the pending intent when it adopts the independent candidate.
+			expiry, err := scheduleOSSUploadExpiry(groupContext, s.db, cfg, targetKey, "gallery-candidate", nil)
+			if err != nil {
+				return err
 			}
 			if _, copyErr := client.CopyObject(groupContext, &aliyunoss.CopyObjectRequest{
 				Bucket:          aliyunoss.Ptr(cfg.Bucket),
 				Key:             aliyunoss.Ptr(targetKey),
 				SourceBucket:    aliyunoss.Ptr(cfg.Bucket),
 				SourceKey:       aliyunoss.Ptr(item.objectKey),
-				ForbidOverwrite: aliyunoss.Ptr("false"),
+				ForbidOverwrite: aliyunoss.Ptr("true"),
 			}); copyErr != nil {
 				return fmt.Errorf("copy gallery %s: %w", item.galleryPublicID, copyErr)
+			}
+			if err = verifyOSSUploadedSourceBytes(groupContext, client, cfg, targetKey, item.size, item.sha); err != nil {
+				return err
 			}
 			tx, updateErr := s.db.Begin(groupContext)
 			if updateErr != nil {
@@ -102,6 +114,18 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 				return fmt.Errorf("begin gallery %s rehome transaction: %w", item.galleryPublicID, updateErr)
 			}
 			defer tx.Rollback(groupContext)
+			if job, ok := groupContext.Value(rehomeClaimKey{}).(ossRehomeJob); ok {
+				var valid bool
+				if err = tx.QueryRow(groupContext, liveOSSRehomeJobSQL+`select exists(select 1 from live_rehome_job l join oss_rehome_jobs j on j.id=l.id where j.generation=$3 and j.mod_id=$4)`, job.ID, job.LockToken, job.Generation, modID).Scan(&valid); err != nil {
+					return err
+				}
+				if !valid {
+					return errOSSRehomeLeaseLost
+				}
+			}
+			if err = adoptOSSCandidate(groupContext, tx, expiry, targetKey); err != nil {
+				return err
+			}
 			var galleryID int64
 			updateErr = tx.QueryRow(groupContext, `select id from mod_gallery_images
 				where mod_id=$1 and oss_file_id=$2 for key share`, modID, item.fileID).Scan(&galleryID)
@@ -114,7 +138,7 @@ func (s *Server) rehomeModGalleryOSSObjects(ctx context.Context, modID int64) er
 				return errors.Join(fmt.Errorf("lock gallery %s binding: %w", item.galleryPublicID, updateErr), rollbackErr, cleanupErr)
 			}
 			command, updateErr := tx.Exec(groupContext, `update oss_files set object_key=$2,category=$3,updated_at=now()
-				where id=$1 and object_key=$4 and status='active' and not exists(select 1 from oss_upload_byte_bindings b where b.file_id=$1 and b.status='committed')`, item.fileID, targetKey, category, item.objectKey)
+				where id=$1 and object_key=$4 and status='active' and coalesce(uploader_id,0)=$5 and size_bytes=$6 and coalesce(nullif(stored_sha256,''),sha256)=$7 and not exists(select 1 from oss_upload_byte_bindings b where b.file_id=$1 and b.status='committed')`, item.fileID, targetKey, category, item.objectKey, item.owner, item.size, item.sha)
 			if updateErr != nil {
 				rollbackErr := tx.Rollback(groupContext)
 				s.deleteOSSObjectIfUnregistered(groupContext, cfg, targetKey, "mod-gallery-rehome-record-failed")

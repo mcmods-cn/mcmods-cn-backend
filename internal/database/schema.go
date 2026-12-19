@@ -1,7 +1,7 @@
 package database
 
 func schemaInstallationStatements() []string {
-	return append(generation174Statements(), generation175UpgradeStatements()...)
+	return append(append(generation174Statements(), generation175UpgradeStatements()...), generation176UpgradeStatements()...)
 }
 
 func generation174Statements() []string {

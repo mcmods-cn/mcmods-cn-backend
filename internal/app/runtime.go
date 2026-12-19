@@ -2,9 +2,12 @@ package app
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
 	"sync/atomic"
@@ -128,12 +131,16 @@ func initializeApplicationRuntime(ctx context.Context, cfg config.Config) (*appl
 	if err = database.PrepareSchema(ctx, r.db, cfg.DB.SchemaMode); err != nil {
 		return nil, databaseInitializationError("check application database baseline", err)
 	}
+	cfg.OSSGate = &config.OSSAvailability{}
+	if err = httpapi.NewOSSMultipartCleanupWorker(cfg, r.db).ValidateBucketLifecycle(ctx); err != nil && cfg.OSSStartupPolicy != "capability" {
+		return nil, ossLifecycleError(err)
+	}
 	if cfg.SharedMode() {
 		if err := database.CheckSettingsKeys(ctx, r.db, cfg); err != nil {
 			return nil, &runtimeInitializationError{Component: "settings", Code: "settings_key_mismatch", PublicMessage: "encrypted settings cannot be opened", Err: err}
 		}
 	}
-	natsCfg, err := database.LoadNATSConfig(ctx, r.db, cfg.NATS, cfg.SettingsEncryptionKey, cfg.SettingsEncryptionKeyPrevious)
+	natsSetting, err := database.ReadNATSConfig(ctx, r.db, cfg.NATS, cfg.SettingsEncryptionKey, cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		return nil, &runtimeInitializationError{Component: "nats", Code: "nats_configuration_unavailable", PublicMessage: "queue settings are unavailable", Err: err}
 	}
@@ -154,24 +161,29 @@ func initializeApplicationRuntime(ctx context.Context, cfg config.Config) (*appl
 			return nil, &runtimeInitializationError{Component: "redis", Code: "redis_required_unavailable", PublicMessage: "required cache service is unavailable", Err: err}
 		}
 	}
-	if !cfg.HasWorkers() {
-		if err = httpapi.NewOSSMultipartCleanupWorker(cfg, r.db).ValidateBucketLifecycle(ctx); err != nil {
-			return nil, ossLifecycleError(err)
-		}
-	}
 	r.activity = activity.NewMonitor(r.activityDB, progression.NewService(r.db, r.cache), activity.Options{
 		CanDrain: r.canClaim, BatchSize: cfg.Activity.BatchSize, QueueCapacity: cfg.Activity.QueueCapacity,
 		FlushInterval: cfg.Activity.FlushInterval, RetryMinDelay: cfg.Activity.RetryMinDelay,
 		RetryMaxDelay: cfg.Activity.RetryMaxDelay, WriteTimeout: cfg.Activity.WriteTimeout,
 		DurableEnqueueTimeout: cfg.Activity.DurableEnqueueTimeout,
 	})
-	r.queue = queue.NewWithOptions(services, natsCfg, queue.Options{BroadcastOnly: !cfg.HasWorkers(), MaxConcurrent: cfg.Workers.Tasks, CanClaim: r.canClaim})
+	r.queue = queue.NewWithOptions(services, natsSetting.Config, queue.Options{BroadcastOnly: !cfg.HasWorkers(), MaxConcurrent: cfg.Workers.Tasks, CanClaim: r.canClaim, FileBlocked: cfg.OSSGate.Blocked})
+	if err = r.queue.StartupError(); errors.Is(err, queue.ErrStreamDrift) {
+		return nil, &runtimeInitializationError{Component: "nats", Code: "stream_drift", PublicMessage: "JetStream configuration drift", Err: err}
+	}
 	search := searchindex.New(cfg.Typesense)
 	if cfg.HasAPI() {
 		r.api = httpapi.NewServer(services, cfg, r.db, r.queue, r.cache, r.activity, search)
 	} else {
 		r.api = httpapi.NewWorkerServices(cfg, r.db, r.queue, r.cache, r.activity, search)
 		r.api.StartMonitoring(services)
+	}
+	var identity [16]byte
+	if _, err = io.ReadFull(cryptorand.Reader, identity[:]); err != nil {
+		return nil, err
+	}
+	if err = r.api.InitNATSInstance(hex.EncodeToString(identity[:]), natsSetting); err != nil {
+		return nil, err
 	}
 	r.workers = r.registerWorkers(cfg, search)
 	if err = r.workers.Start(work); err != nil {
@@ -187,7 +199,7 @@ func initializeApplicationRuntime(ctx context.Context, cfg config.Config) (*appl
 }
 
 func ossLifecycleError(err error) error {
-	return &runtimeInitializationError{Component: "oss", Code: "oss_multipart_lifecycle_unavailable", PublicMessage: "OSS multipart lifecycle policy is unavailable", Err: err}
+	return &runtimeInitializationError{Component: "oss", Code: httpapi.OSSFailureState(err), PublicMessage: "OSS multipart lifecycle policy is unavailable", Err: err}
 }
 
 func (r *applicationRuntime) registerWorkers(cfg config.Config, search *searchindex.Client) *lifecycle.Group {
@@ -200,6 +212,25 @@ func (r *applicationRuntime) registerWorkers(cfg config.Config, search *searchin
 	schedule := func(name string, start func(context.Context)) {
 		group.Register(name, func(ctx context.Context) error { start(ctx); return nil })
 	}
+	schedule("oss-health", func(ctx context.Context) {
+		w := httpapi.NewOSSMultipartCleanupWorker(cfg, r.db)
+		lifecycle.Go(ctx, func() {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-lifecycle.Stopping(ctx):
+					return
+				case <-ticker.C:
+					if err := w.ValidateBucketLifecycle(ctx); err != nil {
+						log.Printf("OSS capability unavailable: %s", httpapi.OSSFailureState(err))
+					}
+					r.queue.RecheckClaims()
+				}
+			}
+		})
+	})
+	schedule("nats-reload", r.startNATSReload)
 	if cfg.HasWorkers() {
 		group.Register("multipart", func(ctx context.Context) error {
 			if err := httpapi.NewOSSMultipartCleanupWorker(cfg, db).Start(ctx); err != nil {
@@ -228,7 +259,10 @@ func (r *applicationRuntime) registerWorkers(cfg config.Config, search *searchin
 	schedule("crawler", func(ctx context.Context) { httpapi.NewSeedCrawlerWorker(cfg, db).Start(ctx) })
 	schedule("automation", func(ctx context.Context) { httpapi.NewProjectAutomationWorker(cfg, db).Start(ctx) })
 	schedule("activity-retention", func(ctx context.Context) { httpapi.NewActivityRetentionWorker(db).Start(ctx) })
-	schedule("dead-letters", func(context.Context) { queueClient.SetDeadLetterSink(queue.NewPostgresDeadLetterSink(db)) })
+	schedule("dead-letters", func(context.Context) {
+		queueClient.SetReceiptStore(db)
+		queueClient.SetDeadLetterSink(queue.NewPostgresDeadLetterSink(db))
+	})
 
 	// SubscribeTask retains the definition on broker failure. Preserve local
 	// outbox delivery and DB recovery while the connection is being rebuilt.

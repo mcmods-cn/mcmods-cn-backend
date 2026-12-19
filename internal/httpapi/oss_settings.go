@@ -2,13 +2,30 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 
 	"github.com/jackc/pgx/v5"
 )
 
-// Configuration mutation uses the strict loader. Legacy object reads keep their
-// disabled fallback without turning an unavailable store into usable secrets.
+type OSSConfigError struct {
+	State string
+	Cause error
+}
+
+func (e *OSSConfigError) Error() string        { return "OSS configuration unavailable (" + e.State + ")" }
+func (e *OSSConfigError) Unwrap() error        { return e.Cause }
+func (e *OSSConfigError) Is(target error) bool { return target == errOSSConfigurationUnavailable }
+func OSSFailureState(err error) string {
+	var e *OSSConfigError
+	if errors.As(err, &e) {
+		return e.State
+	}
+	return "lifecycle_policy_error"
+}
+
+// Optional image rendering may omit a URL on failure. File operations use
+// the error-returning reader and must match a validated revision.
 func (s *Server) ossConfigFromSettings(ctx context.Context) ossConfigPayload {
 	return s.ossConfigFromSettingsWithQueryer(ctx, s.db)
 }
@@ -20,13 +37,28 @@ type ossConfigQueryRower interface {
 func (s *Server) ossConfigFromSettingsWithQueryer(ctx context.Context, db ossConfigQueryRower) ossConfigPayload {
 	payload, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, db)
 	if err != nil {
-		return defaultOSSConfig()
+		return ossConfigPayload{failure: err}
 	}
 	return payload
 }
 
 func (s *Server) ossConfigFromSettingsStrictWithQueryer(ctx context.Context, db ossConfigQueryRower) (ossConfigPayload, error) {
-	return readOSSConfig(ctx, db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+	cfg, err := readOSSConfig(ctx, db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+	gate := s.cfg.OSSGate
+	if err != nil {
+		return cfg, err
+	}
+	if gate != nil && cfg.Enabled {
+		health := gate.Health()
+		if health.State != "ready" || health.Revision != cfg.revision {
+			state := health.State
+			if state == "ready" || state == "unconfigured" || state == "disabled" {
+				state = "lifecycle_policy_error"
+			}
+			return ossConfigPayload{}, &OSSConfigError{state, errOSSConfigurationUnavailable}
+		}
+	}
+	return cfg, nil
 }
 
 func readOSSConfig(ctx context.Context, db ossConfigQueryRower, encryptionKey string, previous ...string) (ossConfigPayload, error) {
@@ -37,12 +69,13 @@ func readOSSConfig(ctx context.Context, db ossConfigQueryRower, encryptionKey st
 		return payload, nil
 	}
 	if err != nil {
-		return ossConfigPayload{}, err
+		return ossConfigPayload{}, &OSSConfigError{"read_error", err}
 	}
 	if err := openSettingJSON(encryptionKey, raw, &payload, previous...); err != nil {
-		return ossConfigPayload{}, err
+		return ossConfigPayload{}, &OSSConfigError{"decrypt_error", err}
 	}
 	payload = normalizeOSSConfig(payload)
+	payload.revision = sha256.Sum256(raw)
 	if payload.DownloadURLTTLMinutes <= 0 {
 		payload.DownloadURLTTLMinutes = 10
 	}

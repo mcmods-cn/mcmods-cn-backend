@@ -113,7 +113,11 @@ func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid str
 			reserved = 0
 		}
 		action = "ai_task_retried"
-		nextUID = "ai_" + randomHex(16)
+		suffix, randomErr := secureHex(16)
+		if randomErr != nil {
+			return "", randomErr
+		}
+		nextUID = "ai_" + suffix
 		var nextID int64
 		if err = tx.QueryRow(ctx, `insert into ai_tasks(task_uid,task_type,provider,model,status,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens,retry_of_task_uid)
 			values($1,$2,$3,$4,'queued',$5,$6,$7,now(),$8,$9) returning id`, nextUID, kind, provider.Code, model.Model, key, raw, actorID, reserved, uid).Scan(&nextID); err != nil {

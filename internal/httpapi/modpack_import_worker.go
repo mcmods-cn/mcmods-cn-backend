@@ -123,7 +123,12 @@ func importModrinthModpackWithArchiveClientFactory(ctx context.Context, client *
 	if err != nil {
 		return createModpackRequest{}, err
 	}
-	temporaryDirectory, err := os.MkdirTemp("", "mcmods-modpack-import-*")
+	root, release, err := reserveTemp(maxModpackArchiveBytes + 1)
+	if err != nil {
+		return createModpackRequest{}, err
+	}
+	defer release()
+	temporaryDirectory, err := os.MkdirTemp(root, "mcmods-modpack-import-*")
 	if err != nil {
 		return createModpackRequest{}, fmt.Errorf("创建整合包临时目录失败: %w", err)
 	}
@@ -289,7 +294,12 @@ func importCurseForgeModpackWithArchiveClientFactory(ctx context.Context, client
 	if !validProviderDownloadURL(selected.DownloadURL) {
 		return createModpackRequest{}, errors.New("CurseForge 未返回安全的整合包下载地址")
 	}
-	temporaryDirectory, err := os.MkdirTemp("", "mcmods-modpack-import-*")
+	root, release, err := reserveTemp(maxModpackArchiveBytes + 1)
+	if err != nil {
+		return createModpackRequest{}, err
+	}
+	defer release()
+	temporaryDirectory, err := os.MkdirTemp(root, "mcmods-modpack-import-*")
 	if err != nil {
 		return createModpackRequest{}, fmt.Errorf("创建整合包临时目录失败: %w", err)
 	}
@@ -485,6 +495,9 @@ func readJSONFromArchive(archivePath string, candidateNames []string, target any
 		return err
 	}
 	defer archive.Close()
+	if err = checkArchiveExpansion(archive.File); err != nil {
+		return err
+	}
 	if len(archive.File) > maxModpackArchiveFiles {
 		return fmt.Errorf("modpack archive central directory contains more than %d entries", maxModpackArchiveFiles)
 	}

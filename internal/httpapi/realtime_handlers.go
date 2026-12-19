@@ -287,7 +287,11 @@ func (s *Server) realtimeSessionValid(ctx context.Context, claims security.Claim
 }
 
 func (s *Server) publishRealtimeUser(userID int64, eventType string, data any) {
-	event := realtimeEvent{ID: randomHex(12), Type: eventType, Data: data, Origin: s.realtimeOriginID()}
+	broadcastID, err := secureHex(12)
+	if err != nil || s.realtimeOriginID() == "" {
+		return
+	}
+	event := realtimeEvent{ID: broadcastID, Type: eventType, Data: data, Origin: s.realtimeOriginID()}
 	s.realtime.publish(userID, event)
 	if s.queue != nil {
 		_ = s.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), event)
@@ -297,7 +301,10 @@ func (s *Server) publishRealtimeUser(userID int64, eventType string, data any) {
 func (s *Server) realtimeOriginID() string {
 	s.realtimeOriginOnce.Do(func() {
 		if s.realtimeOrigin == "" {
-			s.realtimeOrigin = randomHex(16)
+			origin, err := secureHex(16)
+			if err == nil {
+				s.realtimeOrigin = origin
+			}
 		}
 	})
 	return s.realtimeOrigin

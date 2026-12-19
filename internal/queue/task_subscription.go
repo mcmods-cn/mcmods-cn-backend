@@ -48,7 +48,7 @@ func (inbox *taskInbox) enqueue(limit int, job func()) {
 
 func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg config.NATSConfig, definition subscriptionDefinition, generation uint64, gate *activationGate) error {
 	task, exists := findTask(cfg.Tasks, definition.taskCode)
-	if !exists || !task.Enabled {
+	if !exists || !task.Enabled || c.taskBlocked(task.Code) {
 		return ErrTaskDisabled
 	}
 	if conn == nil || !conn.IsConnected() {
@@ -113,11 +113,11 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 				eventID = envelope.EventID
 			}
 			if handleErr == nil {
-				handleErr = c.RunTask(WithEventID(c.workCtx, eventID), task.Code, func(work context.Context) error {
+				handleErr = c.RunTask(eventContext(c.workCtx, envelope), task.Code, func(work context.Context) error {
 					if !c.isGenerationActive(generation) {
 						return errDeliveryModeChanged
 					}
-					return definition.handler(work, payload)
+					return c.handleOperation(work, task.Code, envelope, payload, definition.handler)
 				})
 			}
 			if errors.Is(handleErr, ErrTaskDisabled) || errors.Is(handleErr, errDeliveryModeChanged) {
@@ -148,12 +148,19 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 						AggregateType: aggregateType, AggregateID: aggregateID,
 						Payload: msg.Data, Attempts: int(metadata.NumDelivered),
 					}
+					if envelope != nil {
+						letter.OperationID = envelope.OperationID
+						letter.DeliveryID = envelope.DeliveryID
+					}
 					// Persist to JetStream before terminating the exhausted task.
 					// Database recovery has its own consumer and never reruns the
 					// task handler (which may already have incurred provider fees).
 					if err := c.publishDeadLetter(js, cfg, letter); err != nil {
 						c.setGenerationError(generation, err)
-						return
+						if err = c.persistExhausted(letter); err != nil {
+							c.setGenerationError(generation, err)
+							return
+						}
 					}
 					if err := msg.Term(); err != nil {
 						c.setGenerationError(generation, err)
@@ -169,7 +176,9 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 				}
 				return
 			}
-			if err := msg.Ack(); err != nil {
+			ack, cancel := context.WithTimeout(c.workCtx, 3*time.Second)
+			defer cancel()
+			if err := msg.AckSync(nats.Context(ack)); err != nil {
 				c.setGenerationError(generation, err)
 			}
 		})
@@ -177,7 +186,7 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 	durable := cleanDurable(task.QueueGroup)
 	err := c.bindPush(js, cfg.JetStream.Stream, nats.ConsumerConfig{
 		Durable: durable, DeliverGroup: task.QueueGroup, FilterSubject: fullSubject(cfg.SubjectPrefix, task.Subject),
-		AckPolicy: nats.AckExplicitPolicy, AckWait: backoff[0], MaxDeliver: cfg.JetStream.MaxDeliver, BackOff: backoff,
+		MaxAckPending: 1000, AckPolicy: nats.AckExplicitPolicy, AckWait: backoff[0], MaxDeliver: cfg.JetStream.MaxDeliver, BackOff: backoff,
 	}, handle, gate)
 	if err != nil {
 		return err

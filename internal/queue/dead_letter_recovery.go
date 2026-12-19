@@ -35,7 +35,12 @@ func (c *Client) publishDeadLetter(js nats.JetStreamContext, cfg config.NATSConf
 	}
 	message := nats.NewMsg(fullSubject(cfg.SubjectPrefix, "dead-letter."+letter.TaskCode))
 	message.Data = letter.Payload
-	message.Header.Set(nats.MsgIdHdr, "dead-letter:"+letter.TaskCode+":"+letter.EventID)
+	delivery := letter.DeliveryID
+	if delivery == "" {
+		delivery = letter.EventID
+	}
+	message.Header.Set(nats.MsgIdHdr, "dead-letter:"+letter.TaskCode+":"+delivery)
+	message.Header.Set("MCMods-Operation-ID", letter.OperationID)
 	message.Header.Set("MCMods-Event-ID", letter.EventID)
 	message.Header.Set(deadLetterInfoHeader, string(raw))
 	ctx, cancel := context.WithTimeout(c.ctx, cfg.JetStream.PublishTimeout)
@@ -46,7 +51,7 @@ func (c *Client) publishDeadLetter(js nats.JetStreamContext, cfg config.NATSConf
 
 func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContext, cfg config.NATSConfig, generation uint64, gate *activationGate) error {
 	group := cleanDurable(cfg.SubjectPrefix + "-dead-letter-recovery")
-	err := c.bindPush(js, cfg.JetStream.Stream, nats.ConsumerConfig{
+	err := c.bindPush(js, cfg.JetStream.Stream+"_DLQ", nats.ConsumerConfig{
 		Durable: group, DeliverGroup: group, FilterSubject: fullSubject(cfg.SubjectPrefix, "dead-letter.>"),
 		AckPolicy: nats.AckExplicitPolicy, MaxAckPending: 1, AckWait: 10 * time.Second, MaxDeliver: -1,
 	}, func(message *nats.Msg) {
@@ -84,7 +89,12 @@ func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContex
 		ctx, cancel := context.WithTimeout(c.workCtx, 3*time.Second)
 		defer cancel()
 		ctx = WithEventID(ctx, info.EventID)
-		err := sink(ctx, DeadLetter{EventID: info.EventID, EventType: info.EventType, TaskCode: info.TaskCode,
+		var operation, delivery string
+		if _, e, err := UnwrapEvent(message.Data); err == nil {
+			operation, delivery = e.OperationID, e.DeliveryID
+			ctx = eventContext(ctx, e)
+		}
+		err := sink(ctx, DeadLetter{OperationID: operation, DeliveryID: delivery, EventID: info.EventID, EventType: info.EventType, TaskCode: info.TaskCode,
 			FailureStage: "consumer:" + info.TaskCode, LastError: info.LastError, AggregateType: info.AggregateType,
 			AggregateID: info.AggregateID, Payload: message.Data, Attempts: info.Attempts})
 		if err != nil {
@@ -109,5 +119,8 @@ func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContex
 	if err := conn.FlushTimeout(3 * time.Second); err != nil {
 		return err
 	}
-	return conn.LastError()
+	if err := conn.LastError(); err != nil {
+		return err
+	}
+	return c.subscribeAdvisories(js, cfg, generation, gate)
 }

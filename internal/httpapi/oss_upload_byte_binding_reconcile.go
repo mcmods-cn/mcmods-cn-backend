@@ -41,6 +41,9 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context) (bool, erro
 			return false, errors.New("reconciliation target is outside the recorded attempt")
 		}
 	}
+	if err := guardOrphanCandidates(ctx, tx, b, keys); err != nil {
+		return false, err
+	}
 	var completed bool
 	if err = tx.QueryRow(ctx, `select count(*)=$4 and coalesce(bool_and(status='completed'),false) from oss_object_deletion_outbox where bucket=$1 and endpoint=$2 and object_key=any($3::text[])`, b.cfg.Bucket, b.cfg.Endpoint, keys, len(keys)).Scan(&completed); err != nil {
 		return false, err
@@ -130,4 +133,20 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context) (bool, erro
 		return true, fmt.Errorf("inspect private byte-binding candidate: %w", cfgErr)
 	}
 	return true, nil
+}
+
+// Shared lock order with adoption: binding first, then re-read all live
+// references. A conflicting candidate is held, never treated as an orphan.
+func guardOrphanCandidates(ctx context.Context, tx pgx.Tx, b *ossUploadByteBinding, keys []string) error {
+	var used bool
+	err := tx.QueryRow(ctx, `select exists(select 1 from oss_files where object_key=any($1) and status<>'deleted')
+ or exists(select 1 from oss_upload_byte_bindings where id<>$2::uuid and status in ('committed','preparing')
+ and bucket=$3 and endpoint=$4 and (sealed_source_key=any($1) or stored_object_key=any($1)))`, keys, b.ID, b.cfg.Bucket, b.cfg.Endpoint).Scan(&used)
+	if err != nil {
+		return err
+	}
+	if used {
+		return errors.New("OSS candidate has a live reference")
+	}
+	return nil
 }

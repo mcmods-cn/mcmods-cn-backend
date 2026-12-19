@@ -732,7 +732,7 @@ func (worker *BlueprintWorker) recoverStaleBlueprintJobs(ctx context.Context) (i
 }
 
 func (worker *BlueprintWorker) readOSSObject(ctx context.Context, objectKey string, maximum int64) ([]byte, string, error) {
-	client, cfg, err := currentOSSClient(ctx, worker.db, worker.cfg.SettingsEncryptionKey, worker.cfg.SettingsEncryptionKeyPrevious)
+	client, cfg, err := (&Server{db: worker.db, cfg: worker.cfg}).ossClient(ctx)
 	if err != nil {
 		return nil, "", err
 	}

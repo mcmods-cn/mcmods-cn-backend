@@ -26,7 +26,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Print("database baseline is ready")
+	log.Printf("database baseline generation %d is ready", database.SchemaGeneration())
 }
 
 // The operator command chooses its own action. DB_SCHEMA_MODE controls only

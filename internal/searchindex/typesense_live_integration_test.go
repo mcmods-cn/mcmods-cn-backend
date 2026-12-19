@@ -34,7 +34,11 @@ func TestRealTypesenseImportsAndFindsLocalizedTextIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	schema := collectionSchemas()["projects"]
-	schema.Name = client.VersionedCollection("projects", projectionSchemaVersion)
+	generated, genErr := client.VersionedCollection("projects", projectionSchemaVersion)
+	if genErr != nil {
+		t.Fatal(genErr)
+	}
+	schema.Name = generated
 	if err = client.CreateCollection(ctx, schema); err != nil {
 		t.Fatal(err)
 	}

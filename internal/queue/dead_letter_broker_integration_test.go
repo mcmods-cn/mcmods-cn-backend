@@ -61,7 +61,7 @@ func TestDeadLetterIsRetainedByBrokerWhenDatabaseSinkFailsIntegration(t *testing
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		message, err := js.GetLastMsg(stream, fullSubject(cfg.SubjectPrefix, "dead-letter.test"))
+		message, err := js.GetLastMsg(stream+"_DLQ", fullSubject(cfg.SubjectPrefix, "dead-letter.test"))
 		if err == nil {
 			if string(message.Data) != string(raw) {
 				t.Fatal("broker recovery record lost its original event envelope")
@@ -156,7 +156,7 @@ func TestDeadLetterDatabaseRecoverySurvivesWorkerRestartIntegration(t *testing.T
 	}
 	consumer := cleanDurable(cfg.SubjectPrefix + "-dead-letter-recovery")
 	for {
-		info, err := second.jetStream.ConsumerInfo(stream, consumer)
+		info, err := second.jetStream.ConsumerInfo(stream+"_DLQ", consumer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -256,7 +256,7 @@ func TestUnsupportedDeadLetterDoesNotStarveRecoveryIntegration(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("unsupported legacy message blocked the valid recovery record")
 	}
-	legacy, err := js.GetMsg(stream, legacyAck.Sequence)
+	legacy, err := js.GetMsg(stream+"_DLQ", legacyAck.Sequence)
 	if err != nil || string(legacy.Data) != string(legacyBody) {
 		t.Fatal("terminating an unsupported delivery removed its broker inspection record")
 	}

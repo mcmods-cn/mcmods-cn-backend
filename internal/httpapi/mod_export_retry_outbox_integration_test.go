@@ -39,7 +39,7 @@ func TestModExportAttemptEntrypointsUseTransactionalOutbox(t *testing.T) {
 		"recoverStaleModExportJobsTx(ctx, tx)",
 		"resetModExportJobForRetryTx(ctx, tx",
 		"queue.EnqueueTx(ctx, tx",
-		"returning id",
+		"for update skip locked",
 	} {
 		if !strings.Contains(text, required) {
 			t.Fatalf("retry/recovery transaction contract is missing %q", required)
@@ -133,7 +133,7 @@ func TestModExportRetryAndRecoveryCreateAtomicOutboxAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := recoverStaleModExportJobsTx(ctx, tx)
+	recovered, err := (&Server{}).recoverStaleModExportJobsTx(ctx, tx)
 	if err != nil || recovered != 1 {
 		t.Fatalf("stale recovery = %d/%v", recovered, err)
 	}
@@ -146,7 +146,7 @@ func TestModExportRetryAndRecoveryCreateAtomicOutboxAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered, err = recoverStaleModExportJobsTx(ctx, tx)
+	recovered, err = (&Server{}).recoverStaleModExportJobsTx(ctx, tx)
 	if err != nil || recovered != 0 {
 		t.Fatalf("duplicate stale recovery = %d/%v", recovered, err)
 	}
