@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"mcmods-cn-backend/internal/querycache"
 )
 
 type metricTarget struct {
@@ -28,10 +30,7 @@ const (
 	metricViewDeduplicationWindow = 24 * time.Hour
 )
 
-var (
-	errMetricPageInvalid     = errors.New("metric page is not registered")
-	errMetricViewRateLimited = errors.New("metric view rate limit exceeded")
-)
+var errMetricPageInvalid = errors.New("metric page is not registered")
 
 type metricPageQueryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
@@ -225,11 +224,12 @@ func (s *Server) recordMetricView(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to resolve content statistics target")
 		return
 	}
+	var rejection *querycache.RateLimitError
 	if err = s.recordContentRouteView(r.Context(), r, target); errors.Is(err, errMetricPageInvalid) {
 		writeAPIError(w, http.StatusBadRequest, "METRIC_PAGE_INVALID", "content statistics page is not registered", 0, nil)
 		return
-	} else if errors.Is(err, errMetricViewRateLimited) {
-		writeAPIError(w, http.StatusTooManyRequests, "METRIC_VIEW_RATE_LIMIT", "content view rate exceeded", int(metricViewSourceWindow/time.Second), nil)
+	} else if errors.As(err, &rejection) {
+		writeRateLimitError(w, rejection.Result, "METRIC_VIEW_RATE_LIMIT", "content view rate exceeded")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record content view")
@@ -278,26 +278,29 @@ func (s *Server) resolveMetricTarget(ctx context.Context, publicID string) (metr
 
 func (s *Server) recordContentRouteView(ctx context.Context, r *http.Request, target metricTarget) (resultErr error) {
 	viewerID := currentClaims(r).Subject
-	_, _, sourceID := anonymousPresenceIdentity(s.cfg.AntiAbuse.HMACSecret, s.requestClientLocation(r).IP, r.UserAgent(), "")
-	viewerIdentity := "anonymous:" + sourceID
-	if viewerID > 0 {
-		viewerIdentity = "user:" + strconv.FormatInt(viewerID, 10)
-		sourceID = viewerIdentity
+	_, _, source := s.presenceIdentity(viewerID, s.requestClientLocation(r).IP, r.UserAgent())
+	viewerIdentity := source
+	if viewerID <= 0 {
+		viewerIdentity = source.WithPrefix("anonymous:")
 	}
-	limit := s.cache.ConsumeRateLimitPolicy(ctx, "metric-view:"+sourceID,
+	limit := s.cache.ConsumeRateLimitPolicyWithKeys(ctx, source.WithPrefix("metric-view:"),
 		metricViewSharedSourceLimit, metricViewLocalSourceLimit, metricViewSourceWindow)
 	if !limit.Allowed {
-		return errMetricViewRateLimited
+		return &querycache.RateLimitError{Result: limit}
 	}
 	pageKey, err := resolveMetricPageKey(ctx, s.db, target, r.URL.Query().Get("pageKey"))
 	if err != nil {
 		return err
 	}
-	viewerHash := sha256.Sum256([]byte(viewerIdentity))
+	viewerHash := sha256.Sum256([]byte(viewerIdentity.Current))
 	pageHash := sha256.Sum256([]byte(pageKey))
-	deduplicationKey := "metric-view-deduplicate:" + strconv.FormatInt(target.RouteID, 10) + ":" +
-		hex.EncodeToString(pageHash[:8]) + ":" + hex.EncodeToString(viewerHash[:8])
-	reservation, claimed, err := s.cache.ClaimThrottleLease(ctx, deduplicationKey, metricViewDeduplicationWindow)
+	deduplicationKey := querycache.QuotaKey{Current: hex.EncodeToString(viewerHash[:8])}
+	if viewerIdentity.Previous != "" {
+		previousHash := sha256.Sum256([]byte(viewerIdentity.Previous))
+		deduplicationKey.Previous = hex.EncodeToString(previousHash[:8])
+	}
+	prefix := "metric-view-deduplicate:" + strconv.FormatInt(target.RouteID, 10) + ":" + hex.EncodeToString(pageHash[:8]) + ":"
+	reservation, claimed, err := s.cache.ClaimThrottleLeaseWithKeys(ctx, deduplicationKey.WithPrefix(prefix), metricViewDeduplicationWindow)
 	if err != nil {
 		return err
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/queue"
 )
 
@@ -166,20 +167,18 @@ func NewModExportWorker(cfg config.Config, db *pgxpool.Pool, queueClient *queue.
 	return &ModExportWorker{server: &Server{cfg: cfg, db: db, queue: queueClient}, queue: queueClient}
 }
 
-func (worker *ModExportWorker) Start() error {
-	if worker == nil || worker.server == nil {
+func (worker *ModExportWorker) Start() error { return worker.StartContext(context.Background()) }
+
+func (worker *ModExportWorker) StartContext(ctx context.Context) error {
+	if worker == nil || worker.server == nil || worker.queue == nil {
 		return queue.ErrUnavailable
 	}
-	if err := worker.server.recoverStaleModExportJobs(context.Background()); err != nil {
+	// The local dispatcher also needs the handler if recovery fails.
+	err := worker.queue.SubscribeTask(modExportTaskCode, worker.handle)
+	if err != nil && !errors.Is(err, queue.ErrUnavailable) && !errors.Is(err, queue.ErrTaskDisabled) {
 		return err
 	}
-	if worker.queue != nil {
-		// SubscribeTask registers the handler before it attempts a NATS
-		// subscription. The PostgreSQL dispatcher can therefore execute the
-		// same bounded handler locally while NATS or JetStream is unavailable.
-		_ = worker.queue.SubscribeTask(modExportTaskCode, worker.handle)
-	}
-	return nil
+	return lifecycle.StartRecovery(ctx, modExportTaskCode, 0, worker.server.recoverStaleModExportJobs)
 }
 
 func (worker *ModExportWorker) handle(ctx context.Context, raw []byte) error {

@@ -558,8 +558,7 @@ func (s *Server) consumeUserDraftWriteBudget(w http.ResponseWriter, r *http.Requ
 	if limit.Allowed {
 		return true
 	}
-	retryAfter := max(1, int(limit.RetryAfter.Round(time.Second)/time.Second))
-	writeAPIError(w, http.StatusTooManyRequests, "DRAFT_WRITE_RATE_LIMIT", "draft write rate exceeded", retryAfter, nil)
+	writeRateLimitError(w, limit, "DRAFT_WRITE_RATE_LIMIT", "draft write rate exceeded")
 	return false
 }
 

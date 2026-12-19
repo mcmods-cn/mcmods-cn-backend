@@ -103,35 +103,35 @@ func TestClaimThrottleLocalFallback(t *testing.T) {
 func TestRealtimeLeaseLocalFallbackEnforcesTotalUserAndSessionBudgets(t *testing.T) {
 	cache := New(config.RedisConfig{})
 	ctx := context.Background()
-	first, ok := cache.AcquireRealtimeLease(ctx, 1, "session-a", 3, 2, 1, time.Minute)
-	if !ok {
+	first, result := cache.AcquireRealtimeLease(ctx, 1, "session-a", 3, 2, 1, time.Minute)
+	if !result.Allowed {
 		t.Fatal("first realtime lease was rejected")
 	}
 	defer first.Release(ctx)
-	if _, ok = cache.AcquireRealtimeLease(ctx, 1, "session-a", 3, 2, 1, time.Minute); ok {
+	if _, result = cache.AcquireRealtimeLease(ctx, 1, "session-a", 3, 2, 1, time.Minute); result.Allowed || result.Unavailable {
 		t.Fatal("same-session realtime budget was bypassed")
 	}
-	second, ok := cache.AcquireRealtimeLease(ctx, 1, "session-b", 3, 2, 1, time.Minute)
-	if !ok {
+	second, result := cache.AcquireRealtimeLease(ctx, 1, "session-b", 3, 2, 1, time.Minute)
+	if !result.Allowed {
 		t.Fatal("second session within user budget was rejected")
 	}
 	defer second.Release(ctx)
-	if _, ok = cache.AcquireRealtimeLease(ctx, 1, "session-c", 3, 2, 1, time.Minute); ok {
+	if _, result = cache.AcquireRealtimeLease(ctx, 1, "session-c", 3, 2, 1, time.Minute); result.Allowed || result.Unavailable {
 		t.Fatal("per-user realtime budget was bypassed")
 	}
-	third, ok := cache.AcquireRealtimeLease(ctx, 2, "session-c", 3, 2, 1, time.Minute)
-	if !ok {
+	third, result := cache.AcquireRealtimeLease(ctx, 2, "session-c", 3, 2, 1, time.Minute)
+	if !result.Allowed {
 		t.Fatal("third lease within total budget was rejected")
 	}
-	if _, ok = cache.AcquireRealtimeLease(ctx, 3, "session-d", 3, 2, 1, time.Minute); ok {
+	if _, result = cache.AcquireRealtimeLease(ctx, 3, "session-d", 3, 2, 1, time.Minute); result.Allowed || result.Unavailable {
 		t.Fatal("total realtime budget was bypassed")
 	}
 	third.Release(ctx)
 	if !first.Refresh(ctx) {
 		t.Fatal("active local realtime lease could not refresh")
 	}
-	replacement, ok := cache.AcquireRealtimeLease(ctx, 3, "session-d", 3, 2, 1, time.Minute)
-	if !ok {
+	replacement, result := cache.AcquireRealtimeLease(ctx, 3, "session-d", 3, 2, 1, time.Minute)
+	if !result.Allowed {
 		t.Fatal("released capacity was not reusable")
 	}
 	replacement.Release(ctx)

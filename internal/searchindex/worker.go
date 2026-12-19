@@ -15,7 +15,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"mcmods-cn-backend/internal/catalogvisibility"
+	"mcmods-cn-backend/internal/database"
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -59,50 +61,60 @@ func (worker *Worker) Start(ctx context.Context) {
 	if worker == nil || worker.pool == nil || worker.client == nil || !worker.client.Enabled() {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *Worker) run(ctx context.Context) {
-	for ctx.Err() == nil {
-		worker.client.SetReady(false)
-		if err := worker.rebuild(ctx); err != nil {
-			log.Printf("Typesense initial rebuild failed; PostgreSQL search fallback remains active: %v", err)
-			if !waitSearchWorker(ctx, 15*time.Second) {
-				return
-			}
-			continue
-		}
-		worker.client.SetReady(true)
-		log.Print("Typesense search projections are ready")
-		break
-	}
-
-	ticker := time.NewTicker(searchPollInterval)
-	defer ticker.Stop()
+	worker.client.SetReady(false)
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+		delay := searchPollInterval
+		if !lifecycle.Run(ctx, func() {
 			if !worker.client.Ready() {
 				if err := worker.rebuild(ctx); err != nil {
-					continue
+					log.Printf("Typesense rebuild failed; PostgreSQL fallback active: %v", err)
+					delay = 15 * time.Second
+					return
 				}
 				worker.client.SetReady(true)
-				continue
+				return
 			}
 			if err := worker.drain(ctx); err != nil {
 				log.Printf("Typesense queue sync failed; queued changes will be retried: %v", err)
 			}
+		}) || !waitSearchWorker(ctx, delay) {
+			return
 		}
 	}
+}
+
+// StartReader validates aliases and versioned projections independently. It
+// never takes the writer lease, mutates an index, or claims a queue record.
+func (worker *Worker) StartReader(ctx context.Context) {
+	if worker == nil || worker.pool == nil || worker.client == nil || !worker.client.Enabled() {
+		return
+	}
+	lifecycle.Go(ctx, func() {
+		for {
+			if !lifecycle.Run(ctx, func() {
+				check, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				ready, err := worker.projectionsCurrent(check)
+				if err != nil {
+					log.Printf("Typesense reader verification: %v", err)
+				}
+				worker.client.SetReady(err == nil && ready)
+			}) || !waitSearchWorker(ctx, 15*time.Second) {
+				return
+			}
+		}
+	})
 }
 
 func waitSearchWorker(ctx context.Context, duration time.Duration) bool {
 	timer := time.NewTimer(duration)
 	defer timer.Stop()
 	select {
-	case <-ctx.Done():
+	case <-lifecycle.Stopping(ctx):
 		return false
 	case <-timer.C:
 		return true
@@ -114,58 +126,15 @@ func waitSearchWorker(ctx context.Context, duration time.Duration) bool {
 // Producer transactions continue to enqueue while either operation holds it.
 func (worker *Worker) withSearchProjectionLease(
 	ctx context.Context, wait bool, operation func(*Worker) error,
-) (operationErr error) {
+) error {
 	if worker == nil || worker.pool == nil {
 		return errors.New("search projection lease requires a database pool")
 	}
-	connection, err := worker.pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire search projection lease connection: %w", err)
-	}
-	if wait {
-		_, err = connection.Exec(ctx, `select pg_advisory_lock(hashtext($1))`, searchProjectionRebuildLock)
-	} else {
-		var acquired bool
-		err = connection.QueryRow(ctx, `select pg_try_advisory_lock(hashtext($1))`, searchProjectionRebuildLock).Scan(&acquired)
-		if err == nil && !acquired {
-			connection.Release()
-			return nil
-		}
-	}
-	if err != nil {
-		closeSearchProjectionLeaseConnection(connection)
-		return fmt.Errorf("acquire search projection lease: %w", err)
-	}
-	defer func() {
-		if releaseErr := releaseSearchProjectionLease(connection); operationErr == nil && releaseErr != nil {
-			operationErr = releaseErr
-		}
-	}()
-	leasedWorker := *worker
-	leasedWorker.db = connection
-	return operation(&leasedWorker)
-}
-
-func releaseSearchProjectionLease(connection *pgxpool.Conn) error {
-	unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var unlocked bool
-	err := connection.QueryRow(unlockCtx, `select pg_advisory_unlock(hashtext($1))`, searchProjectionRebuildLock).Scan(&unlocked)
-	if err == nil && unlocked {
-		connection.Release()
-		return nil
-	}
-	closeSearchProjectionLeaseConnection(connection)
-	if err != nil {
-		return fmt.Errorf("release search projection lease: %w", err)
-	}
-	return errors.New("release search projection lease: advisory lock was not held")
-}
-
-func closeSearchProjectionLeaseConnection(connection *pgxpool.Conn) {
-	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = connection.Hijack().Close(closeCtx)
+	return database.WithAdvisoryLock(ctx, worker.pool, searchProjectionRebuildLock, wait, func(connection *pgxpool.Conn) error {
+		leasedWorker := *worker
+		leasedWorker.db = connection
+		return operation(&leasedWorker)
+	})
 }
 
 func (worker *Worker) rebuild(ctx context.Context) error {
@@ -468,6 +437,9 @@ func (worker *Worker) drain(ctx context.Context) error {
 func (worker *Worker) drainWithLease(ctx context.Context) error {
 	if err := worker.ensureProjectionVersionNotSuperseded(ctx); err != nil {
 		return err
+	}
+	if !lifecycle.CanClaim(ctx) {
+		return nil
 	}
 	jobs, err := worker.claim(ctx)
 	if err != nil || len(jobs) == 0 {

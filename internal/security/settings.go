@@ -38,7 +38,12 @@ func EncryptSetting(masterSecret string, plaintext []byte) ([]byte, error) {
 	})
 }
 
-func DecryptSetting(masterSecret string, stored []byte) ([]byte, error) {
+// DecryptSetting only tries the optional previous key after a well-formed
+// envelope failed authentication with the active key.
+func DecryptSetting(masterSecret string, stored []byte, previous ...string) ([]byte, error) {
+	if len(previous) > 1 {
+		return nil, errors.New("at most one previous settings key is supported")
+	}
 	var envelope encryptedSettingEnvelope
 	if err := json.Unmarshal(stored, &envelope); err != nil {
 		return nil, err
@@ -62,6 +67,13 @@ func DecryptSetting(masterSecret string, stored []byte) ([]byte, error) {
 		return nil, errors.New("invalid encrypted setting ciphertext")
 	}
 	plaintext, err := aead.Open(nil, nonce, ciphertext, []byte(encryptedSettingVersion))
+	if err != nil && len(previous) == 1 && previous[0] != "" {
+		old, keyErr := settingAEAD(previous[0])
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		plaintext, err = old.Open(nil, nonce, ciphertext, []byte(encryptedSettingVersion))
+	}
 	if err != nil {
 		return nil, errors.New("encrypted setting authentication failed")
 	}

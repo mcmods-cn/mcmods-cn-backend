@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/querycache"
 )
 
@@ -21,26 +22,28 @@ func StartUnreadReconciliation(ctx context.Context, db *pgxpool.Pool, cache *que
 	if !enabled || db == nil || cache == nil || interval <= 0 || batchSize <= 0 {
 		return
 	}
-	go func() {
+	lifecycle.Go(ctx, func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-lifecycle.Stopping(ctx):
 				return
 			case <-ticker.C:
-				sampleSize := min(batchSize, unreadReconcileMaxSampleSize)
-				userIDs := cache.UnreadReconciliationCandidates(sampleSize)
-				if len(userIDs) == 0 {
-					continue
-				}
-				_, _, err := reconcileUnreadUsers(ctx, db, cache, userIDs)
-				if err != nil {
-					slog.Warn("reconcile unread cache", "module", "unread", "error", err)
-				}
+				lifecycle.Run(ctx, func() {
+					sampleSize := min(batchSize, unreadReconcileMaxSampleSize)
+					userIDs := cache.UnreadReconciliationCandidates(sampleSize)
+					if len(userIDs) == 0 {
+						return
+					}
+					_, _, err := reconcileUnreadUsers(ctx, db, cache, userIDs)
+					if err != nil {
+						slog.Warn("reconcile unread cache", "module", "unread", "error", err)
+					}
+				})
 			}
 		}
-	}()
+	})
 }
 
 func reconcileUnreadUsers(ctx context.Context, db *pgxpool.Pool, cache *querycache.Cache, userIDs []int64) (int, int, error) {

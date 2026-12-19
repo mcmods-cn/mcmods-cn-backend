@@ -103,9 +103,26 @@ func creatorAvatarDraftRepairHash(value []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(value))
 }
 
-func (tool *CreatorAvatarDraftRepairTool) integrity(kind string, value any) string {
-	raw, _ := json.Marshal(value)
-	mac := hmac.New(sha256.New, []byte(tool.server.cfg.SettingsEncryptionKey))
+func (tool *CreatorAvatarDraftRepairTool) integrity(kind string, value any) (string, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return "", errors.New("cannot encode private repair document for signing")
+	}
+	return repairIntegrity(tool.server.cfg.SettingsEncryptionKey, kind, raw), nil
+}
+
+func (tool *CreatorAvatarDraftRepairTool) verifyIntegrity(kind string, value any, actual string) bool {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return false
+	}
+	previous := tool.server.cfg.SettingsEncryptionKeyPrevious
+	return hmac.Equal([]byte(actual), []byte(repairIntegrity(tool.server.cfg.SettingsEncryptionKey, kind, raw))) ||
+		(previous != "" && hmac.Equal([]byte(actual), []byte(repairIntegrity(previous, kind, raw))))
+}
+
+func repairIntegrity(key, kind string, raw []byte) string {
+	mac := hmac.New(sha256.New, []byte(key))
 	mac.Write([]byte("mcmods/oss001/private-avatar-draft-repair/" + kind + "/v1\x00"))
 	mac.Write(raw)
 	return fmt.Sprintf("%x", mac.Sum(nil))
@@ -262,7 +279,10 @@ func (tool *CreatorAvatarDraftRepairTool) Plan(ctx context.Context, scope Creato
 			summary.Eligible++
 		}
 	}
-	plan.IntegrityHMAC = tool.integrity("plan", plan)
+	plan.IntegrityHMAC, err = tool.integrity("plan", plan)
+	if err != nil {
+		return plan, summary, err
+	}
 	return plan, summary, tx.Commit(ctx)
 }
 
@@ -292,7 +312,7 @@ func (tool *CreatorAvatarDraftRepairTool) Apply(ctx context.Context, plan Creato
 	}
 	mac := plan.IntegrityHMAC
 	plan.IntegrityHMAC = ""
-	if !hmac.Equal([]byte(mac), []byte(tool.integrity("plan", plan))) {
+	if !tool.verifyIntegrity("plan", plan, mac) {
 		return summary, errors.New("private plan integrity or settings key mismatch")
 	}
 	return tool.mutate(ctx, plan, expectedTarget, backup, false, persistRecovery)
@@ -301,7 +321,7 @@ func (tool *CreatorAvatarDraftRepairTool) Apply(ctx context.Context, plan Creato
 func (tool *CreatorAvatarDraftRepairTool) Rollback(ctx context.Context, recovery CreatorAvatarDraftRepairRecovery, expectedTarget string, backup CreatorAvatarDraftRepairBackup, persistRecovery func(CreatorAvatarDraftRepairRecovery) error) (CreatorAvatarDraftRepairSummary, error) {
 	mac := recovery.IntegrityHMAC
 	recovery.IntegrityHMAC = ""
-	if !hmac.Equal([]byte(mac), []byte(tool.integrity("recovery", recovery))) {
+	if !tool.verifyIntegrity("recovery", recovery, mac) {
 		return CreatorAvatarDraftRepairSummary{}, errors.New("private recovery integrity or settings key mismatch")
 	}
 	plan := CreatorAvatarDraftRepairPlan{FormatVersion: recovery.FormatVersion, Scope: recovery.Scope, Target: recovery.Target, TargetSHA256: recovery.TargetSHA256, Entries: recovery.Entries}
@@ -403,7 +423,10 @@ func (tool *CreatorAvatarDraftRepairTool) mutate(ctx context.Context, plan Creat
 		preparedChanges++
 		summary.Items[entry.DraftID] = operation + "_PREPARED"
 	}
-	recovery.IntegrityHMAC = tool.integrity("recovery", recovery)
+	recovery.IntegrityHMAC, err = tool.integrity("recovery", recovery)
+	if err != nil {
+		return summary, err
+	}
 	if err = persistRecovery(recovery); err != nil {
 		return summary, errors.New("private durable recovery persistence failed; no batch committed")
 	}

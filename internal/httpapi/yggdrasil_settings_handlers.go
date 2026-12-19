@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/security"
 )
 
 const yggdrasilSettingKey = "minecraft.yggdrasil"
@@ -37,14 +38,24 @@ type yggdrasilSettingsPayload struct {
 
 type updateYggdrasilSettingsRequest struct {
 	yggdrasilSettingsPayload
-	RotatePrivateKey bool   `json:"rotatePrivateKey"`
-	Revision         string `json:"revision"`
+	RotatePrivateKey  bool   `json:"rotatePrivateKey"`
+	RetirePreviousKey bool   `json:"retirePreviousKey"`
+	Revision          string `json:"revision"`
+}
+
+// These fields are internal to the encrypted document. An ordinary settings
+// edit must not pin a deployment-managed signing key in the database.
+type storedYggdrasilSettings struct {
+	yggdrasilSettingsPayload
+	DeploymentKey           bool   `json:"deploymentKey,omitempty"`
+	PreviousPublicKeyBase64 string `json:"previousPublicKeyBase64,omitempty"`
 }
 
 type yggdrasilRuntime struct {
-	config   config.YggdrasilConfig
-	service  *yggdrasilService
-	revision string
+	config        config.YggdrasilConfig
+	service       *yggdrasilService
+	revision      string
+	deploymentKey bool
 }
 
 type yggdrasilRequestRuntimeKey struct{}
@@ -93,6 +104,11 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next := yggdrasilConfigFromPayload(request.yggdrasilSettingsPayload)
+	replace := request.RotatePrivateKey || strings.TrimSpace(next.PrivateKeyBase64) != ""
+	if request.RetirePreviousKey && (replace || current.deploymentKey) {
+		writeError(w, http.StatusUnprocessableEntity, "retire a database-managed verification key separately from signing key rotation")
+		return
+	}
 	if request.RotatePrivateKey {
 		encoded, err := generateYggdrasilPrivateKey()
 		if err != nil {
@@ -111,12 +127,22 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 			next.PrivateKeyBase64 = encoded
 		}
 	}
+	if replace {
+		next.PreviousPublicKeyBase64, err = current.verifierAfterRotation(strings.TrimSpace(next.PrivateKeyBase64))
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid Yggdrasil signing key")
+			return
+		}
+	} else if !request.RetirePreviousKey {
+		next.PreviousPublicKeyBase64 = current.config.PreviousPublicKeyBase64
+	}
 	if err := normalizeYggdrasilConfig(&next, s.cfg.Env); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 
-	serverConfig := config.Config{Env: s.cfg.Env, Yggdrasil: next}
+	serverConfig := s.cfg
+	serverConfig.Yggdrasil = next
 	nextService := newYggdrasilService(serverConfig)
 	if next.Enabled && (nextService == nil || nextService.disabledReason != nil) {
 		reason := "invalid Yggdrasil settings"
@@ -135,7 +161,15 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 		next.PrivateKeyBase64 = encoded
 	}
 
-	sealed, err := s.sealSystemSetting(yggdrasilPayloadFromConfig(next))
+	payload := storedYggdrasilSettings{
+		yggdrasilSettingsPayload: yggdrasilPayloadFromConfig(next),
+		DeploymentKey:            current.deploymentKey && !replace,
+		PreviousPublicKeyBase64:  next.PreviousPublicKeyBase64,
+	}
+	if payload.DeploymentKey {
+		payload.PrivateKeyBase64, payload.PreviousPublicKeyBase64 = "", ""
+	}
+	sealed, err := s.sealSystemSetting(payload)
 	if err != nil {
 		writeYggdrasilSettingsUnavailable(w)
 		return
@@ -148,9 +182,9 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeAppLog(ctx, "admin_operation", "info", "update_yggdrasil_config", next.ServerName, currentClaims(r).Subject, r, http.StatusOK, 0, map[string]any{
-		"enabled": next.Enabled, "rotatedSigningKey": request.RotatePrivateKey,
+		"enabled": next.Enabled, "rotatedSigningKey": replace, "retiredVerificationKey": request.RetirePreviousKey,
 	})
-	receipt := yggdrasilRuntime{config: next, service: nextService, revision: encryptedSettingRevision(stored)}
+	receipt := yggdrasilRuntime{config: next, service: nextService, revision: encryptedSettingRevision(stored), deploymentKey: payload.DeploymentKey}
 	writeJSON(w, http.StatusOK, receipt.redacted())
 }
 
@@ -161,7 +195,7 @@ func (s *Server) readYggdrasilRuntime(ctx context.Context, reader databaseQuery)
 	err := reader.QueryRow(ctx, `select value from system_settings where key=$1`, yggdrasilSettingKey).Scan(&stored)
 	if errors.Is(err, pgx.ErrNoRows) {
 		cfg, service := s.yggdrasilRuntimeSnapshot()
-		return &yggdrasilRuntime{config: cfg, service: service, revision: encryptedSettingRevision(nil)}, nil
+		return &yggdrasilRuntime{config: cfg, service: service, revision: encryptedSettingRevision(nil), deploymentKey: cfg.PrivateKeyBase64 != ""}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -172,24 +206,62 @@ func (s *Server) readYggdrasilRuntime(ctx context.Context, reader databaseQuery)
 	if cached := s.yggPersisted; cached != nil && cached.revision == revision {
 		return cached, nil
 	}
-	var payload yggdrasilSettingsPayload
+	var payload storedYggdrasilSettings
 	if err = s.openSystemSetting(stored, &payload); err != nil {
 		return nil, err
 	}
-	cfg := yggdrasilConfigFromPayload(payload)
+	cfg := yggdrasilConfigFromPayload(payload.yggdrasilSettingsPayload)
+	cfg.PreviousPublicKeyBase64 = payload.PreviousPublicKeyBase64
+	if payload.DeploymentKey {
+		if cfg.PrivateKeyBase64 != "" || cfg.PreviousPublicKeyBase64 != "" || s.cfg.Yggdrasil.PrivateKeyBase64 == "" {
+			return nil, errors.New("invalid or missing Yggdrasil deployment key")
+		}
+		cfg.PrivateKeyBase64 = s.cfg.Yggdrasil.PrivateKeyBase64
+		cfg.PreviousPublicKeyBase64 = s.cfg.Yggdrasil.PreviousPublicKeyBase64
+	}
 	if err = normalizeYggdrasilConfig(&cfg, s.cfg.Env); err != nil {
 		return nil, err
 	}
 	if cfg.Enabled && cfg.PrivateKeyBase64 == "" {
 		return nil, errors.New("stored Yggdrasil signing key is missing")
 	}
-	service := newYggdrasilService(config.Config{Env: s.cfg.Env, Yggdrasil: cfg})
+	serverConfig := s.cfg
+	serverConfig.Yggdrasil = cfg
+	service := newYggdrasilService(serverConfig)
 	if cfg.Enabled && service.disabledReason != nil {
 		return nil, service.disabledReason
 	}
-	runtime := &yggdrasilRuntime{config: cfg, service: service, revision: revision}
+	runtime := &yggdrasilRuntime{config: cfg, service: service, revision: revision, deploymentKey: payload.DeploymentKey}
 	s.yggPersisted = runtime
 	return runtime, nil
+}
+
+func (runtime *yggdrasilRuntime) verifierAfterRotation(next string) (string, error) {
+	signer, err := parseYggdrasilPrivateKey(next)
+	if err != nil {
+		return "", err
+	}
+	var old *rsa.PrivateKey
+	if runtime.service != nil {
+		old = runtime.service.privateKey
+	}
+	if old == nil && runtime.config.PrivateKeyBase64 != "" {
+		old, err = parseYggdrasilPrivateKey(runtime.config.PrivateKeyBase64)
+		if err != nil {
+			return "", err
+		}
+	}
+	if old == nil {
+		return "", nil
+	}
+	if old.PublicKey.Equal(&signer.PublicKey) {
+		return runtime.config.PreviousPublicKeyBase64, nil
+	}
+	public, err := yggdrasilPublicPEM(&old.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString([]byte(public)), nil
 }
 
 func (runtime *yggdrasilRuntime) redacted() map[string]any {
@@ -213,6 +285,8 @@ func (runtime *yggdrasilRuntime) redacted() map[string]any {
 		"textureMaxBytes":      cfg.TextureMaxBytes,
 		"hasPrivateKey":        service != nil && service.privateKey != nil,
 		"persistentPrivateKey": strings.TrimSpace(cfg.PrivateKeyBase64) != "",
+		"deploymentSigningKey": runtime.deploymentKey,
+		"hasPreviousPublicKey": cfg.PreviousPublicKeyBase64 != "",
 		"available":            available,
 		"disabledReason":       disabledReason,
 	}
@@ -271,8 +345,8 @@ func normalizeYggdrasilConfig(cfg *config.YggdrasilConfig, environment string) e
 	if err = validateYggdrasilLimits(cfg.TokenTTL, cfg.JoinTTL, cfg.MaxTokens, cfg.TextureMaxBytes); err != nil {
 		return err
 	}
-	if cfg.PrivateKeyBase64 != "" {
-		if _, err = parseYggdrasilPrivateKey(cfg.PrivateKeyBase64); err != nil {
+	if cfg.PrivateKeyBase64 != "" || cfg.PreviousPublicKeyBase64 != "" {
+		if _, _, err = security.YggdrasilKeys(cfg.PrivateKeyBase64, cfg.PreviousPublicKeyBase64); err != nil {
 			return err
 		}
 	} else if cfg.Enabled && production {
@@ -329,7 +403,7 @@ func (s *Server) yggdrasilRuntimeSnapshot() (config.YggdrasilConfig, *yggdrasilS
 	s.yggMu.Lock()
 	defer s.yggMu.Unlock()
 	if s.ygg == nil {
-		s.ygg = newYggdrasilService(config.Config{Env: s.cfg.Env, Yggdrasil: s.cfg.Yggdrasil})
+		s.ygg = newYggdrasilService(s.cfg)
 	}
 	return cloneYggdrasilConfig(s.cfg.Yggdrasil), s.ygg
 }

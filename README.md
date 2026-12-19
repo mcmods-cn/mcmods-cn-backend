@@ -21,6 +21,21 @@ APP_ADDR=127.0.0.1:8081 FRONTEND_ORIGIN=http://127.0.0.1:3001 go run .
 
 使用 Docker 的 BuildKit 构建器运行 `docker build -t mcmods-backend .`。需要组织代理 CA 的环境可在构建命令中加入 `--secret id=proxy_ca,src=/path/to/approved-ca.pem`，仅在下载 Go 模块时将该证书追加到系统信任链。
 
+## 多副本启动和排空
+
+默认 `APP_ROLE=all` 在同一进程启动 API 与 Worker。拆分后将业务流量只发到 `api`，为 `worker` 单独配置管理端口的探针。两种角色都在 `APP_ADDR` 上提供 `/live` 与 `/ready`。API 维护 SSE 广播、未读校对与只读搜索检查，Worker 负责派发、消费、索引写入和定时维护。只启动 API 会让数据库发件箱持续积压。
+
+同一写入域设置 `APP_SHARED_MODE=true`，按可能同时存在的 API 数填写 `APP_REPLICA_COUNT`，包含跨区和滚动重叠。拆分角色或多副本会自动启用共享校验。所有实例使用同一套 [Secret 与轮换步骤](docs/key-rotation.md) 和 [Redis 配置](docs/redis-rate-limiting.md)。在独立 Job 完成数据库安装后，服务设 `DB_SCHEMA_MODE=verify`。
+
+将 `DB_PEAK_INSTANCES` 设为所有区域的 API 和 Worker 峰值进程总数，计入滚动增量和仍在排空的实例。按最大单实例池配置核算，前台与后台共用 `DB_MAX_CONNS` 上限，`DB_WORKER_MAX_CONNS` 从中划出。下式须同时满足 `DB_CONNECTION_BUDGET`（如设置）与数据库扣除保留槽后的可用连接数。维护 Job 并行时将额外作业计入 `DB_OTHER_CONNS`。
+
+```text
+DB_PEAK_INSTANCES × (DB_MAX_CONNS + ACTIVITY_DB_MAX_CONNS)
+  + DB_MAINTENANCE_MAX_CONNS + DB_OTHER_CONNS
+```
+
+强制依赖失败或样本超过 8 秒时，`/ready` 返回 503。恢复需要连续两次成功。存活探针只检查进程。收到 SIGINT 或 SIGTERM 后立即停止领取、关闭 SSE，HTTP 最多排空 20 秒，整个进程共享 65 秒截止时间。部署时另为 preStop、信号传递与进程退出留出时间。
+
 ## 修改入口
 
 | 任务 | 从这里开始 |
@@ -48,7 +63,13 @@ go test -race -p 1 ./internal/queue ./internal/querycache -count=1
 
 ## 数据库安装、发布和恢复
 
-在已确认用途的 PostgreSQL 18.6 空库配置服务端环境，安装 schema 后再启动 API 与 Worker。安装 DDL、必需权限和禁用密码登录的系统身份共用一个事务。进程启动时用同一入口核对版本、DDL 定义指纹和实际 catalog 指纹。当前基线为 generation 175。已有第 172、173 或 174 代库先完成逻辑备份，暂停旧 API 和 Worker 后运行下方的 `db-initialize`。命令核对原版 DDL 和数据库结构指纹，随后在同一事务升级并保留账号、授权与业务数据。默认执行时限为 2 分钟，已有大量数据时，可用 `go run ./cmd/db-initialize -timeout 30m` 指定本次升级时限。恢复全库备份后可重复运行该命令。外部更新日志和镜像下载分别以所属项目及供应商身份定键。项目换来源后仍保留自己的已发布内容和人工修订。版本或结构不符时拒绝启动。其他旧版本的库用对应应用版本读取，只有已核实归属的开发库才可重建。[隔离环境重建](docs/testing-isolated-environment.md#重建任务自有环境)
+在已确认用途的 PostgreSQL 18.6 空库配置服务端环境。当前基线为 generation 175。从同一提交构建维护程序 `go build -o db-initialize ./cmd/db-initialize`。生产环境在单独的 Job 中使用具备 DDL 权限的账号执行 `./db-initialize -timeout 30m`，完成后再启动 API 与 Worker。命令沿用应用配置校验，默认时限为 2 分钟。首次安装 DDL、必需权限和禁用密码登录的系统身份共用一个事务。对同一代库重复执行会复核结构，保留账号、授权与业务数据。
+
+服务设置 `DB_SCHEMA_MODE=verify` 时，启动过程在只读事务内检查 `public.schema_metadata` 唯一行、代际、DDL 定义指纹和实时目录指纹。空库或任一项不符时拒绝接流。单机开发默认 `auto`，允许在空库安装。两种启动模式都不会升级旧库。独立命令不继承服务启动模式，传 `-verify` 可仅做上述只读校验，此时禁止同时使用 `-bootstrap-admin`。活动清理、日志保留和搜索重建等任务需要 PostgreSQL 直连或能保持同一后端会话的连接代理。
+
+升级第 172、173 或 174 代库前，暂停扩缩容，排空所有区域的 API、Worker、定时任务、管理工具等写入方，收回旧进程的写权限，再冻结恢复点并备份。迁移锁仅协调使用该锁的操作。确认原版 DDL 和目录指纹匹配后，`db-initialize` 在一个事务内完成升级。中断后保持停写，核对原事务是否终止及是否已提交，再决定重试或恢复。其他旧版本的库用对应应用版本读取，只有已核实归属的开发库才可重建。[隔离环境重建](docs/testing-isolated-environment.md#重建任务自有环境)
+
+外部更新日志和镜像下载分别以所属项目及供应商身份定键。项目换来源后仍保留自己的已发布内容和人工修订。
 
 在 PostgreSQL 集成 CI 中，服务容器使用同版本的 `pg_dump --format=custom` 与 `pg_restore --single-transaction --exit-on-error`，向独立空库恢复完整结构和数据，再比较系统身份公开 ID 并运行同一份 `db-initialize`。转储使用 `--no-owner --no-privileges`，部署时单独恢复环境角色、授权和对象存储文件。[恢复门禁](.github/workflows/ci.yml)
 
@@ -56,13 +77,14 @@ go test -race -p 1 ./internal/queue ./internal/querycache -count=1
 
 ```sh
 go run ./cmd/db-initialize
+go run ./cmd/db-initialize -verify
 # 通过私密环境注入 SEED_ADMIN_PASSWORD，可选设置 SEED_ADMIN_EMAIL，再运行一次。
 go run ./cmd/db-initialize --bootstrap-admin
 ```
 
 `--bootstrap-admin` 可在空库直接执行，已有安装只能成功一次。部署配置在操作结束后撤掉初始密码。重启保留管理员变更过的权限、账号状态和站点设置。[功能与验证台账](docs/governance.md#当前版本与验收) · [数据库函数恢复](docs/database-function-repair.md)
 
-将与源码配对的 PostgreSQL 备份恢复到隔离空库，再以目标库的 `DATABASE_URL` 运行 `go run ./cmd/db-initialize` 复核版本和结构指纹。备份和恢复的参数使用 `pg_dump --format=custom --no-owner --no-privileges` 和 `pg_restore --single-transaction --exit-on-error --no-owner --no-privileges`。恢复后核对样本业务记录，并校对独立托管的数据库授权、对象来源和队列进度，再接入应用。回退时保留与对应源码版本配套的镜像和快照。[实库恢复验收](docs/governance.md#当前版本与验收) · [对象生命周期](docs/oss-object-layout.md)
+将与源码配对的 PostgreSQL 备份恢复到隔离空库，再以目标库的 `DATABASE_URL` 运行配套版本的 `go run ./cmd/db-initialize -verify` 复核版本和结构指纹。备份和恢复的参数使用 `pg_dump --format=custom --no-owner --no-privileges` 和 `pg_restore --single-transaction --exit-on-error --no-owner --no-privileges`。恢复后核对样本业务记录，并校对独立托管的数据库授权、对象版本、密钥版本和队列进度，再接入应用。回退时保留与对应源码版本配套的镜像和快照。[实库恢复验收](docs/governance.md#当前版本与验收) · [对象生命周期](docs/oss-object-layout.md)
 
 准备数据库及已启用的依赖，再启动同时承载 API 和后台 Worker 的后端进程。`/live` 判断进程，`/ready` 返回依赖状态与初始化失败原因。启用 JetStream 时另核对实际 durable 的就绪、积压和消费进度。前端按目标公开域名与代理路径构建，API 信任的代理网段要与实际部署一致。[队列运维](docs/queue-recovery.md) · [前端部署配置](https://github.com/mcmods-cn/mcmods-cn-frontend#readme)
 

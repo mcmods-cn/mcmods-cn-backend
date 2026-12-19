@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/queue"
 	"mcmods-cn-backend/internal/security"
 )
@@ -63,36 +63,18 @@ func (worker *BlueprintWorker) Start(ctx context.Context) error {
 	if worker == nil || worker.db == nil {
 		return queue.ErrUnavailable
 	}
-	_, _, staleRecoveryErr := worker.recoverStaleBlueprintJobs(ctx)
-	_, artifactRecoveryErr := worker.recoverOrphanedBlueprintArtifacts(ctx)
-	recoveryErr := errors.Join(staleRecoveryErr, artifactRecoveryErr)
-	go worker.recoveryLoop(ctx)
+	recoveryErr := lifecycle.StartRecovery(ctx, "blueprint_convert", blueprintRecoveryInterval, func(ctx context.Context) error {
+		_, _, staleErr := worker.recoverStaleBlueprintJobs(ctx)
+		if !lifecycle.CanClaim(ctx) {
+			return staleErr
+		}
+		_, artifactErr := worker.recoverOrphanedBlueprintArtifacts(ctx)
+		return errors.Join(staleErr, artifactErr)
+	})
 	if worker.queue == nil {
 		return errors.Join(recoveryErr, queue.ErrUnavailable)
 	}
-	subscribeErr := worker.queue.SubscribeTask("blueprint_convert", worker.handleMessage)
-	if recoveryErr != nil {
-		recoveryErr = fmt.Errorf("recover stale blueprint jobs: %w", recoveryErr)
-	}
-	return errors.Join(recoveryErr, subscribeErr)
-}
-
-func (worker *BlueprintWorker) recoveryLoop(ctx context.Context) {
-	ticker := time.NewTicker(blueprintRecoveryInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if _, _, err := worker.recoverStaleBlueprintJobs(ctx); err != nil {
-				slog.Error("recover stale blueprint jobs", "module", "blueprint", "error", err)
-			}
-			if _, err := worker.recoverOrphanedBlueprintArtifacts(ctx); err != nil {
-				slog.Error("recover orphaned blueprint artifacts", "module", "blueprint", "error", err)
-			}
-		}
-	}
+	return errors.Join(recoveryErr, worker.queue.SubscribeTask("blueprint_convert", worker.handleMessage))
 }
 
 func (worker *BlueprintWorker) handleMessage(ctx context.Context, raw []byte) error {
@@ -750,7 +732,7 @@ func (worker *BlueprintWorker) recoverStaleBlueprintJobs(ctx context.Context) (i
 }
 
 func (worker *BlueprintWorker) readOSSObject(ctx context.Context, objectKey string, maximum int64) ([]byte, string, error) {
-	client, cfg, err := currentOSSClient(ctx, worker.db, worker.cfg.SettingsEncryptionKey)
+	client, cfg, err := currentOSSClient(ctx, worker.db, worker.cfg.SettingsEncryptionKey, worker.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		return nil, "", err
 	}

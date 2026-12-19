@@ -21,7 +21,7 @@ func validActivityTestConfig() Config {
 }
 
 func TestMultipleReplicasRequireSharedRedisThrottle(t *testing.T) {
-	cfg := validActivityTestConfig()
+	cfg := validRotationTestConfig()
 	cfg.ReplicaCount = 2
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "REDIS_ENABLED") {
 		t.Fatalf("expected Redis validation error, got %v", err)

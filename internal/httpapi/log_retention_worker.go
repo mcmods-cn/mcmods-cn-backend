@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -27,26 +30,26 @@ func (worker *LogRetentionWorker) Start(ctx context.Context) {
 	if worker == nil || worker.db == nil {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *LogRetentionWorker) run(ctx context.Context) {
-	worker.prune(ctx)
+	lifecycle.Run(ctx, func() { worker.prune(ctx) })
 	ticker := time.NewTicker(logRetentionInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			worker.prune(ctx)
+			lifecycle.Run(ctx, func() { worker.prune(ctx) })
 		}
 	}
 }
 
 func (worker *LogRetentionWorker) prune(ctx context.Context) map[string]int64 {
 	deleted, err := worker.pruneWithError(ctx)
-	if err != nil && ctx.Err() == nil {
+	if err != nil {
 		log.Printf("background log retention cleanup failed: %v", err)
 	}
 	return deleted
@@ -59,27 +62,19 @@ func (worker *LogRetentionWorker) pruneWithError(ctx context.Context) (map[strin
 	}
 	runCtx, cancel := context.WithTimeout(ctx, logRetentionRunBudget)
 	defer cancel()
-	connection, err := worker.db.Acquire(runCtx)
-	if err != nil {
-		return deleted, fmt.Errorf("acquire log retention connection: %w", err)
-	}
-	var locked bool
-	if err = connection.QueryRow(runCtx, `select pg_try_advisory_lock(hashtext('mcmods-log-retention'))`).Scan(&locked); err != nil {
-		connection.Release()
-		return deleted, fmt.Errorf("acquire log retention lease: %w", err)
-	}
-	if !locked {
-		connection.Release()
-		return deleted, nil
-	}
-	defer releaseLogRetentionLock(connection)
+	err := database.WithAdvisoryLock(runCtx, worker.db, "mcmods-log-retention", false, func(connection *pgxpool.Conn) error {
+		return pruneLogs(runCtx, connection, deleted)
+	})
+	return deleted, err
+}
 
+func pruneLogs(runCtx context.Context, connection *pgxpool.Conn, deleted map[string]int64) error {
 	retention, err := loadLogRetentionConfig(runCtx, connection)
 	if err != nil {
-		return deleted, err
+		return err
 	}
 	if !retention.Enabled {
-		return deleted, nil
+		return nil
 	}
 	statements := logCleanupStatements(retention, logCleanupBatchSize)
 	for round := 0; round < logRetentionMaxRounds && runCtx.Err() == nil; round++ {
@@ -87,7 +82,7 @@ func (worker *LogRetentionWorker) pruneWithError(ctx context.Context) (map[strin
 		for _, statement := range statements {
 			tag, executeErr := connection.Exec(runCtx, statement.SQL, statement.Args...)
 			if executeErr != nil {
-				return deleted, fmt.Errorf("clean %s logs: %w", statement.Label, executeErr)
+				return fmt.Errorf("clean %s logs: %w", statement.Label, executeErr)
 			}
 			rows := tag.RowsAffected()
 			deleted[statement.Label] += rows
@@ -96,25 +91,11 @@ func (worker *LogRetentionWorker) pruneWithError(ctx context.Context) (map[strin
 			}
 		}
 		if !fullBatch {
-			return deleted, nil
+			return nil
 		}
 	}
 	if err = runCtx.Err(); err != nil {
-		return deleted, fmt.Errorf("log retention run budget: %w", err)
+		return fmt.Errorf("log retention run budget: %w", err)
 	}
-	return deleted, nil
-}
-
-func releaseLogRetentionLock(connection *pgxpool.Conn) {
-	unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var unlocked bool
-	err := connection.QueryRow(unlockCtx, `select pg_advisory_unlock(hashtext('mcmods-log-retention'))`).Scan(&unlocked)
-	if err == nil && unlocked {
-		connection.Release()
-		return
-	}
-	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer closeCancel()
-	_ = connection.Hijack().Close(closeCtx)
+	return nil
 }

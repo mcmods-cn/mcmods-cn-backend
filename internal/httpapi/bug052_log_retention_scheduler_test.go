@@ -29,7 +29,7 @@ func TestBUG052RuntimeStartsAnAutomaticLogRetentionWorker(t *testing.T) {
 	for _, required := range []string{
 		"worker.prune(ctx)",
 		"time.NewTicker(logRetentionInterval)",
-		"pg_try_advisory_lock",
+		`database.WithAdvisoryLock(runCtx, worker.db, "mcmods-log-retention", false,`,
 		"loadLogRetentionConfig",
 		"logCleanupStatements",
 	} {

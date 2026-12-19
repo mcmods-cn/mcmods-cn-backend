@@ -190,12 +190,12 @@ func TestAntiAbuseQueryPlans(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `set local plan_cache_mode=force_generic_plan; prepare account_risk_plan(bigint,text,text,text) as `+accountProfileSQL); err != nil {
+	if _, err = tx.Exec(ctx, `set local plan_cache_mode=force_generic_plan; prepare account_risk_plan(bigint,text[],text[],text) as `+accountProfileSQL); err != nil {
 		t.Fatal(err)
 	}
 	var profile []byte
 	if err = tx.QueryRow(ctx, `explain (analyze,buffers,format json)
-		execute account_risk_plan(2,'plan-ip-8','plan-device-9','comment.create')`).Scan(&profile); err != nil {
+		execute account_risk_plan(2,array['plan-ip-8'],array['plan-device-9'],'comment.create')`).Scan(&profile); err != nil {
 		t.Fatal(err)
 	}
 	// PostgreSQL may use the foreign-key index for the user arm of the bitmap.

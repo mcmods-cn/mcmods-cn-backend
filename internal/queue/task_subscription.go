@@ -67,24 +67,43 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 	byteBudget := semaphore.NewWeighted(nats.DefaultSubPendingBytesLimit)
 	backoff := jetStreamBackoff(cfg.JetStream.AckWait, cfg.JetStream.MaxDeliver)
 	handle := func(msg *nats.Msg) {
+		if !gate.wait() {
+			_ = msg.NakWithDelay(jitteredRetryDelay(backoff[0]))
+			return
+		}
+		finish := c.beginDelivery(generation)
+		if finish == nil {
+			// Leave unaccepted deliveries unacknowledged for another worker.
+			return
+		}
 		select {
 		case pending <- struct{}{}:
-		case <-c.ctx.Done():
+		case <-c.workCtx.Done():
+			finish()
+			return
+		case <-c.stopClaim:
+			finish()
 			return
 		}
 		size := min(int64(msg.Size()), nats.DefaultSubPendingBytesLimit)
-		if err := byteBudget.Acquire(c.ctx, size); err != nil {
+		if err := byteBudget.Acquire(c.workCtx, size); err != nil {
+			finish()
 			<-pending
 			return
 		}
 		stopProgress := c.keepDeliveryAlive(msg, min(backoff[0], 30*time.Minute), generation)
-		inbox.enqueue(task.MaxConcurrent, func() {
+		limit := task.MaxConcurrent
+		if c.options.MaxConcurrent > 0 {
+			limit = min(limit, c.options.MaxConcurrent)
+		}
+		inbox.enqueue(limit, func() {
+			defer finish()
 			defer func() {
 				byteBudget.Release(size)
 				<-pending
 			}()
 			defer stopProgress()
-			if !gate.wait() || !c.isGenerationActive(generation) {
+			if !c.isGenerationActive(generation) {
 				_ = msg.Nak()
 				return
 			}
@@ -94,7 +113,7 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 				eventID = envelope.EventID
 			}
 			if handleErr == nil {
-				handleErr = c.RunTask(WithEventID(c.ctx, eventID), task.Code, func(work context.Context) error {
+				handleErr = c.RunTask(WithEventID(c.workCtx, eventID), task.Code, func(work context.Context) error {
 					if !c.isGenerationActive(generation) {
 						return errDeliveryModeChanged
 					}
@@ -105,7 +124,7 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 				_ = msg.NakWithDelay(jitteredRetryDelay(backoff[0]))
 				return
 			}
-			if c.ctx.Err() != nil {
+			if c.workCtx.Err() != nil {
 				return // unfinished work stays unacknowledged during shutdown
 			}
 			if handleErr != nil {
@@ -156,10 +175,10 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 		})
 	}
 	durable := cleanDurable(task.QueueGroup)
-	_, err := js.QueueSubscribe(fullSubject(cfg.SubjectPrefix, task.Subject), task.QueueGroup, handle,
-		nats.Durable(durable), nats.ManualAck(), nats.AckExplicit(), nats.AckWait(cfg.JetStream.AckWait),
-		nats.MaxDeliver(cfg.JetStream.MaxDeliver), nats.BackOff(backoff),
-		nats.BindStream(cfg.JetStream.Stream))
+	err := c.bindPush(js, cfg.JetStream.Stream, nats.ConsumerConfig{
+		Durable: durable, DeliverGroup: task.QueueGroup, FilterSubject: fullSubject(cfg.SubjectPrefix, task.Subject),
+		AckPolicy: nats.AckExplicitPolicy, AckWait: backoff[0], MaxDeliver: cfg.JetStream.MaxDeliver, BackOff: backoff,
+	}, handle, gate)
 	if err != nil {
 		return err
 	}
@@ -181,7 +200,7 @@ func (c *Client) keepDeliveryAlive(msg *nats.Msg, ackWait time.Duration, generat
 			select {
 			case <-stop:
 				return
-			case <-c.ctx.Done():
+			case <-c.workCtx.Done():
 				return
 			case <-ticker.C:
 				if err := msg.InProgress(); err != nil {

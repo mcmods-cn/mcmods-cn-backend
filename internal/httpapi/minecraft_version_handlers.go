@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -409,8 +411,10 @@ func defaultMinecraftVersionConfig() minecraftVersionConfig {
 }
 
 func StartMinecraftVersionSyncScheduler(ctx context.Context, db *pgxpool.Pool) {
-	go runMinecraftVersionSyncScheduler(ctx, func(ctx context.Context) (minecraftVersionConfig, error) {
-		return syncMinecraftVersionCatalog(ctx, db)
+	lifecycle.Go(ctx, func() {
+		runMinecraftVersionSyncScheduler(ctx, func(ctx context.Context) (minecraftVersionConfig, error) {
+			return syncMinecraftVersionCatalog(ctx, db)
+		})
 	})
 }
 
@@ -419,28 +423,29 @@ func runMinecraftVersionSyncScheduler(ctx context.Context, synchronize func(cont
 		if ctx.Err() != nil {
 			return
 		}
-		config, err := synchronize(ctx)
-		if err != nil {
-			if errors.Is(err, errMinecraftVersionSyncInProgress) {
-				log.Printf("skip Minecraft version synchronization: %v", err)
+		if !lifecycle.Run(ctx, func() {
+			config, err := synchronize(ctx)
+			if err != nil {
+				if errors.Is(err, errMinecraftVersionSyncInProgress) {
+					log.Printf("skip Minecraft version synchronization: %v", err)
+				} else {
+					log.Printf("synchronize Minecraft versions: %v", err)
+				}
 			} else {
-				log.Printf("synchronize Minecraft versions: %v", err)
-			}
-		} else {
-			log.Printf("Minecraft and mod loader versions synchronized")
-			for _, status := range config.LoaderSyncs {
-				if status.Status == "failed" {
-					log.Printf("synchronize %s versions: %s", status.Code, status.Error)
+				log.Printf("Minecraft and mod loader versions synchronized")
+				for _, status := range config.LoaderSyncs {
+					if status.Status == "failed" {
+						log.Printf("synchronize %s versions: %s", status.Code, status.Error)
+					}
 				}
 			}
-		}
-		if ctx.Err() != nil {
+		}) || ctx.Err() != nil {
 			return
 		}
 		next := nextMinecraftVersionSync(time.Now())
 		timer := time.NewTimer(time.Until(next))
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			timer.Stop()
 			return
 		case <-timer.C:

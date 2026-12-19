@@ -17,8 +17,13 @@ type ThrottleLease struct {
 }
 
 func (c *Cache) ClaimThrottleLease(ctx context.Context, key string, window time.Duration) (*ThrottleLease, bool, error) {
+	return c.ClaimThrottleLeaseWithKeys(ctx, QuotaKey{Current: key}, window)
+}
+
+func (c *Cache) ClaimThrottleLeaseWithKeys(ctx context.Context, keys QuotaKey, window time.Duration) (*ThrottleLease, bool, error) {
+	key := keys.Current
 	if c == nil || key == "" || window <= 0 {
-		return &ThrottleLease{}, true, nil
+		return nil, false, &RateLimitError{Result: unavailableRateLimit(window)}
 	}
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -27,11 +32,28 @@ func (c *Cache) ClaimThrottleLease(ctx context.Context, key string, window time.
 	token := hex.EncodeToString(random[:])
 	now := time.Now()
 	lease := &ThrottleLease{cache: c, key: key, token: token}
-	if redisKey, valid := c.redisKey("throttle:" + key); c.redis != nil && valid {
+	if redisKeys, valid := c.quotaRedisKeys("throttle:", keys); c.redis != nil && valid {
 		started := time.Now()
-		claimed, err := c.redis.SetNX(ctx, redisKey, token, window).Result()
+		var claimed bool
+		var err error
+		if len(redisKeys) == 1 {
+			claimed, err = c.redis.SetNX(ctx, redisKeys[0], token, window).Result()
+		} else {
+			// Check the retiring key and reserve only the current key in one
+			// script so opposite primaries cannot both accept the same content.
+			claimed, err = c.redis.Eval(ctx, `
+if redis.call('GET',KEYS[2]) then return 0 end
+if redis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2],'NX') then return 1 end
+return 0`, redisKeys, token, max(1, window.Milliseconds())).Bool()
+		}
 		c.recordRedisResult(started, err)
 		if err == nil {
+			if c.cfg.RateLimitFailClosed {
+				if !claimed {
+					return nil, false, nil
+				}
+				return lease, true, nil
+			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.pruneClaimsLocked(now)
@@ -47,11 +69,20 @@ func (c *Cache) ClaimThrottleLease(ctx context.Context, key string, window time.
 			return nil, false, nil
 		}
 	}
+	// Unlike sampled telemetry, a write reservation cannot be issued
+	// independently on two replicas during a shared store outage.
+	if c.cfg.RateLimitFailClosed {
+		c.metrics.rateLimitFailClosed.Add(1)
+		return nil, false, &RateLimitError{Result: unavailableRateLimit(window)}
+	}
 	c.metrics.localFallbacks.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pruneClaimsLocked(now)
 	if expiry, exists := c.claims[key]; exists && now.Before(expiry) {
+		return nil, false, nil
+	}
+	if expiry, exists := c.claims[keys.Previous]; exists && now.Before(expiry) {
 		return nil, false, nil
 	}
 	c.storeThrottleLeaseLocked(key, token, now.Add(window))

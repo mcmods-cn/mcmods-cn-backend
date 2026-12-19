@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"mcmods-cn-backend/internal/querycache"
 )
 
 type botRule struct {
@@ -91,9 +93,9 @@ func (s *Service) ClassifyCrawler(ctx context.Context, ip, userAgent, botToken s
 	return HumanCrawler, nil
 }
 
-func (s *Service) ReadLimit(ctx context.Context, class CrawlerClass, ip, path string) (bool, time.Duration) {
+func (s *Service) ReadLimit(ctx context.Context, class CrawlerClass, ip, path string) querycache.RateLimitResult {
 	if class == HumanCrawler {
-		return true, 0
+		return querycache.RateLimitResult{Allowed: true, Backend: "disabled"}
 	}
 	limit := 60
 	switch class {
@@ -106,21 +108,21 @@ func (s *Service) ReadLimit(ctx context.Context, class CrawlerClass, ip, path st
 	case SuspiciousBot:
 		limit = 20
 	case BlockedBot:
-		return false, 24 * time.Hour
+		return querycache.RateLimitResult{RetryAfter: 24 * time.Hour, Backend: "policy"}
 	}
 	if strings.Contains(path, "/search") {
 		limit = max(5, limit/4)
 	}
-	result := s.cache.ConsumeRateLimit(ctx, "crawler:"+string(class)+":"+s.privateHash("ip", ip), limit, time.Minute)
-	return result.Allowed, result.RetryAfter
+	key := s.quotaKey("ip", ip).WithPrefix("crawler:" + string(class) + ":")
+	return s.cache.ConsumeRateLimitPolicyWithKeys(ctx, key, limit, limit, time.Minute)
 }
 
 // ExpensiveReadLimit applies a separate budget to bounded-but-nontrivial public
 // reads. Unlike crawler policy, this budget intentionally includes ordinary
 // anonymous clients so rotating user agents cannot bypass database protection.
-func (s *Service) ExpensiveReadLimit(ctx context.Context, scope, identity string, limit int, window time.Duration) (bool, time.Duration) {
-	if s == nil || !s.Enabled() || s.cache == nil {
-		return true, 0
+func (s *Service) ExpensiveReadLimit(ctx context.Context, scope, identity string, limit int, window time.Duration) querycache.RateLimitResult {
+	if !s.Enabled() {
+		return querycache.RateLimitResult{Allowed: true, Backend: "disabled"}
 	}
 	limit = max(1, min(limit, 10_000))
 	if window < time.Second {
@@ -129,9 +131,8 @@ func (s *Service) ExpensiveReadLimit(ctx context.Context, scope, identity string
 	if window > time.Hour {
 		window = time.Hour
 	}
-	result := s.cache.ConsumeRateLimit(ctx,
-		"expensive-read:"+truncate(scope, 80)+":"+s.privateHash("read", identity), limit, window)
-	return result.Allowed, result.RetryAfter
+	key := s.quotaKey("read", identity).WithPrefix("expensive-read:" + truncate(scope, 80) + ":")
+	return s.cache.ConsumeRateLimitPolicyWithKeys(ctx, key, limit, limit, window)
 }
 
 func (s *Service) RecordCrawler(ctx context.Context, class CrawlerClass, ip, userAgent, path string, allowed bool) error {

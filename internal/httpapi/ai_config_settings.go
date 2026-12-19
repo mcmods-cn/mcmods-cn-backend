@@ -35,7 +35,7 @@ type aiConfigUpdate struct {
 	ClearAPIKeys []string `json:"clearApiKeys,omitempty"`
 }
 
-func readAIConfigSetting(ctx context.Context, queryer aiConfigQueryer, encryptionKey string) (aiConfigSetting, error) {
+func readAIConfigSetting(ctx context.Context, queryer aiConfigQueryer, encryptionKey string, previous ...string) (aiConfigSetting, error) {
 	setting := aiConfigSetting{config: defaultAIConfig()}
 	err := queryer.QueryRow(ctx, `select value from system_settings where key = 'ai.config'`).Scan(&setting.encrypted)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -44,7 +44,7 @@ func readAIConfigSetting(ctx context.Context, queryer aiConfigQueryer, encryptio
 	if err != nil {
 		return aiConfigSetting{}, err
 	}
-	raw, err := security.DecryptSetting(encryptionKey, setting.encrypted)
+	raw, err := security.DecryptSetting(encryptionKey, setting.encrypted, previous...)
 	if err != nil {
 		return aiConfigSetting{}, err
 	}
@@ -62,13 +62,13 @@ func readAIConfigSetting(ctx context.Context, queryer aiConfigQueryer, encryptio
 	return setting, nil
 }
 
-func readAIConfigFromSettings(ctx context.Context, queryer aiConfigQueryer, encryptionKey string) (aiConfigPayload, error) {
-	setting, err := readAIConfigSetting(ctx, queryer, encryptionKey)
+func readAIConfigFromSettings(ctx context.Context, queryer aiConfigQueryer, encryptionKey string, previous ...string) (aiConfigPayload, error) {
+	setting, err := readAIConfigSetting(ctx, queryer, encryptionKey, previous...)
 	return setting.config, err
 }
 
-func aiConfigFromDatabase(ctx context.Context, queryer aiConfigQueryer, encryptionKey string) aiConfigPayload {
-	payload, err := readAIConfigFromSettings(ctx, queryer, encryptionKey)
+func aiConfigFromDatabase(ctx context.Context, queryer aiConfigQueryer, encryptionKey string, previous ...string) aiConfigPayload {
+	payload, err := readAIConfigFromSettings(ctx, queryer, encryptionKey, previous...)
 	if err != nil {
 		// Execution paths fail closed with disabled providers. Admin reads and
 		// writes must handle the error instead of displaying defaults.
@@ -78,7 +78,7 @@ func aiConfigFromDatabase(ctx context.Context, queryer aiConfigQueryer, encrypti
 }
 
 func (s *Server) aiConfigFromSettings(ctx context.Context) aiConfigPayload {
-	return aiConfigFromDatabase(ctx, s.db, s.cfg.SettingsEncryptionKey)
+	return aiConfigFromDatabase(ctx, s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 }
 
 func (setting aiConfigSetting) revision() string {
@@ -90,7 +90,7 @@ func (setting aiConfigSetting) view() aiConfigView {
 }
 
 func (s *Server) getAIConfig(w http.ResponseWriter, r *http.Request) {
-	setting, err := readAIConfigSetting(r.Context(), s.db, s.cfg.SettingsEncryptionKey)
+	setting, err := readAIConfigSetting(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		writeAIConfigUnavailable(w)
 		return
@@ -223,7 +223,7 @@ func (s *Server) updateAIConfig(w http.ResponseWriter, r *http.Request) {
 		writeAIConfigUnavailable(w)
 		return
 	}
-	current, err := readAIConfigSetting(ctx, tx, s.cfg.SettingsEncryptionKey)
+	current, err := readAIConfigSetting(ctx, tx, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		writeAIConfigUnavailable(w)
 		return

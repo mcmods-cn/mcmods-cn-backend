@@ -41,7 +41,7 @@ func TestReviewEmailCodeLimitedBeforeAccountRead(t *testing.T) {
 	s := &Server{cache: querycache.New(config.RedisConfig{})}
 	defer s.cache.Close()
 	for i := 0; i < 2; i++ {
-		if s.emailCodeRateLimited(context.Background(), "limited@example.invalid", "register", "", "") {
+		if !s.emailCodeRateLimit(context.Background(), "limited@example.invalid", "register", "", "").Allowed {
 			t.Fatal("first two requests should consume capacity")
 		}
 	}

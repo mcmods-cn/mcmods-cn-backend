@@ -2,10 +2,12 @@ package searchindex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -147,5 +149,17 @@ func TestSearchDrainDefersClaimWhileAnotherWorkerRebuildsIntegration(t *testing.
 	}
 	if remaining != 0 || deleted.Load() != 1 {
 		t.Fatalf("queue was not drained after rebuild: remaining=%d Typesense deletes=%d", remaining, deleted.Load())
+	}
+
+	failedWrite := errors.New("projection write failed")
+	err = workerA.withSearchProjectionLease(ctx, true, func(leased *Worker) error {
+		var released bool
+		if err := leased.db.QueryRow(ctx, `select pg_advisory_unlock(hashtext($1))`, searchProjectionRebuildLock).Scan(&released); err != nil || !released {
+			t.Fatalf("projection write lost its pinned lease: %t, %v", released, err)
+		}
+		return failedWrite
+	})
+	if !errors.Is(err, failedWrite) || !strings.Contains(err.Error(), "not held") {
+		t.Fatalf("search worker lost operation or unlock error: %v", err)
 	}
 }

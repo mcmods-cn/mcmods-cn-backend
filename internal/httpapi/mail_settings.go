@@ -24,7 +24,7 @@ type mailSettingsReader interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func readMailSettings(ctx context.Context, db mailSettingsReader, fallback config.SMTPConfig, key string) (mailConfigPayload, error) {
+func readMailSettings(ctx context.Context, db mailSettingsReader, fallback config.SMTPConfig, key string, previous ...string) (mailConfigPayload, error) {
 	var raw []byte
 	err := db.QueryRow(ctx, `select value from system_settings where key='mail.smtp'`).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -33,7 +33,7 @@ func readMailSettings(ctx context.Context, db mailSettingsReader, fallback confi
 	if err != nil {
 		return mailConfigPayload{}, fmt.Errorf("%w: %w", errMailSettingsUnavailable, err)
 	}
-	raw, err = security.DecryptSetting(key, raw)
+	raw, err = security.DecryptSetting(key, raw, previous...)
 	if err != nil {
 		return mailConfigPayload{}, fmt.Errorf("%w: %w", errMailSettingsUnavailable, err)
 	}
@@ -52,7 +52,7 @@ func readMailSettings(ctx context.Context, db mailSettingsReader, fallback confi
 }
 
 func (s *Server) mailConfigFromSettings(ctx context.Context) (mailConfigPayload, error) {
-	return readMailSettings(ctx, s.db, s.cfg.SMTP, s.cfg.SettingsEncryptionKey)
+	return readMailSettings(ctx, s.db, s.cfg.SMTP, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 }
 
 func (s *Server) activeMailer(ctx context.Context) (mailer.Mailer, error) {
@@ -87,7 +87,7 @@ func (s *Server) saveMailConfig(ctx context.Context, payload mailConfigPayload, 
 	if clearPassword {
 		payload.Password = ""
 	} else if strings.TrimSpace(payload.Password) == "" {
-		current, err := readMailSettings(ctx, tx, s.cfg.SMTP, s.cfg.SettingsEncryptionKey)
+		current, err := readMailSettings(ctx, tx, s.cfg.SMTP, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 		if err != nil {
 			return mailConfigPayload{}, err
 		}

@@ -3,36 +3,45 @@ package repairbackup
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 // WriteExclusiveJSON returns success only after both the new file and its
 // directory entry are durable. Existing backups are never overwritten.
-func WriteExclusiveJSON(path string, value any) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+func WriteExclusiveJSON(path string, value any) (err error) {
+	file, err := createBackup(path)
 	if err != nil {
 		return fmt.Errorf("create exclusive backup: %w", err)
 	}
+	if file.Name() != path {
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, os.Remove(file.Name()))
+			}
+		}()
+	}
 	if err := json.NewEncoder(file).Encode(value); err != nil {
-		file.Close()
-		return fmt.Errorf("encode backup: %w", err)
+		return errors.Join(fmt.Errorf("encode backup: %w", err), file.Close())
 	}
 	if err := file.Sync(); err != nil {
-		file.Close()
-		return fmt.Errorf("sync backup: %w", err)
+		return errors.Join(fmt.Errorf("sync backup: %w", err), file.Close())
 	}
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("close backup: %w", err)
 	}
-	directory, err := os.Open(filepath.Dir(path))
+	return publishBackup(file.Name(), path)
+}
+
+// CheckPrivate requires an owner-only regular backup, without following links.
+func CheckPrivate(path string) error {
+	info, err := os.Lstat(path)
 	if err != nil {
-		return fmt.Errorf("open backup directory: %w", err)
+		return err
 	}
-	defer directory.Close()
-	if err := directory.Sync(); err != nil {
-		return fmt.Errorf("sync backup directory: %w", err)
+	if !info.Mode().IsRegular() {
+		return errors.New("backup is not a regular file")
 	}
-	return nil
+	return checkPermissions(path, info)
 }

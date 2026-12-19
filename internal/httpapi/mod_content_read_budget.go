@@ -21,11 +21,10 @@ func (s *Server) allowExpensiveRead(w http.ResponseWriter, r *http.Request, scop
 		identity += fmt.Sprintf(":user:%d", claims.Subject)
 		limit *= 2
 	}
-	allowed, retry := s.antiAbuse.ExpensiveReadLimit(r.Context(), scope, identity, limit, time.Minute)
-	if allowed {
+	result := s.antiAbuse.ExpensiveReadLimit(r.Context(), scope, identity, limit, time.Minute)
+	if result.Allowed {
 		return true
 	}
-	seconds := max(1, int(retry.Round(time.Second).Seconds()))
-	writeAPIError(w, http.StatusTooManyRequests, code, message, seconds, nil)
+	writeRateLimitError(w, result, code, message)
 	return false
 }

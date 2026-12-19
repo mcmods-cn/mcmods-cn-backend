@@ -13,8 +13,8 @@ import (
 	"mcmods-cn-backend/internal/security"
 )
 
-func LoadNATSConfig(ctx context.Context, db *pgxpool.Pool, fallback config.NATSConfig, settingsEncryptionKey string) (config.NATSConfig, error) {
-	setting, err := ReadNATSConfig(ctx, db, fallback, settingsEncryptionKey)
+func LoadNATSConfig(ctx context.Context, db *pgxpool.Pool, fallback config.NATSConfig, settingsEncryptionKey string, previous ...string) (config.NATSConfig, error) {
+	setting, err := ReadNATSConfig(ctx, db, fallback, settingsEncryptionKey, previous...)
 	return setting.Config, err
 }
 
@@ -25,7 +25,7 @@ type NATSConfigSetting struct {
 
 func ReadNATSConfig(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
-}, fallback config.NATSConfig, settingsEncryptionKey string) (NATSConfigSetting, error) {
+}, fallback config.NATSConfig, settingsEncryptionKey string, previous ...string) (NATSConfigSetting, error) {
 	var stored []byte
 	err := db.QueryRow(ctx, `select value from system_settings where key = 'nats.config'`).Scan(&stored)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -34,7 +34,7 @@ func ReadNATSConfig(ctx context.Context, db interface {
 	if err != nil {
 		return NATSConfigSetting{}, err
 	}
-	plaintext, err := security.DecryptSetting(settingsEncryptionKey, stored)
+	plaintext, err := security.DecryptSetting(settingsEncryptionKey, stored, previous...)
 	if err != nil {
 		return NATSConfigSetting{}, err
 	}

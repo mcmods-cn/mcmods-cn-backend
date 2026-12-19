@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -112,23 +113,27 @@ func (worker *SeedCrawlerWorker) Start(ctx context.Context) {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *SeedCrawlerWorker) run(ctx context.Context) {
-	if err := worker.schedule(ctx); err != nil {
-		log.Printf("seed crawler schedule: %v", err)
-	}
+	lifecycle.Run(ctx, func() {
+		if err := worker.schedule(ctx); err != nil {
+			log.Printf("seed crawler schedule: %v", err)
+		}
+	})
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			if err := worker.schedule(ctx); err != nil {
-				log.Printf("seed crawler schedule: %v", err)
-			}
+			lifecycle.Run(ctx, func() {
+				if err := worker.schedule(ctx); err != nil {
+					log.Printf("seed crawler schedule: %v", err)
+				}
+			})
 		}
 	}
 }
@@ -160,6 +165,9 @@ func (worker *SeedCrawlerWorker) schedule(ctx context.Context) error {
 	for range maxConcurrency {
 		go func() {
 			for range jobs {
+				if !lifecycle.CanClaim(ctx) {
+					break
+				}
 				processed, processErr := worker.processOne(ctx)
 				if processErr != nil || !processed {
 					results <- processErr
@@ -1043,7 +1051,7 @@ func (worker *SeedCrawlerWorker) translateSeedDraft(ctx context.Context, candida
 	if err != nil {
 		return nil, err
 	}
-	aiCfg := aiConfigFromDatabase(ctx, worker.server.db, worker.server.cfg.SettingsEncryptionKey)
+	aiCfg := aiConfigFromDatabase(ctx, worker.server.db, worker.server.cfg.SettingsEncryptionKey, worker.server.cfg.SettingsEncryptionKeyPrevious)
 	if aiCfg.Translation.Glossary != "" {
 		encoded = append(encoded, []byte(glossaryFingerprint(aiCfg.Translation.Glossary))...)
 	}
@@ -1090,7 +1098,7 @@ func (worker *SeedCrawlerWorker) translateSeedDraft(ctx context.Context, candida
 	if !ok {
 		return nil, errors.New("seed crawler translation model binding is invalid")
 	}
-	aiWorker := NewAIWorker(worker.server.db, nil, worker.server.cfg.SettingsEncryptionKey)
+	aiWorker := NewAIWorker(worker.server.db, nil, worker.server.cfg.SettingsEncryptionKey, worker.server.cfg.SettingsEncryptionKeyPrevious)
 	for _, locale := range locales {
 		data := map[string]any{"sourceLocale": sourceLocale, "targetLocale": locale, "items": items}
 		freezeTranslationGlossary(data, aiCfg.Translation.Glossary)

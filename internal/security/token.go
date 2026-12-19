@@ -55,8 +55,13 @@ func SignToken(secret string, claims Claims) (string, error) {
 	return unsigned + "." + signature, nil
 }
 
-func ParseToken(secret string, token string) (Claims, error) {
+// ParseToken verifies at most two signatures. Both paths share every header,
+// lifetime and claims check. SignToken only accepts the active signing key.
+func ParseToken(secret string, token string, previous ...string) (Claims, error) {
 	var claims Claims
+	if secret == "" || len(previous) > 1 {
+		return claims, errors.New("invalid token keys")
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return claims, errors.New("invalid token")
@@ -74,7 +79,8 @@ func ParseToken(secret string, token string) (Claims, error) {
 	}
 	unsigned := parts[0] + "." + parts[1]
 	expected := sign(secret, unsigned)
-	if !subtleCompare(expected, parts[2]) {
+	if !subtleCompare(expected, parts[2]) &&
+		(len(previous) != 1 || previous[0] == "" || !subtleCompare(sign(previous[0], unsigned), parts[2])) {
 		return claims, errors.New("invalid token signature")
 	}
 

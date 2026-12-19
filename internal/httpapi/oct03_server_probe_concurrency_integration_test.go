@@ -76,7 +76,7 @@ func TestOCT03ServerSchedulerSplitClaimsShareProcessProbeBudgetIntegration(t *te
 	if err = f.db.QueryRow(f.ctx, `select count(*) from minecraft_servers where id=any($1::bigint[]) and next_probe_at>now()`, ids).Scan(&claimed); err != nil {
 		t.Fatal(err)
 	}
-	if claimed != 48 || active.Load() != 32 {
+	if claimed != 32 || active.Load() != 32 {
 		t.Fatalf("split claims were not exercised: claimed=%d active=%d", claimed, active.Load())
 	}
 	select {
@@ -106,9 +106,8 @@ func TestOCT03ServerSchedulerSplitClaimsShareProcessProbeBudgetIntegration(t *te
 	}
 }
 
-// Wait for the second transaction's real COMMIT, then cancel its callers while
-// the first cycle still owns all 32 permits. A fresh full cycle must afterwards
-// reach 32 again, proving cancellation and completion do not leak permits.
+// A saturated process must not consume another claim lease. A fresh cycle
+// must afterwards reuse every permit and cover all targets.
 func TestOCT03ServerSchedulerCancellationReleasesProcessProbeBudgetIntegration(t *testing.T) {
 	f := newTEST015ServerFixture(t)
 	ids := oct03SeedSchedulerTargets(t, f, 48)
@@ -170,15 +169,19 @@ func TestOCT03ServerSchedulerCancellationReleasesProcessProbeBudgetIntegration(t
 		})
 	}()
 	select {
-	case <-committed:
+	case <-secondDone:
 	case <-time.After(3 * time.Second):
-		t.Fatal("second scheduler did not commit its distinct claim batch")
+		t.Fatal("scheduler blocked despite having no available permits")
 	}
 	cancelSecond()
 	select {
-	case <-secondDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("cancelled scheduler did not release its queued work")
+	case <-committed:
+		t.Fatal("saturated scheduler claimed rows without permits")
+	default:
+	}
+	var due int
+	if err = f.db.QueryRow(f.ctx, `select count(*) from minecraft_servers where id=any($1::bigint[]) and next_probe_at<=now()`, ids).Scan(&due); err != nil || due != 16 {
+		t.Fatalf("saturated scheduler left %d due rows, want 16: %v", due, err)
 	}
 	if cancelledProbes.Load() != 0 {
 		t.Fatalf("cancelled claim started %d probes while 32 permits were occupied", cancelledProbes.Load())
@@ -188,8 +191,8 @@ func TestOCT03ServerSchedulerCancellationReleasesProcessProbeBudgetIntegration(t
 	if err = f.db.QueryRow(f.ctx, `select count(*) from minecraft_server_status_samples where server_id=any($1::bigint[])`, ids).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	if before != 32 {
-		t.Fatalf("cancelled batch persisted samples: total=%d want=32", before)
+	if before != 48 {
+		t.Fatalf("cancelled batch persisted samples: total=%d want=48", before)
 	}
 	if _, err = f.db.Exec(f.ctx, `update minecraft_servers set next_probe_at=now()-interval '1 second' where id=any($1::bigint[])`, ids); err != nil {
 		t.Fatal(err)
@@ -220,7 +223,7 @@ func TestOCT03ServerSchedulerCancellationReleasesProcessProbeBudgetIntegration(t
 	if err = f.db.QueryRow(f.ctx, `select count(*) from minecraft_server_status_samples where server_id=any($1::bigint[])`, ids).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
-	if recoveredCalls.Load() != 48 || after != 80 {
+	if recoveredCalls.Load() != 48 || after != 96 {
 		t.Fatalf("fresh cycle could not reuse all permits: calls=%d samples=%d", recoveredCalls.Load(), after)
 	}
 }

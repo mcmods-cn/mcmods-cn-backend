@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/querycache"
@@ -19,9 +20,14 @@ import (
 
 type bug051CancelOnFlushWriter struct {
 	*httptest.ResponseRecorder
-	cancel context.CancelFunc
+	cancel   context.CancelFunc
+	deadline time.Time
 }
 
+func (writer *bug051CancelOnFlushWriter) SetWriteDeadline(d time.Time) error {
+	writer.deadline = d
+	return nil
+}
 func (writer *bug051CancelOnFlushWriter) Flush() {
 	writer.ResponseRecorder.Flush()
 	writer.cancel()
@@ -71,7 +77,7 @@ func TestBUG051RealtimeSSESurvivesTheCompleteMiddlewareChain(t *testing.T) {
 	if contentType := response.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "text/event-stream") {
 		t.Fatalf("unexpected SSE content type %q", contentType)
 	}
-	if !response.Flushed || !strings.Contains(response.Body.String(), ": connected\n\n") {
+	if response.deadline.IsZero() || !response.Flushed || !strings.Contains(response.Body.String(), ": connected\n\n") {
 		t.Fatalf("initial SSE frame was not flushed: flushed=%v body=%q", response.Flushed, response.Body.String())
 	}
 	if leases.acquiredID == "" || leases.releasedID != leases.acquiredID || leases.acquiredUser != 51 || leases.acquiredSession == "" {

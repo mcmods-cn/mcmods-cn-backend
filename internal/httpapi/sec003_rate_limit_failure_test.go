@@ -28,9 +28,10 @@ func TestSEC003AuthenticationFailsClosedWhenSharedRedisFails(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	if !server.authenticationRateLimited(ctx, "login", authLimitDimension{
+	result := server.authenticationRateLimit(ctx, "login", authLimitDimension{
 		name: "account", value: authRateDigest("user@example.test"), limit: 12, degradedLimit: 6, window: 15 * time.Minute,
-	}) {
+	})
+	if result.Allowed || !result.Unavailable || result.RetryAfter <= 0 {
 		t.Fatal("authentication was allowed to use a per-process quota during a shared Redis outage")
 	}
 }

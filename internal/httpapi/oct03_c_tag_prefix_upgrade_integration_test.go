@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/repairbackup"
 )
 
 func oct03CRequirePrefixIndex(t *testing.T, f test013Fixture, present bool) {
@@ -211,6 +213,9 @@ func TestOCT03CTagPrefixUpgradeCLIUsesExplicitTargetAndPrivateMetadataIntegratio
 		t.Fatal(err)
 	}
 	binary := filepath.Join(t.TempDir(), "db-index-repair")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
 	// ConnString preserves the original parsed text, while this fixture changes
 	// Config.Database to its nonce child. Build the explicit owned child target
 	// from the effective fields instead of accidentally handing the parent URL
@@ -256,9 +261,8 @@ func TestOCT03CTagPrefixUpgradeCLIUsesExplicitTargetAndPrivateMetadataIntegratio
 	if output, err := run(true, "-apply", "-confirm-database", name, "-backup", backup); err != nil {
 		t.Fatalf("CLI exact-target apply failed: %v output=%s", err, output)
 	}
-	stat, err := os.Stat(backup)
-	if err != nil || stat.Mode().Perm() != 0600 {
-		t.Fatalf("metadata is not private: stat=%v err=%v", stat, err)
+	if err := repairbackup.CheckPrivate(backup); err != nil {
+		t.Fatalf("metadata is not private: %v", err)
 	}
 	raw, err := os.ReadFile(backup)
 	if err != nil {

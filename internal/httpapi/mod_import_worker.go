@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/queue"
 )
 
@@ -42,24 +43,8 @@ func (worker *ModMetadataImportWorker) Start(ctx context.Context) error {
 		return queue.ErrUnavailable
 	}
 	subscribeErr := worker.queue.SubscribeTask(modMetadataImportTaskCode, worker.handle)
-	go worker.recoverQueuedJobs(ctx)
-	if recoverErr := worker.recoverQueued(ctx); recoverErr != nil && subscribeErr == nil {
-		return recoverErr
-	}
-	return subscribeErr
-}
-
-func (worker *ModMetadataImportWorker) recoverQueuedJobs(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			_ = worker.recoverQueued(ctx)
-		}
-	}
+	recoveryErr := lifecycle.StartRecovery(ctx, modMetadataImportTaskCode, time.Minute, worker.recoverQueued)
+	return errors.Join(subscribeErr, recoveryErr)
 }
 
 func (worker *ModMetadataImportWorker) recoverQueued(ctx context.Context) error {
@@ -623,7 +608,7 @@ func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint 
 		return nil, err
 	}
 	request.Header = headers.Clone()
-	response, err := client.Do(request)
+	response, err := doProviderRequest(client, request)
 	if err != nil {
 		return nil, err
 	}

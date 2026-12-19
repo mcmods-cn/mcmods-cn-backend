@@ -64,13 +64,6 @@ type chatPresenceEntry struct {
 	expiresAt      time.Time
 }
 
-type RateLimitResult struct {
-	Allowed    bool
-	Remaining  int
-	RetryAfter time.Duration
-	Backend    string
-}
-
 type Metrics struct {
 	Requests            uint64        `json:"requests"`
 	Hits                uint64        `json:"hits"`
@@ -156,6 +149,7 @@ func New(cfg config.RedisConfig) *Cache {
 		cache.redis = redis.NewClient(&redis.Options{
 			Addr: cfg.Addr, Username: cfg.Username, Password: cfg.Password, DB: cfg.DB,
 			PoolSize: cfg.PoolSize, MinIdleConns: cfg.MinIdleConns,
+			ContextTimeoutEnabled: true, MaxRetries: -1, DialerRetries: 1,
 			DialTimeout: cfg.DialTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout,
 		})
 	}
@@ -271,7 +265,16 @@ func (c *Cache) ConsumeRateLimit(ctx context.Context, key string, limit int, win
 // single-replica deployments when shared Redis state is unavailable. A cache
 // configured with RateLimitFailClosed never enters that local branch.
 func (c *Cache) ConsumeRateLimitPolicy(ctx context.Context, key string, redisLimit, localFallbackLimit int, window time.Duration) RateLimitResult {
-	if c == nil || key == "" || redisLimit <= 0 || window <= 0 {
+	return c.ConsumeRateLimitPolicyWithKeys(ctx, QuotaKey{Current: key}, redisLimit, localFallbackLimit, window)
+}
+
+// ConsumeRateLimitPolicyWithKeys reads both active windows atomically during
+// rotation. Switching the signing key cannot replenish the remaining quota.
+func (c *Cache) ConsumeRateLimitPolicyWithKeys(ctx context.Context, key QuotaKey, redisLimit, localFallbackLimit int, window time.Duration) RateLimitResult {
+	if c == nil || key.Current == "" {
+		return unavailableRateLimit(window)
+	}
+	if redisLimit <= 0 || window <= 0 {
 		return RateLimitResult{Allowed: true, Remaining: max(redisLimit-1, 0), Backend: "disabled"}
 	}
 	var localResult RateLimitResult
@@ -280,28 +283,27 @@ func (c *Cache) ConsumeRateLimitPolicy(ctx context.Context, key string, redisLim
 			localFallbackLimit = redisLimit
 		}
 		// A Redis outage must not reset attempts already seen on this replica.
-		localResult = c.consumeLocalRateLimit(key, localFallbackLimit, window)
+		localResult = c.consumeLocalRateLimitWithKeys(key, localFallbackLimit, window)
 	}
-	if redisKey, valid := c.redisKey("limit:" + key); c.redis != nil && valid {
+	if redisKeys, valid := c.quotaRedisKeys("limit:", key); c.redis != nil && valid {
 		started := time.Now()
-		result, err := c.redis.Eval(ctx, `
-local count=redis.call('INCR',KEYS[1])
-if count==1 then redis.call('PEXPIRE',KEYS[1],ARGV[2]) end
-local ttl=redis.call('PTTL',KEYS[1])
-return {count,ttl}
-`, []string{redisKey}, redisLimit, window.Milliseconds()).Int64Slice()
+		result, err := c.redis.Eval(ctx, rateLimitWindow+"return {count,ttl}", redisKeys, max(1, window.Milliseconds())).Int64Slice()
+		// A missing expiry or corrupt counter cannot establish a known quota.
+		if err == nil && (len(result) != 2 || result[0] < 1 || result[1] < 0 || result[1] > maxRateLimitMillis) {
+			err = errors.New("invalid Redis rate limit window")
+		}
 		c.recordRedisResult(started, err)
-		if err == nil && len(result) == 2 {
-			count := int(result[0])
-			retry := time.Duration(max(result[1], 0)) * time.Millisecond
+		if err == nil {
+			count := result[0]
+			retry := time.Duration(max(result[1], 1)) * time.Millisecond
 			return RateLimitResult{
-				Allowed: count <= redisLimit, Remaining: max(redisLimit-count, 0), RetryAfter: retry, Backend: "redis",
+				Allowed: count <= int64(redisLimit), Remaining: int(max(int64(redisLimit)-count, 0)), RetryAfter: retry, Backend: "redis",
 			}
 		}
 	}
 	if c.cfg.RateLimitFailClosed {
 		c.metrics.rateLimitFailClosed.Add(1)
-		return RateLimitResult{Allowed: false, RetryAfter: min(window, 5*time.Second), Backend: "unavailable"}
+		return unavailableRateLimit(window)
 	}
 	c.metrics.localFallbacks.Add(1)
 	c.metrics.rateLimitFallbacks.Add(1)
@@ -309,8 +311,8 @@ return {count,ttl}
 }
 
 func (c *Cache) ConsumeLocalRateLimit(key string, limit int, window time.Duration) RateLimitResult {
-	if c == nil {
-		return RateLimitResult{Allowed: false, Backend: "unavailable"}
+	if c == nil || c.cfg.RateLimitFailClosed || key == "" {
+		return unavailableRateLimit(window)
 	}
 	c.metrics.localFallbacks.Add(1)
 	c.metrics.rateLimitFallbacks.Add(1)
@@ -388,10 +390,10 @@ local ttl = tonumber(ARGV[1])
 // session connection budgets. Validated multi-instance configurations require
 // Redis; optional single-instance caching may use the bounded local lease table.
 // The HTTP server also applies its durable database admission fence.
-func (c *Cache) AcquireRealtimeLease(ctx context.Context, userID int64, sessionID string, totalLimit, userLimit, sessionLimit int, ttl time.Duration) (*RealtimeLease, bool) {
+func (c *Cache) AcquireRealtimeLease(ctx context.Context, userID int64, sessionID string, totalLimit, userLimit, sessionLimit int, ttl time.Duration) (*RealtimeLease, RateLimitResult) {
 	sessionID = strings.TrimSpace(sessionID)
 	if c == nil || userID <= 0 || sessionID == "" || len(sessionID) > 128 || totalLimit <= 0 || userLimit <= 0 || sessionLimit <= 0 || ttl <= 0 {
-		return nil, false
+		return nil, unavailableRateLimit(ttl)
 	}
 	lease := &RealtimeLease{
 		cache: c, id: newRealtimeLeaseID(), userID: userID, sessionID: sessionID, ttl: ttl,
@@ -412,20 +414,25 @@ for _,key in ipairs(KEYS) do
 end
 return 1
 `, []string{allKey, userKey, sessionKey}, max(ttl.Milliseconds(), int64(1)), lease.id, totalLimit, userLimit, sessionLimit).Int()
+			if err == nil && allowed != 0 && allowed != 1 {
+				err = errors.New("invalid Redis realtime admission result")
+			}
 			c.recordRedisResult(started, err)
 			if err == nil {
 				if allowed != 1 {
-					return nil, false
+					return nil, RateLimitResult{RetryAfter: 30 * time.Second, Backend: "redis"}
 				}
 				lease.shared = true
-				return lease, true
+				return lease, RateLimitResult{Allowed: true, Backend: "redis"}
 			}
 		}
 	}
 	if c.cfg.Required || c.cfg.RateLimitFailClosed {
-		return nil, false
+		c.metrics.rateLimitFailClosed.Add(1)
+		return nil, unavailableRateLimit(ttl)
 	}
-	return c.acquireLocalRealtimeLease(lease, totalLimit, userLimit, sessionLimit)
+	local, allowed := c.acquireLocalRealtimeLease(lease, totalLimit, userLimit, sessionLimit)
+	return local, RateLimitResult{Allowed: allowed, RetryAfter: 30 * time.Second, Backend: "local"}
 }
 
 func (c *Cache) acquireLocalRealtimeLease(lease *RealtimeLease, totalLimit, userLimit, sessionLimit int) (*RealtimeLease, bool) {

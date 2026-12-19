@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/querycache"
 	"mcmods-cn-backend/internal/queue"
 )
@@ -41,24 +42,28 @@ func (worker *ProjectUpdateNotificationWorker) Start(ctx context.Context) error 
 	if worker.queue != nil {
 		subscribeErr = worker.queue.SubscribeTask(projectUpdateNotificationTaskCode, worker.handle)
 	}
-	go worker.scan(ctx)
+	lifecycle.Go(ctx, func() { worker.scan(ctx) })
 	return subscribeErr
 }
 
 func (worker *ProjectUpdateNotificationWorker) scan(ctx context.Context) {
-	if err := worker.processPending(ctx); err != nil {
-		log.Printf("scan pending project update notifications: %v", err)
-	}
+	lifecycle.Run(ctx, func() {
+		if err := worker.processPending(ctx); err != nil {
+			log.Printf("scan pending project update notifications: %v", err)
+		}
+	})
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			if err := worker.processPending(ctx); err != nil {
-				log.Printf("scan pending project update notifications: %v", err)
-			}
+			lifecycle.Run(ctx, func() {
+				if err := worker.processPending(ctx); err != nil {
+					log.Printf("scan pending project update notifications: %v", err)
+				}
+			})
 		}
 	}
 }

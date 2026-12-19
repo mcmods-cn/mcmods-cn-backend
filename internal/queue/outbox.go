@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 var errStreamBackpressure = errors.New("JetStream capacity unavailable")
@@ -99,7 +100,7 @@ func (dispatcher *OutboxDispatcher) Start(ctx context.Context) <-chan struct{} {
 		close(done)
 		return done
 	}
-	go func() {
+	lifecycle.Go(ctx, func() {
 		defer close(done)
 		var work sync.WaitGroup
 		defer work.Wait()
@@ -110,19 +111,23 @@ func (dispatcher *OutboxDispatcher) Start(ctx context.Context) <-chan struct{} {
 				}
 			})
 		}
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTimer(jitteredRetryDelay(time.Second))
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-lifecycle.Stopping(ctx):
 				return
 			case <-ticker.C:
+				ticker.Reset(jitteredRetryDelay(time.Second))
+				if !lifecycle.CanClaim(ctx) {
+					continue
+				}
 				if _, err := dispatcher.dispatchAvailable(ctx, 64, launch); err != nil && ctx.Err() == nil {
 					slog.Error("outbox dispatch failed", "module", "outbox", "error", err)
 				}
 			}
 		}
-	}()
+	})
 	return done
 }
 
@@ -152,6 +157,9 @@ func (dispatcher *OutboxDispatcher) dispatchAvailable(ctx context.Context, limit
 		return 0, err
 	}
 	for count := 0; count < limit; count++ {
+		if !lifecycle.CanClaim(ctx) {
+			return count, nil
+		}
 		record, local, err := dispatcher.claimNext(ctx)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return count, nil
@@ -196,9 +204,17 @@ func (dispatcher *OutboxDispatcher) claimNext(ctx context.Context) (outboxRecord
 	dispatcher.mu.Lock()
 	defer dispatcher.mu.Unlock()
 	dispatcher.queue.mu.RLock()
+	if !dispatcher.queue.canClaimLocked() {
+		dispatcher.queue.mu.RUnlock()
+		return outboxRecord{}, false, pgx.ErrNoRows
+	}
 	tasks, local := dispatcher.queue.cfg.Tasks, dispatcher.queue.jetStream == nil
+	maxActive := 64
+	if dispatcher.queue.options.MaxConcurrent > 0 {
+		maxActive = min(maxActive, dispatcher.queue.options.MaxConcurrent)
+	}
 	dispatcher.queue.mu.RUnlock()
-	if local && dispatcher.totalActive >= 64 {
+	if local && dispatcher.totalActive >= maxActive {
 		return outboxRecord{}, local, pgx.ErrNoRows
 	}
 	excluded := make([]string, 0, len(tasks))

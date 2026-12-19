@@ -278,7 +278,7 @@ class AcceptanceGuardTest(unittest.TestCase):
                            SEED_ADMIN_PASSWORD="synthetic-owned-seed")
         for key in ("MODRINTH_TOKEN", "CURSEFORGE_API_KEY", "GITHUB_TOKEN", "SMTP_PASSWORD", "SMTP_USERNAME",
                     "SMTP_HOST", "REDIS_USERNAME", "REDIS_PASSWORD", "NATS_TOKEN", "NATS_USERNAME", "NATS_PASSWORD",
-                    "TYPESENSE_API_KEY", "YGGDRASIL_PRIVATE_KEY_BASE64", "TURNSTILE_SECRET_KEY", "TURNSTILE_SITE_KEY"):
+                    "TYPESENSE_API_KEY", "YGGDRASIL_PRIVATE_KEY_BASE64", "TURNSTILE_SECRET_KEY", "TURNSTILE_SITE_KEY", *live.owned.ROTATION_ENV):
             environment[key] = ""
         self.save_scope(record, environment)
         (live.SCOPE/"backend-current").write_bytes(b"synthetic-not-executable")
@@ -305,7 +305,9 @@ class AcceptanceGuardTest(unittest.TestCase):
                  ("MCMODS_TEST_DATABASE_URL", self.environment["DATABASE_URL"]),
                  ("REDIS_NAMESPACE", "live_"+secrets.token_hex(16)),
                  ("NATS_SUBJECT_PREFIX", "live."+secrets.token_hex(16)),
-                 ("SMTP_PASSWORD", "synthetic-but-forbidden")]
+                 ("SMTP_PASSWORD", "synthetic-but-forbidden"),
+                 ("JWT_SECRET_PREVIOUS", "synthetic-but-forbidden"),
+                 ("SETTINGS_ENCRYPTION_KEY_FILE", "/forbidden/mounted/key")]
         for key, value in cases:
             with self.subTest(key=key):
                 environment = dict(original, **{key: value})

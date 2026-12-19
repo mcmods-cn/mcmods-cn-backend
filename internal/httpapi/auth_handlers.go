@@ -120,13 +120,9 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	location := s.requestClientLocation(r)
-	rateLimited, err := s.registrationRateLimited(r.Context(), location.IP, r.Header.Get("X-Client-ID"))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "registration rate-limit check failed")
-		return
-	}
-	if rateLimited {
-		writeAPIError(w, http.StatusTooManyRequests, "auth_rate_limited", "too many registration requests; please try again later", 3600, nil)
+	limit := s.registrationRateLimit(r.Context(), location.IP, r.Header.Get("X-Client-ID"))
+	if !limit.Allowed {
+		writeRateLimitError(w, limit, "auth_rate_limited", "too many registration requests; please try again later")
 		return
 	}
 	codeID, err := verifiedEmailCodeID(r.Context(), s.db, req.Email, "register", req.Code)
@@ -221,13 +217,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	location := s.requestClientLocation(r)
-	rateLimited, err := s.authAttemptRateLimited(r.Context(), account, location.IP, r.Header.Get("X-Client-ID"))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "login rate-limit check failed")
-		return
-	}
-	if rateLimited {
-		writeAPIError(w, http.StatusTooManyRequests, "auth_rate_limited", "too many login attempts; please try again later", 900, nil)
+	limit := s.authAttemptRateLimit(r.Context(), account, location.IP, r.Header.Get("X-Client-ID"))
+	if !limit.Allowed {
+		writeRateLimitError(w, limit, "auth_rate_limited", "too many login attempts; please try again later")
 		return
 	}
 	if req.AccountType != "" && req.AccountType != "username" && req.AccountType != "email" && req.AccountType != "publicId" {
@@ -290,8 +282,9 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	location := s.requestClientLocation(r)
-	if s.emailCodeRateLimited(r.Context(), req.Email, req.Purpose, location.IP, r.Header.Get("X-Client-ID")) {
-		writeAPIError(w, http.StatusTooManyRequests, "auth_rate_limited", "too many verification-code requests; please try again later", 600, nil)
+	limit := s.emailCodeRateLimit(r.Context(), req.Email, req.Purpose, location.IP, r.Header.Get("X-Client-ID"))
+	if !limit.Allowed {
+		writeRateLimitError(w, limit, "auth_rate_limited", "too many verification-code requests; please try again later")
 		return
 	}
 	if req.Purpose == "register" {
@@ -361,13 +354,9 @@ func (s *Server) emailLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rateLimited, err := s.authAttemptRateLimited(r.Context(), req.Email, location.IP, r.Header.Get("X-Client-ID"))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "login rate-limit check failed")
-		return
-	}
-	if rateLimited {
-		writeAPIError(w, http.StatusTooManyRequests, "auth_rate_limited", "too many login attempts; please try again later", 900, nil)
+	limit := s.authAttemptRateLimit(r.Context(), req.Email, location.IP, r.Header.Get("X-Client-ID"))
+	if !limit.Allowed {
+		writeRateLimitError(w, limit, "auth_rate_limited", "too many login attempts; please try again later")
 		return
 	}
 	codeID, err := verifiedEmailCodeID(r.Context(), s.db, req.Email, "login", req.Code)

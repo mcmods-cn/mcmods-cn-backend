@@ -41,11 +41,12 @@ type NotificationWorker struct {
 	queue                 *queue.Client
 	fallback              config.SMTPConfig
 	settingsEncryptionKey string
+	previousSettingsKeys  []string
 	cache                 *querycache.Cache
 }
 
-func NewNotificationWorker(db *pgxpool.Pool, queueClient *queue.Client, cache *querycache.Cache, fallback config.SMTPConfig, settingsEncryptionKey string) *NotificationWorker {
-	return &NotificationWorker{db: db, queue: queueClient, cache: cache, fallback: fallback, settingsEncryptionKey: settingsEncryptionKey}
+func NewNotificationWorker(db *pgxpool.Pool, queueClient *queue.Client, cache *querycache.Cache, fallback config.SMTPConfig, settingsEncryptionKey string, previous ...string) *NotificationWorker {
+	return &NotificationWorker{db: db, queue: queueClient, cache: cache, fallback: fallback, settingsEncryptionKey: settingsEncryptionKey, previousSettingsKeys: append([]string(nil), previous...)}
 }
 
 func (worker *NotificationWorker) Start() error {
@@ -500,6 +501,6 @@ func (worker *NotificationWorker) sendUserEmail(ctx context.Context, userID int6
 }
 
 func (worker *NotificationWorker) activeMailer(ctx context.Context) (mailer.Mailer, error) {
-	payload, err := readMailSettings(ctx, worker.db, worker.fallback, worker.settingsEncryptionKey)
+	payload, err := readMailSettings(ctx, worker.db, worker.fallback, worker.settingsEncryptionKey, worker.previousSettingsKeys...)
 	return mailer.New(smtpConfigFromPayload(payload)), err
 }

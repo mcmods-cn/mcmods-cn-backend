@@ -46,11 +46,19 @@ func (c *Client) publishDeadLetter(js nats.JetStreamContext, cfg config.NATSConf
 
 func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContext, cfg config.NATSConfig, generation uint64, gate *activationGate) error {
 	group := cleanDurable(cfg.SubjectPrefix + "-dead-letter-recovery")
-	_, err := js.QueueSubscribe(fullSubject(cfg.SubjectPrefix, "dead-letter.>"), group, func(message *nats.Msg) {
+	err := c.bindPush(js, cfg.JetStream.Stream, nats.ConsumerConfig{
+		Durable: group, DeliverGroup: group, FilterSubject: fullSubject(cfg.SubjectPrefix, "dead-letter.>"),
+		AckPolicy: nats.AckExplicitPolicy, MaxAckPending: 1, AckWait: 10 * time.Second, MaxDeliver: -1,
+	}, func(message *nats.Msg) {
 		if !gate.wait() || !c.isGenerationActive(generation) {
 			_ = message.NakWithDelay(time.Second)
 			return
 		}
+		finish := c.beginDelivery(generation)
+		if finish == nil {
+			return
+		}
+		defer finish()
 		var info deadLetterInfo
 		if err := json.Unmarshal([]byte(message.Header.Get(deadLetterInfoHeader)), &info); err != nil ||
 			info.EventID == "" || info.TaskCode == "" || info.Attempts < 1 ||
@@ -73,7 +81,7 @@ func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContex
 			_ = message.NakWithDelay(time.Second)
 			return
 		}
-		ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+		ctx, cancel := context.WithTimeout(c.workCtx, 3*time.Second)
 		defer cancel()
 		ctx = WithEventID(ctx, info.EventID)
 		err := sink(ctx, DeadLetter{EventID: info.EventID, EventType: info.EventType, TaskCode: info.TaskCode,
@@ -94,8 +102,7 @@ func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContex
 		if err := message.AckSync(nats.Context(ctx)); err != nil {
 			c.setGenerationError(generation, err)
 		}
-	}, nats.Durable(group), nats.ManualAck(), nats.AckExplicit(), nats.MaxAckPending(1),
-		nats.AckWait(10*time.Second), nats.MaxDeliver(-1), nats.BindStream(cfg.JetStream.Stream))
+	}, gate)
 	if err != nil {
 		return err
 	}

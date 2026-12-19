@@ -177,11 +177,12 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 	if !settings.Enabled {
 		return decision, nil
 	}
-	ipHash := s.privateHash("ip", input.IP)
-	subnetHash := s.privateHash("subnet", subnetForIP(input.IP))
-	deviceHash := s.privateHash("device", input.DeviceID)
-	sessionHash := s.privateHash("session", input.SessionID)
-	profile, profileErr := s.account(ctx, input.UserID, ipHash, deviceHash, input.Action)
+	ip := s.quotaKey("ip", input.IP)
+	device := s.quotaKey("device", input.DeviceID)
+	session := s.quotaKey("session", input.SessionID)
+	ipHash, sessionHash := ip.Current, session.Current
+	profile, profileErr := s.account(ctx, input.UserID, []string{ip.Current, ip.Previous},
+		[]string{device.Current, device.Previous}, input.Action)
 	if profileErr != nil {
 		return decision, profileErr
 	}
@@ -267,9 +268,13 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 
 	policy := policyFor(settings, input.Action, trust, input.RateLimitPercent)
 	if !challengePassed {
-		limited, retry, limitRule := s.applyLimits(ctx, input, policy, ipHash, subnetHash, deviceHash, sessionHash)
-		if limited {
-			decision = Decision{Outcome: Delay, Code: "rate_limited", Message: "请求过于频繁，请稍后重试", RiskScore: max(score, 45), Rules: append(rules, limitRule), RetryAfter: retry}
+		limit, limitRule := s.applyLimits(ctx, input, policy, ip, device, session)
+		if limit.Unavailable {
+			// Infrastructure failures must not count as a user's abuse event.
+			return Decision{}, &querycache.RateLimitError{Result: limit}
+		}
+		if !limit.Allowed {
+			decision = Decision{Outcome: Delay, Code: "rate_limited", Message: "请求过于频繁，请稍后重试", RiskScore: max(score, 45), Rules: append(rules, limitRule), RetryAfter: limit.RetryAfter}
 			return decision, nil
 		}
 	}
@@ -284,6 +289,10 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 	normalized := NormalizeContent(duplicateFingerprintContent(input))
 	if !challengePassed && normalized != "" && len([]rune(normalized)) >= 3 {
 		duplicateScore, duplicateRules, exactDuplicate, duplicateErr := s.duplicateRisk(ctx, input, normalized, ipHash, settings)
+		var rejection *querycache.RateLimitError
+		if errors.As(duplicateErr, &rejection) {
+			return Decision{}, rejection
+		}
 		if duplicateErr == nil {
 			score += duplicateScore
 			rules = append(rules, duplicateRules...)
@@ -358,13 +367,26 @@ func mapDecision(score int, rules []string, settings Settings) Decision {
 	return decision
 }
 
-func (s *Service) applyLimits(ctx context.Context, input Evaluation, policy ActionPolicy, ipHash, subnetHash, deviceHash, sessionHash string) (bool, time.Duration, string) {
+func (s *Service) quotaKey(namespace, value string) querycache.QuotaKey {
+	key := querycache.QuotaKey{Current: s.privateHash(namespace, value)}
+	if previous := s.cfg.IPHashSecretPrevious; previous != "" {
+		key.Previous = privateHashWithKey(previous, namespace, value)
+	}
+	return key
+}
+
+func (s *Service) applyLimits(ctx context.Context, input Evaluation, policy ActionPolicy, ip, device, session querycache.QuotaKey) (querycache.RateLimitResult, string) {
 	limitNamespace := rateLimitNamespace(input)
 	type dimension struct {
-		name, value string
-		multiplier  int
+		name       string
+		key        querycache.QuotaKey
+		multiplier int
 	}
-	dimensions := []dimension{{"user", strconv.FormatInt(input.UserID, 10), 1}, {"session", sessionHash, 1}, {"ip", ipHash, 4}, {"subnet", subnetHash, 8}, {"device", deviceHash, 2}}
+	dimensions := []dimension{
+		{"user", querycache.QuotaKey{Current: strconv.FormatInt(input.UserID, 10)}, 1},
+		{"session", session, 1}, {"ip", ip, 4},
+		{"subnet", s.quotaKey("subnet", subnetForIP(input.IP)), 8}, {"device", device, 2},
+	}
 	checks := []struct {
 		label  string
 		limit  int
@@ -378,22 +400,25 @@ func (s *Service) applyLimits(ctx context.Context, input Evaluation, policy Acti
 			continue
 		}
 		for _, dim := range dimensions {
-			if dim.value == "" || dim.value == "0" {
+			if dim.key.Current == "" || dim.key.Current == "0" {
 				continue
 			}
-			result := s.cache.ConsumeRateLimit(ctx, "abuse:"+limitNamespace+":"+check.label+":"+dim.name+":"+dim.value, check.limit*dim.multiplier, check.window)
+			key := dim.key.WithPrefix("abuse:" + limitNamespace + ":" + check.label + ":" + dim.name + ":")
+			limit := check.limit * dim.multiplier
+			result := s.cache.ConsumeRateLimitPolicyWithKeys(ctx, key, limit, limit, check.window)
 			if !result.Allowed {
-				return true, result.RetryAfter, "rate_" + check.label + "_" + dim.name
+				return result, "rate_" + check.label + "_" + dim.name
 			}
 		}
 	}
 	if policy.ObjectLimit > 0 && input.ObjectKey != "" {
-		result := s.cache.ConsumeRateLimit(ctx, "abuse:"+limitNamespace+":object:"+strconv.FormatInt(input.UserID, 10)+":"+s.privateHash("object", input.ObjectKey), policy.ObjectLimit, time.Duration(policy.ObjectMinutes)*time.Minute)
+		key := s.quotaKey("object", input.ObjectKey).WithPrefix("abuse:" + limitNamespace + ":object:" + strconv.FormatInt(input.UserID, 10) + ":")
+		result := s.cache.ConsumeRateLimitPolicyWithKeys(ctx, key, policy.ObjectLimit, policy.ObjectLimit, time.Duration(policy.ObjectMinutes)*time.Minute)
 		if !result.Allowed {
-			return true, result.RetryAfter, "rate_object_user"
+			return result, "rate_object_user"
 		}
 	}
-	return false, 0, ""
+	return querycache.RateLimitResult{Allowed: true}, ""
 }
 
 func rateLimitNamespace(input Evaluation) string {
@@ -464,19 +489,14 @@ func (s *Service) duplicateRisk(ctx context.Context, input Evaluation, normalize
 	// before either request commits its fingerprint. Redis makes this atomic
 	// across instances; the bounded local cache is the single-instance fallback.
 	if strings.TrimSpace(input.IdempotencyKey) == "" {
-		claimKey := s.privateHash("content-claim", strconv.FormatInt(input.UserID, 10)+":"+input.Action+":"+exact)
-		key := "anti-abuse:content-claim:" + claimKey
+		key := s.quotaKey("content-claim", strconv.FormatInt(input.UserID, 10)+":"+input.Action+":"+exact).WithPrefix("anti-abuse:content-claim:")
 		const window = 30 * time.Second
-		var claimed bool
+		lease, claimed, err := s.cache.ClaimThrottleLeaseWithKeys(ctx, key, window)
+		if err != nil {
+			return 0, nil, false, err
+		}
 		if reservation := input.ConditionalContent; reservation != nil {
-			var err error
-			reservation.lease, claimed, err = s.cache.ClaimThrottleLease(ctx, key, window)
-			if err != nil {
-				// Without an owner token we can still reserve the content until expiry.
-				claimed = s.cache.ClaimThrottle(ctx, key, window)
-			}
-		} else {
-			claimed = s.cache.ClaimThrottle(ctx, key, window)
+			reservation.lease = lease
 		}
 		if !claimed {
 			return 100, []string{"concurrent_exact_duplicate"}, true, nil
@@ -487,8 +507,9 @@ func (s *Service) duplicateRisk(ctx context.Context, input Evaluation, normalize
 	}
 	rows, err := s.db.Query(ctx, `select user_id,exact_hash,simhash from anti_abuse_content_fingerprints
 		where action=$1 and created_at>now()-make_interval(hours=>$2::int)
-		  and (user_id=$3 or ($4<>'' and ip_hash=$4) or ($5<>'' and object_key=$5))
-		order by created_at desc,id desc limit 200`, input.Action, settings.DuplicateWindowHours, input.UserID, ipHash, input.ObjectKey)
+		  and (user_id=$3 or (ip_hash<>'' and ip_hash=any($4::text[])) or ($5<>'' and object_key=$5))
+		order by created_at desc,id desc limit 200`, input.Action, settings.DuplicateWindowHours, input.UserID,
+		s.readHashes("ip", input.IP, ipHash), input.ObjectKey)
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -1027,7 +1048,8 @@ const accountProfileSQL = `select account.created_at,account.email_verified,acco
 			from anti_abuse_restrictions restriction
 			where restriction.lifted_at is null and restriction.starts_at<=now()
 				and (restriction.ends_at is null or restriction.ends_at>now())
-				and (restriction.user_id=account.id or (restriction.ip_hash<>'' and restriction.ip_hash=$2) or (restriction.device_hash<>'' and restriction.device_hash=$3))
+				and (restriction.user_id=account.id or (restriction.ip_hash<>'' and restriction.ip_hash=any($2::text[]))
+					or (restriction.device_hash<>'' and restriction.device_hash=any($3::text[])))
 				and (restriction.mode in ('read_only','temporary_ban','permanent_ban')
 					or restriction.actions&&array[$4,'*']::text[])
 		)
@@ -1042,13 +1064,13 @@ const accountProfileSQL = `select account.created_at,account.email_verified,acco
 	) restriction on true
 	where account.id=$1`
 
-func (s *Service) account(ctx context.Context, userID int64, ipHash, deviceHash, action string) (accountProfile, error) {
+func (s *Service) account(ctx context.Context, userID int64, ipHashes, deviceHashes []string, action string) (accountProfile, error) {
 	if userID <= 0 {
 		return accountProfile{}, pgx.ErrNoRows
 	}
 	// Committed restrictions, including IP and device rules, apply across instances.
 	var profile accountProfile
-	err := s.db.QueryRow(ctx, accountProfileSQL, userID, ipHash, deviceHash, action).Scan(
+	err := s.db.QueryRow(ctx, accountProfileSQL, userID, ipHashes, deviceHashes, action).Scan(
 		&profile.CreatedAt, &profile.EmailVerified, &profile.Status, &profile.Level,
 		&profile.TrustLevel, &profile.RiskScore, &profile.ManuallyTrusted, &profile.ChallengeRequiredUntil,
 		&profile.ReviewRequiredUntil, &profile.RestrictedUntil, &profile.RestrictionMode, &profile.RestrictionEnd,
@@ -1084,11 +1106,25 @@ func (s *Service) pendingReviewCount(ctx context.Context, userID int64) (int, er
 }
 
 func (s *Service) privateHash(namespace, value string) string {
+	return privateHashWithKey(s.cfg.IPHashSecret, namespace, value)
+}
+
+// Only matching existing records may use the previous key. New events,
+// fingerprints and challenges always use privateHash with the current key.
+func (s *Service) readHashes(namespace, value, current string) []string {
+	hashes := []string{current}
+	if previous := s.cfg.IPHashSecretPrevious; previous != "" && strings.TrimSpace(value) != "" {
+		hashes = append(hashes, privateHashWithKey(previous, namespace, value))
+	}
+	return hashes
+}
+
+func privateHashWithKey(key, namespace, value string) string {
 	value = strings.TrimSpace(strings.ToLower(value))
 	if value == "" {
 		return ""
 	}
-	mac := hmac.New(sha256.New, []byte(s.cfg.IPHashSecret))
+	mac := hmac.New(sha256.New, []byte(key))
 	_, _ = mac.Write([]byte(namespace + "\x00" + value))
 	return hex.EncodeToString(mac.Sum(nil))
 }

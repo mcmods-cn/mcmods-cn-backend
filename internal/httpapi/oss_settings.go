@@ -26,10 +26,10 @@ func (s *Server) ossConfigFromSettingsWithQueryer(ctx context.Context, db ossCon
 }
 
 func (s *Server) ossConfigFromSettingsStrictWithQueryer(ctx context.Context, db ossConfigQueryRower) (ossConfigPayload, error) {
-	return readOSSConfig(ctx, db, s.cfg.SettingsEncryptionKey)
+	return readOSSConfig(ctx, db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 }
 
-func readOSSConfig(ctx context.Context, db ossConfigQueryRower, encryptionKey string) (ossConfigPayload, error) {
+func readOSSConfig(ctx context.Context, db ossConfigQueryRower, encryptionKey string, previous ...string) (ossConfigPayload, error) {
 	payload := defaultOSSConfig()
 	var raw []byte
 	err := db.QueryRow(ctx, `select value from system_settings where key = 'oss.aliyun'`).Scan(&raw)
@@ -39,7 +39,7 @@ func readOSSConfig(ctx context.Context, db ossConfigQueryRower, encryptionKey st
 	if err != nil {
 		return ossConfigPayload{}, err
 	}
-	if err := openSettingJSON(encryptionKey, raw, &payload); err != nil {
+	if err := openSettingJSON(encryptionKey, raw, &payload, previous...); err != nil {
 		return ossConfigPayload{}, err
 	}
 	payload = normalizeOSSConfig(payload)

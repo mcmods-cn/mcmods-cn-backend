@@ -4,6 +4,8 @@ import (
 	"context"
 	"log"
 	"time"
+
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -26,25 +28,25 @@ func NewMaintenanceWorker(server *Server) *MaintenanceWorker {
 
 func (worker *MaintenanceWorker) Start(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
-	go func() {
+	lifecycle.Go(ctx, func() {
 		defer close(done)
 		if worker != nil && worker.server != nil && worker.server.db != nil {
 			worker.run(ctx)
 		}
-	}()
+	})
 	return done
 }
 
 func (worker *MaintenanceWorker) run(ctx context.Context) {
-	worker.prune(ctx)
+	lifecycle.Run(ctx, func() { worker.prune(ctx) })
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			worker.prune(ctx)
+			lifecycle.Run(ctx, func() { worker.prune(ctx) })
 		}
 	}
 }
@@ -66,7 +68,7 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 		worker.pruneSkinTextureBlobs,
 		worker.pruneCatalogImportArtifacts,
 	} {
-		if ctx.Err() != nil {
+		if !lifecycle.CanClaim(ctx) {
 			return
 		}
 		pruneCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -94,11 +96,11 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 			select session_hash from user_presence_sessions where last_active_at<now()-interval '1 day' order by last_active_at,session_hash for update skip locked limit $1
 		)`,
 	} {
-		if ctx.Err() != nil {
+		if !lifecycle.CanClaim(ctx) {
 			return
 		}
 		pruneCtx, cancel := context.WithTimeout(ctx, timeout)
-		for batch := 0; batch < maintenanceMaxBatches && pruneCtx.Err() == nil; batch++ {
+		for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(pruneCtx); batch++ {
 			command, err := worker.server.db.Exec(pruneCtx, statement, maintenanceBatchSize)
 			if err != nil {
 				log.Printf("background expiration cleanup failed: %v", err)
@@ -113,7 +115,7 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 }
 
 func (worker *MaintenanceWorker) pruneCatalogImportArtifacts(ctx context.Context) {
-	for batch := 0; batch < maintenanceMaxBatches && ctx.Err() == nil; batch++ {
+	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
 		recovered, err := worker.server.recoverOrphanedCatalogImportArtifacts(ctx)
 		if err != nil {
 			log.Printf("recover orphaned catalog import artifacts: %v", err)
@@ -129,7 +131,7 @@ func (worker *MaintenanceWorker) pruneCatalogImportArtifacts(ctx context.Context
 // the skin history. idx_skin_texture_blobs_unreferenced keeps each batch on the
 // transactionally maintained active_reference_count=0 projection.
 func (worker *MaintenanceWorker) pruneSkinTextureBlobs(ctx context.Context) {
-	for batch := 0; batch < maintenanceMaxBatches && ctx.Err() == nil; batch++ {
+	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
 		tx, err := worker.server.db.Begin(ctx)
 		if err != nil {
 			log.Printf("begin unreferenced skin texture cleanup: %v", err)
@@ -179,7 +181,7 @@ func (worker *MaintenanceWorker) pruneSkinTextureBlobs(ctx context.Context) {
 }
 
 func (worker *MaintenanceWorker) pruneBlueprintUploads(ctx context.Context) {
-	for batch := 0; batch < maintenanceMaxBatches && ctx.Err() == nil; batch++ {
+	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
 		tx, err := worker.server.db.Begin(ctx)
 		if err != nil {
 			log.Printf("begin expired blueprint upload cleanup: %v", err)
@@ -224,7 +226,7 @@ func (worker *MaintenanceWorker) pruneBlueprintUploads(ctx context.Context) {
 }
 
 func (worker *MaintenanceWorker) pruneStickerUploads(ctx context.Context) {
-	for batch := 0; batch < maintenanceMaxBatches && ctx.Err() == nil; batch++ {
+	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
 		tx, err := worker.server.db.Begin(ctx)
 		if err != nil {
 			log.Printf("begin temporary sticker upload cleanup: %v", err)
@@ -276,7 +278,7 @@ func (worker *MaintenanceWorker) pruneStickerUploads(ctx context.Context) {
 }
 
 func (worker *MaintenanceWorker) expireBans(ctx context.Context) {
-	for batch := 0; batch < maintenanceMaxBatches && ctx.Err() == nil; batch++ {
+	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
 		rows, err := worker.server.db.Query(ctx, `with candidates as (
 			select id from ban_records where status='active' and ends_at is not null and ends_at<=now()
 			order by ends_at,id for update skip locked limit $1
@@ -323,7 +325,7 @@ func (worker *MaintenanceWorker) expireBans(ctx context.Context) {
 // durable retries; marking the file deleted immediately also closes the access
 // path before physical deletion succeeds.
 func (worker *MaintenanceWorker) pruneReportEvidence(ctx context.Context) {
-	for batch := 0; batch < maintenanceMaxBatches && ctx.Err() == nil; batch++ {
+	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
 		tx, err := worker.server.db.Begin(ctx)
 		if err != nil {
 			log.Printf("begin report evidence cleanup: %v", err)

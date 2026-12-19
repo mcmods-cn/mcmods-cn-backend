@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -76,11 +77,11 @@ func StartPopularityRefreshScheduler(ctx context.Context, db *pgxpool.Pool) {
 	if db == nil {
 		return
 	}
-	go func() {
-		enqueueTimeDependentStats(ctx, db, true)
-		drainStatsQueues(ctx, db)
-		refreshSiteDailyMetrics(ctx, db, true)
-		refreshSiteCurrentCounters(ctx, db)
+	lifecycle.Go(ctx, func() {
+		lifecycle.Run(ctx, func() { enqueueTimeDependentStats(ctx, db, true) })
+		lifecycle.Run(ctx, func() { drainStatsQueues(ctx, db) })
+		lifecycle.Run(ctx, func() { refreshSiteDailyMetrics(ctx, db, true) })
+		lifecycle.Run(ctx, func() { refreshSiteCurrentCounters(ctx, db) })
 		pollTicker := time.NewTicker(contentStatsPollInterval)
 		decayTicker := time.NewTicker(popularityDecayInterval)
 		siteCounterTicker := time.NewTicker(siteCounterInterval)
@@ -91,19 +92,19 @@ func StartPopularityRefreshScheduler(ctx context.Context, db *pgxpool.Pool) {
 		defer siteMetricsTicker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-lifecycle.Stopping(ctx):
 				return
 			case <-pollTicker.C:
-				drainStatsQueues(ctx, db)
+				lifecycle.Run(ctx, func() { drainStatsQueues(ctx, db) })
 			case <-decayTicker.C:
-				enqueueTimeDependentStats(ctx, db, false)
+				lifecycle.Run(ctx, func() { enqueueTimeDependentStats(ctx, db, false) })
 			case <-siteCounterTicker.C:
-				refreshSiteCurrentCounters(ctx, db)
+				lifecycle.Run(ctx, func() { refreshSiteCurrentCounters(ctx, db) })
 			case <-siteMetricsTicker.C:
-				refreshSiteDailyMetrics(ctx, db, false)
+				lifecycle.Run(ctx, func() { refreshSiteDailyMetrics(ctx, db, false) })
 			}
 		}
-	}()
+	})
 }
 
 func refreshSiteCurrentCounters(ctx context.Context, db *pgxpool.Pool) {
@@ -128,7 +129,7 @@ func refreshSiteDailyMetrics(ctx context.Context, db *pgxpool.Pool, includeToday
 }
 
 func drainStatsQueues(ctx context.Context, db *pgxpool.Pool) {
-	for batch := 0; batch < 8 && ctx.Err() == nil; batch++ {
+	for batch := 0; batch < 8 && lifecycle.CanClaim(ctx); batch++ {
 		tasks, err := claimContentStatsTasks(ctx, db, contentStatsBatchSize)
 		if err != nil {
 			log.Printf("claim content statistics refresh tasks: %v", err)
@@ -143,7 +144,7 @@ func drainStatsQueues(ctx context.Context, db *pgxpool.Pool) {
 			break
 		}
 	}
-	for batch := 0; batch < 4 && ctx.Err() == nil; batch++ {
+	for batch := 0; batch < 4 && lifecycle.CanClaim(ctx); batch++ {
 		tasks, err := claimCommentHeatTasks(ctx, db, contentStatsBatchSize)
 		if err != nil {
 			log.Printf("claim comment heat refresh tasks: %v", err)

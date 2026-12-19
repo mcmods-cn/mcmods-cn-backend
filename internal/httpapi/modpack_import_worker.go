@@ -446,7 +446,7 @@ func downloadProviderArchiveWithClientFactory(ctx context.Context, rawURL, desti
 	if err != nil {
 		return err
 	}
-	response, err := client.Do(request)
+	response, err := doProviderRequest(client, request)
 	if err != nil {
 		return err
 	}

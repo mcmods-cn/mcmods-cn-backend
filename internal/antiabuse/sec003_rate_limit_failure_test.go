@@ -27,8 +27,8 @@ func TestSEC003ExpensiveAnonymousReadFailsClosedWhenSharedRedisFails(t *testing.
 
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	allowed, retryAfter := service.ExpensiveReadLimit(ctx, "catalog-export", "198.51.100.42", 10, time.Hour)
-	if allowed || retryAfter <= 0 {
-		t.Fatalf("expensive anonymous read allowed=%t retryAfter=%s, want fail-closed rejection", allowed, retryAfter)
+	result := service.ExpensiveReadLimit(ctx, "catalog-export", "198.51.100.42", 10, time.Hour)
+	if result.Allowed || !result.Unavailable || result.RetryAfter <= 0 {
+		t.Fatalf("expensive anonymous read = %+v, want fail-closed rejection", result)
 	}
 }

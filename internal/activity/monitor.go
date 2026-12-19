@@ -105,6 +105,9 @@ type ProjectionProcessor interface {
 }
 
 type Options struct {
+	// CanDrain gates durable projection claims. API-only instances still
+	// accept local views and write durable outbox records.
+	CanDrain              func() bool
 	BatchSize             int
 	QueueCapacity         int
 	FlushInterval         time.Duration
@@ -362,6 +365,9 @@ func (m *Monitor) flushAll(ctx context.Context, pending []Event) error {
 }
 
 func (m *Monitor) drainDurable(previousDelay time.Duration) (time.Time, time.Duration) {
+	if m.options.CanDrain != nil && !m.options.CanDrain() {
+		return time.Time{}, 0
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), m.options.WriteTimeout)
 	count, err := m.store.DrainDurable(ctx, m.options.BatchSize)
 	cancel()

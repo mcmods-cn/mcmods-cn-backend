@@ -89,7 +89,7 @@ func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid str
 		if err = verifyClaimedTranslationSourceTx(ctx, tx, actor, preparedAITask{taskType: kind, rawPayload: raw}); err != nil {
 			return "", err
 		}
-		cfg, err := readAIConfigSetting(ctx, tx, s.cfg.SettingsEncryptionKey)
+		cfg, err := readAIConfigSetting(ctx, tx, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 		if err != nil {
 			return "", err
 		}

@@ -3,8 +3,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"mcmods-cn-backend/internal/config"
@@ -12,33 +17,55 @@ import (
 )
 
 func main() {
-	bootstrapAdmin := flag.Bool("bootstrap-admin", false, "create the initial administrator if it has never been bootstrapped")
-	timeout := flag.Duration("timeout", 2*time.Minute, "maximum time for connection, schema checks and data migration")
-	flag.Parse()
-	if flag.NArg() != 0 {
-		log.Fatal("db-initialize does not accept positional arguments")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:])
+	stop()
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print("database baseline is ready")
+}
+
+// The operator command chooses its own action. DB_SCHEMA_MODE controls only
+// normal application startup, so a verify-only deployment can still install.
+func run(parent context.Context, args []string) error {
+	flags := flag.NewFlagSet("db-initialize", flag.ContinueOnError)
+	bootstrapAdmin := flags.Bool("bootstrap-admin", false, "create the initial administrator if it has never been bootstrapped")
+	verify := flags.Bool("verify", false, "check the installed schema in a read-only transaction without installing or upgrading")
+	timeout := flags.Duration("timeout", 2*time.Minute, "maximum time for connection, schema checks and data migration")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("db-initialize does not accept positional arguments")
+	}
+	if *verify && *bootstrapAdmin {
+		return errors.New("-verify cannot be combined with -bootstrap-admin")
 	}
 	if *timeout <= 0 {
-		log.Fatal("timeout must be positive")
+		return errors.New("timeout must be positive")
 	}
 	cfg := config.Load()
 	if err := cfg.Validate(); err != nil {
-		log.Fatalf("invalid application configuration: %v", err)
+		return fmt.Errorf("invalid application configuration: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	ctx, cancel := context.WithTimeout(parent, *timeout)
 	defer cancel()
-	db, err := database.Connect(ctx, cfg)
+	db, err := database.ConnectMaintenance(ctx, cfg)
 	if err != nil {
-		log.Fatalf("connect database: %v", err)
+		return fmt.Errorf("connect database: %w", err)
 	}
 	defer db.Close()
-	if *bootstrapAdmin {
+	switch {
+	case *verify:
+		err = database.VerifySchema(ctx, db)
+	case *bootstrapAdmin:
 		err = database.BootstrapAdmin(ctx, db)
-	} else {
+	default:
 		err = database.InitializeOrUpgrade(ctx, db)
 	}
-	if err != nil {
-		log.Fatalf("initialize database: %v", err)
-	}
-	log.Print("database baseline is ready")
+	return err
 }

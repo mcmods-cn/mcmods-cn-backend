@@ -118,6 +118,13 @@ func TestAuditMSG001And003RealRedisTwoHTTPInstancesColdRestart(t *testing.T) {
 				t.Fatalf("wrong realtime quota rejection: body=%s retryAfter=%q err=%v", body, response.Header.Get("Retry-After"), err)
 			}
 		}
+		if want == http.StatusServiceUnavailable && path == "/api/v1/realtime/events" {
+			body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
+			if err != nil || !strings.Contains(string(body), `"code":"rate_limit_unavailable"`) || response.Header.Get("Retry-After") != "5" {
+				response.Body.Close()
+				t.Fatalf("wrong realtime outage response: body=%s retryAfter=%q err=%v", body, response.Header.Get("Retry-After"), err)
+			}
+		}
 		return response
 	}
 	request := func(index int, path string, want int) *http.Response {
@@ -150,21 +157,24 @@ func TestAuditMSG001And003RealRedisTwoHTTPInstancesColdRestart(t *testing.T) {
 	requestWithToken(0, path, 429, thirdToken).Body.Close()
 	request(0, "/ready", 200).Body.Close()
 	stopRedis()
+	for _, origin := range origins {
+		origin.Config.Handler.(*Server).SampleDependencies(f.ctx)
+	}
 	request(0, "/ready", 503).Body.Close()
 	request(1, "/ready", 503).Body.Close()
-	request(0, path, 429).Body.Close()
-	request(1, path, 429).Body.Close()
-	requestWithToken(1, path, 429, thirdToken).Body.Close()
+	request(0, path, 503).Body.Close()
+	request(1, path, 503).Body.Close()
+	requestWithToken(1, path, 503, thirdToken).Body.Close()
 	assertDurableBudget(4, 2)
 	request(0, "/live", 200).Body.Close()
 	// Cold Redis has lost every shared key. PostgreSQL must reject both a
 	// third/session and a fifth/user while all four established streams live.
 	stopRedis = startAuditRealRedis(t, port)
 	recoveryDeadline := time.Now().Add(5 * time.Second)
-	// Each HTTP instance owns a Redis client. Until that client reconnects,
-	// a quota rejection can also mean its dependency is still unavailable.
+	// Wait for both clients to reconnect before exercising the PostgreSQL fence.
 	for index, origin := range origins {
 		for {
+			origin.Config.Handler.(*Server).SampleDependencies(f.ctx)
 			response, err := origin.Client().Get(origin.URL + "/ready")
 			if err != nil {
 				t.Fatal(err)
@@ -208,7 +218,7 @@ func TestAuditMSG001And003RealRedisTwoHTTPInstancesColdRestart(t *testing.T) {
 	replacement.Body.Close()
 	request(1, "/ready", 200).Body.Close()
 	stopRedis()
-	t.Log("real Redis/two HTTP: original2/session and4/user across2sessions; healthy/outage/cold restart enforce429 code/retry; PostgreSQL durable4→0; replacement200")
+	t.Log("real Redis/two HTTP: 2/session and 4/user, quota 429, outage 503, restored PostgreSQL fence 429, durable leases 4→0, replacement 200")
 }
 
 func TestAuditMSG003OptionalRedisKeepsIndependentReadinessSemantics(t *testing.T) {
@@ -217,6 +227,7 @@ func TestAuditMSG003OptionalRedisKeepsIndependentReadinessSemantics(t *testing.T
 		t.Fatal("optional dependency fixture requires single-instance optional Redis configuration")
 	}
 	f.redis.Close()
+	f.servers[0].SampleDependencies(t.Context())
 	response, err := f.origins[0].Client().Get(f.origins[0].URL + "/ready")
 	if err != nil {
 		t.Fatal(err)

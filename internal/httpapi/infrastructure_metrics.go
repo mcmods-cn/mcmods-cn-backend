@@ -33,7 +33,7 @@ func (s *Server) infrastructureMetrics(w http.ResponseWriter, r *http.Request) {
 	realtimeHealth := s.realtimeHealth(queueStatus)
 	pool := s.db.Stat()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"health":           map[string]any{"liveRequests": s.liveRequests.Load(), "readyRequests": s.readyRequests.Load(), "databasePings": s.databasePings.Load()},
+		"health":           s.HealthMetrics(),
 		"securityVersions": map[string]any{"refreshFailures": s.securityVersionRefreshFailures.Load()},
 		"redis":            s.cache.Metrics(),
 		"accessLogs":       s.accessLogs.Metrics(),

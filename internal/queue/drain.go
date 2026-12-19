@@ -1,0 +1,187 @@
+package queue
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+)
+
+// Options are process policy. A settings reload cannot turn an API instance
+// into a consumer or override the process-wide task budget.
+type Options struct {
+	BroadcastOnly bool
+	MaxConcurrent int
+	CanClaim      func() bool
+}
+
+func (c *Client) canClaimLocked() bool {
+	return !c.closed && !c.stopping && !c.options.BroadcastOnly &&
+		(c.options.CanClaim == nil || c.options.CanClaim())
+}
+
+// Count the entire delivery including its heartbeat, final ACK or dead letter.
+// A generation retired during a reload must also finish using its old socket.
+func (c *Client) beginDelivery(generation uint64) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.canClaimLocked() || generation != c.generation {
+		return nil
+	}
+	group := c.deliveries
+	group.Add(1)
+	return group.Done
+}
+
+func (c *Client) StopClaim() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		return
+	}
+	c.stopping = true
+	close(c.stopClaim)
+	c.notifyCapacityLocked()
+	// Lock ordering mirrors reconfiguration. Do not hold mu while waiting
+	// for a candidate connection or a persistence callback.
+	go func() {
+		<-c.recoveryDone
+		c.reconfigureMu.Lock()
+		current := c.deliveries
+		stopPush(c.push)
+		c.reconfigureMu.Unlock()
+		current.Wait()
+		c.retired.Wait()
+		c.running.Wait()
+		close(c.settled)
+	}()
+}
+
+// CancelWork is the escalation after the soft drain deadline. Leave the
+// transport open while canceled handlers release leases and deliveries settle.
+func (c *Client) CancelWork() {
+	if c != nil {
+		c.StopClaim()
+		c.cancelWork()
+	}
+}
+
+func (c *Client) Wait(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	select {
+	case <-c.settled:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Drain waits for local executors and asynchronously dispatched messages
+// before asking nats.go to drain subscriptions and flush its outbound buffer.
+func (c *Client) Drain(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	c.StopClaim()
+	if err := c.Wait(ctx); err != nil {
+		return err
+	}
+	c.mu.RLock()
+	conn := c.conn
+	c.mu.RUnlock()
+	if conn == nil {
+		return nil
+	}
+	return drainConnection(ctx, conn)
+}
+
+func drainConnection(ctx context.Context, conn *nats.Conn) error {
+	if conn.IsClosed() {
+		return nil
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	if err := conn.FlushWithContext(ctx); err != nil {
+		return err
+	}
+	closed := conn.StatusChanged(nats.CLOSED)
+	if err := conn.Drain(); err != nil && !errors.Is(err, nats.ErrConnectionClosed) {
+		return err
+	}
+	if conn.IsClosed() {
+		return nil
+	}
+	select {
+	case <-closed:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) retire(conn *nats.Conn, deliveries *sync.WaitGroup) {
+	c.retired.Go(func() {
+		deliveries.Wait()
+		if err := drainConnection(c.ctx, conn); err != nil {
+			slog.Warn("retired queue connection could not drain", "error", err)
+			conn.Close()
+		}
+	})
+}
+
+// Binding to a separately provisioned durable keeps subscription.Drain from
+// deleting the shared consumer (and its ACK floor) when its creator exits.
+func (c *Client) bindPush(js nats.JetStreamContext, stream string, policy nats.ConsumerConfig, handle nats.MsgHandler, gate *activationGate) error {
+	info, err := js.ConsumerInfo(stream, policy.Durable)
+	if errors.Is(err, nats.ErrConsumerNotFound) {
+		policy.DeliverSubject = nats.NewInbox()
+		info, err = js.AddConsumer(stream, &policy)
+		if err != nil {
+			// A peer may have created it concurrently. Only bind a compatible durable.
+			var checkErr error
+			info, checkErr = js.ConsumerInfo(stream, policy.Durable)
+			if checkErr != nil {
+				return errors.Join(err, checkErr)
+			}
+		}
+	} else if err != nil {
+		return err
+	}
+	existing := info.Config
+	if existing.FilterSubject != policy.FilterSubject || existing.MaxDeliver != policy.MaxDeliver ||
+		existing.AckPolicy != policy.AckPolicy || existing.DeliverGroup != policy.DeliverGroup ||
+		existing.AckWait != policy.AckWait || policy.MaxAckPending > 0 && existing.MaxAckPending != policy.MaxAckPending ||
+		!slices.Equal(existing.BackOff, policy.BackOff) {
+		return errors.New("existing task consumer has an incompatible delivery policy")
+	}
+	sub, err := js.QueueSubscribe(policy.FilterSubject, policy.DeliverGroup, handle, nats.Bind(stream, policy.Durable), nats.ManualAck(), nats.AckExplicit())
+	if err != nil {
+		return err
+	}
+	if gate != nil {
+		gate.push = append(gate.push, sub)
+	} else {
+		c.push = append(c.push, sub)
+	}
+	return nil
+}
+
+func stopPush(subscriptions []*nats.Subscription) {
+	for _, sub := range subscriptions {
+		if err := sub.Drain(); err != nil && !errors.Is(err, nats.ErrConnectionClosed) && !errors.Is(err, nats.ErrBadSubscription) {
+			slog.Warn("stop queue deliveries", "error", err)
+		}
+	}
+}

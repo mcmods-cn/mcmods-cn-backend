@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/queue"
 )
 
@@ -113,10 +114,11 @@ type AIWorker struct {
 	db                    *pgxpool.Pool
 	queue                 *queue.Client
 	settingsEncryptionKey string
+	previousSettingsKeys  []string
 }
 
-func NewAIWorker(db *pgxpool.Pool, queueClient *queue.Client, settingsEncryptionKey string) *AIWorker {
-	return &AIWorker{db: db, queue: queueClient, settingsEncryptionKey: settingsEncryptionKey}
+func NewAIWorker(db *pgxpool.Pool, queueClient *queue.Client, settingsEncryptionKey string, previous ...string) *AIWorker {
+	return &AIWorker{db: db, queue: queueClient, settingsEncryptionKey: settingsEncryptionKey, previousSettingsKeys: append([]string(nil), previous...)}
 }
 
 func (worker *AIWorker) Start(ctx context.Context) error {
@@ -125,25 +127,10 @@ func (worker *AIWorker) Start(ctx context.Context) error {
 	}
 	// Registration happens before SubscribeTask reports an offline NATS
 	// connection, so the PostgreSQL dispatcher can use the same local handler.
-	_ = worker.queue.SubscribeTask("ai", worker.handleTask)
-	recoveryErr := worker.recoverTasks(ctx)
-	go worker.recoveryLoop(ctx)
-	return recoveryErr
-}
-
-func (worker *AIWorker) recoveryLoop(ctx context.Context) {
-	ticker := time.NewTicker(aiTaskRecoveryInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := worker.recoverTasks(ctx); err != nil {
-				slog.Warn("recover AI task outbox", "error", err)
-			}
-		}
+	if err := worker.queue.SubscribeTask("ai", worker.handleTask); err != nil && !errors.Is(err, queue.ErrTaskDisabled) {
+		slog.Warn("AI task subscription unavailable, recovery pending", "error", err)
 	}
+	return lifecycle.StartRecovery(ctx, "ai", aiTaskRecoveryInterval, worker.recoverTasks)
 }
 
 func (worker *AIWorker) recoverTasks(ctx context.Context) error {
@@ -426,7 +413,7 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "任务类型不能为空")
 		return
 	}
-	cfg, err := readAIConfigFromSettings(r.Context(), s.db, s.cfg.SettingsEncryptionKey)
+	cfg, err := readAIConfigFromSettings(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "AI_SETTINGS_UNAVAILABLE", "AI settings are temporarily unavailable", 0, nil)
 		return

@@ -21,11 +21,11 @@ func (s *Server) sealSystemSetting(payload any) (string, error) {
 }
 
 func (s *Server) openSystemSetting(stored []byte, target any) error {
-	return openSettingJSON(s.cfg.SettingsEncryptionKey, stored, target)
+	return openSettingJSON(s.cfg.SettingsEncryptionKey, stored, target, s.cfg.SettingsEncryptionKeyPrevious)
 }
 
-func openSettingJSON(key string, stored []byte, target any) error {
-	raw, err := security.DecryptSetting(key, stored)
+func openSettingJSON(key string, stored []byte, target any, previous ...string) error {
+	raw, err := security.DecryptSetting(key, stored, previous...)
 	if err != nil {
 		return err
 	}

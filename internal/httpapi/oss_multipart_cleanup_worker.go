@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -49,8 +50,13 @@ func (worker *OSSMultipartCleanupWorker) Start(ctx context.Context) error {
 	if err := worker.validateBucketLifecycle(ctx); err != nil {
 		return err
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 	return nil
+}
+
+// ValidateBucketLifecycle checks upload safety without starting a cleanup worker.
+func (worker *OSSMultipartCleanupWorker) ValidateBucketLifecycle(ctx context.Context) error {
+	return worker.validateBucketLifecycle(ctx)
 }
 
 func (worker *OSSMultipartCleanupWorker) validateBucketLifecycle(ctx context.Context) error {
@@ -96,19 +102,19 @@ func hasBoundedOSSMultipartLifecycle(rules []aliyunoss.LifecycleRule, objectPref
 func (worker *OSSMultipartCleanupWorker) run(ctx context.Context) {
 	ticker := time.NewTicker(ossMultipartCleanupPollInterval)
 	defer ticker.Stop()
-	worker.drain(ctx)
+	lifecycle.Run(ctx, func() { worker.drain(ctx) })
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			worker.drain(ctx)
+			lifecycle.Run(ctx, func() { worker.drain(ctx) })
 		}
 	}
 }
 
 func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
-	for i := 0; i < ossMultipartCleanupBatchSize; i++ {
+	for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
 		more, err := worker.server.recoverOSSByteBindingAttempt(ctx)
 		if err != nil {
 			log.Printf("recover OSS upload byte binding: %v", err)
@@ -118,7 +124,7 @@ func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
 			break
 		}
 	}
-	for i := 0; i < ossMultipartCleanupBatchSize; i++ {
+	for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
 		more, err := worker.server.reconcileOSSByteBindingCleanup(ctx)
 		if err != nil {
 			log.Printf("reconcile OSS upload candidate cleanup: %v", err)
@@ -133,6 +139,9 @@ func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
 		return
 	}
 	for processed := 0; processed < ossMultipartCleanupBatchSize; processed++ {
+		if !lifecycle.CanClaim(ctx) {
+			return
+		}
 		job, err := worker.claim(ctx)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return

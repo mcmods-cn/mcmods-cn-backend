@@ -35,7 +35,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		claims, err := security.ParseToken(s.cfg.JWTSecret, token)
+		claims, err := security.ParseToken(s.cfg.JWTSecret, token, s.cfg.JWTSecretPrevious)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "authentication session has expired")
 			return
@@ -67,7 +67,7 @@ func (s *Server) optionalAuth(next http.HandlerFunc) http.HandlerFunc {
 			s.continueOptionalAuthAsGuest(w, r, next)
 			return
 		}
-		claims, err := security.ParseToken(s.cfg.JWTSecret, token)
+		claims, err := security.ParseToken(s.cfg.JWTSecret, token, s.cfg.JWTSecretPrevious)
 		if err != nil {
 			s.continueOptionalAuthAsGuest(w, r, next)
 			return

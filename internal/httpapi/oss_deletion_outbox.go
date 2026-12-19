@@ -16,6 +16,7 @@ import (
 
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -69,19 +70,19 @@ func (worker *OSSDeletionWorker) Start(ctx context.Context) {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *OSSDeletionWorker) run(ctx context.Context) {
 	ticker := time.NewTicker(ossDeletionPollInterval)
 	defer ticker.Stop()
-	worker.drain(ctx)
+	lifecycle.Run(ctx, func() { worker.drain(ctx) })
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			worker.drain(ctx)
+			lifecycle.Run(ctx, func() { worker.drain(ctx) })
 		}
 	}
 }
@@ -92,6 +93,9 @@ func (worker *OSSDeletionWorker) drain(ctx context.Context) {
 		return
 	}
 	for processed := 0; processed < ossDeletionBatchSize; processed++ {
+		if !lifecycle.CanClaim(ctx) {
+			return
+		}
 		job, err := worker.claim(ctx)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return

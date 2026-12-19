@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -48,19 +49,19 @@ func (worker *OSSRehomeWorker) Start(ctx context.Context) {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *OSSRehomeWorker) run(ctx context.Context) {
 	ticker := time.NewTicker(ossRehomePollInterval)
 	defer ticker.Stop()
-	worker.drain(ctx)
+	lifecycle.Run(ctx, func() { worker.drain(ctx) })
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			worker.drain(ctx)
+			lifecycle.Run(ctx, func() { worker.drain(ctx) })
 		}
 	}
 }
@@ -71,6 +72,9 @@ func (worker *OSSRehomeWorker) drain(ctx context.Context) {
 		return
 	}
 	for processed := 0; processed < ossRehomeBatchSize; processed++ {
+		if !lifecycle.CanClaim(ctx) {
+			return
+		}
 		job, err := worker.claim(ctx)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return

@@ -28,6 +28,10 @@ func (h *localLimitHeap) Pop() any {
 }
 
 func (c *Cache) consumeLocalRateLimit(key string, limit int, window time.Duration) RateLimitResult {
+	return c.consumeLocalRateLimitWithKeys(QuotaKey{Current: key}, limit, window)
+}
+
+func (c *Cache) consumeLocalRateLimitWithKeys(key QuotaKey, limit int, window time.Duration) RateLimitResult {
 	c.limitMu.Lock()
 	defer c.limitMu.Unlock()
 	now := time.Now()
@@ -35,19 +39,33 @@ func (c *Cache) consumeLocalRateLimit(key string, limit int, window time.Duratio
 		expired := heap.Pop(&c.limitExpirations).(*localLimit)
 		delete(c.limits, expired.key)
 	}
-	entry := c.limits[key]
+	var previous *localLimit
+	if key.Previous != "" && key.Previous != key.Current {
+		previous = c.limits[key.Previous]
+	}
+	entry := c.limits[key.Current]
 	if entry == nil {
 		if len(c.limits) >= maxLocalLimits {
 			// Keep the in-use counters until their windows expire.
-			return RateLimitResult{RetryAfter: c.limitExpirations[0].expiresAt.Sub(now), Backend: "local"}
+			return unavailableRateLimit(c.limitExpirations[0].expiresAt.Sub(now))
 		}
-		entry = &localLimit{key: key, expiresAt: now.Add(window)}
-		c.limits[key] = entry
+		entry = &localLimit{key: key.Current, expiresAt: now.Add(window)}
+		if previous != nil && previous.expiresAt.Before(entry.expiresAt) {
+			entry.expiresAt = previous.expiresAt
+		}
+		c.limits[key.Current] = entry
 		heap.Push(&c.limitExpirations, entry)
 	}
 	entry.count++
+	count, expiresAt := entry.count, entry.expiresAt
+	if previous != nil {
+		count += previous.count
+		if previous.expiresAt.After(expiresAt) {
+			expiresAt = previous.expiresAt
+		}
+	}
 	return RateLimitResult{
-		Allowed: entry.count <= limit, Remaining: max(limit-entry.count, 0),
-		RetryAfter: entry.expiresAt.Sub(now), Backend: "local",
+		Allowed: count <= limit, Remaining: max(limit-count, 0),
+		RetryAfter: expiresAt.Sub(now), Backend: "local",
 	}
 }

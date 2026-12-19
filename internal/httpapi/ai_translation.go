@@ -95,7 +95,7 @@ func (worker *AIWorker) prepareTask(
 		taskType != aiTaskNotificationTranslation && taskType != aiTaskContentTranslation {
 		return preparedAITask{}, fmt.Errorf("unsupported AI task type: %s", taskType)
 	}
-	setting, err := readAIConfigSetting(ctx, worker.db, worker.settingsEncryptionKey)
+	setting, err := readAIConfigSetting(ctx, worker.db, worker.settingsEncryptionKey, worker.previousSettingsKeys...)
 	if err != nil {
 		return preparedAITask{}, errors.New("AI provider settings are unavailable")
 	}
@@ -444,7 +444,7 @@ func sendAIJSONRequest(ctx context.Context, endpoint string, headers map[string]
 	if err != nil {
 		return fmt.Errorf("AI provider endpoint is invalid: %w", err)
 	}
-	response, err := client.Do(req)
+	response, err := doProviderRequest(client, req)
 	if err != nil {
 		var requestError *url.Error
 		if errors.As(err, &requestError) {

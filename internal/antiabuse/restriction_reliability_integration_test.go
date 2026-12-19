@@ -101,7 +101,7 @@ func TestAutomaticRestrictionFailsClosedAndRollsBackIntegration(t *testing.T) {
 	if err = service.RecordDecision(ctx, input, decision, HumanCrawler); err != nil {
 		t.Fatal(err)
 	}
-	profile, err := service.account(ctx, userID, "", "", input.Action)
+	profile, err := service.account(ctx, userID, nil, nil, input.Action)
 	if err != nil || restrictionApplies(profile, input.Now) {
 		t.Fatalf("replayed restriction survived administrative lifting: %v %v", profile.RestrictionMode, err)
 	}

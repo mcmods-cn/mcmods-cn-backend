@@ -326,7 +326,7 @@ func natsURLCredentialFlags(raw string) (hasPassword, hasToken bool) {
 }
 
 func (s *Server) getNATSConfig(w http.ResponseWriter, r *http.Request) {
-	setting, err := database.ReadNATSConfig(r.Context(), s.db, s.cfg.NATS, s.cfg.SettingsEncryptionKey)
+	setting, err := database.ReadNATSConfig(r.Context(), s.db, s.cfg.NATS, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取 NATS 配置失败")
 		return
@@ -368,6 +368,13 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "NATS_SETTINGS_UNAVAILABLE", "NATS settings are temporarily unavailable", 0, nil)
 		return
+	}
+	if request.Revision != currentRevision && len(current.Encrypted) == 0 && s.cfg.SettingsEncryptionKeyPrevious != "" {
+		currentRevision, err = natsConfigRevision(current, s.cfg.SettingsEncryptionKeyPrevious)
+		if err != nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "NATS_SETTINGS_UNAVAILABLE", "NATS settings are temporarily unavailable", 0, nil)
+			return
+		}
 	}
 	if request.Revision != currentRevision {
 		writeNATSConfigConflict(w)
@@ -447,7 +454,7 @@ func (s *Server) readNATSCandidateBase(ctx context.Context, claims security.Clai
 	if _, err = resolveNATSWriter(ctx, tx, claims); err != nil {
 		return database.NATSConfigSetting{}, err
 	}
-	return database.ReadNATSConfig(ctx, tx, s.cfg.NATS, s.cfg.SettingsEncryptionKey)
+	return database.ReadNATSConfig(ctx, tx, s.cfg.NATS, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 }
 
 func (s *Server) persistNATSCandidate(ctx context.Context, previous []byte, sealed string, claims security.Claims) ([]byte, error) {

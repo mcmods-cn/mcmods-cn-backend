@@ -86,6 +86,18 @@ func TestYggdrasilRotationAndOrdinarySavesAcrossInstancesIntegration(t *testing.
 		}
 		return metadata.SignaturePublickey, w.Code
 	}
+	initial := read(a)
+	if w := save(a, initial.Revision, "Deployment", false); w.Code != http.StatusOK {
+		t.Fatalf("deployment key save returned %d", w.Code)
+	}
+	var raw []byte
+	if err := base.QueryRow(ctx, `select value from system_settings where key=$1`, yggdrasilSettingKey).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var savedDocument storedYggdrasilSettings
+	if err := a.openSystemSetting(raw, &savedDocument); err != nil || !savedDocument.DeploymentKey || savedDocument.PrivateKeyBase64 != "" {
+		t.Fatalf("ordinary save pinned a deployment key: %v", err)
+	}
 	beforeA, beforeB := read(a), read(b)
 	old, code := publicKey(b)
 	if code != 200 {
@@ -121,6 +133,10 @@ func TestYggdrasilRotationAndOrdinarySavesAcrossInstancesIntegration(t *testing.
 	for _, server := range []*Server{a, b} {
 		if key, status := publicKey(server); status != 200 || key != newKey || read(server).ServerName != "After rotation" {
 			t.Error("ordinary save reverted the key or left a stale administrative view")
+		}
+		runtime, err := server.readYggdrasilRuntime(ctx, server.db)
+		if err != nil || runtime.deploymentKey || runtime.service.previousPublicKeyPEM != old {
+			t.Fatalf("database rotation lost previous public verifier: %v", err)
 		}
 	}
 	// Both writers validated the same revision. The database makes exactly one
@@ -159,6 +175,17 @@ func TestYggdrasilRotationAndOrdinarySavesAcrossInstancesIntegration(t *testing.
 	}
 	if missing := save(a, "", "Missing precondition", false); missing.Code != 428 {
 		t.Errorf("save without revision returned %d", missing.Code)
+	}
+	retire := updateYggdrasilSettingsRequest{
+		yggdrasilSettingsPayload: yggdrasilPayloadFromConfig(cfg.Yggdrasil),
+		Revision:                 read(a).Revision, RetirePreviousKey: true,
+	}
+	retire.PrivateKeyBase64 = ""
+	retired := httptest.NewRecorder()
+	a.updateYggdrasilConfig(retired, newProjectHandlerRequest(t, ctx, actor, http.MethodPut, "/settings", retire))
+	afterRetirement, err := b.readYggdrasilRuntime(ctx, other)
+	if retired.Code != 200 || err != nil || afterRetirement.service.previousPublicKeyPEM != "" || afterRetirement.service.publicKeyPEM != newKey {
+		t.Fatalf("retirement changed the active signer or left the old verifier behind: %d %v", retired.Code, err)
 	}
 	// A node with an incorrect deployment encryption key must not present its
 	// startup key or defaults as the currently active persistent configuration.

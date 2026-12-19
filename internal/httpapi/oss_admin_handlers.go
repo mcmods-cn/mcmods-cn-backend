@@ -844,11 +844,11 @@ func (s *Server) ossDownloadStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ossClient(ctx context.Context) (*aliyunoss.Client, ossConfigPayload, error) {
-	return currentOSSClient(ctx, s.db, s.cfg.SettingsEncryptionKey)
+	return currentOSSClient(ctx, s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 }
 
-func currentOSSClient(ctx context.Context, db ossConfigQueryRower, encryptionKey string) (*aliyunoss.Client, ossConfigPayload, error) {
-	cfg, err := readOSSConfig(ctx, db, encryptionKey)
+func currentOSSClient(ctx context.Context, db ossConfigQueryRower, encryptionKey string, previous ...string) (*aliyunoss.Client, ossConfigPayload, error) {
+	cfg, err := readOSSConfig(ctx, db, encryptionKey, previous...)
 	if err != nil {
 		return nil, ossConfigPayload{}, fmt.Errorf("读取 OSS 配置失败: %w", errOSSConfigurationUnavailable)
 	}
