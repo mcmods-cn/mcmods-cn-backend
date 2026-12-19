@@ -71,9 +71,19 @@ func readOSSConfig(ctx context.Context, db ossConfigQueryRower, encryptionKey st
 	if err != nil {
 		return ossConfigPayload{}, &OSSConfigError{"read_error", err}
 	}
-	if err := openSettingJSON(encryptionKey, raw, &payload, previous...); err != nil {
+	// A stored JSON null or an incomplete document must never inherit the
+	// disabled default, even when the envelope itself decrypts successfully.
+	stored := struct {
+		*ossConfigPayload
+		Enabled *bool `json:"enabled"`
+	}{ossConfigPayload: &payload}
+	if err := openSettingJSON(encryptionKey, raw, &stored, previous...); err != nil {
 		return ossConfigPayload{}, &OSSConfigError{"decrypt_error", err}
 	}
+	if stored.Enabled == nil {
+		return ossConfigPayload{}, &OSSConfigError{"decrypt_error", errors.New("OSS enabled flag missing")}
+	}
+	payload.Enabled = *stored.Enabled
 	payload = normalizeOSSConfig(payload)
 	payload.revision = sha256.Sum256(raw)
 	if payload.DownloadURLTTLMinutes <= 0 {

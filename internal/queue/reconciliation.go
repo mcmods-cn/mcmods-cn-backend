@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"mcmods-cn-backend/internal/config"
@@ -23,18 +24,24 @@ func (c *Client) handleOperation(ctx context.Context, task string, e *EventEnvel
 	if db == nil {
 		return fn(ctx, body)
 	}
-	var skip bool
-	err := db.QueryRow(ctx, `select exists(select 1 from nats_outbox where (event_id=$1 or (subject=$2 and operation_id=$3))
- and (consumed_at is not null or subject<>$2 or event_id<>$1 or operation_id<>$3 or coalesce(nullif(delivery_id,''),event_id)<>$4
- or event_type<>$5 or payload<>$6::jsonb))`, e.EventID, task, e.OperationID, e.DeliveryID, e.EventType, string(body)).Scan(&skip)
-	if err != nil || skip {
+	var current, handled, consistent bool
+	err := db.QueryRow(ctx, `select coalesce(nullif(delivery_id,''),event_id)=$4, consumed_at is not null,
+		subject=$2 and operation_id=$3 and event_type=$5 and payload=$6::jsonb and aggregate_type=$7 and aggregate_id=$8
+		and schema_version=$9 and trace_id=$10 and occurred_at=$11
+		from nats_outbox where event_id=$1`, e.EventID, task, e.OperationID, e.DeliveryID, e.EventType, string(body),
+		e.AggregateType, e.AggregateID, e.SchemaVersion, e.TraceID, e.OccurredAt).Scan(&current, &handled, &consistent)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !consistent {
+		return ErrInvalidEventEnvelope
+	}
+	if err != nil || handled || !current {
 		return err
 	}
 	if err = fn(ctx, body); err != nil {
 		return err
 	}
 	_, err = db.Exec(ctx, `update nats_outbox set consumed_at=now(),check_after=null
- where event_id=$1 and subject=$2 and operation_id=$3 and consumed_at is null`, e.EventID, task, e.OperationID)
+ where event_id=$1 and subject=$2 and operation_id=$3 and consumed_at is null
+ and coalesce(nullif(delivery_id,''),event_id)=$4`, e.EventID, task, e.OperationID, e.DeliveryID)
 	return err
 }
 

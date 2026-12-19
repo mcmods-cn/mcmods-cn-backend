@@ -16,6 +16,7 @@ import (
 	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/jackc/pgx/v5"
 
+	"mcmods-cn-backend/internal/activity"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -398,6 +399,10 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilInternalError(w)
 		return
 	}
+	if err := enqueueLauncherTextureTx(r, tx, userID, profileID); err != nil {
+		writeYggdrasilInternalError(w)
+		return
+	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeYggdrasilInternalError(w)
 		return
@@ -444,7 +449,8 @@ func (s *Server) yggdrasilDeleteTexture(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
-	if _, err = tx.Exec(r.Context(), `delete from player_profile_textures where profile_id=$1 and kind=$2`, profileID, kind); err != nil {
+	removed, err := tx.Exec(r.Context(), `delete from player_profile_textures where profile_id=$1 and kind=$2`, profileID, kind)
+	if err != nil {
 		writeYggdrasilInternalError(w)
 		return
 	}
@@ -454,11 +460,32 @@ func (s *Server) yggdrasilDeleteTexture(w http.ResponseWriter, r *http.Request) 
 		writeYggdrasilInternalError(w)
 		return
 	}
+	if removed.RowsAffected() > 0 {
+		if err = enqueueLauncherTextureTx(r, tx, userID, profileID); err != nil {
+			writeYggdrasilInternalError(w)
+			return
+		}
+	} else {
+		skipRequestActivity(r)
+	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeYggdrasilInternalError(w)
 		return
 	}
 	writeYggdrasilNoContent(w)
+}
+
+// Launcher authentication is independent of website claims. Bind activity
+// to the session revalidated under the profile lock in this transaction.
+func enqueueLauncherTextureTx(r *http.Request, tx pgx.Tx, userID, profileID int64) error {
+	if err := activity.EnqueueDurableTx(r.Context(), tx, activity.Event{
+		UserID: userID, ActionID: activity.ActionEdit, ObjectTypeID: activity.ObjectSkin,
+		ObjectEntityType: "player_profile", ObjectInternalID: profileID, OccurredAt: time.Now().UTC(),
+	}); err != nil {
+		return err
+	}
+	skipRequestActivity(r)
+	return nil
 }
 
 // The caller first locks the user row. Match the refresh/credential lock

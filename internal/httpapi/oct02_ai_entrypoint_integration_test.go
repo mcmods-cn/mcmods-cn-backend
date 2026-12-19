@@ -17,7 +17,7 @@ func TestOCT02AIAdminCreateDeduplicatesConcurrentSourceSnapshotsIntegration(t *t
 	pool := oct02AITestPool(t)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `alter table ai_tasks add column priority integer default 0,add column concurrency_key text,add column queued_at timestamptz;
- create table nats_outbox(event_id text,event_type text,schema_version integer,subject text,aggregate_type text,aggregate_id text,trace_id text,payload jsonb,occurred_at timestamptz,status text,available_at timestamptz)`); err != nil {
+ create table nats_outbox(operation_id text,delivery_id text not null default '',event_id text,event_type text,schema_version integer,subject text,aggregate_type text,aggregate_id text,trace_id text,payload jsonb,occurred_at timestamptz,status text,available_at timestamptz)`); err != nil {
 		t.Fatal(err)
 	}
 	server := &Server{db: pool, cfg: config.Config{SettingsEncryptionKey: "fixture-settings-key-at-least-32-characters"}}

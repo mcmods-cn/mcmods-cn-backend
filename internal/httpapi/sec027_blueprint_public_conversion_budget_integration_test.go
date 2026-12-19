@@ -261,7 +261,7 @@ func newSEC027BlueprintBudgetPool(t *testing.T) *pgxpool.Pool {
 			where status in ('queued','processing');
 		create table nats_outbox (
 			id bigserial primary key,
-			event_id text not null,
+			operation_id text,delivery_id text not null default '',event_id text not null,
 			event_type text not null,
 			schema_version integer not null,
 			subject text not null,

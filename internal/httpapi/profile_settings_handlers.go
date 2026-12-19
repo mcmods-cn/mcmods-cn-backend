@@ -282,7 +282,13 @@ func (s *Server) updateUserProfileSettings(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusConflict, "头像文件状态已变化，请重新提交")
 			return
 		}
-		avatarURL := ossStoredObjectURL(s.ossConfigFromSettingsWithQueryer(r.Context(), tx), file.ObjectKey)
+		cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
+		if configErr != nil {
+			w.Header().Set("Retry-After", "15")
+			writeAPIError(w, 503, OSSFailureState(configErr), "file operations temporarily unavailable", 0, nil)
+			return
+		}
+		avatarURL := ossStoredObjectURL(cfg, file.ObjectKey)
 		if _, err := tx.Exec(
 			r.Context(),
 			`update users set avatar_file_id = $2, avatar_url = $3, updated_at = now() where id = $1`,

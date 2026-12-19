@@ -299,13 +299,31 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 		values($1,'TEST-008 failure','active',$2,$2) returning id`, modID, actorID).Scan(&failedVersionID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `update oss_files set status='active' where id=$1`, sourceFileID); err != nil {
+	// A new upload gets a fresh key. Re-activating the consumed source
+	// would cause the deletion worker to protect it as a live reference.
+	var retrySourceID int64
+	if err = pool.QueryRow(ctx, `insert into oss_files(
+		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
+		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
+		select bucket,endpoint,region,$2,category,source,original_name,source_original_name,
+			content_type,size_bytes,source_size_bytes,sha256,uploader_id,'active','clean'
+		from oss_files where id=$1 and status='deleted' returning id`,
+		sourceFileID, "mcmods/test008/retry-"+nonce+".json").Scan(&retrySourceID); err != nil {
+		t.Fatal(err)
+	}
+	retryPackageID := newExportID()
+	if _, err = pool.Exec(ctx, `insert into catalog_import_packages(
+		id,sha256,archive_file_id,archive_name,schema_version,exporter_version,minecraft_version,loader,
+		manifest,namespaces,profile,uploaded_by)
+		select $1,sha256,$2,archive_name,schema_version,exporter_version,minecraft_version,loader,
+			manifest,namespaces,profile,uploaded_by from catalog_import_packages
+		where id=(select package_id from catalog_import_jobs where id=$3)`, retryPackageID, retrySourceID, jobID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `insert into catalog_import_jobs(
 		id,mod_id,package_id,target_version_id,importer_version,status,progress,current_stage,created_by,requested_publication_mode)
-		select $1,mod_id,package_id,$3,importer_version,'queued',0,'queued',created_by,requested_publication_mode
-		from catalog_import_jobs where id=$2`, failedJobID, jobID, failedVersionID); err != nil {
+		select $1,mod_id,$4,$3,importer_version,'queued',0,'queued',created_by,requested_publication_mode
+		from catalog_import_jobs where id=$2`, failedJobID, jobID, failedVersionID, retryPackageID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `alter table catalog_import_job_artifacts add constraint test008_reject_activation

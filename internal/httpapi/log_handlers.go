@@ -19,6 +19,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"mcmods-cn-backend/internal/database"
 
 	"mcmods-cn-backend/internal/runtimelog"
 )
@@ -282,7 +285,13 @@ func (s *Server) updateLogConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "日志清理配置格式不正确")
 		return
 	}
-	_, err = s.db.Exec(
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "failed to start log configuration update")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	_, err = tx.Exec(
 		r.Context(),
 		`insert into system_settings (key, value, updated_by, updated_at)
 		 values ('logs.retention', $1::jsonb, $2, now())
@@ -291,6 +300,16 @@ func (s *Server) updateLogConfig(w http.ResponseWriter, r *http.Request) {
 		string(raw),
 		currentClaims(r).Subject,
 	)
+	if err == nil {
+		_, err = tx.Exec(r.Context(), `insert into app_logs(category,level,actor_id,action,target,payload)
+			values ('admin_operation','info',$1,'update_log_retention','logs.retention',$2::jsonb)`, currentClaims(r).Subject, string(raw))
+	}
+	if err == nil {
+		err = enqueueRequestActivityTx(r, tx)
+	}
+	if err == nil {
+		err = tx.Commit(r.Context())
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "保存日志清理配置失败")
 		return
@@ -340,7 +359,7 @@ func (s *Server) writeAppLog(ctx context.Context, category string, level string,
 	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_, _ = s.db.Exec(
+	_, err := s.db.Exec(
 		timeoutCtx,
 		`insert into app_logs (category, level, actor_id, action, target, ip, user_agent, method, path, status, latency_ms, payload)
 		 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)`,
@@ -357,6 +376,10 @@ func (s *Server) writeAppLog(ctx context.Context, category string, level string,
 		latency.Milliseconds(),
 		string(raw),
 	)
+	if err != nil {
+		s.appLogFailures.Add(1)
+		slog.Error("application log write failed", "error_code", "app_log_write_failed", "category", category)
+	}
 }
 
 func (s *Server) querySimpleRows(r *http.Request, sql string, args ...any) ([]map[string]any, error) {
@@ -508,16 +531,19 @@ func (s *Server) cleanupLogs(ctx context.Context, cfg logRetentionConfig) (map[s
 	}
 	failedCategories := make([]string, 0)
 	failures := make([]error, 0)
-	for _, statement := range logCleanupStatements(cfg, logCleanupBatchSize) {
-		tag, err := s.db.Exec(ctx, statement.SQL, statement.Args...)
-		if err != nil {
-			failedCategories = append(failedCategories, statement.Label)
-			failures = append(failures, fmt.Errorf("%s: %w", statement.Label, err))
-			continue
+	err := database.WithAdvisoryLock(ctx, s.db, "mcmods-log-retention", true, func(conn *pgxpool.Conn) error {
+		for _, statement := range logCleanupStatements(cfg, logCleanupBatchSize) {
+			tag, err := conn.Exec(ctx, statement.SQL, statement.Args...)
+			if err != nil {
+				failedCategories = append(failedCategories, statement.Label)
+				failures = append(failures, fmt.Errorf("%s: %w", statement.Label, err))
+				continue
+			}
+			deleted[statement.Label] = tag.RowsAffected()
 		}
-		deleted[statement.Label] = tag.RowsAffected()
-	}
-	return deleted, failedCategories, errors.Join(failures...)
+		return errors.Join(failures...)
+	})
+	return deleted, failedCategories, err
 }
 
 func boundedLimit(raw string, fallback int, max int) int {

@@ -50,7 +50,7 @@ func TestSEC002GoDependencyAuditIsAnArchivedReleaseGate(t *testing.T) {
 			toolchain = strings.TrimSpace(value)
 		}
 	}
-	if version.Compare(toolchain, "go1.26.11") < 0 ||
+	if version.Compare(toolchain, "go1.26.12") < 0 ||
 		!strings.Contains(module, "golang.org/x/image v0.45.0") ||
 		!strings.Contains(module, "github.com/klauspost/compress v1.18.7") {
 		t.Error("go.mod must retain the toolchain, image decoder, and compression security floors established by SEC-002")

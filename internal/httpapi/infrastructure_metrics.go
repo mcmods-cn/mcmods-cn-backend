@@ -293,11 +293,11 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	var eventID, eventType, subject, stage, operation string
+	var eventID, eventType, subject, stage, operation, delivery string
 	var payload []byte
 	var replayedAt *time.Time
-	err = tx.QueryRow(r.Context(), `select event_id,event_type,subject,payload,failure_stage,replayed_at,coalesce(operation_id,event_id)
-		from dead_letter_events where id=$1 for update`, id).Scan(&eventID, &eventType, &subject, &payload, &stage, &replayedAt, &operation)
+	err = tx.QueryRow(r.Context(), `select event_id,event_type,subject,payload,failure_stage,replayed_at,coalesce(operation_id,event_id),coalesce(nullif(delivery_id,''),event_id)
+		from dead_letter_events where id=$1 for update`, id).Scan(&eventID, &eventType, &subject, &payload, &stage, &replayedAt, &operation, &delivery)
 	if err == pgx.ErrNoRows {
 		writeError(w, http.StatusNotFound, "dead letter not found")
 		return
@@ -310,7 +310,7 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "dead letter was already replayed")
 		return
 	}
-	if err = restoreDeadLetter(r.Context(), tx, eventID, operation, eventType, subject, stage, payload); err != nil {
+	if err = restoreDeadLetter(r.Context(), tx, eventID, operation, delivery, eventType, subject, stage, payload); err != nil {
 		switch {
 		case errors.Is(err, errReplayBlocked):
 			writeAPIError(w, http.StatusConflict, "REPLAY_BLOCKED", "operation already handled, unverifiable or requires reconciliation", 0, nil)
@@ -331,6 +331,10 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to commit dead letter replay")
 		return
 	}
+	if err = enqueueRequestActivityTx(r, tx); err != nil {
+		writeError(w, 500, "failed to persist replay activity")
+		return
+	}
 	if err = tx.Commit(r.Context()); err != nil {
 		slog.Error("failed to commit dead letter replay", "dead_letter_id", id, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to commit dead letter replay")
@@ -341,10 +345,10 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 
 var errReplayBlocked = errors.New("operation cannot be replayed")
 
-func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, kind, task, stage string, payload []byte) error {
+func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, previousDelivery, kind, task, stage string, payload []byte) error {
 	var handled bool
 	if err := tx.QueryRow(ctx, `select exists(select 1 from processed_events where event_id=any($1)
- and (consumer like 'notifications.%' or (consumer='notification.email' and event_type<>'smtp.rejected'))) or
+ and not (consumer='notification.email' and event_type='explicitly_rejected')) or
  exists(select 1 from nats_outbox where subject=$2 and coalesce(operation_id,event_id)=$3 and (event_id<>$4 or consumed_at is not null))`, []string{id, op}, task, op, id).Scan(&handled); err != nil {
 		return err
 	}
@@ -354,7 +358,7 @@ func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, kind, task, stage
 	if stage == "publish" {
 		tag, err := tx.Exec(ctx, `update nats_outbox set status='pending',published_at=null,attempts=0,last_error='',
  available_at=now(),locked_at=null,locked_by='',updated_at=now() where event_id=$1 and status='dead' and subject=$2 and event_type=$3
- and consumed_at is null and coalesce(operation_id,event_id)=$4`, id, task, kind, op)
+ and consumed_at is null and coalesce(operation_id,event_id)=$4 and payload=$5::jsonb and coalesce(nullif(delivery_id,''),event_id)=$6`, id, task, kind, op, string(payload), previousDelivery)
 		if err != nil {
 			return err
 		}
@@ -364,7 +368,7 @@ func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, kind, task, stage
 		return nil
 	}
 	body, e, err := queue.UnwrapEvent(payload)
-	if err != nil || stage != "consumer:"+task || e.EventID != id || e.OperationID != op || e.EventType != kind {
+	if err != nil || stage != "consumer:"+task || e.EventID != id || e.OperationID != op || e.DeliveryID != previousDelivery || e.EventType != kind {
 		return errReplayBlocked
 	}
 	// Only the broker deduplication key changes. The immutable business operation
@@ -373,14 +377,13 @@ func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, kind, task, stage
 	if err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `insert into nats_outbox(event_id,operation_id,delivery_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at)
- values($1,$2,$3,$4,1,$5,$6,$7,$8,$9::jsonb,$10,'pending',now())
- on conflict(event_id) do update set delivery_id=$3,status='pending',attempts=0,available_at=now(),published_at=null,
+	// A DLQ payload is evidence, never authority to manufacture a new intent.
+	tag, err := tx.Exec(ctx, `update nats_outbox set delivery_id=$3,status='pending',attempts=0,available_at=now(),published_at=null,
  check_after=null,last_error='',locked_at=null,locked_by='',updated_at=now()
- where nats_outbox.status in ('published','dead') and nats_outbox.consumed_at is null
- and coalesce(nats_outbox.operation_id,nats_outbox.event_id)=$2 and coalesce(nullif(nats_outbox.delivery_id,''),nats_outbox.event_id)=$11
- and nats_outbox.subject=$5 and nats_outbox.event_type=$4 and nats_outbox.aggregate_type=$6 and nats_outbox.aggregate_id=$7 and nats_outbox.payload=$9::jsonb`,
-		id, op, delivery, kind, task, e.AggregateType, e.AggregateID, e.TraceID, string(body), e.OccurredAt, e.DeliveryID)
+ where event_id=$1 and operation_id=$2 and status in ('published','dead') and consumed_at is null
+ and coalesce(nullif(delivery_id,''),event_id)=$11 and subject=$5 and event_type=$4
+ and aggregate_type=$6 and aggregate_id=$7 and trace_id=$8 and payload=$9::jsonb and occurred_at=$10 and schema_version=$12`,
+		id, op, delivery, kind, task, e.AggregateType, e.AggregateID, e.TraceID, string(body), e.OccurredAt, e.DeliveryID, e.SchemaVersion)
 	if err != nil {
 		return err
 	}
@@ -405,6 +408,10 @@ func (s *Server) CollectGlobal(ctx context.Context, conn *pgxpool.Conn) (observa
 	if stream := s.queue.StreamUsage(ctx); stream != nil {
 		v["stream_bytes"] = float64(stream.Bytes)
 		v["stream_max_bytes"] = float64(stream.MaxBytes)
+		if dead := stream.DeadLetter; dead != nil {
+			v["dlq_stream_bytes"] = float64(dead.Bytes)
+			v["dlq_stream_max_bytes"] = float64(dead.MaxBytes)
+		}
 	}
 	return v, nil
 }
@@ -432,6 +439,6 @@ func (s *Server) ProcessMetrics() observability.Values {
 		"cache_hits_total": float64(c.Hits), "cache_misses_total": float64(c.Misses), "cache_errors_total": float64(c.Errors), "cache_origin_total": float64(c.PostgresLoads), "unread_drift_total": float64(c.UnreadDrifts),
 		"search_ready": observability.Bool(s.search.Ready()), "search_fallback_total": float64(searchFallbacks.Load()), "search_busy_total": float64(searchRejected.Load()), "search_timeout_total": float64(searchTimeouts.Load()),
 		"queue_connected": observability.Bool(q.Connected), "queue_paused": observability.Bool(q.DispatchPaused), "queue_recovering": observability.Bool(q.Recovering),
-		"oss_blocked": observability.Bool(s.cfg.OSSGate.Blocked()), "access_dropped_total": float64(logs.OverflowDropped + logs.Failed), "activity_dropped_total": float64(a.DroppedBestEffort), "activity_enqueue_failed_total": float64(a.DurableEnqueueFailures),
+		"oss_blocked": observability.Bool(s.cfg.OSSGate.Blocked()), "app_log_failures_total": float64(s.appLogFailures.Load()), "access_dropped_total": float64(logs.OverflowDropped + logs.Failed), "activity_dropped_total": float64(a.DroppedBestEffort), "activity_enqueue_failed_total": float64(a.DurableEnqueueFailures),
 	}
 }

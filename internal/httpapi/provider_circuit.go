@@ -117,7 +117,10 @@ func doProviderRequest(client *http.Client, req *http.Request) (*http.Response, 
 	canceled := func() bool { return errors.Is(req.Context().Err(), context.Canceled) }
 	response, err := client.Do(req)
 	if err != nil {
-		finish(true, canceled())
+		// Client.Do returns both a response and an error when CheckRedirect
+		// rejects a hop. This is a local policy decision, independent of
+		// upstream availability. Leave the origin's failure count unchanged.
+		finish(true, canceled() || response != nil)
 		return response, err
 	}
 	// Include stalled response bodies, not just the time to receive headers.

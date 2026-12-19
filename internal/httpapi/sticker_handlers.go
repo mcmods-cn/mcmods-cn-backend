@@ -862,7 +862,10 @@ func (s *Server) persistSanitizedStickerImage(ctx context.Context, image sticker
 	if image.ContentType == "image/gif" {
 		extension = ".gif"
 	}
-	cfg := s.ossConfigFromSettings(ctx)
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, s.db)
+	if err != nil {
+		return image, err
+	}
 	objectKey := buildOSSObjectKeyForFile(cfg.Prefix, path.Join("stickers", "derived", packCode, code), code+extension)
 	fileID, err := s.writeGeneratedOSSObject(ctx, objectKey, code+extension, image.ContentType, image.SanitizedData, uploaderID, "sticker_derived")
 	if err != nil {

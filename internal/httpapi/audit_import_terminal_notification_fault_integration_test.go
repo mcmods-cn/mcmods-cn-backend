@@ -21,7 +21,7 @@ func auditImportTerminalFacts(t *testing.T, f auditFixGRFixture) map[string]stri
 }
 
 func TestAuditCMP003FailureAndStalledNotificationIntentsAreAtomicIntegration(t *testing.T) {
-	for _, mode := range []string{"worker-failure", "stalled-http"} {
+	for _, mode := range []string{"worker-failure", "stalled-http", "stalled-worker"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAuditFixGRFixture(t)
 			job := f.job(t, f.upload(t, auditFixGRZip(t, nil)))
@@ -29,9 +29,19 @@ func TestAuditCMP003FailureAndStalledNotificationIntentsAreAtomicIntegration(t *
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode == "stalled-http" {
+			path := "/api/v1/mods/audit-gr-" + f.modCode + "/export-imports/" + job.ID
+			if mode != "worker-failure" {
 				if _, err = f.db.Exec(f.ctx, `update catalog_import_jobs set heartbeat_at=now()-interval '6 minutes' where id=$1`, job.ID); err != nil {
 					t.Fatal(err)
+				}
+				// A readable archive remains eligible for automatic recovery.
+				live := auditImportTerminalFacts(t, f)
+				f.require(t, f.editor, "GET", path, nil, 200)
+				auditFixRequireProjectFactsUnchanged(t, live, auditImportTerminalFacts(t, f))
+				if tag, retireErr := f.db.Exec(f.ctx, `update oss_files set status='deleted'
+					where id=(select p.archive_file_id from catalog_import_packages p
+						join catalog_import_jobs j on j.package_id=p.id where j.id=$1)`, job.ID); retireErr != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("retire immutable source: %v", retireErr)
 				}
 			}
 			if _, err = f.db.Exec(f.ctx, `create function audit_terminal_notify_fault() returns trigger language plpgsql as $$ begin if new.payload->>'templateKey'='mod_import_failure' then raise exception 'AUDIT_TERMINAL_NOTIFICATION_UNAVAILABLE' using errcode='XX001',constraint='audit_terminal_notification_intent';end if;return new;end $$;create trigger audit_terminal_notify_fault before insert on nats_outbox for each row execute function audit_terminal_notify_fault()`); err != nil {
@@ -41,9 +51,11 @@ func TestAuditCMP003FailureAndStalledNotificationIntentsAreAtomicIntegration(t *
 			failure := errors.New("Synthetic controlled import failure")
 			if mode == "worker-failure" {
 				err = f.server.failModExportJob(job.ID, runToken, "import_failed", failure)
+			} else if mode == "stalled-worker" {
+				err = f.server.recoverStaleModExportJobs(f.ctx)
 			} else {
 				var updated bool
-				updated, err = f.server.markStalledModExportJob(f.ctx, job.ID, f.modID)
+				updated, err = f.server.markStalledModExportJob(f.ctx, job.ID, f.modID, f.userIDs[f.editor])
 				if updated {
 					t.Fatal("stalled fact committed while notification intent unavailable")
 				}
@@ -53,7 +65,6 @@ func TestAuditCMP003FailureAndStalledNotificationIntentsAreAtomicIntegration(t *
 				t.Fatalf("terminal path reached unrelated failure: %v", err)
 			}
 			auditFixRequireProjectFactsUnchanged(t, before, auditImportTerminalFacts(t, f))
-			path := "/api/v1/mods/audit-gr-" + f.modCode + "/export-imports/" + job.ID
 			if mode == "stalled-http" {
 				raw := f.require(t, f.editor, "GET", path, nil, 500)
 				if !strings.Contains(string(raw), "Failed to inspect the import job") {
@@ -70,6 +81,12 @@ func TestAuditCMP003FailureAndStalledNotificationIntentsAreAtomicIntegration(t *
 				}
 				if err = f.server.failModExportJob(job.ID, runToken, "import_failed", failure); err != nil {
 					t.Fatal(err)
+				}
+			} else if mode == "stalled-worker" {
+				for range 2 {
+					if err = f.server.recoverStaleModExportJobs(f.ctx); err != nil {
+						t.Fatal(err)
+					}
 				}
 			} else {
 				f.require(t, f.editor, "GET", path, nil, 200)

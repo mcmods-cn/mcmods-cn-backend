@@ -69,7 +69,7 @@ func TestAdminDeadLetterReplayRestoresPublishAndConsumerFailuresIntegration(t *t
 	}
 
 	originalEnvelope := queue.EventEnvelope{
-		EventID: "consumer-event", EventType: "test.consume", SchemaVersion: 1,
+		EventID: "consumer-event", OperationID: "original-operation", DeliveryID: "original-delivery", EventType: "test.consume", SchemaVersion: 1,
 		OccurredAt: time.Now().UTC(), AggregateType: "test", AggregateID: "consumer",
 		TraceID: "trace-consumer", Payload: json.RawMessage(`{"recover":true}`),
 	}
@@ -78,9 +78,39 @@ func TestAdminDeadLetterReplayRestoresPublishAndConsumerFailuresIntegration(t *t
 		t.Fatal(err)
 	}
 	var consumerDeadLetterID int64
-	if err = pool.QueryRow(ctx, `insert into dead_letter_events(event_id,event_type,subject,payload,failure_stage,attempts,last_error)
-		values($1,$2,'consumer_task',$3::jsonb,'consumer:consumer_task',3,'consumer failed') returning id`,
-		originalEnvelope.EventID, originalEnvelope.EventType, string(originalRaw)).Scan(&consumerDeadLetterID); err != nil {
+	if err = pool.QueryRow(ctx, `insert into dead_letter_events(event_id,event_type,subject,payload,failure_stage,attempts,last_error,operation_id,delivery_id)
+		values($1,$2,'consumer_task',$3::jsonb,'consumer:consumer_task',3,'consumer failed',$4,$5) returning id`,
+		originalEnvelope.EventID, originalEnvelope.EventType, string(originalRaw), originalEnvelope.OperationID, originalEnvelope.DeliveryID).Scan(&consumerDeadLetterID); err != nil {
+		t.Fatal(err)
+	}
+	if got := replayDeadLetter(t, server, consumerDeadLetterID, 1001); got.Code != 409 {
+		t.Fatalf("unverifiable consumer intent HTTP %d", got.Code)
+	}
+	if _, err = pool.Exec(ctx, `insert into nats_outbox(event_id,operation_id,delivery_id,event_type,subject,aggregate_type,aggregate_id,trace_id,payload,status,occurred_at)
+		values($1,$2,$3,$4,'consumer_task','test','consumer',$5,$6,'published',$7)`, originalEnvelope.EventID, originalEnvelope.OperationID, originalEnvelope.DeliveryID, originalEnvelope.EventType, originalEnvelope.TraceID, originalEnvelope.Payload, originalEnvelope.OccurredAt); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ change, reset string }{
+		{"update nats_outbox set status='pending' where event_id='consumer-event'", "update nats_outbox set status='published' where event_id='consumer-event'"},
+		{"update nats_outbox set consumed_at=now()", "update nats_outbox set consumed_at=null"},
+		{"update nats_outbox set payload='{}'", `update nats_outbox set payload='{"recover":true}' where event_id='consumer-event'`},
+		{"update nats_outbox set trace_id='mismatch'", "update nats_outbox set trace_id='trace-consumer' where event_id='consumer-event'"},
+		{"update dead_letter_events set failure_stage='consumer:unknown' where event_id='consumer-event'", "update dead_letter_events set failure_stage='consumer:consumer_task' where event_id='consumer-event'"},
+		{"insert into processed_events values('notification.email','original-operation','accepted')", "delete from processed_events"},
+		{"insert into processed_events values('notification.email','original-operation','reconcile_required')", "delete from processed_events"},
+		{"insert into processed_events values('consumer_task','consumer-event','applied')", "delete from processed_events"},
+	} {
+		if _, err = pool.Exec(ctx, tc.change); err != nil {
+			t.Fatal(err)
+		}
+		if got := replayDeadLetter(t, server, consumerDeadLetterID, 1001); got.Code != 409 {
+			t.Fatalf("%s: unexpected HTTP %d", tc.change, got.Code)
+		}
+		if _, err = pool.Exec(ctx, tc.reset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = pool.Exec(ctx, "insert into processed_events values('notification.email','original-operation','explicitly_rejected')"); err != nil {
 		t.Fatal(err)
 	}
 	consumerResponse := replayDeadLetter(t, server, consumerDeadLetterID, 1001)
@@ -98,6 +128,10 @@ func TestAdminDeadLetterReplayRestoresPublishAndConsumerFailuresIntegration(t *t
 	}
 	if !consumerPayload.Data.Queued || consumerPayload.Data.EventID == "" || consumerPayload.Data.EventID != originalEnvelope.EventID {
 		t.Fatalf("consumer replay must preserve the original event identity: %#v", consumerPayload)
+	}
+	var operation, delivery string
+	if err = pool.QueryRow(ctx, "select operation_id,delivery_id from nats_outbox where event_id=$1", originalEnvelope.EventID).Scan(&operation, &delivery); err != nil || operation != originalEnvelope.OperationID || delivery == "" || delivery == originalEnvelope.DeliveryID || delivery == originalEnvelope.EventID {
+		t.Fatalf("incorrect replay identity %q %q: %v", operation, delivery, err)
 	}
 	var eventType, subject, aggregateType, aggregateID, traceID, status string
 	var payload []byte

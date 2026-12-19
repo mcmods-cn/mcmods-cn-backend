@@ -1,6 +1,9 @@
 package httpapi
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
 	"testing"
 
@@ -67,6 +70,44 @@ func TestAuditFixCMP003AITaskActivityAndDeliveryCreationIdempotencyIntegration(t
 	if got := auditFixActivityIntentCount(t, f, f.editor, activity.ActionCreate, activity.ObjectTask); got != 1 {
 		t.Fatalf("new task intents=%d", got)
 	}
+	// Bind the HTTP key to the existing in-flight task, then exercise the
+	// request ledger separately from concurrency-key deduplication.
+	keyed := func(want int) []byte {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(f.ctx, http.MethodPost, f.origin.URL+"/api/v1/admin/ai/tasks", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+f.editor)
+		req.Header.Set("Idempotency-Key", "owned-ai-replay")
+		resp, err := f.origin.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		got, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil || resp.StatusCode != want {
+			t.Fatalf("keyed AI HTTP %d, want %d: %s, %v", resp.StatusCode, want, got, err)
+		}
+		return got
+	}
+	for range 2 {
+		got := decodeTEST022Data[struct {
+			ID string `json:"id"`
+		}](t, keyed(202))
+		if got.ID != first.ID {
+			t.Fatal("keyed replay changed original task")
+		}
+	}
+	body["concurrencyKey"] = "other-intent"
+	if !bytes.Contains(keyed(409), []byte("AI_IDEMPOTENCY_CONFLICT")) {
+		t.Fatal("intent conflict failed at unrelated boundary")
+	}
+	body["concurrencyKey"] = "actual-business-create"
 	// Idempotent HTTP replay returns the existing UID and cannot create another
 	// task, publisher envelope or creation reward, even if activity storage is down.
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], true)

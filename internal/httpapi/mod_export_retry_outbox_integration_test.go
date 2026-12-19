@@ -84,7 +84,7 @@ func TestModExportRetryAndRecoveryCreateAtomicOutboxAttempts(t *testing.T) {
 		created_by bigint,started_at timestamptz,finished_at timestamptz,heartbeat_at timestamptz,
 		run_token text not null default '',updated_at timestamptz not null default now());
 		create temp table nats_outbox(
-		id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null default 1,
+		id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 		subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',
 		payload jsonb not null,occurred_at timestamptz not null default now(),status text not null default 'pending',
 		available_at timestamptz not null default now(),created_at timestamptz not null default now());

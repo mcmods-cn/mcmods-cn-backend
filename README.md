@@ -6,7 +6,7 @@
 
 ## 本地启动
 
-使用 [go.mod](go.mod) 声明的 Go 1.26.11 工具链。CI 采用 PostgreSQL 18.6。开发者可以用仓库脚本启动独立的 PostgreSQL、Redis 和带 JetStream 的 NATS。首次运行需要 Python 3.9+、本机 Docker daemon 以及下载固定镜像的权限。
+使用 [go.mod](go.mod) 声明的 Go 1.26.12 工具链。CI 采用 PostgreSQL 18.6。开发者可以用仓库脚本启动独立的 PostgreSQL、Redis 和带 JetStream 的 NATS。首次运行需要 Python 3.9+、本机 Docker daemon 以及下载固定镜像的权限。
 
 ```sh
 go version

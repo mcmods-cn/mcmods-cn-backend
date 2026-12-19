@@ -57,6 +57,14 @@ func TestOCT02CYggdrasilTextureUploadRejectsRevocationDuringBodyReadIntegration(
 	if err = writer.Close(); err != nil {
 		t.Fatal(err)
 	}
+	countEvents := func() int {
+		var count int
+		if err := f.db.QueryRow(f.ctx, `select count(*) from activity_event_outbox where user_id=$1 and object_entity_type='player_profile' and object_internal_id=$2`, userID, profileID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	wantEvents := countEvents()
 	for _, tc := range []struct {
 		profileVisibility, assetVisibility string
 		status                             int
@@ -84,8 +92,28 @@ func TestOCT02CYggdrasilTextureUploadRejectsRevocationDuringBodyReadIntegration(
 		if err = f.db.QueryRow(f.ctx, `select count(*) from player_profile_textures where profile_id=$1`, profileID).Scan(&equipped); err != nil || (equipped == 1) != (tc.status == http.StatusNoContent) {
 			t.Fatalf("equipped=%d err=%v", equipped, err)
 		}
-		if _, err = f.db.Exec(f.ctx, `delete from player_profile_textures where profile_id=$1`, profileID); err != nil {
-			t.Fatal(err)
+		if tc.status == http.StatusNoContent {
+			wantEvents++
+		}
+		if got := countEvents(); got != wantEvents {
+			t.Fatalf("set activity %d want %d", got, wantEvents)
+		}
+		for range 2 {
+			remove := httptest.NewRequest(http.MethodDelete, request.URL.Path, nil).WithContext(f.ctx)
+			remove.SetPathValue("uuid", profile.UUID)
+			remove.SetPathValue("textureType", "skin")
+			remove.Header.Set("Authorization", "Bearer "+accessToken)
+			rr := httptest.NewRecorder()
+			f.server.yggdrasilDeleteTexture(rr, remove)
+			if rr.Code != http.StatusNoContent {
+				t.Fatalf("texture deletion HTTP %d", rr.Code)
+			}
+		}
+		if equipped == 1 {
+			wantEvents++
+		}
+		if got := countEvents(); got != wantEvents {
+			t.Fatalf("remove activity %d want %d", got, wantEvents)
 		}
 	}
 

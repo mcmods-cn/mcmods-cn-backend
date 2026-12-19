@@ -68,7 +68,8 @@ func checkArchiveExpansion(files []*zip.File) error {
 	}
 	left := uint64(limit)
 	for _, f := range files {
-		if f == nil {
+		if f == nil || f.Name == "" || f.Flags&1 != 0 ||
+			(!f.Mode().IsRegular() && (!f.Mode().IsDir() || f.UncompressedSize64 != 0)) {
 			return errors.New("invalid ZIP entry")
 		}
 		if f.UncompressedSize64 > left {

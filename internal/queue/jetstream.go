@@ -140,8 +140,17 @@ func (c *Client) StreamUsage(ctx context.Context) *StreamUsage {
 		return nil
 	}
 	c.mu.RLock()
-	js, cfg := c.jetStream, c.cfg.JetStream
+	js, cfg, conn := c.jetStream, c.cfg.JetStream, c.conn
 	c.mu.RUnlock()
+	// API-only replicas may serve the dashboard or lead global collection.
+	// Obtain a read-only sample without provisioning a stream or subscribing.
+	if js == nil && c.options.BroadcastOnly && cfg.Enabled && conn != nil && conn.IsConnected() {
+		var err error
+		js, err = conn.JetStream()
+		if err != nil {
+			return nil
+		}
+	}
 	if js == nil {
 		return nil
 	}

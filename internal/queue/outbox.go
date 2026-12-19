@@ -69,8 +69,8 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, taskCode, eventType, aggregateTyp
 		return "", err
 	}
 	_, err = tx.Exec(ctx, `insert into nats_outbox(
-		event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at)
-		values($1,$2,1,$3,$4,$5,$6,$7::jsonb,now(),'pending',now())`,
+		event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at,operation_id,delivery_id)
+		values($1,$2,1,$3,$4,$5,$6,$7::jsonb,now(),'pending',now(),gen_random_uuid()::text,gen_random_uuid()::text)`,
 		eventID, eventType, taskCode, aggregateType, aggregateID, traceID, string(raw))
 	return eventID, err
 }
@@ -336,7 +336,8 @@ func (dispatcher *OutboxDispatcher) deliver(ctx context.Context, record outboxRe
 	age := dispatcher.queue.cfg.JetStream.MaxAge
 	dispatcher.queue.mu.RUnlock()
 	result, err := dispatcher.db.Exec(ctx, `update nats_outbox set status='published',published_at=now(),locked_at=null,locked_by='',updated_at=now(),
- consumed_at=case when $4 then now() else consumed_at end,check_after=now()+$5::interval
+ consumed_at=case when $4 then coalesce(consumed_at,now()) else consumed_at end,
+ check_after=case when $4 or consumed_at is not null then null else now()+$5::interval end
 		where id=$1 and status='publishing' and locked_by=$2 and attempts=$3`, record.ID, dispatcher.workerID, record.Attempts+1, local, fmt.Sprintf("%f seconds", age.Seconds()))
 	if err != nil {
 		return err

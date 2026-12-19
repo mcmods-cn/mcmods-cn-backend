@@ -623,7 +623,13 @@ func (s *Server) useShopItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "profile background file is required")
 			return
 		}
-		backgroundURL := ossStoredObjectURL(s.ossConfigFromSettingsWithQueryer(r.Context(), tx), file.ObjectKey)
+		cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
+		if configErr != nil {
+			w.Header().Set("Retry-After", "15")
+			writeAPIError(w, 503, OSSFailureState(configErr), "file operations temporarily unavailable", 0, nil)
+			return
+		}
+		backgroundURL := ossStoredObjectURL(cfg, file.ObjectKey)
 		if _, err = tx.Exec(r.Context(), `update users set profile_background_file_id=$2,
 			profile_background_url=$3,updated_at=now() where id=$1`, userID, file.ID, backgroundURL); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to update profile background")

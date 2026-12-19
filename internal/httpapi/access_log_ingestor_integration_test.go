@@ -55,11 +55,15 @@ func TestAccessLogIngestionDoesNotExtendRequestsDuringDatabaseLockIntegration(t 
 	ingestor := newAccessLogIngestor(pool, accessLogIngestorOptions{
 		Capacity: 128, BatchSize: 16, FlushInterval: time.Hour, WriteTimeout: 5 * time.Second,
 	})
-	server := &Server{db: pool, accessLogs: ingestor}
-	handler := server.logAccess(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	mux := http.NewServeMux()
+	server := &Server{db: pool, accessLogs: ingestor, mux: mux}
+	// Access logs persist the matched route, never request parameters.
+	prefix := fmt.Sprintf("/api/v1/perf032/%d/", time.Now().UnixNano())
+	path := prefix + "{id}"
+	mux.HandleFunc("GET "+path, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]bool{"failed": true})
-	}))
-	path := fmt.Sprintf("/api/v1/perf032/%d", time.Now().UnixNano())
+	})
+	handler := server.logAccess(mux)
 	defer func() {
 		rollbackIntegrationTransaction(lockTransaction)
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -71,7 +75,7 @@ func TestAccessLogIngestionDoesNotExtendRequestsDuringDatabaseLockIntegration(t 
 	started := time.Now()
 	for index := 0; index < 64; index++ {
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, prefix+"private-value?key=private-value", nil))
 		if response.Code != http.StatusInternalServerError {
 			t.Fatalf("response %d status=%d", index, response.Code)
 		}
@@ -99,7 +103,8 @@ func TestAccessLogIngestionDoesNotExtendRequestsDuringDatabaseLockIntegration(t 
 		t.Fatalf("post-flush metrics=%+v", metrics)
 	}
 	var stored int
-	if err = pool.QueryRow(ctx, `select count(*) from app_logs where path=$1`, path).Scan(&stored); err != nil {
+	if err = pool.QueryRow(ctx, `select count(*) from app_logs where path=$1 and target=$1
+		and status=500 and payload->>'queryPresent'='true' and payload::text not like '%private-value%' `, path).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
 	if stored != 64 {

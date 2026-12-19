@@ -26,20 +26,19 @@ var errModExportLeaseLost = errors.New("mod export job lease was lost")
 var errImportActivityPersistence = errors.New("failed to persist import activity")
 
 func (s *Server) claimModExportJob(ctx context.Context, jobID string) (string, error) {
-	runToken := newExportID()
-	tag, err := s.db.Exec(ctx, `
+	// The attempt number only advances under the job row lock. Retain a
+	// random suffix so artifact keys cannot collide across different jobs.
+	var runToken string
+	err := s.db.QueryRow(ctx, `
 		update catalog_import_jobs
 		set status='validating',progress=5,current_stage='download',started_at=now(),finished_at=null,
-			heartbeat_at=now(),updated_at=now(),run_token=$2,attempt_count=attempt_count+1,
+			heartbeat_at=now(),updated_at=now(),run_token=lpad((attempt_count+1)::text,10,'0')||'-'||$2,attempt_count=attempt_count+1,
 			error_code='',error_detail='{}'::jsonb
-		where id=$1 and status='queued'`, jobID, runToken)
-	if err != nil {
-		return "", err
-	}
-	if tag.RowsAffected() == 0 {
+		where id=$1 and status='queued' returning run_token`, jobID, newExportID()).Scan(&runToken)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return "", errModExportLeaseLost
 	}
-	return runToken, nil
+	return runToken, err
 }
 
 func (s *Server) startModExportHeartbeat(parent context.Context, jobID, runToken string) (context.Context, func()) {
@@ -182,28 +181,51 @@ func (s *Server) recoverStaleModExportJobsTx(ctx context.Context, tx pgx.Tx) (in
 	return s.visitStaleAttempts(ctx, tx, true)
 }
 
-func (s *Server) markStalledModExportJob(ctx context.Context, jobID string, modID int64) (bool, error) {
-	const failure = "The import worker stopped updating this job. Retry the import."
-	detail, _ := json.Marshal(map[string]string{"message": failure})
-	updated := false
+// A missed heartbeat alone never authorizes a reader to fail a job. Only
+// a permanently retired, immutable archive makes another attempt impossible.
+// Both inspectors recheck the source and fence the attempt under the job lock.
+func (s *Server) markStalledModExportJob(ctx context.Context, jobID string, modID, creatorID int64) (bool, error) {
+	var updated bool
 	err := s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `update catalog_import_jobs
-   set status='failed',error_code='worker_stalled',error_detail=$3::jsonb,finished_at=now(),run_token='',updated_at=now()
-   where id=$1 and mod_id=$2 and status in ('validating','importing')
-    and coalesce(heartbeat_at,updated_at)<now()-$4::interval`, jobID, modID, string(detail), pgInterval(modExportStaleAfter))
+		var token string
+		err := tx.QueryRow(ctx, `select run_token from catalog_import_jobs
+			where id=$1 and mod_id=$2 and created_by=$3 and status in ('validating','importing')
+			and coalesce(heartbeat_at,updated_at)<now()-$4::interval for update skip locked`,
+			jobID, modID, creatorID, pgInterval(modExportStaleAfter)).Scan(&token)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
-			return nil
-		}
-		if err = enqueueModExportResultTx(ctx, tx, jobID, "failed", failure); err != nil {
-			return err
-		}
-		updated = true
-		return nil
+		updated, err = s.failRetiredImportTx(ctx, tx, jobID, token)
+		return err
 	})
 	return err == nil && updated, err
+}
+
+func (s *Server) failRetiredImportTx(ctx context.Context, tx pgx.Tx, jobID, runToken string) (bool, error) {
+	const failure = "The stalled import lost its source archive. Upload it again."
+	detail, _ := json.Marshal(map[string]string{"message": failure})
+	tag, err := tx.Exec(ctx, `update catalog_import_jobs j
+		set status='failed',error_code='source_deleted_reupload_required',error_detail=$3::jsonb,finished_at=now(),run_token='',updated_at=now()
+		where j.id=$1 and j.run_token=$2 and j.status in ('validating','importing')
+		and coalesce(j.heartbeat_at,j.updated_at)<now()-$4::interval
+		and exists(select 1 from catalog_import_packages p join oss_files f on f.id=p.archive_file_id
+			where p.id=j.package_id and f.status='deleted')`, jobID, runToken, string(detail), pgInterval(modExportStaleAfter))
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	if err = s.compensateCatalogImportArtifactsTx(ctx, tx, jobID, runToken, "catalog-import-stale-attempt"); err != nil {
+		return false, err
+	}
+	if err = deleteCatalogImportStagingTx(ctx, tx, jobID, runToken); err != nil {
+		return false, err
+	}
+	if err = enqueueModExportResultTx(ctx, tx, jobID, "failed", failure); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Server) resetModExportJobForRetry(ctx context.Context, jobID string, modID, actorID int64) (bool, error) {
@@ -356,6 +378,13 @@ func (s *Server) visitStaleAttempts(ctx context.Context, tx pgx.Tx, requeue bool
 	rows.Close()
 	for _, attempt := range attempts {
 		if attempt.runToken != "" {
+			failed, err := s.failRetiredImportTx(ctx, tx, attempt.jobID, attempt.runToken)
+			if err != nil {
+				return 0, err
+			}
+			if failed {
+				continue
+			}
 			if err = s.compensateCatalogImportArtifactsTx(
 				ctx, tx, attempt.jobID, attempt.runToken, "catalog-import-stale-attempt",
 			); err != nil {

@@ -180,10 +180,34 @@ func (s *Server) readLogOSSObject(ctx context.Context, objectKey string, expecte
 	return raw, nil
 }
 
-func sanitizeLogFile(name, contentType string, raw []byte) ([]logShareEntryWrite, map[string]int, error) {
+// Count all advertised bytes (including filtered entries) before opening any
+// member. One budget covers the entire request, including plain text files.
+type logExpansionBudget struct {
+	bytes   uint64
+	entries int
+}
+
+func (b *logExpansionBudget) charge(size uint64) error {
+	limit, err := tempLimit("TMP_MAX_EXPANDED_BYTES", maxLogUncompressed)
+	if err != nil {
+		return err
+	}
+	limit = min(limit, maxLogUncompressed)
+	if b.entries >= maxLogArchiveFiles || b.bytes > uint64(limit) || size > uint64(limit)-b.bytes {
+		return errors.New("log batch expansion budget exceeded")
+	}
+	b.entries++
+	b.bytes += size
+	return nil
+}
+
+func (b *logExpansionBudget) sanitizeLogFile(name, contentType string, raw []byte) ([]logShareEntryWrite, map[string]int, error) {
 	extension := strings.ToLower(filepath.Ext(filepath.Base(name)))
 	switch extension {
 	case ".log", ".txt":
+		if err := b.charge(uint64(len(raw))); err != nil {
+			return nil, nil, err
+		}
 		text, err := decodeLogText(raw)
 		if err != nil {
 			return nil, nil, err
@@ -194,19 +218,28 @@ func sanitizeLogFile(name, contentType string, raw []byte) ([]logShareEntryWrite
 		if len(raw) < 4 || !bytes.Equal(raw[:4], []byte{'P', 'K', 3, 4}) || !(strings.Contains(strings.ToLower(contentType), "zip") || strings.Contains(strings.ToLower(contentType), "octet-stream")) {
 			return nil, nil, errors.New("文件不是有效 ZIP")
 		}
-		return sanitizeLogZip(raw)
+		return b.sanitizeLogZip(raw)
 	default:
 		return nil, nil, errors.New("仅支持 .zip、.log 和 .txt")
 	}
 }
 
 func sanitizeLogZip(raw []byte) ([]logShareEntryWrite, map[string]int, error) {
+	return new(logExpansionBudget).sanitizeLogZip(raw)
+}
+
+func (b *logExpansionBudget) sanitizeLogZip(raw []byte) ([]logShareEntryWrite, map[string]int, error) {
 	archive, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil || len(archive.File) > maxLogArchiveFiles {
 		return nil, nil, errors.New("ZIP 无效或文件数量过多")
 	}
 	if err = checkArchiveExpansion(archive.File); err != nil {
 		return nil, nil, err
+	}
+	for _, file := range archive.File {
+		if err = b.charge(file.UncompressedSize64); err != nil {
+			return nil, nil, err
+		}
 	}
 	entries := make([]logShareEntryWrite, 0, len(archive.File))
 	counts := map[string]int{}

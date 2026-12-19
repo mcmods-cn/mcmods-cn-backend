@@ -505,9 +505,17 @@ func readJSONFromArchive(archivePath string, candidateNames []string, target any
 	for _, name := range candidateNames {
 		candidates[strings.ToLower(strings.TrimLeft(filepath.ToSlash(name), "/"))] = true
 	}
+	seen := make(map[string]bool, len(archive.File))
 	for _, file := range archive.File {
-		name := strings.ToLower(strings.TrimLeft(filepath.ToSlash(file.Name), "/"))
-		if !candidates[name] {
+		name, ok := portableArchiveEntryName(file.Name, 64)
+		key := strings.ToLower(name)
+		if !ok || seen[key] || (candidates[key] && !file.Mode().IsRegular()) {
+			return errors.New("unsafe or duplicate modpack archive entry")
+		}
+		seen[key] = true
+	}
+	for _, file := range archive.File {
+		if !candidates[strings.ToLower(file.Name)] {
 			continue
 		}
 		if file.UncompressedSize64 > uint64(maxModpackIndexBytes) {
@@ -590,8 +598,8 @@ func validateModpackArchiveCentralDirectory(archivePath string) error {
 }
 
 func safeTemporaryArchiveName(name, fallbackExtension string) string {
-	name = filepath.Base(strings.TrimSpace(name))
-	if name == "." || name == "" {
+	name = path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	if !filepath.IsLocal(name) || name == "." || strings.ContainsAny(name, ":\x00") {
 		return "modpack" + fallbackExtension
 	}
 	return name

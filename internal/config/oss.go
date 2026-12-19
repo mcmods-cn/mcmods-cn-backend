@@ -32,7 +32,11 @@ func (g *OSSAvailability) Health() OSSHealth {
 	return OSSHealth{State: "read_error"}
 }
 func (g *OSSAvailability) Blocked() bool {
-	switch g.Health().State {
+	return g.Health().Blocked()
+}
+
+func (health OSSHealth) Blocked() bool {
+	switch health.State {
 	case "ready", "disabled", "unconfigured":
 		return false
 	}

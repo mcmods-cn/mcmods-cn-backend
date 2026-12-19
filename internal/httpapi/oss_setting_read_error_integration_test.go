@@ -73,3 +73,56 @@ func TestOCT02OSSConfigReadFailureCannotEraseSavedCredentialsIntegration(t *test
 		t.Fatalf("recovered save lost retained credentials or enabled state; error=%v", err)
 	}
 }
+
+func TestOSSHealthClassificationsAndCapabilityGuardIntegration(t *testing.T) {
+	f := newTEST037Fixture(t)
+	cfg := f.server.cfg
+	cfg.OSSGate = new(config.OSSAvailability)
+	w := NewOSSMultipartCleanupWorker(cfg, f.db)
+	check := func(ctx context.Context, want string, fail bool) {
+		t.Helper()
+		err := w.ValidateBucketLifecycle(ctx)
+		h := cfg.OSSGate.Health()
+		if (err != nil) != fail || h.State != want || h.Blocked() != fail || fail && OSSFailureState(err) != want {
+			t.Fatalf("%s health=%v err=%v", want, h, err)
+		}
+	}
+	check(f.ctx, "ready", false)
+	canceled, cancel := context.WithCancel(f.ctx)
+	cancel()
+	check(canceled, "read_error", true)
+	put := func(data any) {
+		raw, err := f.server.sealSystemSetting(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.db.Exec(f.ctx, "update system_settings set value=$1::jsonb where key='oss.aliyun'", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, doc := range []any{nil, map[string]any{}, map[string]any{"enabled": nil}} {
+		put(doc)
+		check(f.ctx, "decrypt_error", true)
+	}
+	incomplete := f.cfg
+	incomplete.AccessKeySecret = ""
+	put(incomplete)
+	check(f.ctx, "lifecycle_policy_error", true)
+	if err := w.Start(f.ctx); err == nil {
+		t.Fatal("strict initialization accepted incomplete OSS credentials")
+	}
+	s := &Server{cfg: cfg, handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })}
+	for path, want := range map[string]int{"/api/v1/users/me/oss/uploads/presign": 503, "/api/v1/admin/catalog-imports": 503, "/api/v1/admin/config/oss": 204, "/api/v1/comments": 204} {
+		rr := httptest.NewRecorder()
+		s.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if rr.Code != want || want == 503 && (rr.Header().Get("Retry-After") != "15" || !strings.Contains(rr.Body.String(), "lifecycle_policy_error")) {
+			t.Fatalf("gate %s HTTP %d: %s", path, rr.Code, rr.Body.String())
+		}
+	}
+	put(ossConfigPayload{Enabled: false})
+	check(f.ctx, "disabled", false)
+	if _, err := f.db.Exec(f.ctx, "delete from system_settings where key='oss.aliyun'"); err != nil {
+		t.Fatal(err)
+	}
+	check(f.ctx, "unconfigured", false)
+}

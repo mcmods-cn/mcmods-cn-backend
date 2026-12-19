@@ -132,14 +132,14 @@ func normalizeExportPath(value string) (string, error) {
 		return "", fmt.Errorf("unsafe ZIP path: %q", value)
 	}
 	cleaned := path.Clean(strings.TrimPrefix(value, "./"))
-	if cleaned == "." || cleaned == "" || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+	if strings.Contains("/"+value+"/", "/../") || cleaned == "." || cleaned == "" || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("unsafe ZIP path: %q", value)
 	}
 	return cleaned, nil
 }
 
 func readExportZIPFile(file *zip.File, limit int64) ([]byte, error) {
-	if limit < 0 || file.UncompressedSize64 > uint64(limit) {
+	if file == nil || !file.Mode().IsRegular() || limit < 0 || file.UncompressedSize64 > uint64(limit) {
 		return nil, errors.New("ZIP entry exceeds read limit")
 	}
 	reader, err := file.Open()

@@ -65,21 +65,35 @@ spec:
       annotations:
         summary: Review unresolved dead letters
     - alert: McmodsStreamCapacity
-      expr: mcmods_global_stream_bytes / mcmods_global_stream_max_bytes > 0.8 and on(namespace,pod) mcmods_snapshot_up
+      expr: mcmods_global_stream_bytes / mcmods_global_stream_max_bytes >= 0.8 and on(namespace,pod) mcmods_snapshot_up
         == 1
       for: 1m
       labels:
         severity: warning
       annotations:
-        summary: JetStream storage above 80%
+        summary: JetStream storage at or above 80%
     - alert: McmodsStreamCritical
-      expr: mcmods_global_stream_bytes / mcmods_global_stream_max_bytes > 0.95 and on(namespace,pod) mcmods_snapshot_up
+      expr: mcmods_global_stream_bytes / mcmods_global_stream_max_bytes >= 0.95 and on(namespace,pod) mcmods_snapshot_up
         == 1
       for: 15s
       labels:
         severity: critical
       annotations:
-        summary: JetStream storage above 95%
+        summary: JetStream storage at or above 95%
+    - alert: McmodsDeadLetterStreamCapacity
+      expr: mcmods_global_dlq_stream_bytes / mcmods_global_dlq_stream_max_bytes >= 0.8 and on(namespace,pod) mcmods_snapshot_up == 1
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: JetStream dead-letter storage at or above 80%
+    - alert: McmodsDeadLetterStreamCritical
+      expr: mcmods_global_dlq_stream_bytes / mcmods_global_dlq_stream_max_bytes >= 0.95 and on(namespace,pod) mcmods_snapshot_up == 1
+      for: 15s
+      labels:
+        severity: critical
+      annotations:
+        summary: JetStream dead-letter storage at or above 95%
     - alert: McmodsSearchFallback
       expr: sum by(zone) (rate(mcmods_search_fallback_total[5m])) > 10
       for: 1m

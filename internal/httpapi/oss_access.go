@@ -50,6 +50,11 @@ func (s *Server) writeGeneratedOSSObject(ctx context.Context, objectKey, origina
 	if err != nil {
 		return 0, err
 	}
+	// A successful PUT or caller-supplied metadata is not proof of the
+	// stored bytes. Leave the precommitted cleanup intent on any failure.
+	if err = verifyOSSUploadedSourceBytes(ctx, client, cfg, objectKey, int64(len(data)), sha); err != nil {
+		return 0, fmt.Errorf("verify generated OSS bytes: %w", err)
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -59,8 +64,8 @@ func (s *Server) writeGeneratedOSSObject(ctx context.Context, objectKey, origina
 		return 0, err
 	}
 	var fileID int64
-	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'active','trusted_generated')
+	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,uploader_id,status,scan_status)
+		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$10,$11,'active','trusted_generated')
 		returning id`,
 		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, uploaderID).Scan(&fileID)
 	if err == nil {

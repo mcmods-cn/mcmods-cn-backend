@@ -79,7 +79,7 @@ func TestInvalidReportResolutionCannotHideTargetIntegration(t *testing.T) {
 		create temporary table mods(project_code text primary key,review_status text not null,updated_at timestamptz not null default now());
 		create temporary table effective_project_access(user_id bigint not null,project_type text not null,project_public_id text not null,access_level text not null);
 		create temporary table nats_outbox(
-			id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null,
+			id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null,
 			subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null,
 			payload jsonb not null,occurred_at timestamptz not null,status text not null,available_at timestamptz not null
 		);

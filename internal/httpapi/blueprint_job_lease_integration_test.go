@@ -548,7 +548,7 @@ func openBlueprintJobStateTestDB(t *testing.T) *pgxpool.Pool {
 		create index test_blueprint_artifacts_pending on blueprint_job_artifacts(id,job_id,attempt) where status='pending';
 		create index test_blueprint_artifacts_active_orphan on blueprint_job_artifacts(id) where status='active' and blueprint_id is null;
 		create temp table nats_outbox(
-		id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null default 1,
+		id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 		subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',payload jsonb not null,
 		occurred_at timestamptz not null default now(),status text not null default 'pending',available_at timestamptz not null default now(),
 		published_at timestamptz,locked_at timestamptz,locked_by text not null default '',attempts bigint not null default 0,

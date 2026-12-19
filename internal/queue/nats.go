@@ -218,7 +218,7 @@ func (c *Client) runRecovery(ctx context.Context) {
 // RecheckClaims wakes recovery on a health transition. Admission itself
 // always checks the current snapshot synchronously at the claim boundary.
 func (c *Client) RecheckClaims() {
-	if c == nil || c.options.BroadcastOnly || c.options.CanClaim == nil {
+	if c == nil || c.options.BroadcastOnly {
 		return
 	}
 	select {

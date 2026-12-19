@@ -16,22 +16,22 @@ import (
 // Commit the reservation before touching SMTP. A crash leaves the event
 // inspectable and prevents a second worker from sending an uncertain delivery.
 func deliverNotificationEmail(ctx context.Context, db *pgxpool.Pool, send func() error) error {
-	eventID := queue.OperationIDFromContext(ctx)
-	if eventID == "" {
+	operationID := queue.OperationIDFromContext(ctx)
+	if operationID == "" {
 		return errors.New("notification email is missing its delivery event")
 	}
 	tag, err := db.Exec(ctx, `insert into processed_events(consumer,event_id,event_type)
 		values('notification.email',$1,'reconcile_required') on conflict(consumer,event_id)
- do update set event_type='reconcile_required',processed_at=clock_timestamp() where processed_events.event_type='smtp.rejected'`, eventID)
+ do update set event_type='reconcile_required',processed_at=clock_timestamp() where processed_events.event_type='explicitly_rejected'`, operationID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		var state string
-		if err = db.QueryRow(ctx, `select event_type from processed_events where consumer='notification.email' and event_id=$1`, eventID).Scan(&state); err != nil {
+		if err = db.QueryRow(ctx, `select event_type from processed_events where consumer='notification.email' and event_id=$1`, operationID).Scan(&state); err != nil {
 			return err
 		}
-		if state == "smtp.accepted" {
+		if state == "accepted" {
 			return nil
 		}
 		return mailer.ErrAcceptanceUnknown
@@ -44,12 +44,12 @@ func deliverNotificationEmail(ctx context.Context, db *pgxpool.Pool, send func()
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	if sendErr == nil {
-		tag, err = db.Exec(settle, `update processed_events set event_type='smtp.accepted',processed_at=now()
-			where consumer='notification.email' and event_id=$1 and event_type='reconcile_required'`, eventID)
+		tag, err = db.Exec(settle, `update processed_events set event_type='accepted',processed_at=now()
+			where consumer='notification.email' and event_id=$1 and event_type='reconcile_required'`, operationID)
 	} else {
 		// A known rejection (including preflight) can be retried normally.
-		tag, err = db.Exec(settle, `update processed_events set event_type='smtp.rejected',processed_at=now()
-			where consumer='notification.email' and event_id=$1 and event_type='reconcile_required'`, eventID)
+		tag, err = db.Exec(settle, `update processed_events set event_type='explicitly_rejected',processed_at=now()
+			where consumer='notification.email' and event_id=$1 and event_type='reconcile_required'`, operationID)
 	}
 	if err == nil && tag.RowsAffected() != 1 {
 		err = errors.New("notification email reservation changed before settlement")
@@ -115,14 +115,15 @@ func (s *Server) confirmEmailAccepted(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var matched string
-	err = tx.QueryRow(ctx, `update processed_events set event_type='smtp.accepted',processed_at=now() where consumer='notification.email'
+	err = tx.QueryRow(ctx, `update processed_events set event_type='accepted',processed_at=now() where consumer='notification.email'
  and event_id=$1 and processed_at=$2 and processed_at<now()-interval '2 minutes' and event_type in ('reconcile_required','smtp.attempt') returning event_id`, request.OperationID, request.ReservedAt).Scan(&matched)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 409, "reservation changed or still in flight")
 		return
 	}
 	if err == nil {
-		_, err = tx.Exec(ctx, `update nats_outbox set consumed_at=now(),check_after=null where operation_id=$1 and subject='notifications'`, matched)
+		_, err = tx.Exec(ctx, `update nats_outbox set consumed_at=now(),check_after=null,updated_at=now()
+			where operation_id=$1 and subject='notifications' and consumed_at is null`, matched)
 	}
 	if err == nil {
 		_, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,payload)

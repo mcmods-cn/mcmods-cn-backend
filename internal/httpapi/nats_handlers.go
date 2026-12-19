@@ -449,7 +449,7 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 	var stored []byte
 	var persistenceErr error
 	err = s.queue.ReconfigureWithPersistence(payload, func(config.NATSConfig) error {
-		stored, persistenceErr = s.persistNATSCandidate(r.Context(), current.Encrypted, raw, currentClaims(r))
+		stored, persistenceErr = s.persistNATSCandidate(r, current.Encrypted, raw, payload)
 		return persistenceErr
 	})
 	if err != nil {
@@ -469,14 +469,10 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.writeAppLog(r.Context(), "admin_operation", "info", "update_nats_config", "nats.config", currentClaims(r).Subject, r, http.StatusOK, 0, map[string]any{
-		"enabled": payload.Enabled, "outboxEnabled": payload.OutboxEnabled, "realtime": payload.Realtime,
-		"jetStreamEnabled": payload.JetStream.Enabled, "tasks": len(payload.Tasks),
-	})
+	s.queue.FreezeDispatch(false)
 	view := redactNATSConfig(payload, s.natsStatus())
 	view.Revision = encryptedSettingRevision(stored)
 	s.natsApplied = view.Revision
-	s.queue.FreezeDispatch(false)
 	s.recordNATS(r.Context(), view.Revision, "")
 	// A missed hint is harmless. Only the database controls activation.
 	_ = s.queue.PublishBroadcast(r.Context(), "config.nats", view.Revision)
@@ -512,7 +508,8 @@ func (s *Server) readNATSCandidateBase(ctx context.Context, claims security.Clai
 	return database.ReadNATSConfig(ctx, tx, s.cfg.NATS, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 }
 
-func (s *Server) persistNATSCandidate(ctx context.Context, previous []byte, sealed string, claims security.Claims) ([]byte, error) {
+func (s *Server) persistNATSCandidate(r *http.Request, previous []byte, sealed string, payload config.NATSConfig) ([]byte, error) {
+	ctx, claims := r.Context(), currentClaims(r)
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -539,6 +536,21 @@ func (s *Server) persistNATSCandidate(ctx context.Context, previous []byte, seal
 		return nil, errNATSConfigConflict
 	}
 	if err != nil {
+		return nil, err
+	}
+	// Persist only public configuration facts, under the same CAS and lock.
+	if _, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,method,path,status,payload)
+		values ('admin_operation','info',$1,'update_nats_config','nats.config','PUT','/api/v1/admin/config/nats',200,
+		jsonb_build_object('enabled',$2::bool,'outboxEnabled',$3::bool,'realtime',$4::bool,'jetStreamEnabled',$5::bool,'tasks',$6::int))`,
+		actor.Subject, payload.Enabled, payload.OutboxEnabled, payload.Realtime, payload.JetStream.Enabled, len(payload.Tasks)); err != nil {
+		return nil, err
+	}
+	if err = enqueueRequestActivityTx(r, tx); err != nil {
+		return nil, err
+	}
+	// PostgreSQL only releases this revision hint on commit. The NATS
+	// broadcast also runs after activation, with polling for missed hints.
+	if _, err = tx.Exec(ctx, "select pg_notify('mcmods_nats_revision',$1)", encryptedSettingRevision(saved)); err != nil {
 		return nil, err
 	}
 	return saved, tx.Commit(ctx)

@@ -38,7 +38,7 @@ func TestOSSReuseMetricsAndCleanupFailuresAreObservableIntegration(t *testing.T)
 	defer pool.Close()
 	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
 	defer cancel()
-	server := &Server{db: pool}
+	server := &Server{db: pool, cfg: f.server.cfg}
 	lookup := ossFileHashLookup{UploaderID: int64Pointer(owner), ScanStatuses: []string{"clean"}}
 	file, found, err := server.findExistingOSSFileByHashExact(ctx, ticket.SHA256, ticket.SizeBytes, lookup)
 	if err != nil || !found || file["id"] != filePublicID {
@@ -124,8 +124,17 @@ func TestOSSReuseMetricsAndCleanupFailuresAreObservableIntegration(t *testing.T)
 	if err != nil || job.ObjectKey != "objects/pending-delete.bin" || job.FileID != nil {
 		t.Fatalf("actual unregistered cleanup claim = %#v/%v", job, err)
 	}
+	f.store.mu.Lock()
+	f.store.objects[job.ObjectKey] = test036Object{data: []byte("x")}
+	f.store.mu.Unlock()
 	if err = worker.deleteObject(ctx, job); err != nil {
 		t.Fatalf("late registration guard failed: %v", err)
+	}
+	f.store.mu.Lock()
+	kept := string(f.store.objects[job.ObjectKey].data)
+	f.store.mu.Unlock()
+	if kept != "x" {
+		t.Fatal("cleanup removed a newly registered object")
 	}
 
 	if _, err = pool.Exec(ctx, `alter table oss_object_deletion_outbox rename column reason to arch020_broken_reason`); err != nil {

@@ -1,6 +1,15 @@
 package database
 
 func baselineSchemaStatements() []string {
+	return baselineWithOutboxColumns(`
+			operation_id text not null check(operation_id<>''),
+			delivery_id text not null default '',
+			consumed_at timestamptz,
+			check_after timestamptz,
+			unique(subject,operation_id),`)
+}
+
+func baselineWithOutboxColumns(columns string) []string {
 	statements := []string{
 		`create table public_id_registry (
 			public_id varchar(16) primary key check (public_id ~ '^[a-z0-9]{9}$'),
@@ -1565,7 +1574,7 @@ func baselineSchemaStatements() []string {
 			attempts integer not null default 0,
 			max_attempts integer not null default 12 check(max_attempts > 0),
 			last_error text not null default '',
-			updated_at timestamptz not null default now(),
+			updated_at timestamptz not null default now(),` + columns + `
 			constraint nats_outbox_status_check check(status in ('pending','publishing','published','failed','dead'))
 		)`,
 		`create index if not exists idx_nats_outbox_pending on nats_outbox(available_at,id)

@@ -571,7 +571,7 @@ def build_images(web_sha, api_sha):
         call("docker", "build", "-t", api, source)
         require(source != ROOT or backend_digest() == API, "Backend changed during build")
         checkout("minio/minio", MINIO, root / "store")
-        minio_build = """FROM golang:1.26.11-bookworm AS build
+        minio_build = """FROM golang:1.26.12-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /minio .

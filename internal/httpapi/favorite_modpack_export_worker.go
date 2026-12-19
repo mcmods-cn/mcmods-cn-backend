@@ -448,7 +448,10 @@ func (worker *FavoriteModpackExportWorker) buildFavoriteExport(ctx context.Conte
 	if err = validateFavoriteExportCompletionCounts(taskCounts, reportCounts, result.IndexFileCount); err != nil {
 		return worker.fail(ctx, taskID, leaseToken, "REPORT_INCONSISTENT", err)
 	}
-	cfg := worker.server.ossConfigFromSettings(ctx)
+	cfg, err := worker.server.ossConfigFromSettingsStrictWithQueryer(ctx, worker.server.db)
+	if err != nil {
+		return worker.fail(ctx, taskID, leaseToken, "OSS_UPLOAD_FAILED", err)
+	}
 	objectKey := path.Join(ossObjectPrefix(cfg.Prefix, "temporary/modpack-exports/"+taskID), randomObjectName()+".mrpack")
 	filename := safeMRPackDownloadName(name, minecraftVersion, loader)
 	fileID, err := worker.server.writeGeneratedOSSObject(ctx, objectKey, filename, "application/x-modrinth-modpack+zip", result.Data, ownerID, "favorite_modpack_export")

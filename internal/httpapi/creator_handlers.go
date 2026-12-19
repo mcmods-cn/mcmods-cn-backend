@@ -1024,7 +1024,10 @@ func (s *Server) resolveCreatorAvatarUpdateTx(ctx context.Context, tx pgx.Tx, ac
 		if err != nil {
 			return errors.New("creator avatar file was not found")
 		}
-		cfg := s.ossConfigFromSettingsWithQueryer(ctx, tx)
+		cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)
+		if configErr != nil {
+			return configErr
+		}
 		canonical := ossStoredObjectURL(cfg, file.ObjectKey)
 		if creatorAvatarReferenceMatchesFile(cfg, currentURL, file.ObjectKey) {
 			snapshot.AvatarInternalID = &file.ID

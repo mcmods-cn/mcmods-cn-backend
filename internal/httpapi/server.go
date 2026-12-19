@@ -48,6 +48,7 @@ type Server struct {
 	realtimeOriginOnce             sync.Once
 	realtimeOrigin                 string
 	accessLogs                     *accessLogIngestor
+	appLogFailures                 atomic.Uint64
 	liveRequests                   atomic.Uint64
 	readyRequests                  atomic.Uint64
 	health                         dependencyHealth
@@ -114,9 +115,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if s.cfg.OSSGate.Blocked() && requiresOSS(r.URL.Path) && r.Method != "OPTIONS" {
+	if health := s.cfg.OSSGate.Health(); health.Blocked() && requiresOSS(r.URL.Path) && r.Method != "OPTIONS" {
 		w.Header().Set("Retry-After", "15")
-		writeAPIError(w, 503, s.cfg.OSSGate.Health().State, "file operations temporarily unavailable", 0, nil)
+		writeAPIError(w, 503, health.State, "file operations temporarily unavailable", 0, nil)
 		return
 	}
 	s.handler.ServeHTTP(w, r)
@@ -746,7 +747,7 @@ func requiresOSS(route string) bool {
 	}
 	for _, segment := range strings.Split(route, "/") {
 		switch segment {
-		case "uploads", "oss", "export-imports", "imports", "presign", "file-upload", "modpack-exports", "attachments", "mirror", "downloads":
+		case "uploads", "oss", "export-imports", "catalog-imports", "imports", "presign", "file-upload", "modpack-exports", "attachments", "mirror", "downloads":
 			return true
 		}
 	}

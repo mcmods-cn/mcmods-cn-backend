@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
@@ -93,9 +94,42 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 	if raw := put(t, request, http.StatusPreconditionRequired); !bytes.Contains(raw, []byte("NATS_CONFIG_REVISION_REQUIRED")) {
 		t.Fatal("missing revision must request a fresh read")
 	}
+	listener, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close(context.Background())
+	if _, err = listener.Exec(ctx, "listen mcmods_nats_revision"); err != nil {
+		t.Fatal(err)
+	}
+	hints := make(chan string, 1)
+	if err = peerQueue.SubscribeBroadcast("config.nats", func(_ context.Context, _ string, data []byte) {
+		select {
+		case hints <- string(data):
+		default:
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	request.Revision = initial.Revision
-	if first := decodeTEST022Data[natsConfigResponse](t, put(t, request, http.StatusOK)); first.Revision == "" || first.Revision == initial.Revision || first.Revision != read(t).Revision {
+	first := decodeTEST022Data[natsConfigResponse](t, put(t, request, http.StatusOK))
+	if first.Revision == "" || first.Revision == initial.Revision || first.Revision != read(t).Revision {
 		t.Fatal("save did not return the new revision read by the next client")
+	}
+	hintCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	notice, err := listener.WaitForNotification(hintCtx)
+	if err != nil || notice.Payload != first.Revision {
+		t.Fatalf("committed database revision hint is missing or inconsistent: %v", err)
+	}
+	select {
+	case raw := <-hints:
+		var revision string
+		if json.Unmarshal([]byte(raw), &revision) != nil || revision != first.Revision {
+			t.Fatal("peer broadcast must contain only the committed revision")
+		}
+	case <-hintCtx.Done():
+		t.Fatal("peer did not receive the NATS revision")
 	}
 	if raw := put(t, request, http.StatusConflict); !bytes.Contains(raw, []byte("NATS_CONFIG_CONFLICT")) {
 		t.Fatal("older client snapshot was accepted")

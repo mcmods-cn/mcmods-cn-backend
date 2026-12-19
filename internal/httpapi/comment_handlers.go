@@ -1241,6 +1241,9 @@ func (request createCommentRequest) digest() []byte {
 
 func requestKey(r *http.Request, body string) (string, error) {
 	values := r.Header.Values("Idempotency-Key")
+	if strings.ContainsAny(body, "\r\n\x00") || strings.ContainsAny(r.Header.Get("Idempotency-Key"), "\r\n\x00") {
+		return "", errors.New("invalid Idempotency-Key")
+	}
 	header := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	body = strings.TrimSpace(body)
 	if len(values) > 1 || len(values) > 0 && header == "" || header != "" && body != "" && body != header {
@@ -1249,7 +1252,7 @@ func requestKey(r *http.Request, body string) (string, error) {
 	if header == "" {
 		header = body
 	}
-	if len(header) > 128 || strings.ContainsAny(header, "\r\n\x00") {
+	if len(header) > 128 {
 		return "", errors.New("invalid Idempotency-Key")
 	}
 	return header, nil

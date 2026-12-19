@@ -106,7 +106,7 @@ type ossCompleteUploadRequest struct {
 func (s *Server) getOSSConfig(w http.ResponseWriter, r *http.Request) {
 	payload, err := readOSSConfig(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "读取 OSS 配置失败")
+		writeAPIError(w, http.StatusServiceUnavailable, OSSFailureState(err), "读取 OSS 配置失败", 0, nil)
 		return
 	}
 	view := redactOSSConfig(payload)
@@ -1184,6 +1184,9 @@ func validateReportEvidenceZIP(raw []byte) error {
 	archive, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil || len(archive.File) == 0 || len(archive.File) > 100 {
 		return errors.New("ZIP 无效或文件数量过多")
+	}
+	if err = checkArchiveExpansion(archive.File); err != nil {
+		return err
 	}
 	var total uint64
 	seen := map[string]bool{}

@@ -71,22 +71,23 @@ func TestNATSOutboxFinalShapeInstallsDirectlyIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows.Close()
-	if len(columns) != 20 {
-		t.Fatalf("nats_outbox columns=%d want=20: %v", len(columns), columns)
+	want := map[string]columnFact{
+		"id":       {"NO", "nextval('nats_outbox_id_seq'::regclass)"},
+		"event_id": {"NO", ""}, "operation_id": {"NO", ""}, "delivery_id": {"NO", "''::text"},
+		"event_type": {"NO", "''::text"}, "schema_version": {"NO", "1"},
+		"subject": {"NO", ""}, "aggregate_type": {"NO", ""}, "aggregate_id": {"NO", ""},
+		"trace_id": {"NO", "''::text"}, "payload": {"NO", ""}, "occurred_at": {"NO", "now()"},
+		"status": {"NO", "'pending'::text"}, "available_at": {"NO", "now()"}, "created_at": {"NO", "now()"},
+		"published_at": {"YES", ""}, "consumed_at": {"YES", ""}, "check_after": {"YES", ""},
+		"locked_at": {"YES", ""}, "locked_by": {"NO", "''::text"}, "attempts": {"NO", "0"},
+		"max_attempts": {"NO", "12"}, "last_error": {"NO", "''::text"}, "updated_at": {"NO", "now()"},
 	}
-	for name, defaultFragment := range map[string]string{
-		"event_type": "''::text", "schema_version": "1", "occurred_at": "now()", "trace_id": "''::text",
-		"status": "'pending'::text", "available_at": "now()", "locked_by": "''::text",
-		"attempts": "0", "max_attempts": "12", "last_error": "''::text", "updated_at": "now()",
-	} {
-		fact, exists := columns[name]
-		if !exists || fact.nullable != "NO" || !strings.Contains(fact.defaultValue, defaultFragment) {
-			t.Errorf("column %s=%+v", name, fact)
-		}
+	if len(columns) != len(want) {
+		t.Fatalf("nats_outbox columns=%d want=%d: %v", len(columns), len(want), columns)
 	}
-	for _, nullable := range []string{"published_at", "locked_at"} {
-		if fact := columns[nullable]; fact.nullable != "YES" {
-			t.Errorf("column %s nullable=%q want YES", nullable, fact.nullable)
+	for name, expected := range want {
+		if got := columns[name]; got != expected {
+			t.Errorf("column %s=%+v want %+v", name, got, expected)
 		}
 	}
 
@@ -124,6 +125,7 @@ func TestNATSOutboxFinalShapeInstallsDirectlyIntegration(t *testing.T) {
 		"idx_nats_outbox_pending":        {"(available_at, id)", "status = any", "published_at is null"},
 		"idx_nats_outbox_status_created": {"(status, created_at)"},
 		"idx_nats_outbox_aggregate":      {"(aggregate_type, aggregate_id, id)"},
+		"outbox_unsettled":               {"(check_after, id)", "consumed_at is null", "published"},
 	} {
 		definition := indexes[name]
 		for _, fragment := range fragments {

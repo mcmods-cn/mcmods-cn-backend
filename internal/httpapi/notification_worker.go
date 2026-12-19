@@ -451,9 +451,10 @@ func (worker *NotificationWorker) sendBroadcastEmailBatch(ctx context.Context, n
 	err = tx.QueryRow(ctx, `with page as materialized (
 		select id,status,email_verified from users where id>$1 and id<=$2 order by id limit $3
 	), queued as (
-		insert into nats_outbox(event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at)
+		insert into nats_outbox(event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at,operation_id,delivery_id)
 		select 'broadcast-'||$4::text||'-user-'||page.id::text,'notification.email.requested',1,$5,'user',page.id::text,'',
-			jsonb_build_object('action','email','recipientId',page.id,'title',$6::text,'body',$7::text),now(),'pending',now()
+			jsonb_build_object('action','email','recipientId',page.id,'title',$6::text,'body',$7::text),now(),'pending',now(),
+			'broadcast-email:'||$4::text||':'||page.id::text,gen_random_uuid()::text
 		from page join user_notification_settings settings on settings.user_id=page.id
 		where page.status='active' and page.email_verified and settings.email_enabled
 		on conflict(event_id) do nothing
