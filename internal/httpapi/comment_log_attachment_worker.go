@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/queue"
 	"mcmods-cn-backend/internal/security"
 )
@@ -57,28 +57,14 @@ func (worker *CommentLogAttachmentWorker) Start(ctx context.Context) error {
 	if worker == nil || worker.db == nil {
 		return queue.ErrUnavailable
 	}
-	_, recoveryErr := worker.recoverDueJobs(ctx)
-	go worker.recoveryLoop(ctx)
+	recoveryErr := lifecycle.StartRecovery(ctx, "comment_log_attachment", commentLogAttachmentRecoveryInterval, func(ctx context.Context) error {
+		_, err := worker.recoverDueJobs(ctx)
+		return err
+	})
 	if worker.queue == nil {
 		return errors.Join(recoveryErr, queue.ErrUnavailable)
 	}
-	subscribeErr := worker.queue.SubscribeTask("comment_log_attachment", worker.handleMessage)
-	return errors.Join(recoveryErr, subscribeErr)
-}
-
-func (worker *CommentLogAttachmentWorker) recoveryLoop(ctx context.Context) {
-	ticker := time.NewTicker(commentLogAttachmentRecoveryInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if _, err := worker.recoverDueJobs(ctx); err != nil {
-				slog.Error("recover comment log attachment jobs", "module", "comments", "error", err)
-			}
-		}
-	}
+	return errors.Join(recoveryErr, worker.queue.SubscribeTask("comment_log_attachment", worker.handleMessage))
 }
 
 func (worker *CommentLogAttachmentWorker) handleMessage(ctx context.Context, raw []byte) error {

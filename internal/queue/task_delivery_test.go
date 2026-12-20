@@ -160,7 +160,7 @@ func TestCandidateRollbackRetainsPeerAcknowledgedMessages(t *testing.T) {
 	rejected := errors.New("synthetic settings persistence failure")
 	var ack *nats.PubAck
 	err = client.ReconfigureWithPersistence(cfg, func(config.NATSConfig) error {
-		ack, err = js.Publish(cfg.SubjectPrefix+".peer", []byte("owned fixture"), nats.Context(ctx))
+		ack, err = js.Publish(cfg.SubjectPrefix+".ai.tasks", []byte("owned fixture"), nats.Context(ctx))
 		if err != nil {
 			return err
 		}
@@ -262,7 +262,14 @@ func TestPreprovisionedStreamRetainsItsLimitsAndReportsUsage(t *testing.T) {
 	if err != nil || string(got.Data) != "first" {
 		t.Fatalf("existing backlog did not survive overflow: %v", err)
 	}
-	sample := client.StreamUsage(ctx)
+	if !errors.Is(client.StartupError(), ErrStreamDrift) {
+		t.Fatal("expected incompatible legacy stream to stop dispatch")
+	}
+	info, err := js.StreamInfo(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := streamSample(info)
 	if sample == nil || sample.Messages != 1 || sample.MaxBytes != 32768 || sample.MaxMessages != 1 || sample.Discard != nats.DiscardNew.String() || sample.Bytes == 0 {
 		t.Fatalf("stream usage does not reflect broker state: %+v", sample)
 	}

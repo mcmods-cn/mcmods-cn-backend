@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -22,6 +23,7 @@ const (
 
 var errOSSRehomeLeaseLost = errors.New("OSS rehome job lease was lost")
 
+type rehomeClaimKey struct{}
 type ossRehomeJob struct {
 	ID          int64
 	ModID       int64
@@ -48,29 +50,35 @@ func (worker *OSSRehomeWorker) Start(ctx context.Context) {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *OSSRehomeWorker) run(ctx context.Context) {
 	ticker := time.NewTicker(ossRehomePollInterval)
 	defer ticker.Stop()
-	worker.drain(ctx)
+	lifecycle.Run(ctx, func() { worker.drain(ctx) })
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			worker.drain(ctx)
+			lifecycle.Run(ctx, func() { worker.drain(ctx) })
 		}
 	}
 }
 
 func (worker *OSSRehomeWorker) drain(ctx context.Context) {
+	if worker.server.cfg.OSSGate.Blocked() {
+		return
+	}
 	if _, err := worker.deadLetterExpiredBudget(ctx); err != nil {
 		log.Printf("dead-letter exhausted OSS rehome leases: %v", err)
 		return
 	}
 	for processed := 0; processed < ossRehomeBatchSize; processed++ {
+		if !lifecycle.CanClaim(ctx) {
+			return
+		}
 		job, err := worker.claim(ctx)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return
@@ -80,7 +88,7 @@ func (worker *OSSRehomeWorker) drain(ctx context.Context) {
 			return
 		}
 		runContext, cancel := context.WithTimeout(ctx, ossRehomeRunTimeout)
-		err = worker.processFn(runContext, job.ModID)
+		err = worker.processFn(context.WithValue(runContext, rehomeClaimKey{}, job), job.ModID)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {

@@ -38,28 +38,19 @@ func NewModMetadataImportWorker(cfg config.Config, db *pgxpool.Pool, queueClient
 }
 
 func (worker *ModMetadataImportWorker) Start(ctx context.Context) error {
+	return worker.start(ctx, time.Minute)
+}
+
+func (worker *ModMetadataImportWorker) start(ctx context.Context, interval time.Duration) error {
 	if worker == nil || worker.server == nil || worker.queue == nil {
 		return queue.ErrUnavailable
 	}
 	subscribeErr := worker.queue.SubscribeTask(modMetadataImportTaskCode, worker.handle)
-	go worker.recoverQueuedJobs(ctx)
-	if recoverErr := worker.recoverQueued(ctx); recoverErr != nil && subscribeErr == nil {
-		return recoverErr
+	if errors.Is(subscribeErr, queue.ErrUnavailable) || errors.Is(subscribeErr, queue.ErrTaskDisabled) {
+		subscribeErr = nil
 	}
-	return subscribeErr
-}
-
-func (worker *ModMetadataImportWorker) recoverQueuedJobs(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			_ = worker.recoverQueued(ctx)
-		}
-	}
+	recoveryErr := startImportRecovery(ctx, worker.queue, modMetadataImportTaskCode, interval, worker.recoverQueued)
+	return errors.Join(subscribeErr, recoveryErr)
 }
 
 func (worker *ModMetadataImportWorker) recoverQueued(ctx context.Context) error {
@@ -145,17 +136,23 @@ func (s *Server) runModMetadataImportWithProviderClientFactory(ctx context.Conte
 
 func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jobID string, newClient func(time.Duration, string) (*http.Client, error), archiveClient modpackArchiveHTTPClientFactory) error {
 	var projectType, provider, sourceURL string
-	var startedAt time.Time
+	var runToken int64
 	err := s.db.QueryRow(ctx,
-		`update mod_metadata_import_jobs set status='running',progress=10,error='',started_at=now(),updated_at=now()
-		 where public_id=$1 and status='queued' returning project_type,provider,source_url,started_at`, jobID,
-	).Scan(&projectType, &provider, &sourceURL, &startedAt)
+		`update mod_metadata_import_jobs set status='running',progress=10,error='',started_at=clock_timestamp(),updated_at=clock_timestamp(),run_token=run_token+1
+		 where public_id=$1 and status='queued' returning project_type,provider,source_url,run_token`, jobID,
+	).Scan(&projectType, &provider, &sourceURL, &runToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	ctx, stopHeartbeat := startDatabaseJobHeartbeat(ctx, modExportHeartbeatInterval, func(work context.Context) error {
+		renew, cancel := context.WithTimeout(work, modExportHeartbeatInterval)
+		defer cancel()
+		return s.renewMetadataImport(renew, jobID, runToken)
+	})
+	defer stopHeartbeat()
 	fail := func(importErr error) error {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			// The worker is stopping. The stale-claim recovery will re-enqueue
@@ -166,8 +163,8 @@ func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jo
 		defer cancel()
 		_, writeErr := s.db.Exec(failureCtx,
 			`update mod_metadata_import_jobs set status='failed',error=$2,finished_at=now(),updated_at=now()
-			 where public_id=$1 and status='running' and started_at=$3`,
-			jobID, truncateRunes(importErr.Error(), 2000), startedAt)
+			 where public_id=$1 and status='running' and run_token=$3 and updated_at>clock_timestamp()-interval '5 minutes'`,
+			jobID, truncateRunes(importErr.Error(), 2000), runToken)
 		return writeErr
 	}
 	cfg, err := s.modImportConfigFromSettings(ctx)
@@ -191,14 +188,14 @@ func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jo
 	if err != nil {
 		return fail(err)
 	}
-	if owned, progressErr := s.updateModMetadataImportProgress(ctx, jobID, startedAt, 25); progressErr != nil || !owned {
+	if owned, progressErr := s.updateModMetadataImportProgress(ctx, jobID, runToken, 25); progressErr != nil || !owned {
 		return progressErr
 	}
 	complete := func(draft any, loadErr error, validate func() error, validationMessage string) error {
 		if loadErr != nil {
 			return fail(loadErr)
 		}
-		if owned, err := s.updateModMetadataImportProgress(ctx, jobID, startedAt, 85); err != nil || !owned {
+		if owned, err := s.updateModMetadataImportProgress(ctx, jobID, runToken, 85); err != nil || !owned {
 			return err
 		}
 		if err := validate(); err != nil {
@@ -209,7 +206,7 @@ func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jo
 			return fail(err)
 		}
 		_, err = s.db.Exec(ctx, `update mod_metadata_import_jobs set status='completed',progress=100,result=$2::jsonb,error='',
-			finished_at=now(),updated_at=now() where public_id=$1 and status='running' and started_at=$3`, jobID, string(result), startedAt)
+			finished_at=now(),updated_at=now() where public_id=$1 and status='running' and run_token=$3 and updated_at>clock_timestamp()-interval '5 minutes'`, jobID, string(result), runToken)
 		return err
 	}
 	if projectType == "modpack" {
@@ -250,11 +247,18 @@ func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jo
 	return complete(&draft, err, func() error { return normalizeAndValidateModRequest(&draft) }, "导入数据校验失败")
 }
 
-// started_at is the current claim's fencing value. Recovery clears it before a
-// later worker claims the job, so a late result cannot overwrite that attempt.
-func (s *Server) updateModMetadataImportProgress(ctx context.Context, jobID string, startedAt time.Time, progress int) (bool, error) {
-	tag, err := s.db.Exec(ctx, `update mod_metadata_import_jobs set progress=$3,updated_at=now()
-		where public_id=$1 and status='running' and started_at=$2`, jobID, startedAt, progress)
+func (s *Server) renewMetadataImport(ctx context.Context, jobID string, runToken int64) error {
+	tag, err := s.db.Exec(ctx, `update mod_metadata_import_jobs set updated_at=clock_timestamp()
+		where public_id=$1 and status='running' and run_token=$2 and updated_at>clock_timestamp()-interval '5 minutes'`, jobID, runToken)
+	if err == nil && tag.RowsAffected() != 1 {
+		return errors.New("metadata import lease lost")
+	}
+	return err
+}
+
+func (s *Server) updateModMetadataImportProgress(ctx context.Context, jobID string, runToken int64, progress int) (bool, error) {
+	tag, err := s.db.Exec(ctx, `update mod_metadata_import_jobs set progress=$3,updated_at=clock_timestamp()
+		where public_id=$1 and status='running' and run_token=$2 and updated_at>clock_timestamp()-interval '5 minutes'`, jobID, runToken, progress)
 	return tag.RowsAffected() == 1, err
 }
 
@@ -623,7 +627,7 @@ func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint 
 		return nil, err
 	}
 	request.Header = headers.Clone()
-	response, err := client.Do(request)
+	response, err := doProviderRequest(client, request)
 	if err != nil {
 		return nil, err
 	}

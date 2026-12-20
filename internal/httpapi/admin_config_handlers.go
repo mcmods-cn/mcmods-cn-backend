@@ -135,7 +135,7 @@ func (s *Server) adminConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := currentClaims(r)
 	if claimsAllow(claims, "ai.read") {
-		ai, err := readAIConfigSetting(r.Context(), s.db, s.cfg.SettingsEncryptionKey)
+		ai, err := readAIConfigSetting(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 		if err != nil {
 			writeAIConfigUnavailable(w)
 			return

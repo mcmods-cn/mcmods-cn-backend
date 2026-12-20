@@ -96,6 +96,9 @@ func validateExportZIP(files []*zip.File) (map[string]*zip.File, error) {
 	if len(files) == 0 || len(files) > maxExportFileCount {
 		return nil, errors.New("export ZIP file count is invalid")
 	}
+	if err := checkArchiveExpansion(files); err != nil {
+		return nil, err
+	}
 	result := make(map[string]*zip.File, len(files))
 	seenFolded := make(map[string]struct{}, len(files))
 	var total int64
@@ -129,14 +132,14 @@ func normalizeExportPath(value string) (string, error) {
 		return "", fmt.Errorf("unsafe ZIP path: %q", value)
 	}
 	cleaned := path.Clean(strings.TrimPrefix(value, "./"))
-	if cleaned == "." || cleaned == "" || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+	if strings.Contains("/"+value+"/", "/../") || cleaned == "." || cleaned == "" || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("unsafe ZIP path: %q", value)
 	}
 	return cleaned, nil
 }
 
 func readExportZIPFile(file *zip.File, limit int64) ([]byte, error) {
-	if limit < 0 || file.UncompressedSize64 > uint64(limit) {
+	if file == nil || !file.Mode().IsRegular() || limit < 0 || file.UncompressedSize64 > uint64(limit) {
 		return nil, errors.New("ZIP entry exceeds read limit")
 	}
 	reader, err := file.Open()

@@ -19,10 +19,10 @@ func TestOCT02AuthenticationOutageCountsEachAttemptOnce(t *testing.T) {
 	s := &Server{cache: cache}
 	for attempt := 1; attempt <= 4; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		limited := s.authenticationRateLimited(ctx, "fixture", authLimitDimension{"account", "synthetic", 12, 3, time.Minute})
+		result := s.authenticationRateLimit(ctx, "fixture", authLimitDimension{"account", "synthetic", 12, 3, time.Minute})
 		cancel()
-		if limited != (attempt > 3) {
-			t.Fatalf("outage attempt %d limited=%v, want %v", attempt, limited, attempt > 3)
+		if result.Unavailable || result.Allowed != (attempt <= 3) {
+			t.Fatalf("outage attempt %d = %+v", attempt, result)
 		}
 	}
 }
@@ -34,17 +34,17 @@ func TestOCT02AuthenticationRedisAllowancesPrewarmOutageCounter(t *testing.T) {
 	t.Cleanup(func() { _ = cache.Close() })
 	s := &Server{cache: cache}
 	for attempt := 1; attempt <= 2; attempt++ {
-		if s.authenticationRateLimited(context.Background(), "fixture", authLimitDimension{"account", "synthetic", 12, 3, time.Minute}) {
+		if !s.authenticationRateLimit(context.Background(), "fixture", authLimitDimension{"account", "synthetic", 12, 3, time.Minute}).Allowed {
 			t.Fatalf("healthy Redis rejected attempt %d", attempt)
 		}
 	}
 	redis.Close()
 	for attempt := 3; attempt <= 4; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		limited := s.authenticationRateLimited(ctx, "fixture", authLimitDimension{"account", "synthetic", 12, 3, time.Minute})
+		result := s.authenticationRateLimit(ctx, "fixture", authLimitDimension{"account", "synthetic", 12, 3, time.Minute})
 		cancel()
-		if limited != (attempt > 3) {
-			t.Fatalf("after Redis outage attempt %d limited=%v", attempt, limited)
+		if result.Unavailable || result.Allowed != (attempt <= 3) {
+			t.Fatalf("after Redis outage attempt %d = %+v", attempt, result)
 		}
 	}
 }

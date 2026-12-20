@@ -58,7 +58,11 @@ func (s *Server) parseSiteLogoUploadAuthorization(header string) (security.Claim
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(header, siteLogoCredentialScheme))
 	if err == nil {
-		raw, err = security.DecryptSetting(s.siteLogoCredentialKey(), raw)
+		previous := s.cfg.JWTSecretPrevious
+		if previous != "" {
+			previous += "/" + siteLogoCredentialPurpose
+		}
+		raw, err = security.DecryptSetting(s.siteLogoCredentialKey(), raw, previous)
 	}
 	if err == nil {
 		err = json.Unmarshal(raw, &credential)

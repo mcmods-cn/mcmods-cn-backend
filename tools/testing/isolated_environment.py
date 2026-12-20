@@ -31,6 +31,14 @@ TYPESENSE_IMAGE = "typesense/typesense@sha256:316b7e71c21f7e5e5caa8daa150e1b3f2b
 NATIVE_BINARIES = {"redis": "/usr/local/bin/redis-server", "typesense": "/opt/typesense-server"}
 SERVICE_PORTS = {"postgres": 5432, "redis": 6379, "nats": 4222, "typesense": 8108}
 
+# Never import a deployment's verification keys or mounted Secret paths
+# into the disposable service even when the caller exported them globally.
+_SYMMETRIC_KEYS = ("JWT_SECRET", "SETTINGS_ENCRYPTION_KEY", "ANTI_ABUSE_HMAC_SECRET", "ANTI_ABUSE_IP_HASH_SECRET")
+_PREVIOUS_KEYS = tuple(name + "_PREVIOUS" for name in _SYMMETRIC_KEYS) + ("YGGDRASIL_PUBLIC_KEY_BASE64_PREVIOUS",)
+ROTATION_ENV = _PREVIOUS_KEYS + tuple(
+    name + "_FILE" for name in _SYMMETRIC_KEYS + _PREVIOUS_KEYS + ("YGGDRASIL_PRIVATE_KEY_BASE64",)
+)
+
 
 def docker(*arguments, capture=False, environment_overlay=None):
     environment = os.environ.copy()
@@ -226,7 +234,7 @@ def create_services(state, go_binary, real_services):
     # the config loader from refilling these empty values from private files.
     for key in ("MODRINTH_TOKEN", "CURSEFORGE_API_KEY", "GITHUB_TOKEN", "SMTP_PASSWORD", "SMTP_USERNAME",
                 "SMTP_HOST", "REDIS_USERNAME", "REDIS_PASSWORD", "NATS_TOKEN", "NATS_USERNAME", "NATS_PASSWORD", "TYPESENSE_API_KEY",
-                "YGGDRASIL_PRIVATE_KEY_BASE64", "TURNSTILE_SECRET_KEY", "TURNSTILE_SITE_KEY"):
+                "YGGDRASIL_PRIVATE_KEY_BASE64", "TURNSTILE_SECRET_KEY", "TURNSTILE_SITE_KEY", *ROTATION_ENV):
         environment[key] = ""
     if real_services:
         address = f"http://127.0.0.1:{ports['typesense']}"

@@ -1,0 +1,239 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: edge-config
+data:
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr crit;
+    events { worker_connections 4096; }
+    http {
+      access_log off;
+      client_body_temp_path /tmp/body;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      client_max_body_size 12m;
+      client_body_timeout 30s;
+      # Only the gateway data plane can reach this listener. It must append the socket peer.
+      set_real_ip_from 10.81.0.0/24;
+      real_ip_header X-Forwarded-For;
+      real_ip_recursive on;
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $remote_addr;
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_set_header Forwarded "";
+      proxy_set_header True-Client-IP "";
+      proxy_set_header Ali-Real-Client-Ip "";
+      proxy_set_header Ali-Cdn-Real-Ip "";
+      proxy_set_header Ali-Ip-Country "";
+      proxy_set_header Ali-Ip-City "";
+      proxy_set_header IP-Country-Code "";
+      proxy_set_header IP-City "";
+      proxy_set_header CF-IPCountry "";
+      proxy_set_header Accept-Encoding "";
+      proxy_connect_timeout 2s;
+      proxy_next_upstream off;
+      proxy_intercept_errors off;
+      proxy_request_buffering on;
+      proxy_cache off;
+      proxy_read_timeout 75s;
+      gzip off;
+      server {
+        listen 8081;
+        location ~ ^/(live|ready)(/|$) { return 404; }
+        location ~ ^/(metrics|api/(live|ready))(/|$) { return 404; }
+        location = /api/v1/realtime/events {
+          proxy_buffering off;
+          add_header X-Accel-Buffering no always;
+          proxy_pass http://api:8080;
+        }
+        location ~ ^/api/(v1|yggdrasil)(/|$) { proxy_pass http://api:8080; }
+        location = /api/site-logo { client_max_body_size 8m; proxy_pass http://web:3000; }
+        location ^~ /_next/static/ { proxy_pass http://web:3000; }
+        location / {
+          proxy_hide_header Cache-Control;
+          add_header Cache-Control "private, no-store" always;
+          proxy_pass http://web:3000;
+        }
+        error_page 502 504 = @down;
+        location @down {
+          default_type application/json;
+          add_header Retry-After 5 always;
+          add_header Cache-Control no-store always;
+          return 503 '{"code":"upstream_unavailable","error":"Service temporarily unavailable","retryAfter":5}';
+        }
+      }
+      server {
+        listen 8083;
+        location = /live { return 200; }
+        location = /ready { return 200; }
+      }
+      server {
+        listen 8082;
+        default_type application/json;
+        add_header Retry-After 30 always;
+        add_header Cache-Control no-store always;
+        return 503 '{"code":"maintenance","error":"Maintenance in progress","retryAfter":30}';
+      }
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge
+  labels:
+    app.kubernetes.io/name: mcmods
+    app.kubernetes.io/component: edge
+    mcmods.cn/lan: zone-a
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  internalTrafficPolicy: Cluster
+  selector:
+    app.kubernetes.io/name: mcmods
+    app.kubernetes.io/component: edge
+    mcmods.cn/lan: zone-a
+  ports:
+  - name: http
+    port: 8081
+    targetPort: http
+    protocol: TCP
+  - name: maintenance
+    port: 8082
+    targetPort: maintenance
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: edge
+  labels:
+    app.kubernetes.io/name: mcmods
+    app.kubernetes.io/component: edge
+    mcmods.cn/lan: zone-a
+spec:
+  minReadySeconds: 10
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 4
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcmods
+      app.kubernetes.io/component: edge
+      mcmods.cn/lan: zone-a
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mcmods
+        app.kubernetes.io/component: edge
+        mcmods.cn/lan: zone-a
+    spec:
+      serviceAccountName: application
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 75
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 4Gi
+      - name: edge
+        configMap:
+          name: edge-config
+      containers:
+      - name: edge
+        image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        ports:
+        - name: http
+          containerPort: 8081
+        - name: maintenance
+          containerPort: 8082
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+          readOnly: false
+        - name: edge
+          mountPath: /edge
+          readOnly: true
+        command:
+        - nginx
+        - -c
+        - /edge/nginx.conf
+        - -g
+        - daemon off;
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+            ephemeral-storage: 128Mi
+          limits:
+            cpu: '1'
+            memory: 512Mi
+            ephemeral-storage: 5Gi
+        startupProbe:
+          httpGet:
+            path: /live
+            port: 8083
+          periodSeconds: 3
+          failureThreshold: 60
+          timeoutSeconds: 2
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8083
+          periodSeconds: 3
+          failureThreshold: 2
+          timeoutSeconds: 2
+        livenessProbe:
+          httpGet:
+            path: /live
+            port: 8083
+          periodSeconds: 10
+          failureThreshold: 3
+          timeoutSeconds: 2
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 5
+      nodeSelector:
+        mcmods.cn/lan: zone-a
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: mcmods
+            app.kubernetes.io/component: edge
+            mcmods.cn/lan: zone-a
+      - maxSkew: 1
+        topologyKey: mcmods.cn/rack
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: mcmods
+            app.kubernetes.io/component: edge
+            mcmods.cn/lan: zone-a
+  replicas: 2

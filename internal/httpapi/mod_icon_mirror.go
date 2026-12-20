@@ -96,7 +96,7 @@ func (s *Server) mirrorExternalImage(ctx context.Context, sourceURL string, uplo
 	}
 	request.Header.Set("Accept", "image/webp,image/png,image/jpeg,image/gif")
 	request.Header.Set("User-Agent", options.userAgent)
-	response, err := client.Do(request)
+	response, err := doProviderRequest(client, request)
 	if err != nil {
 		return mirroredExternalImage{}, fmt.Errorf("download external image: %w", err)
 	}

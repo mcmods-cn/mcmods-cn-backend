@@ -1,7 +1,9 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"sort"
 	"sync"
@@ -30,7 +32,10 @@ type runtimeHealthSnapshot struct {
 }
 
 type availabilityHandler struct {
-	cfg config.Config
+	cfg            config.Config
+	startup        *httpapi.Server
+	requests       sync.WaitGroup
+	cancelRequests context.CancelFunc
 
 	mu      sync.RWMutex
 	handler http.Handler
@@ -38,13 +43,12 @@ type availabilityHandler struct {
 }
 
 func newAvailabilityHandler(cfg config.Config) *availabilityHandler {
-	handler := &availabilityHandler{cfg: cfg, issues: make(map[string]runtimeHealthIssue)}
+	handler := &availabilityHandler{cfg: cfg, startup: httpapi.NewProbeServer(cfg), issues: make(map[string]runtimeHealthIssue)}
 	handler.reportIssue("startup", "backend_initializing", "backend dependencies are initializing")
 	return handler
 }
 
-// Called once, after all dependencies and startup workers initialized. Live
-// dependency monitoring starts after this transition.
+// Publish the business handler only after all required registrations succeed.
 func (h *availabilityHandler) completeInitialization(handler http.Handler) {
 	h.mu.Lock()
 	h.handler = handler
@@ -94,34 +98,56 @@ func (h *availabilityHandler) snapshot() (runtimeHealthSnapshot, http.Handler) {
 
 func (h *availabilityHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	snapshot, handler := h.snapshot()
-	if r.Method == http.MethodGet && r.URL.Path == "/live" {
-		if handler != nil {
+	api, _ := handler.(*httpapi.Server)
+	if httpapi.IsProbe(r) {
+		responder := api
+		if responder == nil {
+			responder = h.startup
+		}
+		var unavailable []byte
+		if !snapshot.Ready && r.URL.Path == "/ready" {
+			var err error
+			unavailable, err = json.Marshal(map[string]any{"error": availabilityErrorMessage, "data": snapshot})
+			if err != nil {
+				log.Printf("encode readiness status: %v", err)
+				unavailable = []byte(`{"error":"backend service is temporarily unavailable"}`)
+			}
+		}
+		responder.ServeProbe(w, r, unavailable)
+		return
+	}
+	if !h.cfg.HasAPI() {
+		http.NotFound(w, r)
+		return
+	}
+	if snapshot.Ready && (api == nil || api.DependenciesReady() && !api.Draining()) {
+		// Serialize admission with the shutdown issue. No Add can race the
+		// coordinator's Wait, even if a request previously saw a healthy snapshot.
+		h.mu.RLock()
+		_, draining := h.issues["shutdown"]
+		if !draining {
+			h.requests.Add(1)
+		}
+		h.mu.RUnlock()
+		if !draining {
+			defer h.requests.Done()
 			handler.ServeHTTP(w, r)
 			return
 		}
-		h.setAvailabilityResponseHeaders(w, r)
-		writeAvailabilityJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"status": "alive", "app": "mcmods-cn-backend"}})
-		return
 	}
-	if !snapshot.Ready || (r.URL.Path == "/ready" && r.Method == http.MethodOptions) {
-		h.setAvailabilityResponseHeaders(w, r)
-	}
-	if r.Method == http.MethodOptions && (r.URL.Path == "/ready" || !snapshot.Ready) {
+
+	h.setAvailabilityResponseHeaders(w, r)
+	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if !snapshot.Ready || handler == nil {
-		w.Header().Set("Retry-After", "5")
-		writeAvailabilityJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error": availabilityErrorMessage,
-			"data":  snapshot,
-		})
-		return
+	if snapshot.Ready {
+		snapshot.Ready = false
+		snapshot.Status = "error"
+		snapshot.Issues = append(snapshot.Issues, runtimeHealthIssue{Component: "dependencies", Code: "dependency_unavailable", Message: "required dependencies are unavailable", Since: snapshot.Checked})
 	}
-	if r.URL.Path == "/ready" {
-		w.Header().Set("Cache-Control", "no-store")
-	}
-	handler.ServeHTTP(w, r)
+	w.Header().Set("Retry-After", "5")
+	writeAvailabilityJSON(w, http.StatusServiceUnavailable, map[string]any{"error": availabilityErrorMessage, "data": snapshot})
 }
 
 func (h *availabilityHandler) setAvailabilityResponseHeaders(w http.ResponseWriter, r *http.Request) {
@@ -135,5 +161,7 @@ func (h *availabilityHandler) setAvailabilityResponseHeaders(w http.ResponseWrit
 
 func writeAvailabilityJSON(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("write availability status: %v", err)
+	}
 }

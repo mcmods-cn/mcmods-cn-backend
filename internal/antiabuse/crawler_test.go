@@ -53,9 +53,9 @@ func TestUnknownCrawlerGetsSeparateReadBudget(t *testing.T) {
 		t.Fatalf("unknown crawler class = %s err=%v", got, err)
 	}
 	for index := 0; index < 16; index++ {
-		allowed, _ := service.ReadLimit(context.Background(), UnknownCrawler, "198.51.100.4", "/api/v1/search")
-		if index >= 15 && allowed {
-			t.Fatalf("expensive search crawler request %d unexpectedly allowed", index+1)
+		result := service.ReadLimit(context.Background(), UnknownCrawler, "198.51.100.4", "/api/v1/search")
+		if result.Unavailable || result.Allowed != (index < 15) {
+			t.Fatalf("expensive search crawler request %d = %+v", index+1, result)
 		}
 	}
 }
@@ -63,16 +63,16 @@ func TestUnknownCrawlerGetsSeparateReadBudget(t *testing.T) {
 func TestExpensiveReadBudgetAlsoAppliesToHumanClients(t *testing.T) {
 	service := crawlerTestService(fakeResolver{})
 	for index := 0; index < 4; index++ {
-		allowed, retry := service.ExpensiveReadLimit(context.Background(), "mod-content-cards", "198.51.100.8", 3, time.Minute)
-		if index < 3 && !allowed {
+		result := service.ExpensiveReadLimit(context.Background(), "mod-content-cards", "198.51.100.8", 3, time.Minute)
+		if index < 3 && !result.Allowed {
 			t.Fatalf("request %d was limited early", index+1)
 		}
-		if index == 3 && (allowed || retry <= 0) {
-			t.Fatalf("fourth request allowed=%t retry=%s", allowed, retry)
+		if index == 3 && (result.Allowed || result.Unavailable || result.RetryAfter <= 0) {
+			t.Fatalf("fourth request = %+v", result)
 		}
 	}
-	allowed, _ := service.ExpensiveReadLimit(context.Background(), "mod-content-graph", "198.51.100.8", 3, time.Minute)
-	if !allowed {
+	result := service.ExpensiveReadLimit(context.Background(), "mod-content-graph", "198.51.100.8", 3, time.Minute)
+	if !result.Allowed {
 		t.Fatal("independent expensive-read scope shared a budget")
 	}
 }

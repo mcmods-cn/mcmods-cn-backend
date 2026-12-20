@@ -44,9 +44,10 @@ func (s *Service) consumeFormToken(ctx context.Context, input Evaluation, sessio
 	}
 	var issuedAt time.Time
 	err := s.db.QueryRow(ctx, `update anti_abuse_challenges set status='consumed',consumed_at=now()
-		where public_id=$1 and token_hash=$2 and kind='form' and status='pending' and user_id=$3 and session_hash=$4
-		  and action=$5 and object_key=$6 and expires_at>now() and (ip_hash='' or ip_hash=$7)
-		returning issued_at`, publicID, tokenHash(token), input.UserID, sessionHash, input.Action, ObjectKey(input.ObjectKey), ipHash).Scan(&issuedAt)
+		where public_id=$1 and token_hash=$2 and kind='form' and status='pending' and user_id=$3 and session_hash=any($4::text[])
+		  and action=$5 and object_key=$6 and expires_at>now() and (ip_hash='' or ip_hash=any($7::text[]))
+		returning issued_at`, publicID, tokenHash(token), input.UserID, s.readHashes("session", input.SessionID, sessionHash),
+		input.Action, ObjectKey(input.ObjectKey), s.readHashes("ip", input.IP, ipHash)).Scan(&issuedAt)
 	if err != nil {
 		return 0, false
 	}
@@ -65,8 +66,14 @@ func (s *Service) createChallenge(ctx context.Context, input Evaluation, session
 	expiresAt := s.now().Add(s.cfg.ChallengeTTL)
 	answerHash, prompt := "", ""
 	if provider == "proof" {
-		left, _ := rand.Int(rand.Reader, big.NewInt(8))
-		right, _ := rand.Int(rand.Reader, big.NewInt(8))
+		left, err := rand.Int(rand.Reader, big.NewInt(8))
+		if err != nil {
+			return ChallengeInfo{}, err
+		}
+		right, err := rand.Int(rand.Reader, big.NewInt(8))
+		if err != nil {
+			return ChallengeInfo{}, err
+		}
 		leftValue, rightValue := int(left.Int64())+2, int(right.Int64())+2
 		answer := fmt.Sprintf("%d", leftValue+rightValue)
 		answerHash = s.challengeAnswerHash(token, answer)
@@ -92,9 +99,10 @@ func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, session
 	var provider, answerHash string
 	var metadata []byte
 	err := s.db.QueryRow(ctx, `select provider,answer_hash,metadata from anti_abuse_challenges
-		where public_id=$1 and kind='human' and status='pending' and user_id=$2 and session_hash=$3 and action=$4 and object_key=$5
-		  and expires_at>clock_timestamp() and (ip_hash='' or ip_hash=$6)`, publicID, input.UserID, sessionHash, input.Action,
-		ObjectKey(input.ObjectKey), ipHash).Scan(&provider, &answerHash, &metadata)
+		where public_id=$1 and kind='human' and status='pending' and user_id=$2 and session_hash=any($3::text[]) and action=$4 and object_key=$5
+		  and expires_at>clock_timestamp() and (ip_hash='' or ip_hash=any($6::text[]))`, publicID, input.UserID,
+		s.readHashes("session", input.SessionID, sessionHash), input.Action, ObjectKey(input.ObjectKey),
+		s.readHashes("ip", input.IP, ipHash)).Scan(&provider, &answerHash, &metadata)
 	if err != nil {
 		return false, true
 	}
@@ -103,9 +111,11 @@ func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, session
 	switch provider {
 	case "proof":
 		var values map[string]string
-		_ = json.Unmarshal(metadata, &values)
-		expected := s.challengeAnswerHash(values["nonce"], strings.TrimSpace(answer))
-		passed = hmac.Equal([]byte(expected), []byte(answerHash))
+		// A malformed challenge is a failed proof. It must never take the
+		// external-provider outage path or permit a second attempt.
+		if err := json.Unmarshal(metadata, &values); err == nil && values["nonce"] != "" {
+			passed = s.matchesChallengeAnswer(values["nonce"], answer, answerHash)
+		}
 	case "turnstile":
 		var verifyErr error
 		passed, verifyErr = s.verifyTurnstile(ctx, answer, input.IP)
@@ -124,7 +134,17 @@ func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, session
 }
 
 func (s *Service) challengeAnswerHash(nonce, answer string) string {
-	mac := hmac.New(sha256.New, []byte(s.cfg.HMACSecret))
+	return challengeMAC(s.cfg.HMACSecret, nonce, answer)
+}
+
+func (s *Service) matchesChallengeAnswer(nonce, answer, stored string) bool {
+	previous := s.cfg.HMACSecretPrevious
+	return hmac.Equal([]byte(stored), []byte(s.challengeAnswerHash(nonce, answer))) ||
+		(previous != "" && hmac.Equal([]byte(stored), []byte(challengeMAC(previous, nonce, answer))))
+}
+
+func challengeMAC(secret, nonce, answer string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte(nonce + "\x00" + strings.TrimSpace(answer)))
 	return hex.EncodeToString(mac.Sum(nil))
 }

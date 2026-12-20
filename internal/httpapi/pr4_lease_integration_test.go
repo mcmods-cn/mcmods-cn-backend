@@ -13,10 +13,12 @@ func TestImportAttemptExpiryWhileWaitingForLockIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	pool := oct02AITestPool(t)
-	if _, err := pool.Exec(ctx, `create table catalog_import_jobs(id text primary key,run_token text,status text,heartbeat_at timestamptz,updated_at timestamptz)`); err != nil {
+	if _, err := pool.Exec(ctx, `create table catalog_import_jobs(like public.catalog_import_jobs including all)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `insert into catalog_import_jobs values('job','owner','importing',clock_timestamp()-$1::interval+interval '300 milliseconds',now())`, pgInterval(modExportStaleAfter)); err != nil {
+	if _, err := pool.Exec(ctx, `insert into catalog_import_jobs(id,mod_id,package_id,target_version_id,importer_version,run_token,status,heartbeat_at)
+		values('job',1,'package',1,$1,'owner','importing',clock_timestamp()-$2::interval+interval '300 milliseconds')`,
+		modExportImporterVersion, pgInterval(modExportStaleAfter)); err != nil {
 		t.Fatal(err)
 	}
 	holder, err := pool.Begin(ctx)

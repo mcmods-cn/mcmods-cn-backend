@@ -17,6 +17,47 @@ func Connect(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {
 	return connectPool(ctx, cfg.DB, cfg.DB.MinConns, cfg.DB.MaxConns, "mcmods-cn-backend")
 }
 
+// ConnectRuntime partitions a single per-process ceiling. Even an exhausted
+// worker pool cannot queue probes and interactive writes behind bulk queries.
+func ConnectRuntime(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {
+	maxConns := cfg.DB.MaxConns - int32(cfg.ConnectionBudget().Worker)
+	return connectBudgeted(ctx, cfg, min(maxConns, cfg.DB.MinConns), maxConns, "mcmods-cn-backend")
+}
+
+func ConnectWorkers(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {
+	maxConns := int32(cfg.ConnectionBudget().Worker)
+	return connectBudgeted(ctx, cfg, max(0, cfg.DB.MinConns-(cfg.DB.MaxConns-maxConns)), maxConns, "mcmods-cn-workers")
+}
+
+func ConnectMaintenance(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {
+	return connectBudgeted(ctx, cfg, 0, int32(cfg.ConnectionBudget().Maintenance), "mcmods-cn-maintenance")
+}
+
+func connectBudgeted(ctx context.Context, cfg config.Config, minimum, maximum int32, name string) (*pgxpool.Pool, error) {
+	if err := cfg.ValidateConnectionBudget(0); err != nil {
+		return nil, err
+	}
+	if maximum < 1 || minimum < 0 || minimum > maximum {
+		return nil, errors.New("invalid connection pool size")
+	}
+	pool, err := connectPool(ctx, cfg.DB, minimum, maximum, name)
+	if err != nil {
+		return nil, err
+	}
+	var usable int64
+	if err = pool.QueryRow(ctx, `select current_setting('max_connections')::int
+ - current_setting('superuser_reserved_connections')::int
+ - coalesce(current_setting('reserved_connections',true)::int,0)`).Scan(&usable); err != nil {
+		pool.Close()
+		return nil, RedactedError("read usable PostgreSQL connection slots", err)
+	}
+	if err = cfg.ValidateConnectionBudget(usable); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return pool, nil
+}
+
 // ConnectActivity gives activity ingestion a small, explicit connection
 // budget. A view burst can no longer consume every connection needed by
 // user-facing requests, while PostgreSQL still remains the single authority.

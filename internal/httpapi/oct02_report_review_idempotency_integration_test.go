@@ -139,7 +139,7 @@ func newOCT02ReportReviewFixture(t *testing.T, status string) (context.Context, 
 		);
 		create temporary table report_evidence(report_id bigint,status text not null,cleanup_after timestamptz not null);
 		create temporary table nats_outbox(
-			id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null,
+			id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null,
 			subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null,
 			payload jsonb not null,occurred_at timestamptz not null,status text not null,available_at timestamptz not null
 		);

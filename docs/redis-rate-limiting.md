@@ -1,10 +1,10 @@
 # Redis 共享限流故障合同
 
-共享限流在多副本部署中属于安全依赖，而不是可静默退化的普通缓存。
+共享限流是多副本部署的安全依赖。
 
 ## 部署要求
 
-`APP_REPLICA_COUNT` 大于 1 时，配置校验要求同时启用：
+设置 `APP_SHARED_MODE=true`、`APP_REPLICA_COUNT` 大于 1 或选择 `APP_ROLE=api|worker` 时，配置校验要求同时启用以下四项。
 
 ```dotenv
 REDIS_ENABLED=true
@@ -13,7 +13,13 @@ REDIS_RATE_LIMIT_FAIL_CLOSED=true
 REDIS_AUTH_RATE_LIMIT_ENABLED=true
 ```
 
-`REDIS_REQUIRED` 让副本在 Redis 不可达时拒绝启动；`REDIS_RATE_LIMIT_FAIL_CLOSED` 处理已经启动后的中断。运行时 Redis 命令失败时，登录、统一反滥用、公开高成本读取、草稿写入、Presence 和浏览量入口不会切换到每进程额度，而会返回限流拒绝。Redis 恢复后，下一次请求会直接恢复共享计数，无需重启副本。
+`REDIS_REQUIRED` 使服务在初始化期间等待 Redis，每次退避重试时保留探针。`REDIS_RATE_LIMIT_FAIL_CLOSED` 控制运行期故障。登录、统一反滥用、公开高成本读取、草稿写入、Presence、浏览计数和 SSE 准入共用以下约定。
+
+- 已确认超额时返回 429，`Retry-After` 按额度恢复时间向上取整。
+- 必需的共享限流后端失联时，进入限流器的请求返回 503、`rate_limit_unavailable` 与 `Retry-After`。故障不记为恶意行为。
+- 依赖采样检测到故障后，外层直接返回 503 和 `Retry-After`。恢复后连续两次采样成功才重新接流。
+
+所有实例使用同一 Redis 主库、数据库编号、前缀、命名空间和密钥版本。轮换期间对同一身份的两把计数键执行原子 Lua 操作，当前要求这些键可在同一 Redis 节点执行。参见[密钥轮换](key-rotation.md)。
 
 单副本开发环境可以把 `REDIS_RATE_LIMIT_FAIL_CLOSED` 保持为 `false`，继续使用有界进程内 fixed-window 计数；不得把这种模式用于多副本。
 
@@ -27,7 +33,7 @@ REDIS_AUTH_RATE_LIMIT_ENABLED=true
 
 ## 可观测性与演练
 
-后台基础设施指标中的 `redis.rateLimitFailClosed` 记录因共享限流不可用而拒绝的次数；Redis 命令错误和超时仍分别进入既有 `errors`、`timeouts` 指标，`/ready` 在 Redis 不可达时也会失败。
+后台基础设施指标中的 `redis.rateLimitFailClosed` 记录因共享限流不可用而拒绝的次数；Redis 命令错误和超时仍分别进入既有 `errors`、`timeouts` 指标，强制 Redis 不可用时 `/ready` 返回 503，可选 Redis 只报告降级。
 
 自动故障演练会启动两个共享同一 Redis 的缓存实例，确认正常额度跨实例累计，再中断 Redis 并确认两个实例都失败关闭；同时覆盖登录和匿名高成本读取入口：
 

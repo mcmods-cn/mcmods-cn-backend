@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"mcmods-cn-backend/internal/antiabuse"
+	"mcmods-cn-backend/internal/querycache"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -111,6 +113,11 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 	}
 	decision, err := s.antiAbuse.Evaluate(r.Context(), input)
 	if err != nil {
+		var rejection *querycache.RateLimitError
+		if errors.As(err, &rejection) {
+			writeRateLimitError(w, rejection.Result, "rate_limited", "请求过于频繁，请稍后重试")
+			return
+		}
 		// Evaluate handles optional signals itself. An unknown account restriction
 		// cannot authorize the pending write.
 		s.writeAppLog(context.Background(), "system", "warn", "anti_abuse_degraded", action, claims.Subject, r,
@@ -439,14 +446,15 @@ func (s *Server) botTraffic(next http.Handler) http.Handler {
 		}
 		r = r.WithContext(context.WithValue(r.Context(), antiAbuseCrawlerContextKey, class))
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			allowed, retry := s.antiAbuse.ReadLimit(r.Context(), class, clientIP, r.URL.Path)
-			if recordErr := s.antiAbuse.RecordCrawler(r.Context(), class, clientIP, r.UserAgent(), r.URL.Path, allowed); recordErr != nil {
-				s.writeAppLog(context.Background(), "system", "warn", "anti_abuse_crawler_event_failed", r.URL.Path, 0, r,
-					http.StatusServiceUnavailable, 0, map[string]any{"error": recordErr.Error(), "crawlerClass": class})
+			limit := s.antiAbuse.ReadLimit(r.Context(), class, clientIP, r.URL.Path)
+			if !limit.Unavailable {
+				if recordErr := s.antiAbuse.RecordCrawler(r.Context(), class, clientIP, r.UserAgent(), r.URL.Path, limit.Allowed); recordErr != nil {
+					s.writeAppLog(context.Background(), "system", "warn", "anti_abuse_crawler_event_failed", r.URL.Path, 0, r,
+						http.StatusServiceUnavailable, 0, map[string]any{"error": recordErr.Error(), "crawlerClass": class})
+				}
 			}
-			if !allowed {
-				seconds := max(1, antiAbuseRetryAfterSeconds(retry))
-				writeAPIError(w, http.StatusTooManyRequests, "crawler_rate_limited", "读取请求过于频繁，请稍后重试", seconds, nil)
+			if !limit.Allowed {
+				writeRateLimitError(w, limit, "crawler_rate_limited", "读取请求过于频繁，请稍后重试")
 				return
 			}
 		}

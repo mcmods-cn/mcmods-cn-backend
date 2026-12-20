@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -71,7 +70,7 @@ func inspectCatalogTagPrefixIndex(ctx context.Context, db schemaQueryer) (Catalo
 // ApplyCatalogTagPrefixIndex is an explicit additive change. PostgreSQL builds
 // the index concurrently outside a transaction; interruption can leave an
 // invalid index, so success requires a final definition/ready/valid inspection.
-func ApplyCatalogTagPrefixIndex(ctx context.Context, pool *pgxpool.Pool, confirmedDatabase string, repairInvalid bool, persistMetadata func(CatalogTagPrefixIndexBackup) error) error {
+func ApplyCatalogTagPrefixIndex(ctx context.Context, pool *pgxpool.Pool, confirmedDatabase string, repairInvalid bool, persistMetadata func(CatalogTagPrefixIndexBackup) error) (operationErr error) {
 	if confirmedDatabase == "" || persistMetadata == nil {
 		return errors.New("tag prefix index changes require exact database confirmation and private metadata persistence")
 	}
@@ -79,37 +78,19 @@ func ApplyCatalogTagPrefixIndex(ctx context.Context, pool *pgxpool.Pool, confirm
 	if err != nil {
 		return fmt.Errorf("acquire tag prefix index connection: %w", err)
 	}
-	defer conn.Release()
-	var priorSearchPath string
-	if err := conn.QueryRow(ctx, `select current_setting('search_path')`).Scan(&priorSearchPath); err != nil {
-		return fmt.Errorf("read index repair search path: %w", err)
-	}
-	if _, err := conn.Exec(ctx, `select set_config('search_path','pg_catalog',false)`); err != nil {
+	// This one-shot repair changes session state outside a transaction. Always
+	// retire its connection, including an interrupted lock acknowledgement.
+	defer func() {
+		operationErr = errors.Join(operationErr, DiscardSession(conn))
+	}()
+	if _, err := conn.Exec(ctx, `select pg_catalog.set_config('search_path','pg_catalog',false)`); err != nil {
 		return fmt.Errorf("secure index repair search path: %w", err)
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := conn.Exec(cleanup, `select set_config('search_path',$1,false)`, priorSearchPath); err != nil {
-			_ = conn.Conn().Close(cleanup)
-		}
-	}()
 	if _, err := conn.Exec(ctx, `select pg_advisory_lock(hashtext('mcmods-cn-schema-migrations'))`); err != nil {
-		// Cancellation can race the server obtaining a session lock before its
-		// acknowledgement reaches the client. Discard the physical connection
-		// even if resetting search_path succeeds; it may already own the lock.
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = conn.Conn().Close(cleanup)
-		cancel()
 		return fmt.Errorf("lock tag prefix index change: %w", err)
 	}
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		// Discard a connection if the session lock could not be released.
-		if _, err := conn.Exec(cleanup, `select pg_advisory_unlock(hashtext('mcmods-cn-schema-migrations'))`); err != nil {
-			_ = conn.Conn().Close(cleanup)
-		}
+		operationErr = errors.Join(operationErr, unlockSession(ctx, conn, `select pg_advisory_unlock(hashtext('mcmods-cn-schema-migrations'))`))
 	}()
 	var actualDatabase string
 	if err := conn.QueryRow(ctx, `select current_database()`).Scan(&actualDatabase); err != nil {

@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker-metrics
+  labels:
+    app.kubernetes.io/name: mcmods
+    app.kubernetes.io/component: worker
+    mcmods.cn/lan: zone-a
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  internalTrafficPolicy: Cluster
+  selector:
+    app.kubernetes.io/name: mcmods
+    app.kubernetes.io/component: worker
+    mcmods.cn/lan: zone-a
+  ports:
+  - name: metrics
+    port: 9090
+    targetPort: metrics
+    protocol: TCP

@@ -21,6 +21,7 @@ var errOSSByteBindingPersistence = errors.New("persist OSS byte-binding state")
 var errOSSSealedReplayIdentity = errors.New("sealed object is not this user completed upload")
 
 type ossUploadByteBinding struct {
+	Owner                                      int64
 	ID, Token, UploadKey, SourceKey, StoredKey string
 	cfg                                        ossConfigPayload
 	ctx                                        context.Context
@@ -43,7 +44,7 @@ func (s *Server) sealOSSUploadedSource(ctx context.Context, client *aliyunoss.Cl
 	if isOSSSealedObjectKey(req.ObjectKey) || owner <= 0 || head.ContentLength <= 0 || head.ContentLength > maxOSSUploadBytes {
 		return nil, errors.New("invalid OSS byte-binding source")
 	}
-	b := &ossUploadByteBinding{ID: newExportID(), Token: newExportID(), UploadKey: req.ObjectKey, cfg: cfg}
+	b := &ossUploadByteBinding{Owner: owner, ID: newExportID(), Token: newExportID(), UploadKey: req.ObjectKey, cfg: cfg}
 	b.SourceKey = path.Join(path.Dir(req.ObjectKey), ossSealedUploadComponent, b.ID, path.Base(req.ObjectKey))
 	b.StoredKey = b.SourceKey
 	if err := s.persistOSSByteBindingPreparation(ctx, b, req, owner, head.ContentLength); err != nil {
@@ -144,11 +145,13 @@ func commitOSSByteBindingTx(ctx context.Context, tx pgx.Tx, b *ossUploadByteBind
 	}
 	tag, err := tx.Exec(ctx, `update oss_upload_byte_bindings binding set status='committed',file_id=$3,source_verified_sha256=$4,source_verified_size_bytes=$5,stored_verified_sha256=$6,stored_verified_size_bytes=$7,updated_at=clock_timestamp()
  where binding.id=$1::uuid and binding.run_token=$2 and binding.status='preparing' and binding.lease_expires_at>clock_timestamp()
- and binding.file_endpoint<>'' and binding.file_endpoint=$8
+ and binding.owner_id=$9 and binding.upload_object_key=$10 and binding.sealed_source_key=$11 and binding.stored_object_key=$12
+ and binding.declared_sha256=$4 and binding.declared_size_bytes=$5
+ and binding.bucket=$13 and binding.endpoint=$14 and binding.file_endpoint<>'' and binding.file_endpoint=$8
  and exists(select 1 from oss_files file where file.id=$3 and file.bucket=binding.bucket and file.endpoint=binding.file_endpoint
  and file.object_key=binding.stored_object_key and file.uploader_id=binding.owner_id
  and file.category=binding.logical_category and file.source=binding.source and file.status='active'
- and file.sha256=$4 and file.source_size_bytes=$5 and file.stored_sha256=$6 and file.size_bytes=$7)`, b.ID, b.Token, fileID, sourceSHA, sourceSize, storedSHA, storedSize, b.cfg.displayEndpoint())
+ and file.sha256=$4 and file.source_size_bytes=$5 and file.stored_sha256=$6 and file.size_bytes=$7)`, b.ID, b.Token, fileID, sourceSHA, sourceSize, storedSHA, storedSize, b.cfg.displayEndpoint(), b.Owner, b.UploadKey, b.SourceKey, b.StoredKey, b.cfg.Bucket, b.cfg.Endpoint)
 	if err != nil {
 		return err
 	}

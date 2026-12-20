@@ -29,9 +29,8 @@ func TestMetadataImportLateWorkerCannotOverwriteReplacementAttemptIntegration(t 
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if _, err = pool.Exec(ctx, `create temp table system_settings(key text primary key,value jsonb not null);
-		create temp table mod_metadata_import_jobs(public_id text primary key,user_id bigint,project_type text,provider text,source_url text,
-		status text,progress integer,error text default '',started_at timestamptz,updated_at timestamptz,finished_at timestamptz,result jsonb)`); err != nil {
+	if _, err = pool.Exec(ctx, createTempMetadataImportJobsSQL+`
+		create temp table system_settings(key text primary key,value jsonb not null)`); err != nil {
 		t.Fatal(err)
 	}
 	server := &Server{db: pool, cfg: config.Config{SettingsEncryptionKey: "synthetic-test-only-settings-key-32"}}
@@ -40,9 +39,10 @@ func TestMetadataImportLateWorkerCannotOverwriteReplacementAttemptIntegration(t 
 			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/project/fence-test" {
 					// Simulate recovery and a newer claim while the first worker is
-					// awaiting its upstream response. All writes use our own table.
+					// awaiting its upstream response. Keep the same timestamp so
+					// only the monotonic token can fence the obsolete attempt.
 					if _, err := pool.Exec(ctx, `update mod_metadata_import_jobs set
-						started_at=started_at+interval '1 minute',progress=42,result='{"replacement":true}' where public_id='lease0001'`); err != nil {
+						run_token=run_token+1,progress=42,result='{"replacement":true}' where public_id='lease0001'`); err != nil {
 						t.Errorf("replace attempt: %v", err)
 					}
 					if scenario == "failure" {

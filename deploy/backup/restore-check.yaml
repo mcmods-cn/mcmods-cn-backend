@@ -1,0 +1,246 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: restore-check
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: restore-check
+    spec:
+      serviceAccountName: maintenance
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 75
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 4Gi
+      - name: vault
+        persistentVolumeClaim:
+          claimName: backup-vault
+      containers:
+      - name: restore-check
+        image: postgres@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+        command:
+        - /bin/sh
+        - -ec
+        - |
+          case "$PGDATABASE" in restore_check_?*) ;; *) exit 2 ;; esac
+          test "$PGHOST" = postgres-restore.data.svc
+          test "$(psql -XAtq -v ON_ERROR_STOP=1 -c "select count(*) from pg_tables where schemaname='public'")" = 0
+          cd /vault
+          case "$RESTORE_STAMP" in *[!0-9TZ]*|'') exit 2 ;; esac
+          file="pg-$RESTORE_STAMP.dump"
+          sha256sum -c "$file.sha256"
+          pg_restore --single-transaction --exit-on-error --no-owner --no-privileges -d "$PGDATABASE" "$file"
+          test "$(psql -XAtq -v ON_ERROR_STOP=1 -c "select count(*) from schema_metadata where singleton and generation=176 and definition_fingerprint<>'' and catalog_fingerprint<>''")" = 1
+          psql -XAtq -v ON_ERROR_STOP=1 -c 'select count(*) from users; select count(*) from comments; select count(*) from nats_outbox;'
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+            ephemeral-storage: 512Mi
+          limits:
+            cpu: '2'
+            memory: 2Gi
+            ephemeral-storage: 4Gi
+        envFrom:
+        - secretRef:
+            name: mcmods-restore-check
+        env:
+        - name: HOME
+          value: /tmp
+        - name: AWS_PAGER
+          value: ''
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+          readOnly: false
+        - name: vault
+          mountPath: /vault
+          readOnly: true
+      nodeSelector:
+        mcmods.cn/lan: zone-a
+      restartPolicy: Never
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: restore-queue
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: restore-queue
+    spec:
+      serviceAccountName: maintenance
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 75
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 4Gi
+      - name: vault
+        persistentVolumeClaim:
+          claimName: backup-vault
+      containers:
+      - name: restore-queue
+        image: natsio/nats-box:0.17.0
+        command:
+        - /bin/sh
+        - -ec
+        - |
+          set -eu
+          test "$NATS_URL" = tls://nats-restore.data.svc:4222
+          case "$RESTORE_STAMP" in *[!0-9TZ]*|'') exit 2 ;; esac
+          case "$NATS_STREAM" in *[!A-Za-z0-9_-]*|'') exit 2 ;; esac
+          cd "/vault/streams-$RESTORE_STAMP"
+          sha256sum -c CHECKSUMS
+          for stream in "$NATS_STREAM" "$NATS_STREAM"_DLQ; do
+            nats stream ls --names > /tmp/list
+            if grep -Fxq "$stream" /tmp/list; then exit 2; fi
+            nats stream restore "$stream" --no-progress
+            nats stream info "$stream" --json > "/tmp/$stream.json"
+            jq -e -s '.[0].config.name==.[1].config.name and .[0].state.messages==.[1].state.messages and .[0].state.last_seq==.[1].state.last_seq' "$stream.json" "/tmp/$stream.json" >/dev/null
+          done
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+            ephemeral-storage: 512Mi
+          limits:
+            cpu: '2'
+            memory: 2Gi
+            ephemeral-storage: 4Gi
+        envFrom:
+        - secretRef:
+            name: mcmods-restore-queue
+        env:
+        - name: HOME
+          value: /tmp
+        - name: AWS_PAGER
+          value: ''
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+          readOnly: false
+        - name: vault
+          mountPath: /vault
+          readOnly: true
+      nodeSelector:
+        mcmods.cn/lan: zone-a
+      restartPolicy: Never
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: restore-objects
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: restore-objects
+    spec:
+      serviceAccountName: maintenance
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 75
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 4Gi
+      - name: vault
+        persistentVolumeClaim:
+          claimName: backup-vault
+      containers:
+      - name: restore-objects
+        image: amazon/aws-cli:2.22.35
+        command:
+        - /bin/sh
+        - -ec
+        - |
+          set -eu
+          umask 077
+          test "$SOURCE_BUCKET" != "$BACKUP_BUCKET"
+          test -n "$OBJECT_VERSION" && test -n "$BACKUP_VERSION" && test -n "$OBJECT_KEY"
+          test "${#EXPECTED_SHA256}" = 64
+          case "$EXPECTED_SHA256" in *[!0-9a-f]*) exit 2 ;; esac
+          aws s3api get-object --bucket "$SOURCE_BUCKET" --key "$OBJECT_KEY" --version-id "$OBJECT_VERSION" /tmp/source >/dev/null
+          aws s3api get-object --bucket "$BACKUP_BUCKET" --key "current/$OBJECT_KEY" --version-id "$BACKUP_VERSION" /tmp/backup >/dev/null
+          for f in source backup; do
+            echo "$EXPECTED_SHA256  /tmp/$f" | sha256sum -c -
+          done
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+            ephemeral-storage: 512Mi
+          limits:
+            cpu: '2'
+            memory: 2Gi
+            ephemeral-storage: 4Gi
+        envFrom:
+        - secretRef:
+            name: mcmods-restore-objects
+        env:
+        - name: HOME
+          value: /tmp
+        - name: AWS_PAGER
+          value: ''
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+          readOnly: false
+        - name: vault
+          mountPath: /vault
+          readOnly: true
+      nodeSelector:
+        mcmods.cn/lan: zone-a
+      restartPolicy: Never

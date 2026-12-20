@@ -22,6 +22,7 @@ CASES = {
         "TestOCT03CreatorCatalogRealTypesenseCursorIntegration",
     ),
     "querycache": (
+        "TestOwnedRedisSentinelAndCluster",
         "TestOCT03PresenceRealRedisAtomicCardinalityPruningAndFallback",
         "TestOCT03PresenceRealRedisSharesSixtyAdmissionsAndKeepsOutageBudget",
         "TestUnreadChangesKeepGlobalInvalidationWithRealRedis",

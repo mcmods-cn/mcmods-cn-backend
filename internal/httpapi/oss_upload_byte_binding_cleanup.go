@@ -14,6 +14,9 @@ func queueOSSByteBindingCleanupTx(ctx context.Context, tx pgx.Tx, b *ossUploadBy
 	if b.StoredKey != "" && b.StoredKey != b.SourceKey {
 		keys = append(keys, b.StoredKey)
 	}
+	if err := guardOrphanCandidates(ctx, tx, b, keys); err != nil {
+		return err
+	}
 	for _, key := range keys {
 		if !ownedOSSByteBindingCandidate(b, key) {
 			return errors.New("refuse byte-binding cleanup outside reserved attempt")

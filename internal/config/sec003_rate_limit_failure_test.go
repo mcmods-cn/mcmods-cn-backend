@@ -7,7 +7,7 @@ import (
 )
 
 func TestSEC003MultipleReplicasRequireStartupRedisAndFailClosedRateLimits(t *testing.T) {
-	cfg := validActivityTestConfig()
+	cfg := validRotationTestConfig()
 	cfg.ReplicaCount = 2
 	cfg.Redis = RedisConfig{
 		Enabled: true, Addr: "127.0.0.1:6379", Namespace: "sec003",

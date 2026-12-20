@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"log/slog"
+	"mcmods-cn-backend/internal/diagnostic"
 	"sync/atomic"
 	"time"
 )
@@ -24,14 +26,16 @@ func (c *Client) RunTask(ctx context.Context, code string, operation func(contex
 	defer func() {
 		c.mu.Lock()
 		runs.active.Add(-1)
+		c.active--
+		c.running.Done()
 		c.notifyCapacityLocked()
 		c.mu.Unlock()
 	}()
 	work, cancel := context.WithTimeout(ctx, timeout)
-	stop := context.AfterFunc(c.ctx, cancel)
+	stop := context.AfterFunc(c.workCtx, cancel)
 	defer stop()
 	defer cancel()
-	if err := c.ctx.Err(); err != nil {
+	if err := c.workCtx.Err(); err != nil {
 		return err
 	}
 	if err := work.Err(); err != nil {
@@ -41,6 +45,9 @@ func (c *Client) RunTask(ctx context.Context, code string, operation func(contex
 	err = operation(work)
 	if err != nil {
 		runs.failed.Add(1)
+		if tr := diagnostic.From(ctx); tr.ID != "" {
+			slog.Warn("task failed", "task", code, "trace_id", tr.ID, "span_id", tr.Span, "request_id", tr.Request, "error_code", "task_failed")
+		}
 	}
 	runs.millis.Add(uint64(time.Since(start).Milliseconds()))
 	runs.finished.Add(1)
@@ -57,6 +64,10 @@ func (c *Client) acquireTaskSlot(ctx context.Context, code string) (*taskRunCoun
 			c.mu.Unlock()
 			return nil, 0, ErrUnavailable
 		}
+		if !c.canClaimLocked() || c.taskBlocked(code) {
+			c.mu.Unlock()
+			return nil, 0, ErrTaskDisabled
+		}
 		task, exists := findTask(c.cfg.Tasks, code)
 		if !exists || !task.Enabled {
 			c.mu.Unlock()
@@ -67,7 +78,9 @@ func (c *Client) acquireTaskSlot(ctx context.Context, code string) (*taskRunCoun
 			runs = &taskRunCounters{}
 			c.taskRuns[task.Code] = runs
 		}
-		if runs.active.Load() < int64(task.MaxConcurrent) {
+		if runs.active.Load() < int64(task.MaxConcurrent) && (c.options.MaxConcurrent <= 0 || c.active < c.options.MaxConcurrent) {
+			c.active++
+			c.running.Add(1)
 			runs.active.Add(1)
 			c.mu.Unlock()
 			return runs, time.Duration(task.TimeoutSeconds) * time.Second, nil
@@ -80,8 +93,8 @@ func (c *Client) acquireTaskSlot(ctx context.Context, code string) (*taskRunCoun
 		select {
 		case <-ctx.Done():
 			return nil, 0, ctx.Err()
-		case <-c.ctx.Done():
-			return nil, 0, c.ctx.Err()
+		case <-c.workCtx.Done():
+			return nil, 0, c.workCtx.Err()
 		case <-changed:
 		}
 	}

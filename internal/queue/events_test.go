@@ -118,3 +118,11 @@ func TestRandomEventIDsAreUnique(t *testing.T) {
 		seen[id] = true
 	}
 }
+
+func randomEventID() string {
+	id, err := NewID()
+	if err != nil {
+		panic(err)
+	}
+	return id
+}

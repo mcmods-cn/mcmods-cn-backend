@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -385,9 +387,18 @@ func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target co
 	}
 	request.Body = strings.TrimSpace(request.Body)
 	request.ParentID = strings.ToLower(strings.TrimSpace(request.ParentID))
-	request.IdempotencyKey = request.key(r.Header.Get("Idempotency-Key"))
+	key, err := requestKey(r, request.IdempotencyKey)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	request.IdempotencyKey = key
 	if request.IdempotencyKey == "" {
-		request.IdempotencyKey = fmt.Sprintf("comment-%d-%d", claims.Subject, time.Now().UnixNano())
+		request.IdempotencyKey, err = secureHex(16)
+		if err != nil {
+			writeError(w, 503, "random source unavailable")
+			return
+		}
 	}
 	if len(request.IdempotencyKey) > 128 {
 		writeError(w, http.StatusBadRequest, "幂等键过长")
@@ -455,16 +466,16 @@ func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target co
 	var existingTargetMatches bool
 	if err = tx.QueryRow(r.Context(), `select coalesce(existing.id,0),coalesce(existing.public_id,''),coalesce(existing.status,''),coalesce(
 		existing.target_type=$3::text and existing.target_id=$4::bigint
-		and existing.target_version_id is not distinct from $5::bigint,false)
+		and existing.target_version_id is not distinct from $5::bigint and existing.request_digest=$6,false)
 		from (values (1)) seed(value) left join comments existing
 		  on existing.author_id=$1 and existing.idempotency_key=$2`,
-		claims.Subject, request.IdempotencyKey, target.Type, target.InternalID, target.VersionID).Scan(&existingID, &existingPublicID, &existingStatus, &existingTargetMatches); err != nil {
+		claims.Subject, request.IdempotencyKey, target.Type, target.InternalID, target.VersionID, request.digest()).Scan(&existingID, &existingPublicID, &existingStatus, &existingTargetMatches); err != nil {
 		writeError(w, http.StatusInternalServerError, "发布评论失败")
 		return
 	}
 	if existingID > 0 {
 		if !existingTargetMatches {
-			writeAPIError(w, http.StatusConflict, "COMMENT_IDEMPOTENCY_SCOPE_CONFLICT", "幂等键已用于其他评论目标", 0, nil)
+			writeAPIError(w, http.StatusConflict, "COMMENT_IDEMPOTENCY_SCOPE_CONFLICT", "幂等键已用于其他目标或不同的评论内容", 0, nil)
 			return
 		}
 		// A retried idempotent request must not create a duplicate activity record.
@@ -578,12 +589,12 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 			returning last_floor
 		), inserted_comment as (
 			insert into comments
-				(target_type,target_id,target_version_id,author_id,parent_id,root_id,depth,floor_number,body,idempotency_key,status)
+				(target_type,target_id,target_version_id,author_id,parent_id,root_id,depth,floor_number,body,idempotency_key,status,request_digest)
 			select $1::text,$2::bigint,$3::bigint,$4::bigint,
 				parent.id,parent.root_id,coalesce(parent.depth,0),
 				case when $5::text='' then (select last_floor from floor_counter) end,
-				$6::text,$7::text,$8::text
-			from (values (1)) seed(value)
+				$6::text,$7::text,$8::text,$9
+ from (values (1)) seed(value)
 			left join parent on true
 			where $5::text='' or parent.id is not null
 			returning id,public_id,parent_id,root_id,depth
@@ -599,7 +610,7 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 			coalesce(parent.author_id,0)
 		from inserted_comment inserted
 		left join parent on parent.id=inserted.parent_id`,
-		target.Type, target.InternalID, target.VersionID, authorID, request.ParentID, request.Body, request.IdempotencyKey, request.Status).
+		target.Type, target.InternalID, target.VersionID, authorID, request.ParentID, request.Body, request.IdempotencyKey, request.Status, request.digest()).
 		Scan(&inserted.ID, &inserted.PublicID, &inserted.ParentID, &inserted.RootID, &inserted.Depth, &inserted.DirectRecipientID)
 	return inserted, err
 }
@@ -1220,4 +1231,29 @@ func (s *Server) myCommentWatches(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nextCursor})
+}
+
+func (request createCommentRequest) digest() []byte {
+	raw, _ := json.Marshal([]any{request.Body, request.ParentID, request.AttachmentFileIDs})
+	h := sha256.Sum256(raw)
+	return h[:]
+}
+
+func requestKey(r *http.Request, body string) (string, error) {
+	values := r.Header.Values("Idempotency-Key")
+	if strings.ContainsAny(body, "\r\n\x00") || strings.ContainsAny(r.Header.Get("Idempotency-Key"), "\r\n\x00") {
+		return "", errors.New("invalid Idempotency-Key")
+	}
+	header := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	body = strings.TrimSpace(body)
+	if len(values) > 1 || len(values) > 0 && header == "" || header != "" && body != "" && body != header {
+		return "", errors.New("conflicting or empty Idempotency-Key")
+	}
+	if header == "" {
+		header = body
+	}
+	if len(header) > 128 {
+		return "", errors.New("invalid Idempotency-Key")
+	}
+	return header, nil
 }

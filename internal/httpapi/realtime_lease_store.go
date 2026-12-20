@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -79,5 +80,7 @@ func (store postgresRealtimeLeaseCoordinator) Release(id string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, _ = store.db.Exec(ctx, `delete from realtime_connection_leases where lease_id=$1`, id)
+	if _, err := store.db.Exec(ctx, `delete from realtime_connection_leases where lease_id=$1`, id); err != nil {
+		slog.Warn("release realtime lease failed; expiry will reclaim it", "error", err)
+	}
 }

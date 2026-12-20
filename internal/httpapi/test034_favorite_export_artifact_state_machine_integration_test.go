@@ -3,11 +3,13 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,12 +30,29 @@ func TestTEST034FavoriteExportArtifactCommitCompensationAndRecoveryIntegration(t
 	pool := newTEST034IsolatedDatabase(t, ctx)
 
 	var putRequests atomic.Int64
+	var objects sync.Map
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodGet {
+			raw, ok := objects.Load(request.URL.Path)
+			if !ok {
+				http.NotFound(response, request)
+				return
+			}
+			_, _ = response.Write(raw.([]byte))
+			return
+		}
 		if request.Method != http.MethodPut {
 			t.Errorf("unexpected fake OSS request %s %s", request.Method, request.URL)
 			response.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
+		raw, err := io.ReadAll(request.Body)
+		if err != nil {
+			t.Error(err)
+			response.WriteHeader(500)
+			return
+		}
+		objects.Store(request.URL.Path, raw)
 		putRequests.Add(1)
 		response.Header().Set("ETag", `"test034"`)
 		response.WriteHeader(http.StatusOK)

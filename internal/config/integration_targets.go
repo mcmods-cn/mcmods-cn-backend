@@ -85,6 +85,11 @@ func validateIntegrationTargets(get func(string) string) error {
 		}
 	}
 	if redis || strings.EqualFold(get("REDIS_ENABLED"), "true") {
+		// The provisioner owns one endpoint. Sentinel/cluster tests spawn
+		// their own private processes and never consume discovery from env.
+		if mode := get("REDIS_MODE"); (mode != "" && !strings.EqualFold(mode, "standalone")) || get("REDIS_ADDRS") != "" {
+			return errors.New("unregistered Redis topology")
+		}
 		host, port, err := net.SplitHostPort(get("REDIS_ADDR"))
 		if err != nil || host != "127.0.0.1" || port == "" || !match("REDIS_ADDR", "REDIS_PASSWORD", "REDIS_USERNAME", "REDIS_DB", "REDIS_NAMESPACE", "MCMODS_TEST_REDIS_BINARY") {
 			return errors.New("Redis target mismatch")

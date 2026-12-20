@@ -1,28 +1,150 @@
 name: Release backend container
-
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
   packages: write
 
+concurrency:
+  group: backend-release-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  gates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
     steps:
-      - name: Check out repository
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - name: Authenticate to GitHub Container Registry
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
-      - name: Build and publish immutable image
-        shell: bash
+      - name: Require successful gates for this exact revision
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          for workflow in ci.yml dependency-audit.yml real-services.yml; do
+            for attempt in {1..150}; do
+              result=$(gh run list -R "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --workflow "$workflow" --event push --limit 1 --json conclusion --jq '.[0].conclusion // ""')
+              if [[ -n "$result" ]]; then break; fi
+              sleep 30
+            done
+            echo "$workflow $GITHUB_SHA $result"
+            test "$result" = success
+          done
+  native:
+    needs: gates
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, platform: linux/amd64, arch: amd64}
+          - {runner: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Build candidate with attestations
+        id: candidate
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --driver docker-container --use
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          mkdir evidence
+          docker buildx build --platform "$PLATFORM" --pull --push --sbom=true --provenance=mode=max \
+            --metadata-file evidence/build.json --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH" .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' evidence/build.json)
+          ref="$image@$digest"
+          echo "$ref" > evidence/ref
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          docker buildx imagetools inspect "$ref" --raw > evidence/index.json
+          docker buildx imagetools inspect "$ref" --format '{{ json .SBOM }}' | jq -e 'select(. != null and . != {})' > evidence/sbom.json
+          docker buildx imagetools inspect "$ref" --format '{{ json .Provenance }}' | jq -e 'select(. != null and . != {})' > evidence/provenance.json
+      - name: Verify read-only runtime and database commands
+        env:
+          REF: ${{ steps.candidate.outputs.ref }}
+        run: bash deploy/release/smoke-image.sh "$REF" "$ARCH"
+      - name: Reject fixable high or critical vulnerabilities
+        env:
+          REF: ${{ steps.candidate.outputs.ref }}
+        run: |
+          set -eu
+          docker save "$REF" -o "$RUNNER_TEMP/image.tar"
+          docker run --rm -v "$RUNNER_TEMP/image.tar:/image.tar:ro" aquasec/trivy:0.69.3 image \
+            --input /image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --format json > evidence/scan.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: native-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+  publish:
+    needs: native
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      attestations: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+    steps:
+      - name: Assemble and verify the multi-platform digest
+        id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          refs=()
+          for arch in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "native-$arch-$GITHUB_RUN_ATTEMPT" -D "$arch"
+            ref=$(cat "$arch/ref")
+            [[ "$ref" == "$image@sha256:"* ]]
+            refs+=("$ref")
+          done
+          mkdir release
+          stage="$image:index-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx imagetools create -t "$stage" "${refs[@]}"
+          digest=$(docker buildx imagetools inspect "$stage" | awk '/^Digest:/ {print $2}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect --raw "$image@$digest" > release/index.json
+          jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' release/index.json
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          jq -n --arg commit "$GITHUB_SHA" --arg api "$image@$digest" '{commit:$commit,api:$api}' > release/backend.json
+      - name: Sign the release digest
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: ${{ steps.index.outputs.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+      - name: Promote signed digest
+        env:
+          IMAGE: ${{ steps.index.outputs.image }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          set -euo pipefail
           tag="${GITHUB_REF_NAME//\//-}"
-          docker build --pull --tag "${image}:${tag}" --tag "${image}:sha-${GITHUB_SHA}" .
-          docker push "${image}:${tag}"
-          docker push "${image}:sha-${GITHUB_SHA}"
+          [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+          docker buildx imagetools create -t "$IMAGE:sha-${GITHUB_SHA}" -t "$IMAGE:$tag" "$IMAGE@$DIGEST"
+          for name in "sha-$GITHUB_SHA" "$tag"; do
+            test "$(docker buildx imagetools inspect "$IMAGE:$name" | awk '/^Digest:/ {print $2}')" = "$DIGEST"
+          done
+          echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error

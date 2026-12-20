@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"mcmods-cn-backend/internal/diagnostic"
 	"net/url"
 	"strings"
 
@@ -32,9 +33,14 @@ func RedactURL(raw string) string {
 }
 
 func redactDiagnostic(message string, cfg config.NATSConfig) string {
-	message = strings.ReplaceAll(message, cfg.URL, RedactURL(cfg.URL))
+	if cfg.URL != "" {
+		message = strings.ReplaceAll(message, cfg.URL, RedactURL(cfg.URL))
+	}
 	secrets := []string{cfg.Password, cfg.Token}
 	for _, server := range strings.Split(cfg.URL, ",") {
+		if server == "" {
+			continue
+		}
 		message = strings.ReplaceAll(message, server, RedactURL(server))
 		address, err := url.Parse(strings.TrimSpace(server))
 		if err == nil && address.User != nil {
@@ -49,5 +55,5 @@ func redactDiagnostic(message string, cfg config.NATSConfig) string {
 			message = strings.ReplaceAll(message, secret, "[redacted]")
 		}
 	}
-	return message
+	return diagnostic.Safe(message)
 }

@@ -1,0 +1,14 @@
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: a-to-b
+  namespace: mcmods-b
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    namespace: mcmods-a
+  to:
+  - group: ''
+    kind: Service
+    name: edge

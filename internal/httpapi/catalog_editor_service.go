@@ -1165,12 +1165,16 @@ func publishedCatalogEditorRevisionTx(ctx context.Context, tx pgx.Tx, publicID s
 	return revisionID, err
 }
 
-func catalogEditorIdentityForRecipe(recipeTypeID, canonicalSourceID string) catalogIdentity {
+func catalogEditorIdentityForRecipe(recipeTypeID, canonicalSourceID string) (catalogIdentity, error) {
 	key := recipeTypeID + "\x00manual\x00" + strings.TrimSpace(canonicalSourceID)
 	if strings.TrimSpace(canonicalSourceID) == "" {
-		key += randomHex(16)
+		id, err := secureHex(16)
+		if err != nil {
+			return catalogIdentity{}, err
+		}
+		key += id
 	}
-	return newCatalogIdentity("recipe", key)
+	return newCatalogIdentity("recipe", key), nil
 }
 
 func catalogEditorIdentityForTemplate(recipeTypeID, templateKey string) catalogIdentity {

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
@@ -34,7 +35,7 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 	cfg.NATS = queue.NormalizeConfig(config.NATSConfig{
 		Enabled: true, URL: broker.ClientURL(), Username: "test027", Password: "test027-password",
 		SubjectPrefix: "test027", Realtime: true, OutboxEnabled: true,
-		JetStream: config.JetStreamConfig{Enabled: true, Stream: "TEST027_BASE", NewStreamMaxBytes: 4 << 20, MaxDeliver: 9,
+		JetStream: config.JetStreamConfig{Enabled: true, Stream: "TEST027_BASE", NewStreamMaxBytes: 4 << 20, DeadLetterMaxBytes: 4 << 20, MaxDeliver: 9,
 			AckWait: 17 * time.Second, PublishTimeout: 3 * time.Second},
 	})
 	queueClient := queue.New(ctx, cfg.NATS)
@@ -93,9 +94,42 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 	if raw := put(t, request, http.StatusPreconditionRequired); !bytes.Contains(raw, []byte("NATS_CONFIG_REVISION_REQUIRED")) {
 		t.Fatal("missing revision must request a fresh read")
 	}
+	listener, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close(context.Background())
+	if _, err = listener.Exec(ctx, "listen mcmods_nats_revision"); err != nil {
+		t.Fatal(err)
+	}
+	hints := make(chan string, 1)
+	if err = peerQueue.SubscribeBroadcast("config.nats", func(_ context.Context, _ string, data []byte) {
+		select {
+		case hints <- string(data):
+		default:
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	request.Revision = initial.Revision
-	if first := decodeTEST022Data[natsConfigResponse](t, put(t, request, http.StatusOK)); first.Revision == "" || first.Revision == initial.Revision || first.Revision != read(t).Revision {
+	first := decodeTEST022Data[natsConfigResponse](t, put(t, request, http.StatusOK))
+	if first.Revision == "" || first.Revision == initial.Revision || first.Revision != read(t).Revision {
 		t.Fatal("save did not return the new revision read by the next client")
+	}
+	hintCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	notice, err := listener.WaitForNotification(hintCtx)
+	if err != nil || notice.Payload != first.Revision {
+		t.Fatalf("committed database revision hint is missing or inconsistent: %v", err)
+	}
+	select {
+	case raw := <-hints:
+		var revision string
+		if json.Unmarshal([]byte(raw), &revision) != nil || revision != first.Revision {
+			t.Fatal("peer broadcast must contain only the committed revision")
+		}
+	case <-hintCtx.Done():
+		t.Fatal("peer did not receive the NATS revision")
 	}
 	if raw := put(t, request, http.StatusConflict); !bytes.Contains(raw, []byte("NATS_CONFIG_CONFLICT")) {
 		t.Fatal("older client snapshot was accepted")
@@ -167,7 +201,17 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 					t.Fatal("changing the broker requires an explicit credential decision")
 				}
 				candidate.Password = natsPtr(cfg.NATS.Password)
-				put(t, candidate, http.StatusBadGateway)
+				if raw := put(t, candidate, http.StatusConflict); !bytes.Contains(raw, []byte("NATS_MIGRATION_REQUIRED")) {
+					t.Fatal("topology migration was not fenced")
+				}
+				// Exercise actual candidate preparation separately from the HTTP migration fence.
+				next, err := candidate.config(cfg.NATS)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = queueClient.ReconfigureWithPersistence(next, func(config.NATSConfig) error { t.Fatal("invalid candidate reached persistence"); return nil }); err == nil {
+					t.Fatal("accepted broken broker")
+				}
 				assertUnchanged(t)
 			})
 		}
@@ -188,12 +232,12 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 	assertDelivery(t, "before-persistence-failure")
 	// The successful swap at the end of this subtest remains active for the
 	// subsequent reconfiguration checks. Its broker belongs to the outer test.
-	candidateBroker := newTEST027Broker(t, true, false)
+	candidateBroker := broker
 	t.Run("database rejection discards prepared candidate", func(t *testing.T) {
 		candidate := test027NATSUpdate(cfg.NATS)
 		candidate.URL = natsPtr(candidateBroker.ClientURL())
 		candidate.Revision, candidate.Password = read(t).Revision, natsPtr(cfg.NATS.Password)
-		candidate.JetStream.Stream = natsPtr("TEST027_DISCARDED")
+		candidate.JetStream.PublishTimeoutSeconds = natsPtr(4)
 		if _, err := pool.Exec(ctx, `alter table system_settings add constraint test027_reject_nats_save check(key<>'nats.config') not valid`); err != nil {
 			t.Fatal(err)
 		}
@@ -211,13 +255,13 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = js.StreamInfo("TEST027_DISCARDED"); err != nil {
+		if _, err = js.StreamInfo("TEST027_BASE"); err != nil {
 			t.Fatalf("rejected candidate lost its shareable stream: %v", err)
 		}
 		assertDelivery(t, "after-persistence-failure")
 		put(t, candidate, http.StatusOK)
 		loaded, err := database.LoadNATSConfig(ctx, pool, cfg.NATS, cfg.SettingsEncryptionKey)
-		if err != nil || loaded.URL != candidateBroker.ClientURL() || loaded.JetStream.Stream != "TEST027_DISCARDED" || queueClient.Status().URL != loaded.URL {
+		if err != nil || loaded.URL != candidateBroker.ClientURL() || loaded.JetStream.Stream != "TEST027_BASE" || queueClient.Status().URL != loaded.URL {
 			t.Fatalf("successful candidate did not swap persisted/runtime authority: err=%v", err)
 		}
 		assertDelivery(t, "after-successful-swap")
@@ -229,8 +273,7 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 		for _, suffix := range []string{"A", "B"} {
 			candidate := test027NATSUpdate(cfg.NATS)
 			candidate.Revision, candidate.Password = initial.Revision, natsPtr(cfg.NATS.Password)
-			candidate.SubjectPrefix = natsPtr("test027" + suffix)
-			candidate.JetStream.Stream = natsPtr("TEST027_" + suffix)
+			candidate.JetStream.PublishTimeoutSeconds = natsPtr(5 + int(suffix[0]-65))
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -264,6 +307,16 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 		disabled.Revision = read(t).Revision
 		disabled.Enabled, disabled.OutboxEnabled, disabled.Realtime, disabled.JetStream.Enabled = natsPtr(false), natsPtr(false), natsPtr(false), natsPtr(false)
 		disabled.Password, disabled.Token = natsPtr(""), natsPtr("test027-token")
+		if raw := put(t, disabled, http.StatusConflict); !bytes.Contains(raw, []byte("NATS_MIGRATION_REQUIRED")) {
+			t.Fatal("hot disable not fenced")
+		}
+		// Simulate an operator stopping this isolated writer before disabling the stream.
+		offline := loaded
+		offline.Enabled = false
+		offline.JetStream.Enabled = false
+		if err := queueClient.ReconfigureWithPersistence(offline, func(config.NATSConfig) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
 		put(t, disabled, http.StatusOK)
 		loaded, err = database.LoadNATSConfig(ctx, pool, cfg.NATS, cfg.SettingsEncryptionKey)
 		if err != nil || loaded.Password != cfg.NATS.Password || loaded.Token != "test027-token" {
@@ -289,6 +342,7 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 			t.Fatal(err)
 		}
 		want.Revision = encryptedSettingRevision(latest.Encrypted)
+		want.Fleet = server.natsFleet(ctx, want.Revision)
 		if !reflect.DeepEqual(response.Data, want) || strings.Contains(string(body), cfg.NATS.Password) || strings.Contains(string(body), "test027-token") {
 			t.Fatal("GET lost complete reliability DTO or leaked credentials")
 		}

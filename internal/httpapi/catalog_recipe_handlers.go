@@ -107,7 +107,11 @@ func (s *Server) createCatalogRecipe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
 		return
 	}
-	identity := catalogEditorIdentityForRecipe(typeEntity.IdentityKey, edit.CanonicalSourceID)
+	identity, randomErr := catalogEditorIdentityForRecipe(typeEntity.IdentityKey, edit.CanonicalSourceID)
+	if randomErr != nil {
+		writeError(w, 503, "random source unavailable")
+		return
+	}
 	snapshot := catalogEditorSnapshot{Operation: "create", Reason: edit.Reason, Kind: "recipe", IdentityKey: identity.ID, PublicID: identity.PublicID,
 		ParentEntityID: typeEntity.ID, ParentPublicID: typeEntity.PublicID,
 		DefaultLocale: edit.DefaultLocale, Localizations: edit.Localizations, Recipe: &edit}

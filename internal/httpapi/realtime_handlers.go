@@ -34,7 +34,29 @@ type realtimeEvent struct {
 	Origin string `json:"origin,omitempty"`
 }
 
+// BeginDrain is safe before HTTP shutdown and on repeated signals.
+func (s *Server) BeginDrain() {
+	if s == nil {
+		return
+	}
+	if s.realtime == nil {
+		s.draining.Store(true)
+		return
+	}
+	// No admission may add a stream after Shutdown starts waiting.
+	s.realtime.mu.Lock()
+	defer s.realtime.mu.Unlock()
+	if s.draining.CompareAndSwap(false, true) {
+		s.realtime.stop()
+	}
+}
+
+func (s *Server) Draining() bool { return s.draining.Load() }
+
 type realtimeHub struct {
+	streams  sync.WaitGroup
+	drain    context.Context
+	stop     context.CancelFunc
 	mu       sync.RWMutex
 	users    map[int64]map[chan realtimeEvent]struct{}
 	rejected atomic.Uint64
@@ -42,7 +64,8 @@ type realtimeHub struct {
 }
 
 func newRealtimeHub() *realtimeHub {
-	return &realtimeHub{users: make(map[int64]map[chan realtimeEvent]struct{})}
+	drain, stop := context.WithCancel(context.Background())
+	return &realtimeHub{drain: drain, stop: stop, users: make(map[int64]map[chan realtimeEvent]struct{})}
 }
 
 func (hub *realtimeHub) subscribe(userID int64) (<-chan realtimeEvent, func()) {
@@ -111,28 +134,56 @@ func supportsRealtimeFlush(w http.ResponseWriter) bool {
 	return false
 }
 
+func (s *Server) admitStream() bool {
+	if s.realtime == nil {
+		return false
+	}
+	s.realtime.mu.Lock()
+	defer s.realtime.mu.Unlock()
+	if s.Draining() {
+		return false
+	}
+	s.realtime.streams.Add(1)
+	return true
+}
+
 func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	if !supportsRealtimeFlush(w) {
 		writeError(w, http.StatusNotImplemented, "streaming is unavailable")
 		return
 	}
+	if !s.admitStream() {
+		writeAPIError(w, http.StatusServiceUnavailable, "", "realtime service is draining", 5, nil)
+		return
+	}
+	defer s.realtime.streams.Done()
+	// Abort pending admission and lease refresh as well as idle connections.
+	stream, cancel := context.WithCancel(r.Context())
+	stop := context.AfterFunc(s.realtime.drain, cancel)
+	defer stop()
+	defer cancel()
+	r = r.WithContext(stream)
 	claims := currentClaims(r)
 	sessionID := "user-" + strconv.FormatInt(claims.Subject, 10)
 	if claims.SessionID != "" {
 		sessionID = hex.EncodeToString(security.SessionFingerprint(claims.SessionID))
 	}
-	lease, allowed := s.cache.AcquireRealtimeLease(r.Context(), claims.Subject, sessionID,
+	lease, limit := s.cache.AcquireRealtimeLease(r.Context(), claims.Subject, sessionID,
 		maxRealtimeConnections, maxRealtimeConnectionsPerUser, maxRealtimeConnectionsPerSession, realtimeLeaseTTL)
-	if !allowed {
+	if !limit.Allowed {
 		s.realtime.rejected.Add(1)
-		writeAPIError(w, http.StatusTooManyRequests, "REALTIME_CONNECTION_LIMIT", "realtime connection limit reached", 30, nil)
+		writeRateLimitError(w, limit, "REALTIME_CONNECTION_LIMIT", "realtime connection limit reached")
 		return
 	}
-	defer lease.Release(r.Context())
+	defer func() {
+		release, stopRelease := context.WithTimeout(context.WithoutCancel(stream), time.Second)
+		defer stopRelease()
+		lease.Release(release)
+	}()
 	coordinator := s.realtimeLeaseCoordinator()
 	admitted, err := coordinator.Acquire(r.Context(), lease.ID(), claims.Subject, sessionID)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "realtime admission unavailable")
+		writeAPIError(w, http.StatusServiceUnavailable, "", "realtime admission unavailable", 5, nil)
 		return
 	}
 	if !admitted {
@@ -141,6 +192,15 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer coordinator.Release(lease.ID())
+	if s.Draining() {
+		writeAPIError(w, http.StatusServiceUnavailable, "", "realtime service is draining", 5, nil)
+		return
+	}
+	controller := http.NewResponseController(w)
+	if err := controller.SetWriteDeadline(time.Now().Add(realtimeFrameWriteTimeout)); err != nil {
+		writeError(w, http.StatusNotImplemented, "streaming requires per-frame write deadlines")
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
@@ -149,24 +209,22 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	defer unsubscribe()
 	// The ordinary HTTP server limits an entire response to 30 seconds.
 	// Bound each frame separately so waiting between frames consumes no write budget.
-	controller := http.NewResponseController(w)
 	defer func() { _ = controller.SetWriteDeadline(time.Now().Add(realtimeFrameWriteTimeout)) }()
 	writeFrame := func(format string, args ...any) error {
+		if s.Draining() {
+			return context.Canceled
+		}
 		err := controller.SetWriteDeadline(time.Now().Add(realtimeFrameWriteTimeout))
-		if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		if err != nil {
 			return err
 		}
-		deadlineSet := err == nil
 		if _, err = fmt.Fprintf(w, format, args...); err != nil {
 			return err
 		}
 		if err = controller.Flush(); err != nil {
 			return err
 		}
-		if deadlineSet {
-			return controller.SetWriteDeadline(time.Time{})
-		}
-		return nil
+		return controller.SetWriteDeadline(time.Time{})
 	}
 	if err := writeFrame(": connected\n\n"); err != nil {
 		return
@@ -181,6 +239,8 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	defer lifetime.Stop()
 	for {
 		select {
+		case <-s.realtime.drain.Done():
+			return
 		case <-r.Context().Done():
 			return
 		case <-lifetime.C:
@@ -227,7 +287,11 @@ func (s *Server) realtimeSessionValid(ctx context.Context, claims security.Claim
 }
 
 func (s *Server) publishRealtimeUser(userID int64, eventType string, data any) {
-	event := realtimeEvent{ID: randomHex(12), Type: eventType, Data: data, Origin: s.realtimeOriginID()}
+	broadcastID, err := secureHex(12)
+	if err != nil || s.realtimeOriginID() == "" {
+		return
+	}
+	event := realtimeEvent{ID: broadcastID, Type: eventType, Data: data, Origin: s.realtimeOriginID()}
 	s.realtime.publish(userID, event)
 	if s.queue != nil {
 		_ = s.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), event)
@@ -237,7 +301,10 @@ func (s *Server) publishRealtimeUser(userID int64, eventType string, data any) {
 func (s *Server) realtimeOriginID() string {
 	s.realtimeOriginOnce.Do(func() {
 		if s.realtimeOrigin == "" {
-			s.realtimeOrigin = randomHex(16)
+			origin, err := secureHex(16)
+			if err == nil {
+				s.realtimeOrigin = origin
+			}
 		}
 	})
 	return s.realtimeOrigin
@@ -281,7 +348,7 @@ type realtimeHealthStatus struct {
 
 func (s *Server) realtimeHealth(status queue.Status) realtimeHealthStatus {
 	return realtimeHealthStatus{
-		LocalReady: s.realtime != nil, BroadcastEnabled: status.Enabled && status.Realtime,
+		LocalReady: s.realtime != nil && !s.Draining(), BroadcastEnabled: status.Enabled && status.Realtime,
 		BroadcastReady: status.RealtimeReady, BroadcastRecovering: status.Recovering && status.Realtime,
 	}
 }

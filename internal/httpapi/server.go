@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"log"
+	"mcmods-cn-backend/internal/observability"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -22,6 +23,9 @@ import (
 )
 
 type Server struct {
+	Metrics                        *observability.Metrics
+	probeOnce                      sync.Once
+	probeMux                       *http.ServeMux
 	cfg                            config.Config
 	db                             *pgxpool.Pool
 	queue                          *queue.Client
@@ -36,6 +40,7 @@ type Server struct {
 	yggMu                          sync.RWMutex
 	yggPersisted                   *yggdrasilRuntime
 	natsConfigMu                   sync.Mutex
+	natsApplied, natsInstance      string
 	trustedProxies                 []*net.IPNet
 	serverProbe                    minecraftServerProbeFunc
 	realtime                       *realtimeHub
@@ -43,35 +48,38 @@ type Server struct {
 	realtimeOriginOnce             sync.Once
 	realtimeOrigin                 string
 	accessLogs                     *accessLogIngestor
+	appLogFailures                 atomic.Uint64
 	liveRequests                   atomic.Uint64
 	readyRequests                  atomic.Uint64
-	databasePings                  atomic.Uint64
+	health                         dependencyHealth
+	draining                       atomic.Bool
+	monitorDone                    chan struct{}
+	stopMonitor                    context.CancelFunc
 	securityVersionRefreshFailures atomic.Uint64
 	ossWrites                      ossWriteFailureCounters
 	logShareBodyReads              chan struct{}
 }
 
 const corsAllowedHeaders = "Authorization, Content-Type, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token"
-const corsExposedHeaders = "Retry-After, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
+const corsExposedHeaders = "X-Request-ID, Retry-After, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
+
+// NewWorkerServices provides business operations without HTTP middleware,
+// permission registration, realtime subscriptions or request log queues.
+func NewWorkerServices(cfg config.Config, db *pgxpool.Pool, q *queue.Client, cache *querycache.Cache, monitor *activity.Monitor, search *searchindex.Client) *Server {
+	return &Server{cfg: cfg, db: db, queue: q, cache: cache, activity: monitor, search: search,
+		logShareBodyReads: make(chan struct{}, maxConcurrentLogShareBodyReads)}
+}
 
 func NewServer(ctx context.Context, cfg config.Config, db *pgxpool.Pool, queueClient *queue.Client, sharedCache *querycache.Cache, activityMonitor *activity.Monitor, searchClient *searchindex.Client) *Server {
 	if sharedCache == nil {
 		sharedCache = querycache.New(cfg.Redis)
 	}
-	server := &Server{
-		cfg:               cfg,
-		db:                db,
-		queue:             queueClient,
-		cache:             sharedCache,
-		activity:          activityMonitor,
-		search:            searchClient,
-		mux:               http.NewServeMux(),
-		trustedProxies:    parseTrustedProxyNetworks(cfg.TrustedProxyCIDRs),
-		realtime:          newRealtimeHub(),
-		realtimeAdmission: postgresRealtimeLeaseCoordinator{db: db},
-		accessLogs:        newDefaultAccessLogIngestor(db),
-		logShareBodyReads: make(chan struct{}, maxConcurrentLogShareBodyReads),
-	}
+	server := NewWorkerServices(cfg, db, queueClient, sharedCache, activityMonitor, searchClient)
+	server.mux = http.NewServeMux()
+	server.trustedProxies = parseTrustedProxyNetworks(cfg.TrustedProxyCIDRs)
+	server.realtime = newRealtimeHub()
+	server.realtimeAdmission = postgresRealtimeLeaseCoordinator{db: db}
+	server.accessLogs = newDefaultAccessLogIngestor(db)
 	server.antiAbuse = antiabuse.New(ctx, cfg.AntiAbuse, db, server.cache)
 	permissions := server.routes()
 	if db != nil {
@@ -81,10 +89,37 @@ func NewServer(ctx context.Context, cfg config.Config, db *pgxpool.Pool, queueCl
 	}
 	server.subscribeRealtimeBroadcast()
 	server.handler = server.securityHeaders(server.cors(server.cookieRequestOrigin(server.yggdrasilALI(server.compression(server.logAccess(server.botTraffic(server.mux)))))))
+	if db != nil {
+		server.StartMonitoring(ctx)
+	}
 	return server
 }
 
+// The probe mux is never wrapped in authentication, crawler detection,
+// request logging, compression or quota middleware.
+func (s *Server) probeRoutes() *http.ServeMux {
+	s.probeOnce.Do(func() {
+		s.probeMux = http.NewServeMux()
+		s.probeMux.HandleFunc("GET /live", s.live)
+		s.probeMux.HandleFunc("GET /ready", s.ready)
+	})
+	return s.probeMux
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if IsProbe(r) {
+		s.ServeProbe(w, r, nil)
+		return
+	}
+	if s.handler == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if health := s.cfg.OSSGate.Health(); health.Blocked() && requiresOSS(r.URL.Path) && r.Method != "OPTIONS" {
+		w.Header().Set("Retry-After", "15")
+		writeAPIError(w, 503, health.State, "file operations temporarily unavailable", 0, nil)
+		return
+	}
 	s.handler.ServeHTTP(w, r)
 }
 
@@ -92,7 +127,25 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	s.BeginDrain()
 	var shutdownErrors []error
+	if s.realtime != nil {
+		done := make(chan struct{})
+		go func() { s.realtime.streams.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			shutdownErrors = append(shutdownErrors, ctx.Err())
+		}
+	}
+	if s.stopMonitor != nil {
+		s.stopMonitor()
+		select {
+		case <-s.monitorDone:
+		case <-ctx.Done():
+			shutdownErrors = append(shutdownErrors, ctx.Err())
+		}
+	}
 	if s.antiAbuse != nil {
 		shutdownErrors = append(shutdownErrors, s.antiAbuse.Close(ctx))
 	}
@@ -104,8 +157,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 func (s *Server) routes() []string {
 	s.routePermissions = []string{}
-	s.mux.HandleFunc("GET /live", s.live)
-	s.mux.HandleFunc("GET /ready", s.ready)
 	s.mux.HandleFunc("GET /api/v1/reports/reasons", reportReasons)
 	s.mux.HandleFunc("POST /api/v1/reports", s.requirePermission("report.create", s.createUnifiedReport))
 	s.mux.HandleFunc("POST /api/v1/reports/evidence/uploads", s.requirePermission("report.create", s.createReportEvidenceUpload))
@@ -548,6 +599,8 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("PUT /api/v1/admin/server-settings", s.requirePermission("admin.config.write", s.adminServerSettings))
 	s.mux.HandleFunc("GET /api/v1/admin/anti-abuse/overview", s.requirePermission("security.anti-abuse.read", s.adminAntiAbuseOverview))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/metrics", s.requirePermission("admin.config.read", s.infrastructureMetrics))
+	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/email-reconciliation", s.requirePermission("admin.config.read", s.emailReconciliation))
+	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/email-reconciliation/confirm-accepted", s.requirePermission("admin.config.write", s.confirmEmailAccepted))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/dead-letters", s.requirePermission("admin.config.read", s.adminDeadLetters))
 	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/dead-letters/{id}/replay", s.requirePermission("admin.config.write", s.adminReplayDeadLetter))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/oss-deletions", s.requirePermission("admin.config.read", s.adminOSSDeletionJobs))
@@ -634,81 +687,6 @@ func (s *Server) routes() []string {
 	return permissions
 }
 
-func (s *Server) live(w http.ResponseWriter, _ *http.Request) {
-	s.liveRequests.Add(1)
-	writeJSON(w, http.StatusOK, map[string]any{"status": "alive", "app": "mcmods-cn-backend"})
-}
-
-func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
-	s.readyRequests.Add(1)
-	statusCode := http.StatusOK
-	status := "ready"
-	dependencies := map[string]string{
-		"postgresql": "ready",
-		"redis":      "disabled",
-		"nats":       "disabled",
-		"search":     "disabled",
-	}
-	dbCtx, dbCancel := context.WithTimeout(r.Context(), 2*time.Second)
-	defer dbCancel()
-	s.databasePings.Add(1)
-	if s.db == nil || s.db.Ping(dbCtx) != nil {
-		dependencies["postgresql"] = "unavailable"
-		status, statusCode = "not_ready", http.StatusServiceUnavailable
-	}
-	if s.cfg.Redis.Enabled {
-		dependencies["redis"] = "degraded"
-		redisCtx, redisCancel := context.WithTimeout(r.Context(), 300*time.Millisecond)
-		err := s.cache.Ping(redisCtx)
-		redisCancel()
-		if err == nil {
-			dependencies["redis"] = "ready"
-		} else {
-			if s.cfg.Redis.Required || s.cfg.Redis.RateLimitFailClosed || s.cfg.ReplicaCount > 1 {
-				dependencies["redis"] = "unavailable"
-				status, statusCode = "not_ready", http.StatusServiceUnavailable
-			}
-		}
-	}
-	queueStatus := s.queue.Status()
-	if s.queue != nil {
-		if queueStatus.Enabled {
-			dependencies["nats"] = "degraded"
-			if queueStatus.Connected {
-				dependencies["nats"] = "ready"
-			}
-		}
-	}
-	realtimeHealth := s.realtimeHealth(queueStatus)
-	dependencies["realtimeLocal"] = "disabled"
-	if realtimeHealth.LocalReady {
-		dependencies["realtimeLocal"] = "ready"
-	}
-	dependencies["realtimeBroadcast"] = "disabled"
-	if realtimeHealth.BroadcastEnabled {
-		dependencies["realtimeBroadcast"] = "degraded"
-		if realtimeHealth.BroadcastReady {
-			dependencies["realtimeBroadcast"] = "ready"
-		}
-	}
-	searchStatus := "disabled"
-	if s.search != nil && s.search.Enabled() {
-		searchStatus = "initializing"
-		if s.search.Ready() {
-			searchStatus = "ready"
-		} else {
-			searchStatus = "degraded"
-		}
-	}
-	dependencies["search"] = searchStatus
-	writeJSON(w, statusCode, map[string]any{
-		"status":       status,
-		"app":          "mcmods-cn-backend",
-		"env":          s.cfg.Env,
-		"dependencies": dependencies,
-	})
-}
-
 // SetCORSHeaders applies the browser contract to API and availability responses.
 func SetCORSHeaders(header http.Header, origin, frontendOrigin string) {
 	header.Add("Vary", "Origin")
@@ -750,11 +728,28 @@ func (s *Server) cookieRequestOrigin(next http.Handler) http.Handler {
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Cross-Origin-Resource-Policy", "same-site")
+		setSecurityHeaders(w.Header())
 		next.ServeHTTP(w, r)
 	})
+}
+
+func setSecurityHeaders(h http.Header) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	h.Set("Cross-Origin-Resource-Policy", "same-site")
+}
+
+func requiresOSS(route string) bool {
+	if route == "/api/v1/admin/config/oss" {
+		return false
+	}
+	for _, segment := range strings.Split(route, "/") {
+		switch segment {
+		case "uploads", "oss", "export-imports", "catalog-imports", "imports", "presign", "file-upload", "modpack-exports", "attachments", "mirror", "downloads":
+			return true
+		}
+	}
+	return false
 }

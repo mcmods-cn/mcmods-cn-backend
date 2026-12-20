@@ -218,6 +218,14 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	if catalogSortUsesSearchIndex(sort) && !filtered && excludeSiteID == "" {
 		indexed = s.searchProjectPage(r.Context(), query, projectType, firstCatalogValue(categories), firstCatalogValue(versions), firstCatalogValue(loaders), claims, limit, offset)
 	}
+	if !indexed.Used && query != "" && catalogSortUsesSearchIndex(sort) {
+		bounded, release := searchSQLBudget(w, r)
+		if release == nil {
+			return
+		}
+		defer release()
+		r = bounded
+	}
 	databaseOffset := offset
 	if indexed.Used {
 		databaseOffset = 0
@@ -228,7 +236,7 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	} else if err := s.db.QueryRow(r.Context(), `select count(*) from simple_projects project `+simpleProjectCatalogFilter+` and ($19='' or project.slug<>$19)`,
 		projectType, claims.Subject, query, categories, versions, loaders, false, []int64{}, features, resolutions,
 		performances, mapSizes, parents, statuses, sources, licenses, updatedDays, versionMode, excludeSiteID).Scan(&total); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to count projects")
+		writeSearchError(w, r, "failed to count projects")
 		return
 	}
 	orderSQL := catalogOrderSQL(sort, direction, indexed.Used, 8,
@@ -245,7 +253,7 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 		indexed.Used, indexed.IDs, features, resolutions, performances, mapSizes, parents, statuses, sources,
 		licenses, updatedDays, versionMode, excludeSiteID, limit, databaseOffset)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load projects")
+		writeSearchError(w, r, "failed to load projects")
 		return
 	}
 	defer rows.Close()
@@ -253,18 +261,18 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		item, scanErr := scanSimpleProjectCatalogCard(rows)
 		if scanErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode project")
+			writeSearchError(w, r, "failed to decode project")
 			return
 		}
 		items = append(items, item)
 	}
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load project details")
+		writeSearchError(w, r, "failed to load project details")
 		return
 	}
 	rows.Close()
 	if err = s.loadSimpleProjectCatalogAssociations(r.Context(), items, requestedLocale); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load project details")
+		writeSearchError(w, r, "failed to load project details")
 		return
 	}
 	ossCfg := s.ossConfigFromSettings(r.Context())

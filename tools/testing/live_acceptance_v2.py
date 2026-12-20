@@ -354,7 +354,7 @@ def prepare():
     child_url = urllib.parse.urlunsplit(connection._replace(path='/' + database))
     for key in ('MODRINTH_TOKEN','CURSEFORGE_API_KEY','GITHUB_TOKEN','SMTP_PASSWORD','SMTP_USERNAME',
                 'SMTP_HOST','REDIS_USERNAME','REDIS_PASSWORD','NATS_TOKEN','NATS_USERNAME','NATS_PASSWORD',
-                'TYPESENSE_API_KEY','YGGDRASIL_PRIVATE_KEY_BASE64','TURNSTILE_SECRET_KEY','TURNSTILE_SITE_KEY'):
+                'TYPESENSE_API_KEY','YGGDRASIL_PRIVATE_KEY_BASE64','TURNSTILE_SECRET_KEY','TURNSTILE_SITE_KEY',*owned.ROTATION_ENV):
         environment[key] = ''
     environment.update(DATABASE_URL=child_url, MCMODS_TEST_DATABASE_URL=child_url,
                        DB_NAME=database, APP_ENV='test',
@@ -525,7 +525,7 @@ def guard_scope_environment(parent_environment, record, environment):
             raise RuntimeError('run environment differs from exact child/namespace identity')
     for key in ('MODRINTH_TOKEN','CURSEFORGE_API_KEY','GITHUB_TOKEN','SMTP_PASSWORD','SMTP_USERNAME',
                 'SMTP_HOST','REDIS_USERNAME','REDIS_PASSWORD','NATS_TOKEN','NATS_USERNAME','NATS_PASSWORD',
-                'TYPESENSE_API_KEY','YGGDRASIL_PRIVATE_KEY_BASE64','TURNSTILE_SECRET_KEY','TURNSTILE_SITE_KEY'):
+                'TYPESENSE_API_KEY','YGGDRASIL_PRIVATE_KEY_BASE64','TURNSTILE_SECRET_KEY','TURNSTILE_SITE_KEY',*owned.ROTATION_ENV):
         if environment.get(key) != '':
             raise RuntimeError('run environment unexpectedly contains external credentials')
     if environment.get('REDIS_PREFIX','mcmods') != 'mcmods' or environment.get('REDIS_DB','0') != '0':

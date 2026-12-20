@@ -80,6 +80,7 @@ type createModExportJobRequest struct {
 }
 
 type modExportJobResponse struct {
+	stalled                     bool
 	ID                          string           `json:"id"`
 	ModSiteID                   string           `json:"modSiteId"`
 	PackageID                   string           `json:"packageId"`
@@ -166,20 +167,24 @@ func NewModExportWorker(cfg config.Config, db *pgxpool.Pool, queueClient *queue.
 	return &ModExportWorker{server: &Server{cfg: cfg, db: db, queue: queueClient}, queue: queueClient}
 }
 
-func (worker *ModExportWorker) Start() error {
-	if worker == nil || worker.server == nil {
+func (worker *ModExportWorker) Start() error { return worker.StartContext(context.Background()) }
+
+func (worker *ModExportWorker) StartContext(ctx context.Context) error {
+	return worker.start(ctx, 30*time.Second)
+}
+
+func (worker *ModExportWorker) start(ctx context.Context, interval time.Duration) error {
+	if worker == nil || worker.server == nil || worker.queue == nil {
 		return queue.ErrUnavailable
 	}
-	if err := worker.server.recoverStaleModExportJobs(context.Background()); err != nil {
-		return err
+	// The local dispatcher also needs the handler if recovery fails.
+	err := worker.queue.SubscribeTask(modExportTaskCode, worker.handle)
+	if errors.Is(err, queue.ErrUnavailable) || errors.Is(err, queue.ErrTaskDisabled) {
+		err = nil
 	}
-	if worker.queue != nil {
-		// SubscribeTask registers the handler before it attempts a NATS
-		// subscription. The PostgreSQL dispatcher can therefore execute the
-		// same bounded handler locally while NATS or JetStream is unavailable.
-		_ = worker.queue.SubscribeTask(modExportTaskCode, worker.handle)
-	}
-	return nil
+	// SubscribeTask keeps the definition on transport failure. Recovery must
+	// continue even while the broker is reconnecting.
+	return errors.Join(err, startImportRecovery(ctx, worker.queue, modExportTaskCode, interval, worker.server.recoverStaleModExportJobs))
 }
 
 func (worker *ModExportWorker) handle(ctx context.Context, raw []byte) error {
@@ -474,14 +479,18 @@ func (s *Server) getModExportJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取导入任务失败")
 		return
 	}
-	if stalled, markErr := s.markStalledModExportJob(r.Context(), jobID, identity.ID); markErr != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to inspect the import job")
-		return
-	} else if stalled {
-		job, err = s.modExportJobByIDForCreator(r.Context(), jobID, identity.ID, currentClaims(r).Subject)
+	if job.stalled {
+		updated, err := s.markStalledModExportJob(r.Context(), jobID, identity.ID, currentClaims(r).Subject)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "读取导入任务失败")
+			writeError(w, http.StatusInternalServerError, "Failed to inspect the import job")
 			return
+		}
+		if updated {
+			job, err = s.modExportJobByIDForCreator(r.Context(), jobID, identity.ID, currentClaims(r).Subject)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "Failed to inspect the import job")
+				return
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, job)
@@ -504,10 +513,6 @@ func (s *Server) getActiveModExportJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to inspect active import jobs")
-		return
-	}
-	if _, markErr := s.markStalledModExportJob(r.Context(), jobID, identity.ID); markErr != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to inspect the active import job")
 		return
 	}
 	job, err := s.modExportJobByIDForCreator(r.Context(), jobID, identity.ID, currentClaims(r).Subject)
@@ -634,13 +639,14 @@ func (s *Server) modExportJobByIDWithCreator(ctx context.Context, jobID string, 
 		ctx,
 		`select j.id,m.slug,j.package_id,version.public_id,j.overwrite_existing,j.status,j.progress,j.current_stage,j.error_code,j.error_detail,j.created_at,j.updated_at,
 		 j.configured_modids,j.detected_modids,j.primary_detected_modid,j.modid_confirmation_required,j.modid_analysis_hash,
+		 j.status in ('validating','importing') and coalesce(j.heartbeat_at,j.updated_at)<now()-$4::interval,
 		 exists(select 1 from catalog_import_revisions r where r.job_id=j.id and r.status in ('ready','partial') and not r.is_active)
 		 from catalog_import_jobs j join mods m on m.id=j.mod_id
 		 join mod_content_versions version on version.id=j.target_version_id
 		 where j.id=$1 and j.mod_id=$2 and ($3::bigint is null or j.created_by=$3)`,
-		jobID, modID, creatorID,
+		jobID, modID, creatorID, pgInterval(modExportStaleAfter),
 	).Scan(&result.ID, &result.ModSiteID, &result.PackageID, &result.TargetVersionPublicID, &result.OverwriteExistingImportData, &result.Status, &result.Progress, &result.CurrentStage, &result.ErrorCode, &detail, &result.CreatedAt, &result.UpdatedAt,
-		&configuredMODIDs, &detectedMODIDs, &result.PrimaryDetectedModID, &result.MODIDConfirmationRequired, &result.MODIDAnalysisHash, &result.ReviewRequired)
+		&configuredMODIDs, &detectedMODIDs, &result.PrimaryDetectedModID, &result.MODIDConfirmationRequired, &result.MODIDAnalysisHash, &result.stalled, &result.ReviewRequired)
 	if err != nil {
 		return result, err
 	}
@@ -749,18 +755,24 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 	if err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp("", "mcmods-export-*.zip")
+	root, release, err := reserveTemp(maxOSSUploadBytes + 1)
+	if err != nil {
+		return err
+	}
+	defer release()
+	temporary, err := os.CreateTemp(root, "mcmods-export-*.zip")
 	if err != nil {
 		return err
 	}
 	temporaryPath := temporary.Name()
 	defer os.Remove(temporaryPath)
+	defer temporary.Close()
 	getResult, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
 	if err != nil {
 		return errors.Join(fmt.Errorf("download export archive: %w", err), temporary.Close())
 	}
 	hasher := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(temporary, hasher), io.LimitReader(getResult.Body, maxOSSUploadBytes+1))
+	written, copyErr := io.Copy(io.MultiWriter(temporary, hasher), io.LimitReader(getResult.Body, maxOSSUploadBytes+1))
 	bodyCloseErr := getResult.Body.Close()
 	closeErr := temporary.Close()
 	if copyErr != nil {
@@ -772,18 +784,14 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 	if closeErr != nil {
 		return closeErr
 	}
+	if written > maxOSSUploadBytes {
+		return catalogImportInputMessage("export archive exceeds size limit")
+	}
 	if hex.EncodeToString(hasher.Sum(nil)) != expectedHash {
 		return catalogImportInputMessage("export archive SHA-256 mismatch")
 	}
 	if err = markCatalogImportPackageContentVerified(ctx, s.db, packageID, sourceFileID, expectedHash); err != nil {
 		return err
-	}
-	info, err := os.Stat(temporaryPath)
-	if err != nil {
-		return err
-	}
-	if info.Size() > maxOSSUploadBytes {
-		return catalogImportInputMessage("export archive exceeds size limit")
 	}
 	reader, err := zip.OpenReader(temporaryPath)
 	if err != nil {

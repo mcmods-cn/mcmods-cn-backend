@@ -21,15 +21,21 @@ import (
 )
 
 type natsJetStreamConfigDTO struct {
-	NewStreamMaxBytes     int64  `json:"newStreamMaxBytes"`
-	Enabled               bool   `json:"enabled"`
-	Stream                string `json:"stream"`
-	MaxDeliver            int    `json:"maxDeliver"`
-	AckWaitSeconds        int    `json:"ackWaitSeconds"`
-	PublishTimeoutSeconds int    `json:"publishTimeoutSeconds"`
+	Replicas                int    `json:"replicas"`
+	MaxAgeSeconds           int64  `json:"maxAgeSeconds"`
+	MaxBytes                int64  `json:"maxBytes"`
+	DeadLetterMaxAgeSeconds int64  `json:"deadLetterMaxAgeSeconds"`
+	DeadLetterMaxBytes      int64  `json:"deadLetterMaxBytes"`
+	NewStreamMaxBytes       int64  `json:"newStreamMaxBytes"`
+	Enabled                 bool   `json:"enabled"`
+	Stream                  string `json:"stream"`
+	MaxDeliver              int    `json:"maxDeliver"`
+	AckWaitSeconds          int    `json:"ackWaitSeconds"`
+	PublishTimeoutSeconds   int    `json:"publishTimeoutSeconds"`
 }
 
 type natsConfigResponse struct {
+	Fleet         *NATSFleet              `json:"fleet,omitempty"`
 	Revision      string                  `json:"revision"`
 	Enabled       bool                    `json:"enabled"`
 	URL           string                  `json:"url"`
@@ -45,12 +51,17 @@ type natsConfigResponse struct {
 }
 
 type natsJetStreamUpdateRequest struct {
-	NewStreamMaxBytes     *int64  `json:"newStreamMaxBytes,omitempty"`
-	Enabled               *bool   `json:"enabled"`
-	Stream                *string `json:"stream"`
-	MaxDeliver            *int    `json:"maxDeliver"`
-	AckWaitSeconds        *int    `json:"ackWaitSeconds"`
-	PublishTimeoutSeconds *int    `json:"publishTimeoutSeconds"`
+	Replicas                *int    `json:"replicas"`
+	MaxAgeSeconds           *int64  `json:"maxAgeSeconds"`
+	MaxBytes                *int64  `json:"maxBytes"`
+	DeadLetterMaxAgeSeconds *int64  `json:"deadLetterMaxAgeSeconds"`
+	DeadLetterMaxBytes      *int64  `json:"deadLetterMaxBytes"`
+	NewStreamMaxBytes       *int64  `json:"newStreamMaxBytes,omitempty"`
+	Enabled                 *bool   `json:"enabled"`
+	Stream                  *string `json:"stream"`
+	MaxDeliver              *int    `json:"maxDeliver"`
+	AckWaitSeconds          *int    `json:"ackWaitSeconds"`
+	PublishTimeoutSeconds   *int    `json:"publishTimeoutSeconds"`
 }
 
 type natsConfigUpdateRequest struct {
@@ -111,7 +122,38 @@ func (payload natsConfigUpdateRequest) config(current config.NATSConfig) (config
 		return config.NATSConfig{}, errors.New("NATS must be enabled when JetStream is enabled")
 	}
 
-	streamBudget := current.JetStream.NewStreamMaxBytes
+	limits := queue.NormalizeConfig(current).JetStream
+	patch := payload.JetStream
+	if v := patch.Replicas; v != nil {
+		if *v != 1 && *v != 3 {
+			return config.NATSConfig{}, errors.New("replicas must be 1 or 3")
+		}
+		limits.Replicas = *v
+	}
+	for _, pair := range []struct {
+		in  *int64
+		out *time.Duration
+	}{{patch.MaxAgeSeconds, &limits.MaxAge}, {patch.DeadLetterMaxAgeSeconds, &limits.DeadLetterMaxAge}} {
+		if pair.in != nil {
+			if *pair.in < 600 || *pair.in > 31536000 {
+				return config.NATSConfig{}, errors.New("retention must be 600..31536000 seconds")
+			}
+			*pair.out = time.Duration(*pair.in) * time.Second
+		}
+	}
+	if v := patch.DeadLetterMaxBytes; v != nil {
+		if *v <= 0 {
+			return config.NATSConfig{}, errors.New("invalid dead letter capacity")
+		}
+		limits.DeadLetterMaxBytes = *v
+	}
+	streamBudget := limits.MaxBytes
+	if v := patch.MaxBytes; v != nil {
+		if *v <= 0 || patch.NewStreamMaxBytes != nil && *patch.NewStreamMaxBytes != *v {
+			return config.NATSConfig{}, errors.New("invalid or conflicting stream capacity")
+		}
+		streamBudget = *v
+	}
 	if value := payload.JetStream.NewStreamMaxBytes; value != nil {
 		if *value < 1 {
 			return config.NATSConfig{}, errors.New("new stream byte limit must be positive")
@@ -150,10 +192,10 @@ func (payload natsConfigUpdateRequest) config(current config.NATSConfig) (config
 		JetStream: config.JetStreamConfig{
 			Enabled:           *payload.JetStream.Enabled,
 			Stream:            *payload.JetStream.Stream,
-			NewStreamMaxBytes: streamBudget,
-			MaxDeliver:        *payload.JetStream.MaxDeliver,
-			AckWait:           time.Duration(*payload.JetStream.AckWaitSeconds) * time.Second,
-			PublishTimeout:    time.Duration(*payload.JetStream.PublishTimeoutSeconds) * time.Second,
+			NewStreamMaxBytes: streamBudget, MaxBytes: streamBudget, Replicas: limits.Replicas, MaxAge: limits.MaxAge, DeadLetterMaxBytes: limits.DeadLetterMaxBytes, DeadLetterMaxAge: limits.DeadLetterMaxAge,
+			MaxDeliver:     *payload.JetStream.MaxDeliver,
+			AckWait:        time.Duration(*payload.JetStream.AckWaitSeconds) * time.Second,
+			PublishTimeout: time.Duration(*payload.JetStream.PublishTimeoutSeconds) * time.Second,
 		},
 	}, nil
 }
@@ -326,7 +368,7 @@ func natsURLCredentialFlags(raw string) (hasPassword, hasToken bool) {
 }
 
 func (s *Server) getNATSConfig(w http.ResponseWriter, r *http.Request) {
-	setting, err := database.ReadNATSConfig(r.Context(), s.db, s.cfg.NATS, s.cfg.SettingsEncryptionKey)
+	setting, err := database.ReadNATSConfig(r.Context(), s.db, s.cfg.NATS, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取 NATS 配置失败")
 		return
@@ -337,6 +379,7 @@ func (s *Server) getNATSConfig(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "NATS_SETTINGS_UNAVAILABLE", "NATS settings are temporarily unavailable", 0, nil)
 		return
 	}
+	view.Fleet = s.natsFleet(r.Context(), view.Revision)
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -369,6 +412,13 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "NATS_SETTINGS_UNAVAILABLE", "NATS settings are temporarily unavailable", 0, nil)
 		return
 	}
+	if request.Revision != currentRevision && len(current.Encrypted) == 0 && s.cfg.SettingsEncryptionKeyPrevious != "" {
+		currentRevision, err = natsConfigRevision(current, s.cfg.SettingsEncryptionKeyPrevious)
+		if err != nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "NATS_SETTINGS_UNAVAILABLE", "NATS settings are temporarily unavailable", 0, nil)
+			return
+		}
+	}
 	if request.Revision != currentRevision {
 		writeNATSConfigConflict(w)
 		return
@@ -392,10 +442,14 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "NATS 运行时不可用，原配置未更改")
 		return
 	}
+	if err = s.queue.CheckTopology(payload); err != nil {
+		writeAPIError(w, http.StatusConflict, "NATS_MIGRATION_REQUIRED", err.Error(), 0, nil)
+		return
+	}
 	var stored []byte
 	var persistenceErr error
 	err = s.queue.ReconfigureWithPersistence(payload, func(config.NATSConfig) error {
-		stored, persistenceErr = s.persistNATSCandidate(r.Context(), current.Encrypted, raw, currentClaims(r))
+		stored, persistenceErr = s.persistNATSCandidate(r, current.Encrypted, raw, payload)
 		return persistenceErr
 	})
 	if err != nil {
@@ -406,6 +460,8 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "permission denied")
 		case errors.Is(persistenceErr, pgx.ErrNoRows), errors.Is(persistenceErr, errWriteAccountBanned):
 			writeCurrentWriteActorFailure(w, persistenceErr)
+		case errors.Is(err, queue.ErrStreamDrift):
+			writeAPIError(w, http.StatusConflict, "NATS_STREAM_DRIFT", err.Error(), 0, nil)
 		case persistenceErr != nil:
 			writeError(w, http.StatusInternalServerError, "保存 NATS 配置失败，原配置仍在使用")
 		default:
@@ -413,12 +469,14 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.writeAppLog(r.Context(), "admin_operation", "info", "update_nats_config", "nats.config", currentClaims(r).Subject, r, http.StatusOK, 0, map[string]any{
-		"enabled": payload.Enabled, "outboxEnabled": payload.OutboxEnabled, "realtime": payload.Realtime,
-		"jetStreamEnabled": payload.JetStream.Enabled, "tasks": len(payload.Tasks),
-	})
+	s.queue.FreezeDispatch(false)
 	view := redactNATSConfig(payload, s.natsStatus())
 	view.Revision = encryptedSettingRevision(stored)
+	s.natsApplied = view.Revision
+	s.recordNATS(r.Context(), view.Revision, "")
+	// A missed hint is harmless. Only the database controls activation.
+	_ = s.queue.PublishBroadcast(r.Context(), "config.nats", view.Revision)
+	view.Fleet = s.natsFleet(r.Context(), view.Revision)
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -447,10 +505,11 @@ func (s *Server) readNATSCandidateBase(ctx context.Context, claims security.Clai
 	if _, err = resolveNATSWriter(ctx, tx, claims); err != nil {
 		return database.NATSConfigSetting{}, err
 	}
-	return database.ReadNATSConfig(ctx, tx, s.cfg.NATS, s.cfg.SettingsEncryptionKey)
+	return database.ReadNATSConfig(ctx, tx, s.cfg.NATS, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 }
 
-func (s *Server) persistNATSCandidate(ctx context.Context, previous []byte, sealed string, claims security.Claims) ([]byte, error) {
+func (s *Server) persistNATSCandidate(r *http.Request, previous []byte, sealed string, payload config.NATSConfig) ([]byte, error) {
+	ctx, claims := r.Context(), currentClaims(r)
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -479,6 +538,21 @@ func (s *Server) persistNATSCandidate(ctx context.Context, previous []byte, seal
 	if err != nil {
 		return nil, err
 	}
+	// Persist only public configuration facts, under the same CAS and lock.
+	if _, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,method,path,status,payload)
+		values ('admin_operation','info',$1,'update_nats_config','nats.config','PUT','/api/v1/admin/config/nats',200,
+		jsonb_build_object('enabled',$2::bool,'outboxEnabled',$3::bool,'realtime',$4::bool,'jetStreamEnabled',$5::bool,'tasks',$6::int))`,
+		actor.Subject, payload.Enabled, payload.OutboxEnabled, payload.Realtime, payload.JetStream.Enabled, len(payload.Tasks)); err != nil {
+		return nil, err
+	}
+	if err = enqueueRequestActivityTx(r, tx); err != nil {
+		return nil, err
+	}
+	// PostgreSQL only releases this revision hint on commit. The NATS
+	// broadcast also runs after activation, with polling for missed hints.
+	if _, err = tx.Exec(ctx, "select pg_notify('mcmods_nats_revision',$1)", encryptedSettingRevision(saved)); err != nil {
+		return nil, err
+	}
 	return saved, tx.Commit(ctx)
 }
 
@@ -500,7 +574,7 @@ func redactNATSConfig(cfg config.NATSConfig, status queue.Status) natsConfigResp
 		Enabled: cfg.Enabled, URL: queue.RedactURL(cfg.URL), Username: cfg.Username,
 		HasPassword: cfg.Password != "" || urlPassword, HasToken: cfg.Token != "" || urlToken,
 		SubjectPrefix: cfg.SubjectPrefix, Tasks: cfg.Tasks, OutboxEnabled: cfg.OutboxEnabled, Realtime: cfg.Realtime,
-		JetStream: natsJetStreamConfigDTO{
+		JetStream: natsJetStreamConfigDTO{Replicas: cfg.JetStream.Replicas, MaxBytes: cfg.JetStream.MaxBytes, MaxAgeSeconds: int64(cfg.JetStream.MaxAge / time.Second), DeadLetterMaxBytes: cfg.JetStream.DeadLetterMaxBytes, DeadLetterMaxAgeSeconds: int64(cfg.JetStream.DeadLetterMaxAge / time.Second),
 			NewStreamMaxBytes: cfg.JetStream.NewStreamMaxBytes, Enabled: cfg.JetStream.Enabled, Stream: cfg.JetStream.Stream, MaxDeliver: cfg.JetStream.MaxDeliver,
 			AckWaitSeconds: int(cfg.JetStream.AckWait / time.Second), PublishTimeoutSeconds: int(cfg.JetStream.PublishTimeout / time.Second),
 		},

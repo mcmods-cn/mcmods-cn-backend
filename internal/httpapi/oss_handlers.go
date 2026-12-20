@@ -50,6 +50,8 @@ var defaultOSSAllowedExtensions = []string{
 }
 
 type ossConfigPayload struct {
+	revision              [32]byte
+	failure               error
 	Enabled               bool     `json:"enabled"`
 	Region                string   `json:"region"`
 	Endpoint              string   `json:"endpoint"`
@@ -102,12 +104,16 @@ type ossCompleteUploadRequest struct {
 }
 
 func (s *Server) getOSSConfig(w http.ResponseWriter, r *http.Request) {
-	payload, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	payload, err := readOSSConfig(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "读取 OSS 配置失败")
+		writeAPIError(w, http.StatusServiceUnavailable, OSSFailureState(err), "读取 OSS 配置失败", 0, nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, redactOSSConfig(payload))
+	view := redactOSSConfig(payload)
+	if s.cfg.OSSGate != nil {
+		view["health"] = s.cfg.OSSGate.Health()
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
@@ -131,7 +137,7 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "读取 OSS 配置失败，原配置未更改")
 		return
 	}
-	current, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
+	current, err := readOSSConfig(r.Context(), tx, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "读取 OSS 配置失败，原配置未更改")
 		return
@@ -151,6 +157,12 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if payload.Enabled {
+		if checkErr := verifyOSSLifecycle(r.Context(), payload); checkErr != nil {
+			writeAPIError(w, 503, "lifecycle_policy_error", "OSS lifecycle policy validation failed", 0, nil)
+			return
+		}
+	}
 	raw, err := s.sealSystemSetting(payload)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "OSS 配置格式不正确")
@@ -177,8 +189,19 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "保存 OSS 配置失败")
 		return
 	}
+	if s.cfg.OSSGate != nil {
+		s.cfg.OSSGate.Publish("lifecycle_policy_error", [32]byte{})
+		if err = NewOSSMultipartCleanupWorker(s.cfg, s.db).ValidateBucketLifecycle(r.Context()); err != nil {
+			writeAPIError(w, 503, OSSFailureState(err), "saved; OSS capability awaiting verification", 0, nil)
+			return
+		}
+	}
 	s.writeAppLog(r.Context(), "admin_operation", "info", "update_oss_config", payload.Bucket, currentClaims(r).Subject, r, http.StatusOK, 0, map[string]any{"enabled": payload.Enabled})
-	writeJSON(w, http.StatusOK, redactOSSConfig(payload))
+	view := redactOSSConfig(payload)
+	if s.cfg.OSSGate != nil {
+		view["health"] = s.cfg.OSSGate.Health()
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) createOSSDirectUpload(w http.ResponseWriter, r *http.Request) {
@@ -1161,6 +1184,9 @@ func validateReportEvidenceZIP(raw []byte) error {
 	archive, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil || len(archive.File) == 0 || len(archive.File) > 100 {
 		return errors.New("ZIP 无效或文件数量过多")
+	}
+	if err = checkArchiveExpansion(archive.File); err != nil {
+		return err
 	}
 	var total uint64
 	seen := map[string]bool{}

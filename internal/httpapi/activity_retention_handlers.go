@@ -20,6 +20,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/activitycatalog"
+	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const activityRetentionSettingKey = "activity.retention"
@@ -716,7 +718,7 @@ func (worker *ActivityRetentionWorker) Start(ctx context.Context) {
 	if worker == nil || worker.db == nil {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *ActivityRetentionWorker) run(ctx context.Context) {
@@ -724,52 +726,51 @@ func (worker *ActivityRetentionWorker) run(ctx context.Context) {
 	repairTicker := time.NewTicker(time.Minute)
 	defer pruneTicker.Stop()
 	defer repairTicker.Stop()
-	repairActivityCleanupRuns(ctx, worker.db)
-	worker.prune(ctx)
+	lifecycle.Run(ctx, func() { repairActivityCleanupRuns(ctx, worker.db) })
+	lifecycle.Run(ctx, func() { worker.prune(ctx) })
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-repairTicker.C:
-			repairActivityCleanupRuns(ctx, worker.db)
+			lifecycle.Run(ctx, func() { repairActivityCleanupRuns(ctx, worker.db) })
 		case <-pruneTicker.C:
-			worker.prune(ctx)
+			lifecycle.Run(ctx, func() { worker.prune(ctx) })
 		}
 	}
 }
 
+const activityRetentionLock = "mcmods-activity-retention"
+
 func (worker *ActivityRetentionWorker) prune(ctx context.Context) {
-	conn, err := worker.db.Acquire(ctx)
+	err := database.WithAdvisoryLock(ctx, worker.db, activityRetentionLock, false, func(conn *pgxpool.Conn) error {
+		return pruneActivity(ctx, conn)
+	})
 	if err != nil {
-		return
+		log.Printf("automatic activity cleanup failed: %v", err)
 	}
-	defer conn.Release()
-	var locked bool
-	if err = conn.QueryRow(ctx, `select pg_try_advisory_lock(hashtext('mcmods-activity-retention'))`).Scan(&locked); err != nil || !locked {
-		return
-	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _ = conn.Exec(unlockCtx, `select pg_advisory_unlock(hashtext('mcmods-activity-retention'))`)
-	}()
+}
+
+func pruneActivity(ctx context.Context, conn *pgxpool.Conn) error {
 	config, err := loadActivityRetentionConfig(ctx, conn)
 	if err != nil {
-		log.Printf("load automatic activity retention policy: %v", err)
-		return
+		return fmt.Errorf("load automatic activity retention policy: %w", err)
 	}
 	if !config.Enabled {
-		return
+		return nil
 	}
 	var recentlyRan bool
 	if err = conn.QueryRow(ctx, `select exists(select 1 from activity_cleanup_runs where source='automatic' and started_at>now()-make_interval(mins=>$1))`, config.RunIntervalMinutes).Scan(&recentlyRan); err != nil {
-		log.Printf("check recent automatic activity cleanup: %v", err)
-		return
+		return fmt.Errorf("check recent automatic activity cleanup: %w", err)
 	}
 	if recentlyRan {
-		return
+		return nil
 	}
+	var failures []error
 	for action, id := range activityActionIDs {
+		if ctx.Err() != nil {
+			return errors.Join(append(failures, ctx.Err())...)
+		}
 		policy := config.Default
 		if override, exists := config.Actions[action]; exists {
 			policy = override
@@ -779,10 +780,14 @@ func (worker *ActivityRetentionWorker) prune(ctx context.Context) {
 		}
 		filter := normalizedActivityCleanupFilter{ActionIDs: []int16{id}, To: timePointer(time.Now().UTC().AddDate(0, 0, -policy.RetentionDays)), SnapshotBefore: time.Now().UTC(), BatchSize: policy.BatchSize,
 			Summary: activityCleanupFilterRequest{Actions: []string{action}}}
-		rawFilter, _ := json.Marshal(filter)
+		rawFilter, err := json.Marshal(filter)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("encode activity cleanup %s: %w", action, err))
+			continue
+		}
 		var runID string
 		if err = conn.QueryRow(ctx, `insert into activity_cleanup_runs(source,status,filters) values('automatic','running',$1::jsonb) returning public_id`, rawFilter).Scan(&runID); err != nil {
-			log.Printf("start automatic activity cleanup %s: %v", action, err)
+			failures = append(failures, fmt.Errorf("start automatic activity cleanup %s: %w", action, err))
 			continue
 		}
 		deleted, cleanupErr := deleteActivityEventsInBatches(ctx, conn, runID, filter)
@@ -794,21 +799,32 @@ func (worker *ActivityRetentionWorker) prune(ctx context.Context) {
 		_, finalErr := finalizeActivityCleanupRun(finalCtx, conn, runID, status, message)
 		finalCancel()
 		if finalErr != nil {
-			log.Printf("finalize automatic activity cleanup %s/%s after deleting %d events: %v", action, runID, deleted, finalErr)
+			failures = append(failures, fmt.Errorf("finalize automatic activity cleanup %s/%s after deleting %d events: %w", action, runID, deleted, finalErr))
 		}
 		if cleanupErr != nil {
-			log.Printf("automatic activity cleanup %s failed: %v", action, cleanupErr)
+			failures = append(failures, fmt.Errorf("automatic activity cleanup %s failed: %w", action, cleanupErr))
 		}
 	}
+	return errors.Join(failures...)
 }
 
 func repairActivityCleanupRuns(ctx context.Context, db *pgxpool.Pool) {
+	// A long-running automatic prune can itself appear in the recovery scan.
+	// Serialize recovery with the original writer, even across worker pools.
+	err := database.WithAdvisoryLock(ctx, db, activityRetentionLock, false, func(conn *pgxpool.Conn) error {
+		return repairActivityCleanupRunsLocked(ctx, conn)
+	})
+	if err != nil {
+		log.Printf("activity cleanup audit repair failed: %v", err)
+	}
+}
+
+func repairActivityCleanupRunsLocked(ctx context.Context, db *pgxpool.Conn) error {
 	rows, err := db.Query(ctx, `select public_id,source,matched_count,filters from activity_cleanup_runs
 		where status='running' and started_at<now()-interval '1 minute'
 		order by started_at,id limit 20`)
 	if err != nil {
-		log.Printf("load activity cleanup audit repairs: %v", err)
-		return
+		return fmt.Errorf("load activity cleanup audit repairs: %w", err)
 	}
 	type repairRun struct {
 		id      string
@@ -821,18 +837,19 @@ func repairActivityCleanupRuns(ctx context.Context, db *pgxpool.Pool) {
 		var run repairRun
 		if err = rows.Scan(&run.id, &run.source, &run.matched, &run.filter); err != nil {
 			rows.Close()
-			log.Printf("scan activity cleanup audit repair: %v", err)
-			return
+			return fmt.Errorf("scan activity cleanup audit repair: %w", err)
 		}
 		runs = append(runs, run)
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
-		log.Printf("iterate activity cleanup audit repairs: %v", err)
-		return
+		return fmt.Errorf("iterate activity cleanup audit repairs: %w", err)
 	}
 	rows.Close()
 	for _, run := range runs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		var filter normalizedActivityCleanupFilter
 		if err = json.Unmarshal(run.filter, &filter); err != nil || filter.BatchSize <= 0 {
 			message := "invalid stored cleanup filter"
@@ -858,6 +875,7 @@ func repairActivityCleanupRuns(ctx context.Context, db *pgxpool.Pool) {
 			log.Printf("finalize activity cleanup audit repair %s: %v", run.id, err)
 		}
 	}
+	return nil
 }
 
 func timePointer(value time.Time) *time.Time { return &value }

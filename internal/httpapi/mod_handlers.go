@@ -468,6 +468,14 @@ func (s *Server) publicMods(w http.ResponseWriter, r *http.Request) {
 	if catalogSortUsesSearchIndex(sort) && !filtered && excludeSiteID == "" {
 		indexed = s.searchProjectPage(r.Context(), query, "mod", "", "", "", claims, limit, offset)
 	}
+	if !indexed.Used && query != "" && catalogSortUsesSearchIndex(sort) {
+		bounded, release := searchSQLBudget(w, r)
+		if release == nil {
+			return
+		}
+		defer release()
+		r = bounded
+	}
 	databaseOffset := offset
 	if indexed.Used {
 		databaseOffset = 0
@@ -478,7 +486,7 @@ func (s *Server) publicMods(w http.ResponseWriter, r *http.Request) {
 	} else if err := s.db.QueryRow(r.Context(), `select count(*) from mods m `+publicModCatalogFilter+` and ($16='' or m.slug<>$16)`,
 		claims.Subject, query, false, []int64{}, versions, loaders, primaryCategories, tags, versionMode,
 		environments, statuses, sources, licenses, features, updatedDays, excludeSiteID).Scan(&total); err != nil {
-		writeError(w, http.StatusInternalServerError, "读取模组总数失败")
+		writeSearchError(w, r, "读取模组总数失败")
 		return
 	}
 	orderSQL := catalogOrderSQL(sort, direction, indexed.Used, 4,
@@ -499,7 +507,7 @@ func (s *Server) publicMods(w http.ResponseWriter, r *http.Request) {
 		environments, statuses, sources, licenses, features, updatedDays, excludeSiteID, limit, databaseOffset,
 	)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取模组列表失败")
+		writeSearchError(w, r, "读取模组列表失败")
 		return
 	}
 	defer rows.Close()
@@ -510,18 +518,18 @@ func (s *Server) publicMods(w http.ResponseWriter, r *http.Request) {
 		mod, err := scanMod(rows, &stats)
 		mod.Stats = stats
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "解析模组列表失败")
+			writeSearchError(w, r, "解析模组列表失败")
 			return
 		}
 		items = append(items, mod)
 	}
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "读取模组列表失败")
+		writeSearchError(w, r, "读取模组列表失败")
 		return
 	}
 	rows.Close()
 	if err = s.loadModListAssociations(r.Context(), items); err != nil {
-		writeError(w, http.StatusInternalServerError, "读取模组关联资料失败")
+		writeSearchError(w, r, "读取模组关联资料失败")
 		return
 	}
 	ossCfg := s.ossConfigFromSettings(r.Context())

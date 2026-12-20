@@ -328,7 +328,12 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取 AI Token 额度失败")
 		return
 	}
-	taskUID := "ai_" + randomHex(16)
+	suffix, randomErr := secureHex(16)
+	if randomErr != nil {
+		writeError(w, 503, "random source unavailable")
+		return
+	}
+	taskUID := "ai_" + suffix
 	var taskID int64
 	err = tx.QueryRow(
 		r.Context(),

@@ -3,7 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -752,7 +752,12 @@ func (s *Server) presignOSSFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) presignOSSFileWithRequest(w http.ResponseWriter, r *http.Request, req ossPresignRequest) bool {
-	cfg := s.ossConfigFromSettings(r.Context())
+	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if configErr != nil {
+		w.Header().Set("Retry-After", "15")
+		writeAPIError(w, 503, OSSFailureState(configErr), "file operations temporarily unavailable", 0, nil)
+		return false
+	}
 	resolvedKey, aliasErr := s.resolvedOSSUploadObjectKey(r.Context(), cfg, strings.TrimSpace(req.ObjectKey), 0)
 	if aliasErr != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load OSS file identity")
@@ -779,7 +784,10 @@ func (s *Server) presignOSSFileWithRequest(w http.ResponseWriter, r *http.Reques
 // Preparing a URL must not write a response or counters. Business handlers can
 // commit their authoritative download facts before disclosing the signed URL.
 func (s *Server) prepareOSSFileDownload(ctx context.Context, req ossPresignRequest) (map[string]any, error) {
-	cfg := s.ossConfigFromSettings(ctx)
+	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(ctx, s.db)
+	if configErr != nil {
+		return nil, configErr
+	}
 	resolvedKey, aliasErr := s.resolvedOSSUploadObjectKey(ctx, cfg, req.ObjectKey, 0)
 	if aliasErr != nil {
 		return nil, aliasErr
@@ -844,19 +852,27 @@ func (s *Server) ossDownloadStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ossClient(ctx context.Context) (*aliyunoss.Client, ossConfigPayload, error) {
-	return currentOSSClient(ctx, s.db, s.cfg.SettingsEncryptionKey)
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, s.db)
+	if err != nil {
+		return nil, ossConfigPayload{}, err
+	}
+	client, err := configuredOSSClient(cfg, cfg.UseCName)
+	return client, cfg, err
 }
 
-func currentOSSClient(ctx context.Context, db ossConfigQueryRower, encryptionKey string) (*aliyunoss.Client, ossConfigPayload, error) {
-	cfg, err := readOSSConfig(ctx, db, encryptionKey)
+func currentOSSClient(ctx context.Context, db ossConfigQueryRower, encryptionKey string, previous ...string) (*aliyunoss.Client, ossConfigPayload, error) {
+	cfg, err := readOSSConfig(ctx, db, encryptionKey, previous...)
 	if err != nil {
-		return nil, ossConfigPayload{}, fmt.Errorf("读取 OSS 配置失败: %w", errOSSConfigurationUnavailable)
+		return nil, ossConfigPayload{}, err
 	}
 	client, err := configuredOSSClient(cfg, cfg.UseCName)
 	return client, cfg, err
 }
 
 func configuredOSSClient(cfg ossConfigPayload, useCName bool) (*aliyunoss.Client, error) {
+	if cfg.failure != nil {
+		return nil, cfg.failure
+	}
 	if !cfg.Enabled {
 		return nil, fmt.Errorf("OSS 尚未启用: %w", errOSSConfigurationUnavailable)
 	}
@@ -1285,12 +1301,7 @@ func (s *Server) persistImageAsWebP(ctx context.Context, client *aliyunoss.Clien
 	}, nil
 }
 
-func randomObjectName() string {
-	random := make([]byte, 16)
-	_, _ = rand.Read(random)
-	hexValue := hex.EncodeToString(random)
-	return hexValue[0:8] + "-" + hexValue[8:12] + "-" + hexValue[12:16] + "-" + hexValue[16:20] + "-" + hexValue[20:32]
-}
+func randomObjectName() string { return newExportID() }
 
 func normalizeObjectPrefix(value string) string {
 	parts := strings.Split(strings.Trim(value, "/ "), "/")

@@ -46,10 +46,11 @@ var (
 )
 
 type yggdrasilService struct {
-	privateKey     *rsa.PrivateKey
-	publicKeyPEM   string
-	disabledReason error
-	trustedProxies []*net.IPNet
+	privateKey           *rsa.PrivateKey
+	publicKeyPEM         string
+	previousPublicKeyPEM string
+	disabledReason       error
+	trustedProxies       []*net.IPNet
 }
 
 type yggdrasilErrorResponse struct {
@@ -95,8 +96,8 @@ func newYggdrasilService(cfg config.Config) *yggdrasilService {
 	}
 	encoded := strings.TrimSpace(cfg.Yggdrasil.PrivateKeyBase64)
 	if encoded == "" {
-		if production {
-			return &yggdrasilService{disabledReason: errors.New("YGGDRASIL_PRIVATE_KEY_BASE64 is required in production")}
+		if !cfg.AllowDevelopmentKeys() || cfg.Yggdrasil.PreviousPublicKeyBase64 != "" {
+			return &yggdrasilService{disabledReason: errors.New("YGGDRASIL_PRIVATE_KEY_BASE64 is required for a persistent signing key")}
 		}
 		key, err := rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
@@ -108,11 +109,17 @@ func newYggdrasilService(cfg config.Config) *yggdrasilService {
 		return service
 	}
 
-	key, err := parseYggdrasilPrivateKey(encoded)
+	key, previous, err := security.YggdrasilKeys(encoded, cfg.Yggdrasil.PreviousPublicKeyBase64)
 	if err != nil {
 		return &yggdrasilService{disabledReason: err}
 	}
 	service := yggdrasilServiceFromPrivateKey(key)
+	if previous != nil {
+		service.previousPublicKeyPEM, err = yggdrasilPublicPEM(previous)
+		if err != nil {
+			return &yggdrasilService{disabledReason: err}
+		}
+	}
 	service.trustedProxies = trustedProxies
 	return service
 }
@@ -185,51 +192,24 @@ func yggdrasilServiceFromPrivateKey(key *rsa.PrivateKey) *yggdrasilService {
 	if key.N.BitLen() < 2048 {
 		return &yggdrasilService{disabledReason: errors.New("yggdrasil RSA private key must be at least 2048 bits")}
 	}
-	publicDER, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	publicPEM, err := yggdrasilPublicPEM(&key.PublicKey)
 	if err != nil {
-		return &yggdrasilService{disabledReason: fmt.Errorf("marshal Yggdrasil public key: %w", err)}
+		return &yggdrasilService{disabledReason: err}
 	}
-	publicPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER})
-	return &yggdrasilService{privateKey: key, publicKeyPEM: string(publicPEM)}
+	return &yggdrasilService{privateKey: key, publicKeyPEM: publicPEM}
+}
+
+func yggdrasilPublicPEM(key *rsa.PublicKey) (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		return "", fmt.Errorf("marshal Yggdrasil public key: %w", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})), nil
 }
 
 func parseYggdrasilPrivateKey(encoded string) (*rsa.PrivateKey, error) {
-	raw, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		raw, err = base64.RawStdEncoding.DecodeString(encoded)
-	}
-	if err != nil {
-		return nil, errors.New("decode Yggdrasil private key base64")
-	}
-	block, _ := pem.Decode(raw)
-	if block == nil {
-		return nil, errors.New("decode Yggdrasil private key PEM")
-	}
-
-	var key *rsa.PrivateKey
-	switch block.Type {
-	case "RSA PRIVATE KEY":
-		key, err = x509.ParsePKCS1PrivateKey(block.Bytes)
-	case "PRIVATE KEY":
-		var parsed any
-		parsed, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err == nil {
-			var ok bool
-			key, ok = parsed.(*rsa.PrivateKey)
-			if !ok {
-				err = errors.New("yggdrasil private key is not RSA")
-			}
-		}
-	default:
-		err = fmt.Errorf("unsupported Yggdrasil PEM block %q", block.Type)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("parse Yggdrasil private key: %w", err)
-	}
-	if err := key.Validate(); err != nil {
-		return nil, fmt.Errorf("validate Yggdrasil private key: %w", err)
-	}
-	return key, nil
+	key, _, err := security.YggdrasilKeys(encoded, "")
+	return key, err
 }
 
 func (s *Server) yggdrasilRoutes() {
@@ -295,7 +275,7 @@ func (s *Server) yggdrasilMetadata(w http.ResponseWriter, r *http.Request) {
 		skinDomains = append(skinDomains, parsed.Hostname())
 	}
 	w.Header().Set("Cache-Control", "no-cache")
-	writeYggdrasilJSON(w, http.StatusOK, map[string]any{
+	metadata := map[string]any{
 		"meta": map[string]any{
 			"serverName":            defaultString(strings.TrimSpace(cfg.ServerName), "Mcmods-cn"),
 			"implementationName":    "mcmods-cn-yggdrasil",
@@ -312,7 +292,13 @@ func (s *Server) yggdrasilMetadata(w http.ResponseWriter, r *http.Request) {
 		},
 		"skinDomains":        skinDomains,
 		"signaturePublickey": service.publicKeyPEM,
-	})
+	}
+	// Legacy authlib clients consume a single PEM. Rotation-aware verifiers
+	// can validate properties issued before the deployment using the second.
+	if service.previousPublicKeyPEM != "" {
+		metadata["signaturePublickeys"] = []string{service.publicKeyPEM, service.previousPublicKeyPEM}
+	}
+	writeYggdrasilJSON(w, http.StatusOK, metadata)
 }
 
 func normalizedYggdrasilBaseURL(value string) string {

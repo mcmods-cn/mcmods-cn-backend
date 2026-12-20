@@ -42,7 +42,11 @@ func TestAuditP2RPH003RealTypesenseImportedAndIndependentSourceVisibilityIntegra
 	if err = client.Health(f.ctx); err != nil {
 		t.Fatal("owned Typesense health failed")
 	}
-	collection, alias := client.VersionedCollection("resources", 6), client.Alias("resources")
+	collection, err := client.VersionedCollection("resources", 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := client.Alias("resources")
 	fields := []searchindex.Field{{Name: "internal_id", Type: "int64"}, {Name: "updated_at", Type: "int64"}, {Name: "kind_code", Type: "string", Facet: true}, {Name: "namespace", Type: "string", Facet: true}, {Name: "canonical_id", Type: "string", Infix: true}, {Name: "public_id", Type: "string", Infix: true}, {Name: "names", Type: "string[]", Infix: true}}
 	if err = client.CreateCollection(f.ctx, searchindex.CollectionSchema{Name: collection, Fields: fields, DefaultSortingField: "updated_at"}); err != nil {
 		t.Fatal("create owned collection failed")

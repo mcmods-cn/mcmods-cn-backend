@@ -826,6 +826,10 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.Conclusion = strings.TrimSpace(request.Conclusion)
+	if _, err := requestKey(r, request.IdempotencyKey); err != nil {
+		writeError(w, 400, "invalid report idempotency key")
+		return
+	}
 	request.IdempotencyKey = strings.TrimSpace(request.IdempotencyKey)
 	if (request.Conclusion != "valid" && request.Conclusion != "invalid") || request.IdempotencyKey == "" {
 		writeError(w, 400, "处理结论不正确")
@@ -990,6 +994,10 @@ func (s *Server) reopenUnifiedReport(w http.ResponseWriter, r *http.Request) {
 	}
 	if decodeJSON(r, &request) != nil || strings.TrimSpace(request.Reason) == "" || strings.TrimSpace(request.IdempotencyKey) == "" {
 		writeError(w, http.StatusBadRequest, "重新打开原因和幂等键不能为空")
+		return
+	}
+	if _, err := requestKey(r, request.IdempotencyKey); err != nil {
+		writeError(w, 400, "invalid report idempotency key")
 		return
 	}
 	tx, err := s.db.Begin(r.Context())

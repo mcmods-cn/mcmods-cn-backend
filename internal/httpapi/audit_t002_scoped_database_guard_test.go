@@ -3,12 +3,12 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -63,7 +63,13 @@ func createAuditT002OwnedDatabase(ctx context.Context, admin auditT002DatabaseAd
 	if !auditT002DatabasePrefixPattern.MatchString(scope.Prefix) {
 		return identity, errAuditT002DatabaseOwnership
 	}
-	identity.Name = fmt.Sprintf("%s%d", scope.Prefix, time.Now().UnixNano())
+	// Separate processes can observe the very same system clock tick. Keep
+	// the numeric scope guard and use randomness independent of the marker.
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return identity, err
+	}
+	identity.Name = fmt.Sprintf("%s%d", scope.Prefix, binary.BigEndian.Uint64(suffix[:]))
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return identity, err

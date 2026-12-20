@@ -42,7 +42,7 @@ func TestAuditREM004CrawlerRetryAfterCoversTheActualRemainingWindow(t *testing.T
 	// Seed the unchanged 60/minute unknown-crawler policy, then control only
 	// the Redis clock. No production threshold/window or user-agent is changed.
 	for i := 0; i < 60; i++ {
-		if allowed, _ := service.ReadLimit(ctx, antiabuse.UnknownCrawler, ip, path); !allowed {
+		if !service.ReadLimit(ctx, antiabuse.UnknownCrawler, ip, path).Allowed {
 			t.Fatalf("unchanged budget rejected request %d", i+1)
 		}
 	}

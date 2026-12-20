@@ -111,7 +111,7 @@ func TestAITaskAndOutboxCommitOrRollbackTogether(t *testing.T) {
 	if _, err = connection.Exec(ctx, `create temp table ai_tasks(
 		id bigserial primary key,task_uid text not null unique,task_type text not null,status text not null default 'queued');
 		create temp table nats_outbox(
-		id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null default 1,
+		id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 		subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',
 		payload jsonb not null,occurred_at timestamptz not null default now(),status text not null default 'pending',
 		available_at timestamptz not null default now(),created_at timestamptz not null default now())`); err != nil {
@@ -181,7 +181,7 @@ func TestAITaskRecoveryRequeuesOrphansAndStaleRunsOnce(t *testing.T) {
 		input_tokens bigint not null default 0,output_tokens bigint not null default 0,
 		updated_at timestamptz not null default now());
 		create temp table nats_outbox(
-		id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null default 1,
+		id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 		subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',
 		payload jsonb not null,occurred_at timestamptz not null default now(),status text not null default 'pending',
 		available_at timestamptz not null default now(),created_at timestamptz not null default now());

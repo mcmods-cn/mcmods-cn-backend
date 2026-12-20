@@ -39,7 +39,7 @@ func TestModExportAttemptEntrypointsUseTransactionalOutbox(t *testing.T) {
 		"recoverStaleModExportJobsTx(ctx, tx)",
 		"resetModExportJobForRetryTx(ctx, tx",
 		"queue.EnqueueTx(ctx, tx",
-		"returning id",
+		"for update skip locked",
 	} {
 		if !strings.Contains(text, required) {
 			t.Fatalf("retry/recovery transaction contract is missing %q", required)
@@ -78,20 +78,16 @@ func TestModExportRetryAndRecoveryCreateAtomicOutboxAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Release()
-	if _, err = connection.Exec(ctx, `create temp table catalog_import_jobs(
-		id text primary key,mod_id bigint not null,status text not null,progress integer not null default 0,
-		current_stage text not null default '',error_code text not null default '',error_detail jsonb not null default '{}'::jsonb,
-		created_by bigint,started_at timestamptz,finished_at timestamptz,heartbeat_at timestamptz,
-		run_token text not null default '',updated_at timestamptz not null default now());
+	if _, err = connection.Exec(ctx, `create temp table catalog_import_jobs(like public.catalog_import_jobs including all);
 		create temp table nats_outbox(
-		id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null default 1,
+		id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 		subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',
 		payload jsonb not null,occurred_at timestamptz not null default now(),status text not null default 'pending',
 		available_at timestamptz not null default now(),created_at timestamptz not null default now());
-		insert into catalog_import_jobs(id,mod_id,status,created_by) values
-			('retry-job',11,'failed',22),
-			('stale-job',11,'importing',1),
-			('fresh-job',11,'validating',1);
+		insert into catalog_import_jobs(id,mod_id,package_id,target_version_id,importer_version,status,created_by) values
+			('retry-job',11,'retry',1,'test','failed',22),
+			('stale-job',11,'stale',1,'test','importing',1),
+			('fresh-job',11,'fresh',1,'test','validating',1);
 		update catalog_import_jobs set heartbeat_at=now()-interval '10 minutes',updated_at=now()-interval '10 minutes'
 			where id='stale-job';
 		update catalog_import_jobs set heartbeat_at=now(),updated_at=now() where id='fresh-job'`); err != nil {
@@ -133,7 +129,7 @@ func TestModExportRetryAndRecoveryCreateAtomicOutboxAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := recoverStaleModExportJobsTx(ctx, tx)
+	recovered, err := (&Server{}).recoverStaleModExportJobsTx(ctx, tx)
 	if err != nil || recovered != 1 {
 		t.Fatalf("stale recovery = %d/%v", recovered, err)
 	}
@@ -146,7 +142,7 @@ func TestModExportRetryAndRecoveryCreateAtomicOutboxAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered, err = recoverStaleModExportJobsTx(ctx, tx)
+	recovered, err = (&Server{}).recoverStaleModExportJobsTx(ctx, tx)
 	if err != nil || recovered != 0 {
 		t.Fatalf("duplicate stale recovery = %d/%v", recovered, err)
 	}
@@ -155,8 +151,8 @@ func TestModExportRetryAndRecoveryCreateAtomicOutboxAttempts(t *testing.T) {
 	}
 	assertModExportAttemptState(t, ctx, connection, "stale-job", "queued", "mod.catalog_import.recovered", 1)
 
-	if _, err = connection.Exec(ctx, `insert into catalog_import_jobs(id,mod_id,status,created_by)
-		values('outbox-failure-job',11,'failed',22);
+	if _, err = connection.Exec(ctx, `insert into catalog_import_jobs(id,mod_id,package_id,target_version_id,importer_version,status,created_by)
+		values('outbox-failure-job',11,'outbox-failure',1,'test','failed',22);
 		alter table nats_outbox add constraint reject_outbox_failure_job check(aggregate_id<>'outbox-failure-job')`); err != nil {
 		t.Fatal(err)
 	}

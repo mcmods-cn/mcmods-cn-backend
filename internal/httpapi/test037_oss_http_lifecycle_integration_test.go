@@ -99,6 +99,11 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 		f.store.mu.Lock()
 		defer f.store.mu.Unlock()
 		w.Header().Set("ETag", `"test037-owned"`)
+		if r.Method == http.MethodGet && q.Has("lifecycle") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprint(w, `<LifecycleConfiguration><Rule><ID>owned-abort</ID><Prefix></Prefix><Status>Enabled</Status><AbortMultipartUpload><Days>7</Days></AbortMultipartUpload></Rule></LifecycleConfiguration>`)
+			return
+		}
 		if r.Method == http.MethodGet && q.Has("uploads") {
 			type listedUpload struct {
 				Key string `xml:"Key"`
@@ -903,11 +908,41 @@ func TestTEST037CompletedDeletionKeyReincarnationAndLateWorkerFullHTTPIntegratio
 	}
 	secondBytes := []byte("TEST037 second physical incarnation\n")
 	newID, err := f.server.writeGeneratedOSSObject(f.ctx, storedKey, "reincarnation.zip", "application/octet-stream", secondBytes, f.userIDs[f.editor], "test037-generated")
-	if err != nil || newID != fileID {
-		t.Fatalf("trusted regenerated file id=%d want=%d err=%v", newID, fileID, err)
+	// A new upload cannot reuse a retired candidate, even for trusted
+	// generation. Verify the reservation failed before the provider PUT.
+	requireAccessFixturePGError(t, err, "23505", "oss_object_deletion_outbox_bucket_endpoint_object_key_key", "")
+	f.store.mu.Lock()
+	_, exists = f.store.objects[storedKey]
+	f.store.mu.Unlock()
+	if exists || newID != 0 {
+		t.Fatal("retired key was written again")
 	}
-	// The previous upload's proof does not describe this post-deletion server
-	// regeneration. Its original alias cannot acquire a new content identity.
+
+	// Exercise the harder case as well: restore bytes and the same historical
+	// file ID outside the normal upload path, with the old DELETE still held
+	// by a paused process. No upload API is allowed to revive this key.
+	digest := sha256.Sum256(secondBytes)
+	put, err := http.NewRequestWithContext(f.ctx, http.MethodPut, f.provider.URL+"/"+storedKey, bytes.NewReader(secondBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put.Header.Set("x-oss-meta-sha256", hex.EncodeToString(digest[:]))
+	put.Header.Set("Content-Type", "application/octet-stream")
+	response, err := f.provider.Client().Do(put)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != 200 {
+		t.Fatalf("restore object: %d", response.StatusCode)
+	}
+	err = f.db.QueryRow(f.ctx, `update oss_files set status='active',scan_status='trusted_generated',source='test037-generated',
+		size_bytes=$2,source_size_bytes=$2,sha256=$3,stored_sha256=$3,source_hash_verified=false
+		where id=$1 and status='deleted' and object_key=$4 and uploader_id=$5 returning id`, fileID, len(secondBytes), hex.EncodeToString(digest[:]), storedKey, f.userIDs[f.editor]).Scan(&newID)
+	if err != nil || newID != fileID {
+		t.Fatalf("restored file id=%d want=%d err=%v", newID, fileID, err)
+	}
+	// The original alias cannot acquire the new content identity.
 	f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/files/presign", map[string]any{"objectKey": ticket.ObjectKey}, 403)
 	before = f.facts(t)
 	if err = first.deleteObject(f.ctx, old); err != errOSSDeletionLeaseLost {

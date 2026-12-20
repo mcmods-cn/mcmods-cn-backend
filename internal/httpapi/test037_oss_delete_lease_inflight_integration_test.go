@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -71,12 +72,43 @@ func TestTEST037ProviderDeleteKeepsLeaseLockedUntilSideEffectCompletesIntegratio
 	if _, err = f.db.Exec(f.ctx, "update oss_object_deletion_outbox set locked_at=now()-interval '10 minutes' where id=$1", job.ID); err != nil {
 		t.Fatal(err)
 	}
+	// An already expired owner cannot start I/O. Claim a fresh lease and
+	// let it expire while the real provider call holds the row lock.
+	if err = first.deleteObject(f.ctx, job); !errors.Is(err, errOSSDeletionLeaseLost) {
+		t.Fatalf("expired owner reached deletion: %v", err)
+	}
+	select {
+	case <-entered:
+		t.Fatal("expired lease reached provider")
+	default:
+	}
+	old := job
+	job, err = first.claim(f.ctx)
+	if err != nil || old.ID != job.ID || old.LockToken == job.LockToken || job.ObjectKey != storedKey {
+		t.Fatalf("fresh claim: %+v/%v", job, err)
+	}
+	duration := int(ossDeletionLeaseTimeout / time.Second)
+	if _, err = f.db.Exec(f.ctx, `update oss_object_deletion_outbox set locked_at=clock_timestamp()-make_interval(secs=>$2)+interval '2 seconds' where id=$1`, job.ID, duration); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- first.deleteObject(f.ctx, job) }()
 	select {
 	case <-entered:
+	case err := <-done:
+		t.Fatalf("DELETE finished before provider barrier: %v", err)
 	case <-f.ctx.Done():
 		t.Fatal("actual DELETE never reached provider within original fixture budget")
+	}
+	for {
+		var expired bool
+		if err = f.db.QueryRow(f.ctx, `select locked_at<clock_timestamp()-make_interval(secs=>$2) from oss_object_deletion_outbox where id=$1`, job.ID, duration).Scan(&expired); err != nil {
+			t.Fatal(err)
+		}
+		if expired {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	before := f.facts(t)
 	second := NewOSSDeletionWorker(f.server.cfg, f.db)

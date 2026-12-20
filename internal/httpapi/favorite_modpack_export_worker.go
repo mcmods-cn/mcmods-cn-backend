@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/queue"
 )
 
@@ -99,24 +100,28 @@ func (worker *FavoriteModpackExportWorker) Start(ctx context.Context) error {
 	if worker.queue != nil {
 		subscribeErr = worker.queue.SubscribeTask(favoriteModpackExportTaskCode, worker.handle)
 	}
-	go worker.scan(ctx)
+	lifecycle.Go(ctx, func() { worker.scan(ctx) })
 	return subscribeErr
 }
 
 func (worker *FavoriteModpackExportWorker) scan(ctx context.Context) {
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
-	if err := worker.processPending(ctx); err != nil {
-		slog.Error("scan favorite modpack exports", "error", err)
-	}
+	lifecycle.Run(ctx, func() {
+		if err := worker.processPending(ctx); err != nil {
+			slog.Error("scan favorite modpack exports", "error", err)
+		}
+	})
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			if err := worker.processPending(ctx); err != nil {
-				slog.Error("scan favorite modpack exports", "error", err)
-			}
+			lifecycle.Run(ctx, func() {
+				if err := worker.processPending(ctx); err != nil {
+					slog.Error("scan favorite modpack exports", "error", err)
+				}
+			})
 		}
 	}
 }
@@ -443,7 +448,10 @@ func (worker *FavoriteModpackExportWorker) buildFavoriteExport(ctx context.Conte
 	if err = validateFavoriteExportCompletionCounts(taskCounts, reportCounts, result.IndexFileCount); err != nil {
 		return worker.fail(ctx, taskID, leaseToken, "REPORT_INCONSISTENT", err)
 	}
-	cfg := worker.server.ossConfigFromSettings(ctx)
+	cfg, err := worker.server.ossConfigFromSettingsStrictWithQueryer(ctx, worker.server.db)
+	if err != nil {
+		return worker.fail(ctx, taskID, leaseToken, "OSS_UPLOAD_FAILED", err)
+	}
 	objectKey := path.Join(ossObjectPrefix(cfg.Prefix, "temporary/modpack-exports/"+taskID), randomObjectName()+".mrpack")
 	filename := safeMRPackDownloadName(name, minecraftVersion, loader)
 	fileID, err := worker.server.writeGeneratedOSSObject(ctx, objectKey, filename, "application/x-modrinth-modpack+zip", result.Data, ownerID, "favorite_modpack_export")

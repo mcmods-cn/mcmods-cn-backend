@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"mcmods-cn-backend/internal/querycache"
 )
 
 type authLimitDimension struct {
@@ -36,45 +38,48 @@ func authRateNetwork(ip string) string {
 	return netip.PrefixFrom(address, bits).Masked().String()
 }
 
-func (s *Server) authenticationRateLimited(ctx context.Context, action string, dimensions ...authLimitDimension) bool {
+func (s *Server) authenticationRateLimit(ctx context.Context, action string, dimensions ...authLimitDimension) querycache.RateLimitResult {
+	result := querycache.RateLimitResult{Allowed: true, Backend: "disabled"}
+	cacheConfig := s.cache.Config()
 	for _, dimension := range dimensions {
 		if dimension.value == "" || dimension.limit <= 0 || dimension.window <= 0 {
 			continue
 		}
 		key := "auth:" + action + ":" + dimension.name + ":" + dimension.value
-		if cacheConfig := s.cache.Config(); cacheConfig.AuthRateLimitEnabled || cacheConfig.RateLimitFailClosed {
-			if !s.cache.ConsumeRateLimitPolicy(ctx, key, dimension.limit, dimension.degradedLimit, dimension.window).Allowed {
-				return true
-			}
-		} else if !s.cache.ConsumeLocalRateLimit(key, dimension.degradedLimit, dimension.window).Allowed {
-			return true
+		if cacheConfig.AuthRateLimitEnabled || cacheConfig.RateLimitFailClosed {
+			result = s.cache.ConsumeRateLimitPolicy(ctx, key, dimension.limit, dimension.degradedLimit, dimension.window)
+		} else {
+			result = s.cache.ConsumeLocalRateLimit(key, dimension.degradedLimit, dimension.window)
+		}
+		if !result.Allowed {
+			return result
 		}
 	}
-	return false
+	return result
 }
 
-func (s *Server) authAttemptRateLimited(ctx context.Context, account, ip, clientID string) (bool, error) {
+func (s *Server) authAttemptRateLimit(ctx context.Context, account, ip, clientID string) querycache.RateLimitResult {
 	ip = normalizeIPAddress(ip)
-	return s.authenticationRateLimited(ctx, "login",
+	return s.authenticationRateLimit(ctx, "login",
 		authLimitDimension{"account", authRateDigest(account), 12, 6, 15 * time.Minute},
 		authLimitDimension{"ip", ip, 30, 12, 15 * time.Minute},
 		authLimitDimension{"network", authRateNetwork(ip), 60, 20, 15 * time.Minute},
 		authLimitDimension{"client", authRateDigest(clientID), 24, 8, 15 * time.Minute},
-	), nil
+	)
 }
 
-func (s *Server) registrationRateLimited(ctx context.Context, ip, clientID string) (bool, error) {
+func (s *Server) registrationRateLimit(ctx context.Context, ip, clientID string) querycache.RateLimitResult {
 	ip = normalizeIPAddress(ip)
-	return s.authenticationRateLimited(ctx, "register",
+	return s.authenticationRateLimit(ctx, "register",
 		authLimitDimension{"ip", ip, 10, 4, time.Hour},
 		authLimitDimension{"network", authRateNetwork(ip), 20, 8, time.Hour},
 		authLimitDimension{"client", authRateDigest(clientID), 6, 3, time.Hour},
-	), nil
+	)
 }
 
-func (s *Server) emailCodeRateLimited(ctx context.Context, email, purpose, ip, clientID string) bool {
+func (s *Server) emailCodeRateLimit(ctx context.Context, email, purpose, ip, clientID string) querycache.RateLimitResult {
 	ip = normalizeIPAddress(ip)
-	return s.authenticationRateLimited(ctx, "email-code:"+purpose,
+	return s.authenticationRateLimit(ctx, "email-code:"+purpose,
 		authLimitDimension{"email", authRateDigest(email), 3, 2, 10 * time.Minute},
 		authLimitDimension{"ip", ip, 20, 8, 10 * time.Minute},
 		authLimitDimension{"network", authRateNetwork(ip), 30, 12, 10 * time.Minute},

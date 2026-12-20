@@ -28,29 +28,28 @@ func (s *Server) loadCachedPublicSetting(ctx context.Context, key string) ([]byt
 		err := s.db.QueryRow(ctx, `select value from system_settings where key=$1`, key).Scan(&raw)
 		return raw, err
 	}
-	versionRaw, err := s.cache.GetOrLoadTTL(ctx, "versions:settings", 10*time.Second, func(loadCtx context.Context) ([]byte, error) {
-		var version int64
-		if scanErr := s.db.QueryRow(loadCtx, `select version from runtime_versions where name='settings'`).Scan(&version); scanErr != nil {
-			if errors.Is(scanErr, pgx.ErrNoRows) {
-				return nil, errors.New("settings version is missing")
-			}
-			return nil, scanErr
+	for attempt := 0; attempt < 2; attempt++ {
+		version, err := s.cache.SettingsVersion(ctx, func(ctx context.Context) (int64, error) {
+			var version int64
+			err := s.db.QueryRow(ctx, "select version from runtime_versions where name='settings'").Scan(&version)
+			return version, err
+		})
+		if err != nil {
+			return nil, err
 		}
-		return []byte(strconv.FormatInt(version, 10)), nil
-	})
-	if err != nil {
-		return nil, err
+		if version < 1 {
+			return nil, errors.New("invalid settings version")
+		}
+		raw, err := s.cache.GetOrLoadTTL(ctx, settingsCacheKey(version, key), time.Minute, func(loadCtx context.Context) ([]byte, error) {
+			var raw []byte
+			err := s.db.QueryRow(loadCtx, "select value from system_settings where key=$1 and exists(select 1 from runtime_versions where name='settings' and version=$2)", key, version).Scan(&raw)
+			return raw, err
+		})
+		if !errors.Is(err, pgx.ErrNoRows) || attempt > 0 {
+			return raw, err
+		}
 	}
-	version, err := strconv.ParseInt(string(versionRaw), 10, 64)
-	if err != nil || version < 1 {
-		s.cache.Delete(ctx, "versions:settings")
-		return nil, errors.New("invalid settings version")
-	}
-	return s.cache.GetOrLoadTTL(ctx, settingsCacheKey(version, key), time.Minute, func(loadCtx context.Context) ([]byte, error) {
-		var raw []byte
-		err := s.db.QueryRow(loadCtx, `select value from system_settings where key=$1`, key).Scan(&raw)
-		return raw, err
-	})
+	return nil, pgx.ErrNoRows
 }
 
 func (s *Server) invalidateSettingsCache(ctx context.Context) {

@@ -37,6 +37,10 @@ func (s *Server) writeGeneratedOSSObject(ctx context.Context, objectKey, origina
 	if err != nil {
 		return 0, err
 	}
+	expiry, err := scheduleOSSUploadExpiry(ctx, s.db, cfg, objectKey, "generated-candidate", nil)
+	if err != nil {
+		return 0, err
+	}
 	digest := sha256.Sum256(data)
 	sha := hex.EncodeToString(digest[:])
 	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{
@@ -46,17 +50,28 @@ func (s *Server) writeGeneratedOSSObject(ctx context.Context, objectKey, origina
 	if err != nil {
 		return 0, err
 	}
+	// A successful PUT or caller-supplied metadata is not proof of the
+	// stored bytes. Leave the precommitted cleanup intent on any failure.
+	if err = verifyOSSUploadedSourceBytes(ctx, client, cfg, objectKey, int64(len(data)), sha); err != nil {
+		return 0, fmt.Errorf("verify generated OSS bytes: %w", err)
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	if err = adoptOSSCandidate(ctx, tx, expiry, objectKey); err != nil {
+		return 0, err
+	}
 	var fileID int64
-	err = s.db.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'active','trusted_generated')
-		on conflict(object_key) do update set bucket=excluded.bucket,endpoint=excluded.endpoint,region=excluded.region,
-			category=excluded.category,source=excluded.source,original_name=excluded.original_name,source_original_name=excluded.source_original_name,
-			content_type=excluded.content_type,size_bytes=excluded.size_bytes,source_size_bytes=excluded.source_size_bytes,sha256=excluded.sha256,
-			uploader_id=excluded.uploader_id,status='active',scan_status='trusted_generated' returning id`,
+	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,uploader_id,status,scan_status)
+		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$10,$11,'active','trusted_generated')
+		returning id`,
 		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, uploaderID).Scan(&fileID)
 	if err == nil {
-		return fileID, nil
+		return fileID, tx.Commit(ctx)
 	}
+	_ = tx.Rollback(ctx)
 	registrationErr := fmt.Errorf("record generated OSS object: %w", err)
 	cleanupErr := s.deleteOSSObjectIfUnregistered(ctx, cfg, objectKey, "generated-object-registration-failed")
 	if cleanupErr != nil {

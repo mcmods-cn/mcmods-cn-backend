@@ -1,0 +1,55 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../../base
+namespace: mcmods-b
+components:
+- ../../../components/worker
+- ../../../components/hpa
+patches:
+- path: zone-b.yaml
+- path: minimum.yaml
+replacements:
+- source:
+    kind: ConfigMap
+    name: backend-config
+    fieldPath: data.APP_ZONE
+  targets:
+  - select:
+      kind: Deployment
+    fieldPaths:
+    - metadata.labels.[mcmods.cn/lan]
+    - spec.selector.matchLabels.[mcmods.cn/lan]
+    - spec.template.metadata.labels.[mcmods.cn/lan]
+    - spec.template.spec.nodeSelector.[mcmods.cn/lan]
+    - spec.template.spec.topologySpreadConstraints.*.labelSelector.matchLabels.[mcmods.cn/lan]
+  - select:
+      kind: Service
+    fieldPaths:
+    - metadata.labels.[mcmods.cn/lan]
+    - spec.selector.[mcmods.cn/lan]
+  - select:
+      kind: PodDisruptionBudget
+    fieldPaths:
+    - spec.selector.matchLabels.[mcmods.cn/lan]
+  - select:
+      kind: NetworkPolicy
+      name: edge
+    fieldPaths:
+    - spec.podSelector.matchLabels.[mcmods.cn/lan]
+    - spec.egress.0.to.0.podSelector.matchLabels.[mcmods.cn/lan]
+    - spec.egress.1.to.0.podSelector.matchLabels.[mcmods.cn/lan]
+  - select:
+      kind: NetworkPolicy
+      name: web
+    fieldPaths:
+    - spec.podSelector.matchLabels.[mcmods.cn/lan]
+    - spec.ingress.0.from.0.podSelector.matchLabels.[mcmods.cn/lan]
+    - spec.egress.0.to.0.podSelector.matchLabels.[mcmods.cn/lan]
+  - select:
+      kind: NetworkPolicy
+      name: api
+    fieldPaths:
+    - spec.podSelector.matchLabels.[mcmods.cn/lan]
+    - spec.ingress.0.from.0.podSelector.matchLabels.[mcmods.cn/lan]
+    - spec.ingress.0.from.1.podSelector.matchLabels.[mcmods.cn/lan]

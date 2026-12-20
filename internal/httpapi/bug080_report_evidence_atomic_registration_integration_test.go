@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/repairbackup"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -479,29 +480,15 @@ func promoteBUG080LegacyFile(t *testing.T, ctx context.Context, server *Server, 
 		t.Fatal(err)
 	}
 	backupPath := filepath.Join(t.TempDir(), "legacy-before-promotion.json")
-	file, err := os.OpenFile(backupPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
+	// Use the production exclusive, durable writer and verify the owner-only
+	// mode on Unix or protected owner ACL on Windows before relying on it.
+	if err = repairbackup.WriteExclusiveJSON(backupPath, backup); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = file.Write(raw); err == nil {
-		err = file.Sync()
-	}
-	closeErr := file.Close()
-	if err != nil || closeErr != nil {
-		t.Fatalf("write actual owned backup: %v/%v", err, closeErr)
-	}
-	directory, err := os.Open(filepath.Dir(backupPath))
-	if err != nil {
+	if err = repairbackup.CheckPrivate(backupPath); err != nil {
 		t.Fatal(err)
 	}
-	err, closeErr = directory.Sync(), directory.Close()
-	if err != nil || closeErr != nil {
-		t.Fatalf("persist owned backup directory: %v/%v", err, closeErr)
-	}
-	info, err := os.Stat(backupPath)
-	if err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("owned backup is not private mode0600: %v", err)
-	}
+	raw = append(raw, '\n') // json.Encoder.Encode terminates the document with LF.
 	readback, err := os.ReadFile(backupPath)
 	if err != nil || !bytes.Equal(readback, raw) {
 		t.Fatalf("owned backup readback mismatch: %v", err)

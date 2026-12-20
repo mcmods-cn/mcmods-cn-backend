@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 var errStreamBackpressure = errors.New("JetStream capacity unavailable")
@@ -30,6 +31,7 @@ type OutboxDispatcher struct {
 	db    *pgxpool.Pool
 	queue *Client
 
+	idErr       error
 	workerID    string
 	lease       time.Duration
 	mu          sync.Mutex
@@ -55,20 +57,27 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, taskCode, eventType, aggregateTyp
 	if taskCode == "" || eventType == "" || aggregateType == "" || aggregateID == "" {
 		return "", errors.New("outbox event identity is incomplete")
 	}
+	if trace := diagnostic.From(ctx); trace.ID != "" {
+		traceID = trace.ID
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
-	eventID := randomEventID()
+	eventID, err := NewID()
+	if err != nil {
+		return "", err
+	}
 	_, err = tx.Exec(ctx, `insert into nats_outbox(
-		event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at)
-		values($1,$2,1,$3,$4,$5,$6,$7::jsonb,now(),'pending',now())`,
+		event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at,operation_id,delivery_id)
+		values($1,$2,1,$3,$4,$5,$6,$7::jsonb,now(),'pending',now(),gen_random_uuid()::text,gen_random_uuid()::text)`,
 		eventID, eventType, taskCode, aggregateType, aggregateID, traceID, string(raw))
 	return eventID, err
 }
 
 func NewOutboxDispatcher(db *pgxpool.Pool, client *Client) *OutboxDispatcher {
-	return &OutboxDispatcher{db: db, queue: client, workerID: "dispatcher-" + randomEventID(), lease: 5 * time.Minute, active: make(map[string]int)}
+	id, err := NewID()
+	return &OutboxDispatcher{db: db, queue: client, idErr: err, workerID: "dispatcher-" + id, lease: 5 * time.Minute, active: make(map[string]int)}
 }
 
 func NewPostgresDeadLetterSink(db *pgxpool.Pool) DeadLetterSink {
@@ -83,12 +92,30 @@ func NewPostgresDeadLetterSink(db *pgxpool.Pool) DeadLetterSink {
 			// permanently fail. It remains ineligible for administrator replay.
 			payload, _ = json.Marshal(map[string]string{"invalidEnvelope": string(payload)})
 		}
+		op, delivery := dead.OperationID, dead.DeliveryID
+		if _, e, err := UnwrapEvent(payload); err == nil {
+			if e.EventID != dead.EventID || op != "" && op != e.OperationID || delivery != "" && delivery != e.DeliveryID {
+				return ErrInvalidEventEnvelope
+			}
+			op, delivery = e.OperationID, e.DeliveryID
+		}
+		if op == "" {
+			op = dead.EventID
+		}
+		if delivery == "" {
+			delivery = dead.EventID
+		}
 		_, err := db.Exec(ctx, `insert into dead_letter_events(
-			event_id,event_type,subject,payload,failure_stage,aggregate_type,aggregate_id,attempts,last_error)
-			values($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9)
-			on conflict(event_id,failure_stage) do nothing`,
+ event_id,event_type,subject,payload,failure_stage,aggregate_type,aggregate_id,attempts,last_error,operation_id,delivery_id)
+ select $1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11
+ where not exists(select 1 from nats_outbox where event_id=$1 and
+ (consumed_at is not null or coalesce(operation_id,event_id)<>$10 or coalesce(nullif(delivery_id,''),event_id)<>$11))
+ on conflict(event_id,failure_stage) do update set failed_at=now(),replayed_at=null,attempts=excluded.attempts,
+ last_error=excluded.last_error,payload=excluded.payload,delivery_id=excluded.delivery_id
+ where dead_letter_events.replayed_at is not null and dead_letter_events.delivery_id<>excluded.delivery_id
+ and exists(select 1 from nats_outbox where event_id=$1 and delivery_id=$11)`,
 			dead.EventID, dead.EventType, dead.TaskCode, string(payload), dead.FailureStage,
-			dead.AggregateType, dead.AggregateID, dead.Attempts, lastError)
+			dead.AggregateType, dead.AggregateID, dead.Attempts, lastError, op, delivery)
 		return err
 	}
 }
@@ -99,7 +126,7 @@ func (dispatcher *OutboxDispatcher) Start(ctx context.Context) <-chan struct{} {
 		close(done)
 		return done
 	}
-	go func() {
+	lifecycle.Go(ctx, func() {
 		defer close(done)
 		var work sync.WaitGroup
 		defer work.Wait()
@@ -110,19 +137,26 @@ func (dispatcher *OutboxDispatcher) Start(ctx context.Context) <-chan struct{} {
 				}
 			})
 		}
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTimer(jitteredRetryDelay(time.Second))
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-lifecycle.Stopping(ctx):
 				return
 			case <-ticker.C:
+				ticker.Reset(jitteredRetryDelay(time.Second))
+				if !lifecycle.CanClaim(ctx) {
+					continue
+				}
+				if err := dispatcher.reconcileExpired(ctx); err != nil && ctx.Err() == nil {
+					slog.Error("outbox reconciliation failed", "error", err)
+				}
 				if _, err := dispatcher.dispatchAvailable(ctx, 64, launch); err != nil && ctx.Err() == nil {
 					slog.Error("outbox dispatch failed", "module", "outbox", "error", err)
 				}
 			}
 		}
-	}()
+	})
 	return done
 }
 
@@ -145,6 +179,9 @@ func (dispatcher *OutboxDispatcher) dispatchAvailable(ctx context.Context, limit
 	if dispatcher == nil || dispatcher.db == nil || dispatcher.queue == nil {
 		return 0, ErrUnavailable
 	}
+	if dispatcher.idErr != nil {
+		return 0, dispatcher.idErr
+	}
 	if limit < 1 || limit > 500 {
 		limit = 64
 	}
@@ -152,6 +189,9 @@ func (dispatcher *OutboxDispatcher) dispatchAvailable(ctx context.Context, limit
 		return 0, err
 	}
 	for count := 0; count < limit; count++ {
+		if !lifecycle.CanClaim(ctx) {
+			return count, nil
+		}
 		record, local, err := dispatcher.claimNext(ctx)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return count, nil
@@ -196,14 +236,22 @@ func (dispatcher *OutboxDispatcher) claimNext(ctx context.Context) (outboxRecord
 	dispatcher.mu.Lock()
 	defer dispatcher.mu.Unlock()
 	dispatcher.queue.mu.RLock()
+	if !dispatcher.queue.canClaimLocked() {
+		dispatcher.queue.mu.RUnlock()
+		return outboxRecord{}, false, pgx.ErrNoRows
+	}
 	tasks, local := dispatcher.queue.cfg.Tasks, dispatcher.queue.jetStream == nil
+	maxActive := 64
+	if dispatcher.queue.options.MaxConcurrent > 0 {
+		maxActive = min(maxActive, dispatcher.queue.options.MaxConcurrent)
+	}
 	dispatcher.queue.mu.RUnlock()
-	if local && dispatcher.totalActive >= 64 {
+	if local && dispatcher.totalActive >= maxActive {
 		return outboxRecord{}, local, pgx.ErrNoRows
 	}
 	excluded := make([]string, 0, len(tasks))
 	for _, task := range tasks {
-		if !task.Enabled || (local && dispatcher.active[task.Code] >= task.MaxConcurrent) {
+		if dispatcher.queue.taskBlocked(task.Code) || !task.Enabled || (local && dispatcher.active[task.Code] >= task.MaxConcurrent) {
 			excluded = append(excluded, task.Code)
 		}
 	}
@@ -213,9 +261,9 @@ func (dispatcher *OutboxDispatcher) claimNext(ctx context.Context) (outboxRecord
 		  and subject <> all($2::text[]) order by available_at,id limit 1 for update skip locked
 	) update nats_outbox o set status='publishing',locked_at=now(),locked_by=$1,attempts=o.attempts+1,updated_at=now()
 	from candidate where o.id=candidate.id
-	returning o.id,o.event_id,o.event_type,o.schema_version,o.occurred_at,o.aggregate_type,o.aggregate_id,o.trace_id,
+	returning o.id,o.event_id,coalesce(o.operation_id,o.event_id),coalesce(nullif(o.delivery_id,''),o.event_id),o.event_type,o.schema_version,o.occurred_at,o.aggregate_type,o.aggregate_id,o.trace_id,
 	          o.payload,o.subject,o.attempts-1,o.max_attempts`, dispatcher.workerID, excluded).
-		Scan(&record.ID, &record.Event.EventID, &record.Event.EventType, &record.Event.SchemaVersion, &record.Event.OccurredAt,
+		Scan(&record.ID, &record.Event.EventID, &record.Event.OperationID, &record.Event.DeliveryID, &record.Event.EventType, &record.Event.SchemaVersion, &record.Event.OccurredAt,
 			&record.Event.AggregateType, &record.Event.AggregateID, &record.Event.TraceID, &record.Event.Payload, &record.TaskCode,
 			&record.Attempts, &record.MaxAttempts)
 	if err == nil && local {
@@ -284,8 +332,13 @@ func (dispatcher *OutboxDispatcher) deliver(ctx context.Context, record outboxRe
 		record.localConsumer = local && !errors.Is(err, ErrUnavailable)
 		return dispatcher.fail(ctx, record, err)
 	}
-	result, err := dispatcher.db.Exec(ctx, `update nats_outbox set status='published',published_at=now(),locked_at=null,locked_by='',updated_at=now()
-		where id=$1 and status='publishing' and locked_by=$2 and attempts=$3`, record.ID, dispatcher.workerID, record.Attempts+1)
+	dispatcher.queue.mu.RLock()
+	age := dispatcher.queue.cfg.JetStream.MaxAge
+	dispatcher.queue.mu.RUnlock()
+	result, err := dispatcher.db.Exec(ctx, `update nats_outbox set status='published',published_at=now(),locked_at=null,locked_by='',updated_at=now(),
+ consumed_at=case when $4 then coalesce(consumed_at,now()) else consumed_at end,
+ check_after=case when $4 or consumed_at is not null then null else now()+$5::interval end
+		where id=$1 and status='publishing' and locked_by=$2 and attempts=$3`, record.ID, dispatcher.workerID, record.Attempts+1, local, fmt.Sprintf("%f seconds", age.Seconds()))
 	if err != nil {
 		return err
 	}
@@ -338,11 +391,11 @@ func (dispatcher *OutboxDispatcher) fail(ctx context.Context, record outboxRecor
 		result, err := dispatcher.db.Exec(ctx, `with moved as (
 			update nats_outbox set status='dead',last_error=$2,locked_at=null,locked_by='',updated_at=now()
 			where id=$1 and status='publishing' and locked_by=$3 and attempts=$4
-			returning event_id,event_type,subject,payload,aggregate_type,aggregate_id,attempts
-		) insert into dead_letter_events(event_id,event_type,subject,payload,failure_stage,aggregate_type,aggregate_id,attempts,last_error)
-		select event_id,event_type,subject,coalesce($6::jsonb,payload),$5,aggregate_type,aggregate_id,attempts,$2 from moved
+			returning event_id,event_type,subject,payload,aggregate_type,aggregate_id,attempts,operation_id,delivery_id
+		) insert into dead_letter_events(event_id,event_type,subject,payload,failure_stage,aggregate_type,aggregate_id,attempts,last_error,operation_id,delivery_id)
+		select event_id,event_type,subject,coalesce($6::jsonb,payload),$5,aggregate_type,aggregate_id,attempts,$2,coalesce(operation_id,event_id),delivery_id from moved
 		on conflict(event_id,failure_stage) do update set
-		aggregate_type=excluded.aggregate_type,aggregate_id=excluded.aggregate_id,
+		delivery_id=excluded.delivery_id,payload=excluded.payload,aggregate_type=excluded.aggregate_type,aggregate_id=excluded.aggregate_id,
 		attempts=excluded.attempts,last_error=excluded.last_error,failed_at=now(),replayed_at=null`, record.ID, errorText, dispatcher.workerID, attempts, stage, deadEnvelope)
 		if err != nil {
 			return fmt.Errorf("mark outbox row %d dead: %w", record.ID, err)

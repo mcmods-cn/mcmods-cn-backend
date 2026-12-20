@@ -33,7 +33,8 @@ func TestBUG053LogReadsAndCleanupFailuresAreNotSuccessfulEmptyResultsIntegration
 	ctx := context.Background()
 	if _, err = db.Exec(ctx, `
 		create temp table system_settings(key text primary key,value jsonb not null,updated_by bigint,updated_at timestamptz not null default now());
-		create temp table app_logs(id bigserial primary key,category text not null,created_at timestamptz not null default now());
+		create temp table app_logs(id bigserial primary key,category text not null,created_at timestamptz not null default now(),
+			level text,actor_id bigint,action text,target text,payload jsonb);
 		create temp table permission_audit_logs(id bigserial primary key,created_at timestamptz not null default now());
 		create temp table user_login_logs(id bigserial primary key,created_at timestamptz not null default now());
 		create temp table oss_upload_logs(id bigserial primary key,created_at timestamptz not null default now());

@@ -88,6 +88,7 @@ func TestAuditMSG003OptionalRealRedisKeepsReadinessAndDurableAdmission(t *testin
 	}
 	request("/ready", http.StatusOK).Body.Close()
 	stopRedis()
+	server.SampleDependencies(f.ctx)
 	response := request("/ready", http.StatusOK)
 	body, err := io.ReadAll(io.LimitReader(response.Body, 8192))
 	response.Body.Close()

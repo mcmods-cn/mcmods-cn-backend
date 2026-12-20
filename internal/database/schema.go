@@ -1,7 +1,11 @@
 package database
 
 func schemaInstallationStatements() []string {
-	return append(generation174Statements(), generation175UpgradeStatements()...)
+	statements := baseInstallationStatements(baselineSchemaStatements())
+	statements = append(statements, generation173UpgradeStatements()...)
+	statements = append(statements, generation174UpgradeStatements()...)
+	statements = append(statements, generation175UpgradeStatements()...)
+	return append(statements, generation176Statements()...)
 }
 
 func generation174Statements() []string {
@@ -14,8 +18,11 @@ func generation173Statements() []string {
 
 // Keep the previous release's installation definition reproducible for upgrades.
 func generation172Statements() []string {
-	statements := make([]string, 0, 256)
-	statements = append(statements, baselineSchemaStatements()...)
+	return baseInstallationStatements(baselineWithOutboxColumns(""))
+}
+
+func baseInstallationStatements(baseline []string) []string {
+	statements := append([]string(nil), baseline...)
 	statements = append(statements, catalogImportArtifactSchemaStatements()...)
 	statements = append(statements, catalogSchemaStatements()...)
 	statements = append(statements, catalogTagPrefixIndexSQL)

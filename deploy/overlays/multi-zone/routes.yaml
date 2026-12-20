@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: traffic-domain
+  namespace: mcmods-a
+data:
+  domain: mcmods.cn
+  automaticFailover: 'false'
+  primary: mcmods-a
+  secondary: mcmods-b

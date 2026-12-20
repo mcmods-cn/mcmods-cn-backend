@@ -13,19 +13,19 @@ func TestAuditMSG001SharedLeaseDoesNotFallBackDuringRedisOutage(t *testing.T) {
 	first := newSEC003SharedRateLimitCache(t, redisServer.Addr(), "audit-msg001", true)
 	second := newSEC003SharedRateLimitCache(t, redisServer.Addr(), "audit-msg001", true)
 	ctx := context.Background()
-	lease, ok := first.AcquireRealtimeLease(ctx, 42, "session", 2, 1, 1, time.Minute)
-	if !ok {
+	lease, result := first.AcquireRealtimeLease(ctx, 42, "session", 2, 1, 1, time.Minute)
+	if !result.Allowed {
 		t.Fatal("initial shared lease rejected")
 	}
-	if _, ok := second.AcquireRealtimeLease(ctx, 42, "session", 2, 1, 1, time.Minute); ok {
+	if _, result := second.AcquireRealtimeLease(ctx, 42, "session", 2, 1, 1, time.Minute); result.Allowed || result.Unavailable {
 		t.Fatal("second instance bypassed shared user/session budget")
 	}
 	redisServer.Close()
 	for _, instance := range []*Cache{first, second} {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-		_, ok := instance.AcquireRealtimeLease(ctx, 42, "session", 2, 1, 1, time.Minute)
+		_, result := instance.AcquireRealtimeLease(ctx, 42, "session", 2, 1, 1, time.Minute)
 		cancel()
-		if ok {
+		if result.Allowed || !result.Unavailable || result.RetryAfter <= 0 {
 			t.Fatal("Redis outage granted a local lease outside the shared budget")
 		}
 	}
@@ -41,8 +41,8 @@ func TestSharedRealtimeLeaseRefreshRequiresEveryBudgetToBeLive(t *testing.T) {
 			store := miniredis.RunT(t)
 			cache := newSEC003SharedRateLimitCache(t, store.Addr(), "lease-refresh", true)
 			ctx := t.Context()
-			lease, ok := cache.AcquireRealtimeLease(ctx, 42, "session", 2, 1, 1, time.Minute)
-			if !ok {
+			lease, result := cache.AcquireRealtimeLease(ctx, 42, "session", 2, 1, 1, time.Minute)
+			if !result.Allowed {
 				t.Fatal("initial shared lease rejected")
 			}
 			defer lease.Release(ctx)

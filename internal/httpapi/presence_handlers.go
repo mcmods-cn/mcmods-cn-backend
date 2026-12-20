@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"mcmods-cn-backend/internal/querycache"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -37,17 +38,11 @@ func (s *Server) touchSitePresence(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	// Client visitor IDs do not participate in identity or admission. Reject
 	// exhausted sources before spending the JSON body parsing budget.
-	visitorToken, visitorID, sourceID := anonymousPresenceIdentity(s.cfg.AntiAbuse.HMACSecret, location.IP, r.UserAgent(), "")
-	if claims.Subject > 0 {
-		visitorID = "user:" + strconv.FormatInt(claims.Subject, 10)
-		visitorToken = ""
-		sourceID = visitorID
-	}
-	limit := s.cache.ConsumeRateLimitPolicy(r.Context(), "presence:"+sourceID,
+	visitorToken, visitorID, source := s.presenceIdentity(claims.Subject, location.IP, r.UserAgent())
+	limit := s.cache.ConsumeRateLimitPolicyWithKeys(r.Context(), source.WithPrefix("presence:"),
 		presenceSharedRequestsPerWindow, presenceLocalRequestsPerWindow, presenceRateWindow)
 	if !limit.Allowed {
-		retryAfter := max(1, int(limit.RetryAfter.Round(time.Second)/time.Second))
-		writeAPIError(w, http.StatusTooManyRequests, "PRESENCE_RATE_LIMIT", "presence heartbeat rate exceeded", retryAfter, nil)
+		writeRateLimitError(w, limit, "PRESENCE_RATE_LIMIT", "presence heartbeat rate exceeded")
 		return
 	}
 	var request presenceRequest
@@ -77,6 +72,18 @@ func (s *Server) touchSitePresence(w http.ResponseWriter, r *http.Request) {
 		response["visitorId"] = visitorToken
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) presenceIdentity(userID int64, ip, userAgent string) (token, visitor string, source querycache.QuotaKey) {
+	if userID > 0 {
+		visitor = "user:" + strconv.FormatInt(userID, 10)
+		return "", visitor, querycache.QuotaKey{Current: visitor}
+	}
+	token, visitor, source.Current = anonymousPresenceIdentity(s.cfg.AntiAbuse.HMACSecret, ip, userAgent, "")
+	if previous := s.cfg.AntiAbuse.HMACSecretPrevious; previous != "" {
+		_, _, source.Previous = anonymousPresenceIdentity(previous, ip, userAgent, "")
+	}
+	return token, visitor, source
 }
 
 func anonymousPresenceIdentity(secret, clientIP, userAgent, _ string) (token, fingerprint, source string) {

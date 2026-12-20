@@ -11,19 +11,16 @@ import (
 )
 
 func economyIdempotencyKey(w http.ResponseWriter, r *http.Request, body string) (string, bool) {
-	headers := r.Header.Values("Idempotency-Key")
-	header := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	body = strings.TrimSpace(body)
-	if len(headers) > 1 || (header != "" && body != "" && header != body) {
+	key, err := requestKey(r, body)
+	if err != nil {
 		writeAPIError(w, 400, "IDEMPOTENCY_KEY_INVALID", "supply one consistent idempotency key", 0, nil)
 		return "", false
 	}
-	key := defaultString(header, body)
 	if key == "" {
 		writeAPIError(w, 400, "IDEMPOTENCY_KEY_REQUIRED", "an idempotency key is required", 0, nil)
 		return "", false
 	}
-	if len(key) > 128 || strings.IndexFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) >= 0 {
+	if strings.IndexFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) >= 0 {
 		writeAPIError(w, 400, "IDEMPOTENCY_KEY_INVALID", "the idempotency key must be 1 to 128 visible ASCII characters", 0, nil)
 		return "", false
 	}

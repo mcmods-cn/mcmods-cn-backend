@@ -7,7 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,16 +28,18 @@ var (
 const subscriptionFlushTimeout = 3 * time.Second
 
 type Status struct {
-	Enabled       bool                    `json:"enabled"`
-	Connected     bool                    `json:"connected"`
-	Realtime      bool                    `json:"realtime"`
-	RealtimeReady bool                    `json:"realtimeReady"`
-	Recovering    bool                    `json:"recovering"`
-	URL           string                  `json:"url"`
-	SubjectPrefix string                  `json:"subjectPrefix"`
-	Tasks         []config.NATSTaskConfig `json:"tasks"`
-	LastError     string                  `json:"lastError,omitempty"`
-	JetStream     bool                    `json:"jetStream"`
+	Generation     uint64                  `json:"generation"`
+	DispatchPaused bool                    `json:"dispatchPaused"`
+	Enabled        bool                    `json:"enabled"`
+	Connected      bool                    `json:"connected"`
+	Realtime       bool                    `json:"realtime"`
+	RealtimeReady  bool                    `json:"realtimeReady"`
+	Recovering     bool                    `json:"recovering"`
+	URL            string                  `json:"url"`
+	SubjectPrefix  string                  `json:"subjectPrefix"`
+	Tasks          []config.NATSTaskConfig `json:"tasks"`
+	LastError      string                  `json:"lastError,omitempty"`
+	JetStream      bool                    `json:"jetStream"`
 }
 
 type taskHandler func(context.Context, []byte) error
@@ -76,6 +79,7 @@ func (replay *broadcastReplay) failedOn(conn *nats.Conn) bool {
 }
 
 type activationGate struct {
+	push     []*nats.Subscription
 	ready    chan struct{}
 	canceled chan struct{}
 }
@@ -97,6 +101,7 @@ func (gate *activationGate) wait() bool {
 }
 
 type DeadLetter struct {
+	OperationID, DeliveryID                                                           string
 	EventID, EventType, TaskCode, FailureStage, LastError, AggregateType, AggregateID string
 	Payload                                                                           []byte
 	Attempts                                                                          int
@@ -105,36 +110,63 @@ type DeadLetter struct {
 type DeadLetterSink func(context.Context, DeadLetter) error
 
 type Client struct {
-	mu                     sync.RWMutex
-	reconfigureMu          sync.Mutex
-	cfg                    config.NATSConfig
-	conn                   *nats.Conn
-	replay                 *broadcastReplay
-	jetStream              nats.JetStreamContext
-	generation             uint64
-	lastError              string
-	ctx                    context.Context
-	cancel                 context.CancelFunc
-	done                   chan struct{}
-	closed                 bool
-	subscriptionsPending   bool
-	liveTasks              map[string]struct{}
-	liveBroadcasts         map[string]struct{}
-	subscriptions          map[string]subscriptionDefinition
-	broadcastSubscriptions map[string]broadcastSubscriptionDefinition
-	deadLetterSink         DeadLetterSink
-	taskRuns               map[string]*taskRunCounters
-	capacityChanged        chan struct{}
+	receipts                         *pgxpool.Pool
+	filesBlocked                     bool
+	frozen                           bool
+	startupErr                       error
+	workCtx                          context.Context
+	cancelWork                       context.CancelFunc
+	reevaluate                       chan struct{}
+	push                             []*nats.Subscription // protected by reconfigureMu
+	options                          Options
+	active                           int
+	stopping                         bool
+	stopClaim, settled, recoveryDone chan struct{}
+	deliveries                       *sync.WaitGroup
+	running, retired                 sync.WaitGroup
+	mu                               sync.RWMutex
+	reconfigureMu                    sync.Mutex
+	cfg                              config.NATSConfig
+	conn                             *nats.Conn
+	replay                           *broadcastReplay
+	jetStream                        nats.JetStreamContext
+	generation                       uint64
+	lastError                        string
+	ctx                              context.Context
+	cancel                           context.CancelFunc
+	done                             chan struct{}
+	closed                           bool
+	subscriptionsPending             bool
+	liveTasks                        map[string]struct{}
+	liveBroadcasts                   map[string]struct{}
+	subscriptions                    map[string]subscriptionDefinition
+	broadcastSubscriptions           map[string]broadcastSubscriptionDefinition
+	deadLetterSink                   DeadLetterSink
+	taskRuns                         map[string]*taskRunCounters
+	capacityChanged                  chan struct{}
 }
 
 func New(ctx context.Context, cfg config.NATSConfig) *Client {
+	return NewWithOptions(ctx, cfg, Options{})
+}
+
+func NewWithOptions(ctx context.Context, cfg config.NATSConfig, options Options) *Client {
 	clientCtx, cancel := context.WithCancel(ctx)
+	workCtx, cancelWork := context.WithCancel(clientCtx)
 	client := &Client{
-		cfg:      NormalizeConfig(cfg),
-		ctx:      clientCtx,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		taskRuns: make(map[string]*taskRunCounters),
+		options:      options,
+		workCtx:      workCtx,
+		cancelWork:   cancelWork,
+		reevaluate:   make(chan struct{}, 1),
+		stopClaim:    make(chan struct{}),
+		settled:      make(chan struct{}),
+		recoveryDone: make(chan struct{}),
+		deliveries:   &sync.WaitGroup{},
+		cfg:          NormalizeConfig(cfg),
+		ctx:          clientCtx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		taskRuns:     make(map[string]*taskRunCounters),
 
 		liveTasks:              make(map[string]struct{}),
 		liveBroadcasts:         make(map[string]struct{}),
@@ -145,6 +177,7 @@ func New(ctx context.Context, cfg config.NATSConfig) *Client {
 		// Startup has no previous live connection to preserve. Keep the desired
 		// normalized configuration so the PostgreSQL dispatcher can continue to
 		// use registered local handlers while status exposes the connection error.
+		client.startupErr = err
 		client.setLastError(err)
 	}
 	go client.runRecovery(clientCtx)
@@ -155,16 +188,21 @@ func New(ctx context.Context, cfg config.NATSConfig) *Client {
 // handles the missing initial/terminal connection and failed registrations,
 // using the same staged runtime swap as an explicit configuration change.
 func (c *Client) runRecovery(ctx context.Context) {
+	defer close(c.recoveryDone)
 	delay := 2 * time.Second
-	timer := time.NewTimer(delay)
+	timer := time.NewTimer(jitteredRetryDelay(delay))
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			c.Close()
 			return
+		case <-c.stopClaim:
+			return
 		case <-c.done:
 			return
+		case <-c.reevaluate:
+			timer.Reset(0)
 		case <-timer.C:
 			err := c.recoverRuntime()
 			if err != nil {
@@ -172,8 +210,20 @@ func (c *Client) runRecovery(ctx context.Context) {
 			} else {
 				delay = 2 * time.Second
 			}
-			timer.Reset(delay)
+			timer.Reset(jitteredRetryDelay(delay))
 		}
+	}
+}
+
+// RecheckClaims wakes recovery on a health transition. Admission itself
+// always checks the current snapshot synchronously at the claim boundary.
+func (c *Client) RecheckClaims() {
+	if c == nil || c.options.BroadcastOnly {
+		return
+	}
+	select {
+	case c.reevaluate <- struct{}{}:
+	default:
 	}
 }
 
@@ -181,10 +231,27 @@ func (c *Client) recoverRuntime() error {
 	c.reconfigureMu.Lock()
 	defer c.reconfigureMu.Unlock()
 	c.mu.RLock()
-	cfg, conn, replay, closed, pending := c.cfg, c.conn, c.replay, c.closed, c.subscriptionsPending
+	cfg, conn, replay, closed, pending := c.cfg, c.conn, c.replay, c.closed || c.stopping, c.subscriptionsPending
+	paused := c.jetStream != nil && !c.canClaimLocked()
 	c.mu.RUnlock()
 	if closed || !cfg.Enabled || c.ctx.Err() != nil {
 		return nil
+	}
+	if paused {
+		// A push consumer would otherwise spend delivery attempts on a Pod
+		// which cannot claim. Keep Core broadcast and in-flight ACKs alive.
+		if len(c.push) > 0 {
+			stopPush(c.push)
+			c.push = nil
+			c.mu.Lock()
+			clear(c.liveTasks)
+			c.subscriptionsPending = true
+			c.mu.Unlock()
+		}
+		return nil
+	}
+	if c.taskBlocked("mod_export_import") != c.filesBlocked {
+		pending = true
 	}
 	if conn != nil && !conn.IsClosed() && (!conn.IsConnected() || !pending && !replay.failedOn(conn)) {
 		return nil // Do not compete with the library's active reconnect loop.
@@ -273,8 +340,25 @@ func NormalizeConfig(cfg config.NATSConfig) config.NATSConfig {
 	if strings.TrimSpace(cfg.JetStream.Stream) == "" {
 		cfg.JetStream.Stream = "MCMODS_TASKS"
 	}
-	if cfg.JetStream.NewStreamMaxBytes <= 0 {
-		cfg.JetStream.NewStreamMaxBytes = config.DefaultNewStreamMaxBytes
+	j := &cfg.JetStream
+	if j.MaxBytes == 0 {
+		j.MaxBytes = j.NewStreamMaxBytes
+	}
+	if j.MaxBytes == 0 {
+		j.MaxBytes = config.DefaultNewStreamMaxBytes
+	}
+	j.NewStreamMaxBytes = j.MaxBytes
+	if j.MaxAge == 0 {
+		j.MaxAge = config.DefaultStreamMaxAge
+	}
+	if j.DeadLetterMaxAge == 0 {
+		j.DeadLetterMaxAge = config.DefaultDeadLetterMaxAge
+	}
+	if j.DeadLetterMaxBytes == 0 {
+		j.DeadLetterMaxBytes = config.DefaultDeadLetterMaxBytes
+	}
+	if j.Replicas == 0 {
+		j.Replicas = 1
 	}
 	if cfg.JetStream.MaxDeliver <= 0 {
 		cfg.JetStream.MaxDeliver = 8
@@ -353,7 +437,7 @@ func (c *Client) ReconfigureWithPersistence(cfg config.NATSConfig, persist func(
 // configuration, so retries cannot restore a stale configuration after a PUT.
 func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NATSConfig) error) error {
 	c.mu.RLock()
-	closed := c.closed
+	closed := c.closed || c.stopping
 	c.mu.RUnlock()
 	if closed {
 		return ErrUnavailable
@@ -370,8 +454,11 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 		nextConn, nextReplay, connectErr = c.connect(cfg)
 	}
 	var nextJetStream nats.JetStreamContext
-	if connectErr == nil && nextConn != nil && cfg.JetStream.Enabled {
+	if connectErr == nil && nextConn != nil && cfg.JetStream.Enabled && !c.options.BroadcastOnly {
 		nextJetStream, connectErr = initializeJetStream(nextConn, cfg)
+	}
+	if connectErr == nil && nextConn != nil && cfg.JetStream.Enabled && c.options.BroadcastOnly {
+		_, connectErr = preflightJetStream(nextConn, cfg, false)
 	}
 	if connectErr != nil {
 		if nextConn != nil {
@@ -390,6 +477,7 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 		broadcastDefinitions = append(broadcastDefinitions, definition)
 	}
 	nextGeneration := c.generation + 1
+	paused := nextJetStream != nil && !c.canClaimLocked()
 	c.mu.RUnlock()
 
 	gate := newActivationGate()
@@ -403,12 +491,15 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 	liveTasks := make(map[string]struct{}, len(definitions))
 	liveBroadcasts := make(map[string]struct{}, len(broadcastDefinitions))
 	if nextConn != nil {
-		if nextJetStream != nil {
+		if nextJetStream != nil && !paused {
 			if err := c.subscribeDeadLettersOn(nextConn, nextJetStream, cfg, nextGeneration, gate); err != nil {
 				return discard(err)
 			}
 		}
 		for _, definition := range definitions {
+			if paused {
+				break
+			}
 			err := c.subscribeTaskOn(nextConn, nextJetStream, cfg, definition, nextGeneration, gate)
 			if err != nil && !errors.Is(err, ErrTaskDisabled) {
 				return discard(err)
@@ -427,6 +518,14 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 			}
 		}
 	}
+	if nextConn != nil {
+		if err := nextConn.FlushTimeout(subscriptionFlushTimeout); err != nil {
+			return discard(err)
+		}
+		if err := nextConn.LastError(); err != nil {
+			return discard(err)
+		}
+	}
 	if err := c.ctx.Err(); err != nil {
 		return discard(err)
 	}
@@ -438,6 +537,11 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 
 	c.mu.Lock()
 	previousConn := c.conn
+	previousPush := c.push
+	c.push = gate.push
+	previousDeliveries := c.deliveries
+	c.deliveries = &sync.WaitGroup{}
+	c.filesBlocked = c.taskBlocked("mod_export_import")
 	c.cfg = cfg
 	c.notifyCapacityLocked()
 	c.conn = nextConn
@@ -445,15 +549,15 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 	c.jetStream = nextJetStream
 	c.generation = nextGeneration
 	c.lastError = ""
-	c.subscriptionsPending = false
+	c.subscriptionsPending = paused
 	c.liveTasks = liveTasks
 	c.liveBroadcasts = liveBroadcasts
 	c.mu.Unlock()
 	close(gate.ready)
 
 	if previousConn != nil {
-		_ = previousConn.Drain()
-		previousConn.Close()
+		stopPush(previousPush)
+		c.retire(previousConn, previousDeliveries)
 	}
 	return nil
 }
@@ -541,7 +645,8 @@ func (c *Client) Close() {
 	c.generation++
 	c.mu.Unlock()
 	if conn != nil {
-		_ = conn.Drain()
+		// Explicit Close is the forced-cancellation path; graceful callers
+		// have already waited for Drain.
 		conn.Close()
 	}
 }
@@ -555,7 +660,7 @@ func (c *Client) Status() Status {
 	connected := c.conn != nil && c.conn.IsConnected()
 	broadcastsConfigured := c.cfg.Realtime && len(c.broadcastSubscriptions) > 0
 	awaitingBroadcastReplay := connected && broadcastsConfigured && !c.replay.confirmedOn(c.conn)
-	return Status{
+	return Status{Generation: c.generation, DispatchPaused: c.frozen || c.options.BroadcastOnly,
 		Enabled:       c.cfg.Enabled,
 		Connected:     connected,
 		Realtime:      c.cfg.Realtime,
@@ -581,6 +686,9 @@ func (c *Client) PublishEvent(ctx context.Context, taskCode, eventID string, raw
 	conn, cfg, js := c.conn, c.cfg, c.jetStream
 	task, exists := findTask(cfg.Tasks, taskCode)
 	c.mu.RUnlock()
+	if c.DispatchFrozen() {
+		return errDeliveryModeChanged
+	}
 	if !exists {
 		return errors.New("unknown outbox task code")
 	}
@@ -598,7 +706,13 @@ func (c *Client) PublishEvent(ctx context.Context, taskCode, eventID string, raw
 	}
 	message := nats.NewMsg(fullSubject(cfg.SubjectPrefix, task.Subject))
 	message.Data = raw
-	message.Header.Set(nats.MsgIdHdr, eventID)
+	_, e, decodeErr := UnwrapEvent(raw)
+	if decodeErr != nil || e.EventID != eventID {
+		return ErrInvalidEventEnvelope
+	}
+	message.Header.Set(nats.MsgIdHdr, e.DeliveryID)
+	message.Header.Set("MCMods-Operation-ID", e.OperationID)
+	message.Header.Set("MCMods-Delivery-ID", e.DeliveryID)
 	message.Header.Set("MCMods-Event-ID", eventID)
 	publishCtx, cancel := context.WithTimeout(ctx, cfg.JetStream.PublishTimeout)
 	defer cancel()
@@ -634,8 +748,8 @@ func (c *Client) HandleLocally(ctx context.Context, taskCode, eventID string, ra
 	if err != nil {
 		return err
 	}
-	return c.RunTask(WithEventID(ctx, envelope.EventID), taskCode, func(work context.Context) error {
-		return definition.handler(work, payload)
+	return c.RunTask(eventContext(ctx, envelope), taskCode, func(work context.Context) error {
+		return c.handleOperation(work, taskCode, envelope, payload, definition.handler)
 	})
 }
 
@@ -730,6 +844,9 @@ func (c *Client) subscribeBroadcastOn(conn *nats.Conn, cfg config.NATSConfig, de
 }
 
 func (c *Client) SubscribeTask(taskCode string, handler taskHandler) error {
+	if c != nil && c.options.BroadcastOnly {
+		return ErrTaskDisabled
+	}
 	if c == nil {
 		return ErrUnavailable
 	}
@@ -741,13 +858,18 @@ func (c *Client) SubscribeTask(taskCode string, handler taskHandler) error {
 	c.reconfigureMu.Lock()
 	defer c.reconfigureMu.Unlock()
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.stopping {
 		c.mu.Unlock()
 		return ErrUnavailable
 	}
 	_, alreadyRegistered := c.subscriptions[taskCode]
 	_, live := c.liveTasks[taskCode]
 	c.subscriptions[taskCode] = definition
+	if c.jetStream != nil && !c.canClaimLocked() {
+		c.subscriptionsPending = true
+		c.mu.Unlock()
+		return nil
+	}
 	conn, js, cfg, generation := c.conn, c.jetStream, c.cfg, c.generation
 	c.mu.Unlock()
 	if alreadyRegistered {
@@ -771,12 +893,12 @@ func (c *Client) SubscribeTask(taskCode string, handler taskHandler) error {
 	return err
 }
 
-func randomEventID() string {
-	value := make([]byte, 16)
-	if _, err := rand.Read(value); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 36)
+func NewID() (string, error) {
+	var buf [16]byte
+	if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(value)
+	return hex.EncodeToString(buf[:]), nil
 }
 
 func cleanDurable(value string) string {

@@ -123,7 +123,12 @@ func importModrinthModpackWithArchiveClientFactory(ctx context.Context, client *
 	if err != nil {
 		return createModpackRequest{}, err
 	}
-	temporaryDirectory, err := os.MkdirTemp("", "mcmods-modpack-import-*")
+	root, release, err := reserveTemp(maxModpackArchiveBytes + 1)
+	if err != nil {
+		return createModpackRequest{}, err
+	}
+	defer release()
+	temporaryDirectory, err := os.MkdirTemp(root, "mcmods-modpack-import-*")
 	if err != nil {
 		return createModpackRequest{}, fmt.Errorf("创建整合包临时目录失败: %w", err)
 	}
@@ -289,7 +294,12 @@ func importCurseForgeModpackWithArchiveClientFactory(ctx context.Context, client
 	if !validProviderDownloadURL(selected.DownloadURL) {
 		return createModpackRequest{}, errors.New("CurseForge 未返回安全的整合包下载地址")
 	}
-	temporaryDirectory, err := os.MkdirTemp("", "mcmods-modpack-import-*")
+	root, release, err := reserveTemp(maxModpackArchiveBytes + 1)
+	if err != nil {
+		return createModpackRequest{}, err
+	}
+	defer release()
+	temporaryDirectory, err := os.MkdirTemp(root, "mcmods-modpack-import-*")
 	if err != nil {
 		return createModpackRequest{}, fmt.Errorf("创建整合包临时目录失败: %w", err)
 	}
@@ -446,7 +456,7 @@ func downloadProviderArchiveWithClientFactory(ctx context.Context, rawURL, desti
 	if err != nil {
 		return err
 	}
-	response, err := client.Do(request)
+	response, err := doProviderRequest(client, request)
 	if err != nil {
 		return err
 	}
@@ -485,6 +495,9 @@ func readJSONFromArchive(archivePath string, candidateNames []string, target any
 		return err
 	}
 	defer archive.Close()
+	if err = checkArchiveExpansion(archive.File); err != nil {
+		return err
+	}
 	if len(archive.File) > maxModpackArchiveFiles {
 		return fmt.Errorf("modpack archive central directory contains more than %d entries", maxModpackArchiveFiles)
 	}
@@ -492,9 +505,17 @@ func readJSONFromArchive(archivePath string, candidateNames []string, target any
 	for _, name := range candidateNames {
 		candidates[strings.ToLower(strings.TrimLeft(filepath.ToSlash(name), "/"))] = true
 	}
+	seen := make(map[string]bool, len(archive.File))
 	for _, file := range archive.File {
-		name := strings.ToLower(strings.TrimLeft(filepath.ToSlash(file.Name), "/"))
-		if !candidates[name] {
+		name, ok := portableArchiveEntryName(file.Name, 64)
+		key := strings.ToLower(name)
+		if !ok || seen[key] || (candidates[key] && !file.Mode().IsRegular()) {
+			return errors.New("unsafe or duplicate modpack archive entry")
+		}
+		seen[key] = true
+	}
+	for _, file := range archive.File {
+		if !candidates[strings.ToLower(file.Name)] {
 			continue
 		}
 		if file.UncompressedSize64 > uint64(maxModpackIndexBytes) {
@@ -577,8 +598,8 @@ func validateModpackArchiveCentralDirectory(archivePath string) error {
 }
 
 func safeTemporaryArchiveName(name, fallbackExtension string) string {
-	name = filepath.Base(strings.TrimSpace(name))
-	if name == "." || name == "" {
+	name = path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	if !filepath.IsLocal(name) || name == "." || strings.ContainsAny(name, ":\x00") {
 		return "modpack" + fallbackExtension
 	}
 	return name

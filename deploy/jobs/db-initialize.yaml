@@ -1,0 +1,63 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-initialize
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2010
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: db-initialize
+    spec:
+      serviceAccountName: maintenance
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 75
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 512Mi
+      containers:
+      - name: db-initialize
+        image: ghcr.io/mcmods-cn/mcmods-cn-backend:release-required
+        command:
+        - /app/db-initialize
+        args:
+        - -timeout
+        - 30m
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+          readOnly: false
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+            ephemeral-storage: 128Mi
+          limits:
+            cpu: '2'
+            memory: 1Gi
+            ephemeral-storage: 1Gi
+        envFrom:
+        - configMapRef:
+            name: backend-config
+        - secretRef:
+            name: backend-db-initialize
+      nodeSelector:
+        mcmods.cn/lan: zone-a
+      restartPolicy: Never

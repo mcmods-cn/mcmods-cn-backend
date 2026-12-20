@@ -3,13 +3,15 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/database"
 )
 
 const (
@@ -30,9 +32,8 @@ type favoriteQuotaPolicy struct {
 }
 
 type favoriteMembershipTransaction struct {
-	connection *pgxpool.Conn
-	tx         pgx.Tx
-	userID     int64
+	tx    pgx.Tx
+	close func()
 }
 
 func normalizedFavoriteQuotaPolicy(value config.FavoriteConfig) favoriteQuotaPolicy {
@@ -70,49 +71,26 @@ func (s *Server) beginFavoriteMembershipTx(ctx context.Context, userID int64) (*
 	if err != nil {
 		return nil, err
 	}
-	transaction := &favoriteMembershipTransaction{connection: connection, userID: userID}
 	if _, err = connection.Exec(ctx, `select pg_advisory_lock(
 		hashtextextended('favorite-stock-quota:'||$1::bigint::text,0))`, userID); err != nil {
-		transaction.discardConnection()
-		return nil, err
+		return nil, errors.Join(err, database.DiscardSession(connection))
 	}
-	transaction.tx, err = connection.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	tx, err := connection.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
-		transaction.close()
-		return nil, err
+		return nil, errors.Join(err, database.DiscardSession(connection))
 	}
-	return transaction, nil
-}
-
-func (transaction *favoriteMembershipTransaction) close() {
-	if transaction == nil || transaction.connection == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if transaction.tx != nil {
-		_ = transaction.tx.Rollback(ctx)
-	}
-	var unlocked bool
-	err := transaction.connection.QueryRow(ctx, `select pg_advisory_unlock(
-		hashtextextended('favorite-stock-quota:'||$1::bigint::text,0))`, transaction.userID).Scan(&unlocked)
-	if err != nil || !unlocked {
-		transaction.discardConnection()
-		return
-	}
-	transaction.connection.Release()
-	transaction.connection = nil
-}
-
-func (transaction *favoriteMembershipTransaction) discardConnection() {
-	if transaction == nil || transaction.connection == nil {
-		return
-	}
-	connection := transaction.connection.Hijack()
-	transaction.connection = nil
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = connection.Close(ctx)
+	return &favoriteMembershipTransaction{tx: tx, close: sync.OnceFunc(func() {
+		cleanup, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := tx.Rollback(cleanup); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			log.Printf("roll back favorite membership: %v", errors.Join(err, database.DiscardSession(connection)))
+			return
+		}
+		if err := database.ReleaseAdvisoryLock(cleanup, connection, `select pg_advisory_unlock(
+			hashtextextended('favorite-stock-quota:'||$1::bigint::text,0))`, userID); err != nil {
+			log.Printf("release favorite membership quota lock: %v", err)
+		}
+	})}, nil
 }
 
 // Every favorite stock increase for one user takes this transaction-scoped

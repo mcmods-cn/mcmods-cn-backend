@@ -1,0 +1,175 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-postgres
+spec:
+  schedule: 0 1 * * *
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: backup-postgres
+        spec:
+          serviceAccountName: maintenance
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          terminationGracePeriodSeconds: 75
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 4Gi
+          - name: vault
+            persistentVolumeClaim:
+              claimName: backup-vault
+          containers:
+          - name: backup-postgres
+            image: postgres@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+            command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 077
+              stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+              cd /vault
+              file="pg-$stamp.dump"
+              pg_dump -Fc --no-owner --no-privileges -f "$file.partial"
+              pg_restore -l "$file.partial" >/dev/null
+              mv "$file.partial" "$file"
+              sha256sum "$file" > "$file.sha256"
+              psql -XAtq -v ON_ERROR_STOP=1 -c 'select now(),pg_current_wal_lsn(),generation,definition_fingerprint,catalog_fingerprint from schema_metadata' > "$file.lsn"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 200m
+                memory: 256Mi
+                ephemeral-storage: 512Mi
+              limits:
+                cpu: '2'
+                memory: 2Gi
+                ephemeral-storage: 4Gi
+            envFrom:
+            - secretRef:
+                name: mcmods-backup-postgres
+            env:
+            - name: HOME
+              value: /tmp
+            - name: AWS_PAGER
+              value: ''
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+              readOnly: false
+            - name: vault
+              mountPath: /vault
+              readOnly: false
+          nodeSelector:
+            mcmods.cn/lan: zone-a
+          restartPolicy: Never
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-basebackup
+spec:
+  suspend: true
+  schedule: 0 4 * * 0
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: backup-basebackup
+        spec:
+          serviceAccountName: maintenance
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          terminationGracePeriodSeconds: 75
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 4Gi
+          - name: vault
+            persistentVolumeClaim:
+              claimName: backup-vault
+          containers:
+          - name: backup-basebackup
+            image: postgres@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+            command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 077
+              stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+              cd /vault
+              dir="base-$stamp"
+              pg_basebackup --pgdata="$dir.partial" --wal-method=stream --checkpoint=spread --manifest-checksums=SHA256 --no-password
+              pg_verifybackup "$dir.partial"
+              mv "$dir.partial" "$dir"
+              sha256sum "$dir/backup_manifest" > "$dir.manifest.sha256"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 200m
+                memory: 256Mi
+                ephemeral-storage: 512Mi
+              limits:
+                cpu: '2'
+                memory: 2Gi
+                ephemeral-storage: 4Gi
+            envFrom:
+            - secretRef:
+                name: mcmods-backup-basebackup
+            env:
+            - name: HOME
+              value: /tmp
+            - name: AWS_PAGER
+              value: ''
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+              readOnly: false
+            - name: vault
+              mountPath: /vault
+              readOnly: false
+          nodeSelector:
+            mcmods.cn/lan: zone-a
+          restartPolicy: Never

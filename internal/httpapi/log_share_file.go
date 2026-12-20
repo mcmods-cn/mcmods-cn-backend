@@ -44,6 +44,10 @@ const eligibleLogShareSourceSQL = `status='active' and (scan_status in ('clean',
 type logSourceReader func(context.Context, string, int64, string) ([]byte, error)
 
 func prepareFileLogShare(ctx context.Context, db logShareQueryRower, readSource logSourceReader, ownerID int64, publicID string, commentScopeID *int64) (preparedFileLogShare, error) {
+	return new(logExpansionBudget).prepareFileLogShare(ctx, db, readSource, ownerID, publicID, commentScopeID)
+}
+
+func (b *logExpansionBudget) prepareFileLogShare(ctx context.Context, db logShareQueryRower, readSource logSourceReader, ownerID int64, publicID string, commentScopeID *int64) (preparedFileLogShare, error) {
 	p := preparedFileLogShare{CommentScopeID: commentScopeID}
 	var objectKey, contentType string
 	err := db.QueryRow(ctx, `select id,object_key,coalesce(nullif(source_original_name,''),original_name),content_type,source_size_bytes,sha256
@@ -70,7 +74,7 @@ func prepareFileLogShare(ctx context.Context, db logShareQueryRower, readSource 
 	if err != nil {
 		return p, err
 	}
-	p.Entries, p.Counts, err = sanitizeLogFile(p.Name, contentType, raw)
+	p.Entries, p.Counts, err = b.sanitizeLogFile(p.Name, contentType, raw)
 	return p, err
 }
 

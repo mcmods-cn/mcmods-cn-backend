@@ -18,25 +18,34 @@ const defaultDevelopmentAntiAbuseHMACSecret = "development-only-change-this-anti
 const defaultDevelopmentAntiAbuseIPSecret = "development-only-change-this-anti-abuse-ip-hash-secret"
 
 type Config struct {
-	Addr                  string
-	Env                   string
-	ReplicaCount          int
-	FrontendOrigin        string
-	TrustedProxyCIDRs     []string
-	JWTSecret             string
-	SettingsEncryptionKey string
-	JWTTTL                time.Duration
-	DB                    DBConfig
-	Activity              ActivityConfig
-	Favorite              FavoriteConfig
-	FavoriteExport        FavoriteExportConfig
-	Sticker               StickerConfig
-	SMTP                  SMTPConfig
-	NATS                  NATSConfig
-	Redis                 RedisConfig
-	AntiAbuse             AntiAbuseConfig
-	Typesense             TypesenseConfig
-	Yggdrasil             YggdrasilConfig
+	OSSStartupPolicy              string
+	OSSGate                       *OSSAvailability
+	Role                          string
+	Shared                        bool
+	Workers                       WorkerConfig
+	runtimeConfigError            error
+	Addr                          string
+	Env                           string
+	ReplicaCount                  int
+	FrontendOrigin                string
+	TrustedProxyCIDRs             []string
+	JWTSecret                     string `json:"-"`
+	SettingsEncryptionKey         string `json:"-"`
+	JWTSecretPrevious             string `json:"-"`
+	SettingsEncryptionKeyPrevious string `json:"-"`
+	secretLoadErr                 error
+	JWTTTL                        time.Duration
+	DB                            DBConfig
+	Activity                      ActivityConfig
+	Favorite                      FavoriteConfig
+	FavoriteExport                FavoriteExportConfig
+	Sticker                       StickerConfig
+	SMTP                          SMTPConfig
+	NATS                          NATSConfig
+	Redis                         RedisConfig
+	AntiAbuse                     AntiAbuseConfig
+	Typesense                     TypesenseConfig
+	Yggdrasil                     YggdrasilConfig
 }
 
 type FavoriteConfig struct {
@@ -65,15 +74,17 @@ type StickerConfig struct {
 }
 
 type DBConfig struct {
-	Host     string
-	Port     string
-	Name     string
-	User     string
-	Password string
-	SSLMode  string
-	URL      string
-	MaxConns int32
-	MinConns int32
+	SchemaMode string
+	Budget     ConnectionBudget
+	Host       string
+	Port       string
+	Name       string
+	User       string
+	Password   string
+	SSLMode    string
+	URL        string
+	MaxConns   int32
+	MinConns   int32
 }
 
 // ActivityConfig controls the bounded best-effort view pipeline and the
@@ -115,54 +126,70 @@ type NATSConfig struct {
 	Realtime      bool             `json:"realtime"`
 }
 
-const DefaultNewStreamMaxBytes int64 = 256 << 20
+const DefaultNewStreamMaxBytes int64 = 4 << 30
+const DefaultDeadLetterMaxBytes int64 = 512 << 20
+const DefaultStreamMaxAge = 24 * time.Hour
+const DefaultDeadLetterMaxAge = 7 * 24 * time.Hour
 
 type JetStreamConfig struct {
-	NewStreamMaxBytes int64         `json:"newStreamMaxBytes"`
-	Enabled           bool          `json:"enabled"`
-	Stream            string        `json:"stream"`
-	MaxDeliver        int           `json:"maxDeliver"`
-	AckWait           time.Duration `json:"ackWait"`
-	PublishTimeout    time.Duration `json:"publishTimeout"`
+	Replicas           int           `json:"replicas"`
+	MaxAge             time.Duration `json:"maxAge"`
+	MaxBytes           int64         `json:"maxBytes"`
+	DeadLetterMaxAge   time.Duration `json:"deadLetterMaxAge"`
+	DeadLetterMaxBytes int64         `json:"deadLetterMaxBytes"`
+	NewStreamMaxBytes  int64         `json:"newStreamMaxBytes"`
+	Enabled            bool          `json:"enabled"`
+	Stream             string        `json:"stream"`
+	MaxDeliver         int           `json:"maxDeliver"`
+	AckWait            time.Duration `json:"ackWait"`
+	PublishTimeout     time.Duration `json:"publishTimeout"`
 }
 
 type RedisConfig struct {
-	Enabled                  bool
-	Required                 bool
-	RateLimitFailClosed      bool
-	Addr                     string
-	Username                 string
-	Password                 string
-	DB                       int
-	Prefix                   string
-	Namespace                string
-	TTL                      time.Duration
-	PoolSize                 int
-	MinIdleConns             int
-	DialTimeout              time.Duration
-	ReadTimeout              time.Duration
-	WriteTimeout             time.Duration
-	AuthSessionCacheEnabled  bool
-	RBACCacheEnabled         bool
-	AuthRateLimitEnabled     bool
-	PresenceEnabled          bool
-	UnreadCounterEnabled     bool
-	SettingsCacheEnabled     bool
-	UserCardCacheEnabled     bool
-	SessionTTL               time.Duration
-	RBACCacheTTL             time.Duration
-	PresenceTTL              time.Duration
-	PresenceSnapshotInterval time.Duration
-	UnreadTTL                time.Duration
-	UnreadReconcileInterval  time.Duration
-	UnreadReconcileBatchSize int
-	UserCardTTL              time.Duration
+	Mode, MasterName, SentinelUsername, SentinelPassword string
+	Addrs                                                []string
+	TLS, InsecureSkipVerify                              bool
+	CAFile, CertFile, KeyFile, ServerName                string
+	PoolTimeout                                          time.Duration
+	DialAttempts, LoadConcurrency                        int
+	Enabled                                              bool
+	Required                                             bool
+	RateLimitFailClosed                                  bool
+	Addr                                                 string
+	Username                                             string
+	Password                                             string
+	DB                                                   int
+	Prefix                                               string
+	Namespace                                            string
+	TTL                                                  time.Duration
+	PoolSize                                             int
+	MinIdleConns                                         int
+	DialTimeout                                          time.Duration
+	ReadTimeout                                          time.Duration
+	WriteTimeout                                         time.Duration
+	AuthSessionCacheEnabled                              bool
+	RBACCacheEnabled                                     bool
+	AuthRateLimitEnabled                                 bool
+	PresenceEnabled                                      bool
+	UnreadCounterEnabled                                 bool
+	SettingsCacheEnabled                                 bool
+	UserCardCacheEnabled                                 bool
+	SessionTTL                                           time.Duration
+	RBACCacheTTL                                         time.Duration
+	PresenceTTL                                          time.Duration
+	PresenceSnapshotInterval                             time.Duration
+	UnreadTTL                                            time.Duration
+	UnreadReconcileInterval                              time.Duration
+	UnreadReconcileBatchSize                             int
+	UserCardTTL                                          time.Duration
 }
 
 type AntiAbuseConfig struct {
 	Enabled                  bool
-	HMACSecret               string
-	IPHashSecret             string
+	HMACSecret               string `json:"-"`
+	IPHashSecret             string `json:"-"`
+	HMACSecretPrevious       string `json:"-"`
+	IPHashSecretPrevious     string `json:"-"`
 	ChallengeProvider        string
 	TurnstileSiteKey         string
 	TurnstileSecretKey       string
@@ -185,16 +212,17 @@ type TypesenseConfig struct {
 }
 
 type YggdrasilConfig struct {
-	Enabled           bool
-	PublicBaseURL     string
-	TextureBaseURL    string
-	ServerName        string
-	PrivateKeyBase64  string
-	TrustedProxyCIDRs []string
-	TokenTTL          time.Duration
-	MaxTokens         int
-	JoinTTL           time.Duration
-	TextureMaxBytes   int64
+	Enabled                 bool
+	PublicBaseURL           string
+	TextureBaseURL          string
+	ServerName              string
+	PrivateKeyBase64        string `json:"-"`
+	PreviousPublicKeyBase64 string
+	TrustedProxyCIDRs       []string
+	TokenTTL                time.Duration
+	MaxTokens               int
+	JoinTTL                 time.Duration
+	TextureMaxBytes         int64
 }
 
 type NATSTaskConfig struct {
@@ -212,18 +240,13 @@ func Load() Config {
 	if !getenvBool("MCMODS_SKIP_DOTENV", false) {
 		loadDotEnvUpwards(".env")
 	}
-	jwtSecret := getenv("JWT_SECRET", defaultDevelopmentJWTSecret)
-	replicaCount := getenvInt("APP_REPLICA_COUNT", 1)
 
 	cfg := Config{
-		Addr:                  getenv("APP_ADDR", ":8080"),
-		Env:                   getenv("APP_ENV", "development"),
-		ReplicaCount:          replicaCount,
-		FrontendOrigin:        strings.TrimRight(getenv("FRONTEND_ORIGIN", "http://localhost:3000"), "/"),
-		TrustedProxyCIDRs:     splitCommaSeparated(os.Getenv("TRUSTED_PROXY_CIDRS")),
-		JWTSecret:             jwtSecret,
-		SettingsEncryptionKey: getenv("SETTINGS_ENCRYPTION_KEY", defaultDevelopmentSettingsEncryptionKey),
-		JWTTTL:                time.Duration(getenvInt("JWT_TTL_HOURS", 24)) * time.Hour,
+		Addr:              getenv("APP_ADDR", ":8080"),
+		Env:               getenv("APP_ENV", "development"),
+		FrontendOrigin:    strings.TrimRight(getenv("FRONTEND_ORIGIN", "http://localhost:3000"), "/"),
+		TrustedProxyCIDRs: splitCommaSeparated(os.Getenv("TRUSTED_PROXY_CIDRS")),
+		JWTTTL:            time.Duration(getenvInt("JWT_TTL_HOURS", 24)) * time.Hour,
 		DB: DBConfig{
 			Host:     getenv("DB_HOST", "127.0.0.1"),
 			Port:     getenv("DB_PORT", "5432"),
@@ -232,8 +255,6 @@ func Load() Config {
 			Password: os.Getenv("DB_PASSWORD"),
 			SSLMode:  getenv("DB_SSLMODE", "disable"),
 			URL:      os.Getenv("DATABASE_URL"),
-			MaxConns: int32(getenvInt("DB_MAX_CONNS", 12)),
-			MinConns: int32(getenvInt("DB_MIN_CONNS", 2)),
 		},
 		Activity: ActivityConfig{
 			BatchSize:             getenvInt("ACTIVITY_BATCH_SIZE", 256),
@@ -243,8 +264,6 @@ func Load() Config {
 			RetryMaxDelay:         time.Duration(getenvInt("ACTIVITY_RETRY_MAX_MS", 30000)) * time.Millisecond,
 			WriteTimeout:          time.Duration(getenvInt("ACTIVITY_WRITE_TIMEOUT_MS", 10000)) * time.Millisecond,
 			DurableEnqueueTimeout: time.Duration(getenvInt("ACTIVITY_DURABLE_ENQUEUE_TIMEOUT_MS", 1500)) * time.Millisecond,
-			DBMaxConns:            int32(getenvInt("ACTIVITY_DB_MAX_CONNS", 4)),
-			DBMinConns:            int32(getenvInt("ACTIVITY_DB_MIN_CONNS", 1)),
 		},
 		Favorite: FavoriteConfig{
 			MaxCollectionsPerUser: getenvInt("FAVORITE_MAX_COLLECTIONS_PER_USER", 100),
@@ -287,12 +306,17 @@ func Load() Config {
 			OutboxEnabled: true,
 			Realtime:      getenvBool("REALTIME_ENABLED", true),
 			JetStream: JetStreamConfig{
-				Enabled:           getenvBool("NATS_JETSTREAM_ENABLED", true),
-				Stream:            getenv("NATS_JETSTREAM_STREAM", "MCMODS_TASKS"),
-				NewStreamMaxBytes: int64(getenvInt("NATS_JETSTREAM_NEW_STREAM_MAX_BYTES", int(DefaultNewStreamMaxBytes))),
-				MaxDeliver:        getenvInt("NATS_JETSTREAM_MAX_DELIVER", 8),
-				AckWait:           time.Duration(getenvInt("NATS_JETSTREAM_ACK_WAIT_SECONDS", 300)) * time.Second,
-				PublishTimeout:    time.Duration(getenvInt("NATS_JETSTREAM_PUBLISH_TIMEOUT_SECONDS", 5)) * time.Second,
+				Enabled:            getenvBool("NATS_JETSTREAM_ENABLED", true),
+				Stream:             getenv("NATS_JETSTREAM_STREAM", "MCMODS_TASKS"),
+				NewStreamMaxBytes:  int64(getenvInt("NATS_JETSTREAM_NEW_STREAM_MAX_BYTES", int(DefaultNewStreamMaxBytes))),
+				Replicas:           getenvInt("NATS_JETSTREAM_REPLICAS", 1),
+				MaxBytes:           int64(getenvInt("NATS_JETSTREAM_MAX_BYTES", getenvInt("NATS_JETSTREAM_NEW_STREAM_MAX_BYTES", int(DefaultNewStreamMaxBytes)))),
+				MaxAge:             time.Duration(getenvInt("NATS_JETSTREAM_MAX_AGE_SECONDS", 86400)) * time.Second,
+				DeadLetterMaxBytes: int64(getenvInt("NATS_JETSTREAM_DEAD_LETTER_MAX_BYTES", int(DefaultDeadLetterMaxBytes))),
+				DeadLetterMaxAge:   time.Duration(getenvInt("NATS_JETSTREAM_DEAD_LETTER_MAX_AGE_SECONDS", 604800)) * time.Second,
+				MaxDeliver:         getenvInt("NATS_JETSTREAM_MAX_DELIVER", 8),
+				AckWait:            time.Duration(getenvInt("NATS_JETSTREAM_ACK_WAIT_SECONDS", 300)) * time.Second,
+				PublishTimeout:     time.Duration(getenvInt("NATS_JETSTREAM_PUBLISH_TIMEOUT_SECONDS", 5)) * time.Second,
 			},
 			Tasks: []NATSTaskConfig{
 				{
@@ -330,9 +354,12 @@ func Load() Config {
 			},
 		},
 		Redis: RedisConfig{
+			Mode: getenv("REDIS_MODE", "standalone"), MasterName: getenv("REDIS_MASTER_NAME", ""),
+			SentinelUsername: os.Getenv("REDIS_SENTINEL_USERNAME"), SentinelPassword: os.Getenv("REDIS_SENTINEL_PASSWORD"),
+			TLS: getenvBool("REDIS_TLS_ENABLED", false), InsecureSkipVerify: getenvBool("REDIS_TLS_INSECURE_SKIP_VERIFY", false),
+			CAFile: os.Getenv("REDIS_TLS_CA_FILE"), CertFile: os.Getenv("REDIS_TLS_CERT_FILE"), KeyFile: os.Getenv("REDIS_TLS_KEY_FILE"), ServerName: os.Getenv("REDIS_TLS_SERVER_NAME"),
 			Enabled:                  getenvBool("REDIS_ENABLED", false),
 			Required:                 getenvBool("REDIS_REQUIRED", false),
-			RateLimitFailClosed:      getenvBool("REDIS_RATE_LIMIT_FAIL_CLOSED", replicaCount > 1),
 			Addr:                     getenv("REDIS_ADDR", "127.0.0.1:6379"),
 			Username:                 os.Getenv("REDIS_USERNAME"),
 			Password:                 os.Getenv("REDIS_PASSWORD"),
@@ -342,9 +369,9 @@ func Load() Config {
 			TTL:                      time.Duration(getenvInt("REDIS_QUERY_TTL_SECONDS", 120)) * time.Second,
 			PoolSize:                 getenvInt("REDIS_POOL_SIZE", 32),
 			MinIdleConns:             getenvInt("REDIS_MIN_IDLE_CONNS", 2),
-			DialTimeout:              time.Duration(getenvInt("REDIS_DIAL_TIMEOUT_MS", 1000)) * time.Millisecond,
-			ReadTimeout:              time.Duration(getenvInt("REDIS_READ_TIMEOUT_MS", 750)) * time.Millisecond,
-			WriteTimeout:             time.Duration(getenvInt("REDIS_WRITE_TIMEOUT_MS", 750)) * time.Millisecond,
+			DialTimeout:              time.Duration(getenvInt("REDIS_DIAL_TIMEOUT_MS", 200)) * time.Millisecond,
+			ReadTimeout:              time.Duration(getenvInt("REDIS_READ_TIMEOUT_MS", 200)) * time.Millisecond,
+			WriteTimeout:             time.Duration(getenvInt("REDIS_WRITE_TIMEOUT_MS", 200)) * time.Millisecond,
 			AuthSessionCacheEnabled:  getenvBool("REDIS_AUTH_SESSION_CACHE_ENABLED", true),
 			RBACCacheEnabled:         getenvBool("REDIS_RBAC_CACHE_ENABLED", true),
 			AuthRateLimitEnabled:     getenvBool("REDIS_AUTH_RATE_LIMIT_ENABLED", true),
@@ -363,8 +390,6 @@ func Load() Config {
 		},
 		AntiAbuse: AntiAbuseConfig{
 			Enabled:                  getenvBool("ANTI_ABUSE_ENABLED", true),
-			HMACSecret:               getenv("ANTI_ABUSE_HMAC_SECRET", defaultDevelopmentAntiAbuseHMACSecret),
-			IPHashSecret:             getenv("ANTI_ABUSE_IP_HASH_SECRET", defaultDevelopmentAntiAbuseIPSecret),
 			ChallengeProvider:        strings.ToLower(getenv("ANTI_ABUSE_CHALLENGE_PROVIDER", "proof")),
 			TurnstileSiteKey:         strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY")),
 			TurnstileSecretKey:       strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")),
@@ -389,7 +414,6 @@ func Load() Config {
 			PublicBaseURL:     getenv("YGGDRASIL_PUBLIC_BASE_URL", "http://127.0.0.1:8080/api/yggdrasil/"),
 			TextureBaseURL:    getenv("YGGDRASIL_TEXTURE_BASE_URL", "http://127.0.0.1:8080/api/yggdrasil/textures/"),
 			ServerName:        getenv("YGGDRASIL_SERVER_NAME", "Mcmods-cn"),
-			PrivateKeyBase64:  strings.TrimSpace(os.Getenv("YGGDRASIL_PRIVATE_KEY_BASE64")),
 			TrustedProxyCIDRs: splitCommaSeparated(os.Getenv("YGGDRASIL_TRUSTED_PROXY_CIDRS")),
 			TokenTTL:          time.Duration(getenvInt("YGGDRASIL_TOKEN_TTL_HOURS", 360)) * time.Hour,
 			MaxTokens:         getenvInt("YGGDRASIL_MAX_TOKENS", 10),
@@ -397,6 +421,8 @@ func Load() Config {
 			TextureMaxBytes:   int64(getenvInt("YGGDRASIL_TEXTURE_MAX_BYTES", 2*1024*1024)),
 		},
 	}
+	cfg.loadRuntime()
+	cfg.loadSecrets()
 	return cfg
 }
 
@@ -442,6 +468,7 @@ func (db DBConfig) EffectiveName() (string, error) {
 
 func (cfg Config) Validate() error {
 	var problems []error
+	problems = append(problems, cfg.validateRuntime())
 	environment := strings.ToLower(strings.TrimSpace(cfg.Env))
 	switch environment {
 	case "development", "test", "staging", "production":
@@ -451,17 +478,17 @@ func (cfg Config) Validate() error {
 	if cfg.ReplicaCount < 1 || cfg.ReplicaCount > 1000 {
 		problems = append(problems, errors.New("APP_REPLICA_COUNT must be between 1 and 1000"))
 	}
-	if cfg.ReplicaCount > 1 && !cfg.Redis.Enabled {
-		problems = append(problems, errors.New("REDIS_ENABLED must be true when APP_REPLICA_COUNT is greater than 1 so cross-instance throttles remain correct"))
+	if cfg.SharedMode() && !cfg.Redis.Enabled {
+		problems = append(problems, errors.New("REDIS_ENABLED must be true in shared mode (APP_REPLICA_COUNT > 1, APP_SHARED_MODE or split roles) so cross-instance throttles remain correct"))
 	}
-	if cfg.ReplicaCount > 1 && !cfg.Redis.Required {
-		problems = append(problems, errors.New("REDIS_REQUIRED must be true when APP_REPLICA_COUNT is greater than 1 so a replica cannot start without shared throttles"))
+	if cfg.SharedMode() && !cfg.Redis.Required {
+		problems = append(problems, errors.New("REDIS_REQUIRED must be true in shared mode (APP_REPLICA_COUNT > 1, APP_SHARED_MODE or split roles) so a replica cannot start without shared throttles"))
 	}
-	if cfg.ReplicaCount > 1 && !cfg.Redis.RateLimitFailClosed {
-		problems = append(problems, errors.New("REDIS_RATE_LIMIT_FAIL_CLOSED must be true when APP_REPLICA_COUNT is greater than 1 so runtime Redis failures cannot multiply quotas"))
+	if cfg.SharedMode() && !cfg.Redis.RateLimitFailClosed {
+		problems = append(problems, errors.New("REDIS_RATE_LIMIT_FAIL_CLOSED must be true in shared mode (APP_REPLICA_COUNT > 1, APP_SHARED_MODE or split roles) so runtime Redis failures cannot multiply quotas"))
 	}
-	if cfg.ReplicaCount > 1 && !cfg.Redis.AuthRateLimitEnabled {
-		problems = append(problems, errors.New("REDIS_AUTH_RATE_LIMIT_ENABLED must be true when APP_REPLICA_COUNT is greater than 1"))
+	if cfg.SharedMode() && !cfg.Redis.AuthRateLimitEnabled {
+		problems = append(problems, errors.New("REDIS_AUTH_RATE_LIMIT_ENABLED must be true in shared mode (APP_REPLICA_COUNT > 1, APP_SHARED_MODE or split roles)"))
 	}
 	if cfg.Redis.Required && !cfg.Redis.Enabled {
 		problems = append(problems, errors.New("REDIS_ENABLED must be true when REDIS_REQUIRED=true"))
@@ -470,7 +497,8 @@ func (cfg Config) Validate() error {
 		problems = append(problems, errors.New("REDIS_ENABLED must be true when REDIS_RATE_LIMIT_FAIL_CLOSED=true"))
 	}
 	if cfg.Redis.Enabled {
-		if strings.TrimSpace(cfg.Redis.Addr) == "" {
+		problems = append(problems, cfg.Redis.validateTopology((environment == "development" || environment == "test") && !cfg.SharedMode()))
+		if (cfg.Redis.Mode == "" || cfg.Redis.Mode == "standalone") && strings.TrimSpace(cfg.Redis.Addr) == "" {
 			problems = append(problems, errors.New("REDIS_ADDR is required when Redis is enabled"))
 		}
 		if cfg.Redis.PoolSize < 1 || cfg.Redis.PoolSize > 1000 || cfg.Redis.MinIdleConns < 0 || cfg.Redis.MinIdleConns > cfg.Redis.PoolSize {
@@ -487,6 +515,9 @@ func (cfg Config) Validate() error {
 		}) >= 0 {
 			problems = append(problems, errors.New("REDIS_NAMESPACE may only contain letters, numbers, underscores, and hyphens"))
 		}
+	}
+	if err := cfg.NATS.JetStream.ValidateLimits(); err != nil {
+		problems = append(problems, err)
 	}
 	if cfg.NATS.JetStream.NewStreamMaxBytes < 0 {
 		problems = append(problems, errors.New("JetStream new stream byte limit must be positive"))
@@ -526,18 +557,8 @@ func (cfg Config) Validate() error {
 	if cfg.Activity.DBMaxConns < 1 || cfg.Activity.DBMaxConns > 50 || cfg.Activity.DBMinConns < 0 || cfg.Activity.DBMinConns > cfg.Activity.DBMaxConns {
 		problems = append(problems, errors.New("ACTIVITY_DB_MIN_CONNS and ACTIVITY_DB_MAX_CONNS must define a valid pool between 1 and 50 connections"))
 	}
-	secret := strings.TrimSpace(cfg.JWTSecret)
-	settingsSecret := strings.TrimSpace(cfg.SettingsEncryptionKey)
-	if environment != "development" && environment != "test" {
-		if len(secret) < 32 || secret == defaultDevelopmentJWTSecret || secret == "change-this-to-a-long-random-string" {
-			problems = append(problems, errors.New("JWT_SECRET must contain at least 32 characters and differ from the published examples outside development"))
-		}
-	}
-	if settingsSecret == "" || len(settingsSecret) < 32 {
-		problems = append(problems, errors.New("SETTINGS_ENCRYPTION_KEY must contain at least 32 characters"))
-	} else if environment != "development" && environment != "test" &&
-		(settingsSecret == defaultDevelopmentSettingsEncryptionKey || settingsSecret == "change-this-to-a-different-long-random-string") {
-		problems = append(problems, errors.New("SETTINGS_ENCRYPTION_KEY must differ from the published examples outside development"))
+	if err := cfg.validateSecrets(); err != nil {
+		problems = append(problems, err)
 	}
 	if cfg.JWTTTL < 5*time.Minute || cfg.JWTTTL > 30*24*time.Hour {
 		problems = append(problems, errors.New("JWT_TTL_HOURS must produce a duration between 5 minutes and 30 days"))
@@ -560,26 +581,8 @@ func (cfg Config) Validate() error {
 			problems = append(problems, errors.New("TYPESENSE_COLLECTION_PREFIX may only contain letters, numbers, underscores, and hyphens"))
 		}
 	}
-	// Public presence signs anonymous identities even when mutation anti-abuse
-	// is disabled. Its production secret must not depend on that feature flag.
-	if cfg.AntiAbuse.Enabled || (environment != "development" && environment != "test") {
-		if len(strings.TrimSpace(cfg.AntiAbuse.HMACSecret)) < 32 {
-			problems = append(problems, errors.New("ANTI_ABUSE_HMAC_SECRET must contain at least 32 characters"))
-		}
-		if environment != "development" && environment != "test" && strings.TrimSpace(cfg.AntiAbuse.HMACSecret) == defaultDevelopmentAntiAbuseHMACSecret {
-			problems = append(problems, errors.New("ANTI_ABUSE_HMAC_SECRET must be changed outside development"))
-		}
-	}
 	if cfg.AntiAbuse.Enabled {
-		if len(strings.TrimSpace(cfg.AntiAbuse.IPHashSecret)) < 32 {
-			problems = append(problems, errors.New("ANTI_ABUSE_IP_HASH_SECRET must contain at least 32 characters"))
-		}
-		if environment != "development" && environment != "test" {
-			if cfg.AntiAbuse.IPHashSecret == defaultDevelopmentAntiAbuseIPSecret {
-				problems = append(problems, errors.New("ANTI_ABUSE_IP_HASH_SECRET must be changed outside development"))
-			}
-		}
-		if cfg.ReplicaCount > 1 && !cfg.Redis.Enabled {
+		if cfg.SharedMode() && !cfg.Redis.Enabled {
 			problems = append(problems, errors.New("REDIS_ENABLED must be true for multi-replica anti-abuse rate limiting"))
 		}
 		switch cfg.AntiAbuse.ChallengeProvider {
@@ -697,4 +700,19 @@ func loadDotEnvUpwards(name string) {
 		}
 		dir = parent
 	}
+}
+
+func (j JetStreamConfig) ValidateLimits() error {
+	if j.Replicas != 0 && j.Replicas != 1 && j.Replicas != 3 {
+		return errors.New("JetStream replicas must be 1 or 3")
+	}
+	if j.MaxBytes < 0 || j.DeadLetterMaxBytes < 0 || j.NewStreamMaxBytes < 0 {
+		return errors.New("JetStream capacity must be positive")
+	}
+	for _, age := range []time.Duration{j.MaxAge, j.DeadLetterMaxAge} {
+		if age != 0 && (age < 10*time.Minute || age > 365*24*time.Hour) {
+			return errors.New("JetStream retention must be 600..31536000 seconds")
+		}
+	}
+	return nil
 }

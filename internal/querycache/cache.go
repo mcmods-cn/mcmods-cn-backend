@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,13 +65,6 @@ type chatPresenceEntry struct {
 	expiresAt      time.Time
 }
 
-type RateLimitResult struct {
-	Allowed    bool
-	Remaining  int
-	RetryAfter time.Duration
-	Backend    string
-}
-
 type Metrics struct {
 	Requests            uint64        `json:"requests"`
 	Hits                uint64        `json:"hits"`
@@ -103,7 +97,10 @@ type metricCounters struct {
 }
 
 type Cache struct {
-	redis              *redis.Client
+	redis              redis.UniversalClient
+	loads              chan struct{}
+	queryRetryAt       atomic.Int64
+	unreadGroup        singleflight.Group
 	cfg                config.RedisConfig
 	prefix             string
 	ttl                time.Duration
@@ -134,6 +131,17 @@ func UserPermissionVersionKey(userID int64) string {
 }
 
 func New(cfg config.RedisConfig) *Cache {
+	c, err := NewChecked(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+func NewChecked(cfg config.RedisConfig) (*Cache, error) {
+	if cfg.LoadConcurrency <= 0 {
+		cfg.LoadConcurrency = 8
+	}
 	basePrefix := strings.Trim(strings.TrimSpace(cfg.Prefix), ":")
 	if basePrefix == "" {
 		basePrefix = "mcmods"
@@ -143,7 +151,7 @@ func New(cfg config.RedisConfig) *Cache {
 		namespace = "development"
 	}
 	cache := &Cache{
-		cfg: cfg, prefix: basePrefix + ":" + namespace + ":", ttl: cfg.TTL,
+		loads: make(chan struct{}, cfg.LoadConcurrency), cfg: cfg, prefix: basePrefix + ":" + namespace + ":", ttl: cfg.TTL,
 		local: make(map[string]localEntry), presence: make(map[string]time.Time), userPresence: make(map[int64]map[string]time.Time),
 		chatPresence: make(map[int64]chatPresenceEntry), unread: make(map[int64]unreadEntry), claims: make(map[string]time.Time),
 		claimOwners: make(map[string]string),
@@ -153,13 +161,18 @@ func New(cfg config.RedisConfig) *Cache {
 		cache.ttl = 2 * time.Minute
 	}
 	if cfg.Enabled {
-		cache.redis = redis.NewClient(&redis.Options{
-			Addr: cfg.Addr, Username: cfg.Username, Password: cfg.Password, DB: cfg.DB,
-			PoolSize: cfg.PoolSize, MinIdleConns: cfg.MinIdleConns,
-			DialTimeout: cfg.DialTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout,
-		})
+		if cfg.Mode == "cluster" {
+			// Deliberately one slot per data domain. Every Lua key, WATCH and
+			// batched DEL shares this tag, even when a suffix contains braces.
+			cache.prefix = "{" + basePrefix + ":" + namespace + "}:"
+		}
+		client, err := redisClient(cfg)
+		if err != nil {
+			return nil, err
+		}
+		cache.redis = client
 	}
-	return cache
+	return cache, nil
 }
 
 func (c *Cache) Enabled() bool { return c != nil && c.redis != nil }
@@ -271,7 +284,16 @@ func (c *Cache) ConsumeRateLimit(ctx context.Context, key string, limit int, win
 // single-replica deployments when shared Redis state is unavailable. A cache
 // configured with RateLimitFailClosed never enters that local branch.
 func (c *Cache) ConsumeRateLimitPolicy(ctx context.Context, key string, redisLimit, localFallbackLimit int, window time.Duration) RateLimitResult {
-	if c == nil || key == "" || redisLimit <= 0 || window <= 0 {
+	return c.ConsumeRateLimitPolicyWithKeys(ctx, QuotaKey{Current: key}, redisLimit, localFallbackLimit, window)
+}
+
+// ConsumeRateLimitPolicyWithKeys reads both active windows atomically during
+// rotation. Switching the signing key cannot replenish the remaining quota.
+func (c *Cache) ConsumeRateLimitPolicyWithKeys(ctx context.Context, key QuotaKey, redisLimit, localFallbackLimit int, window time.Duration) RateLimitResult {
+	if c == nil || key.Current == "" {
+		return unavailableRateLimit(window)
+	}
+	if redisLimit <= 0 || window <= 0 {
 		return RateLimitResult{Allowed: true, Remaining: max(redisLimit-1, 0), Backend: "disabled"}
 	}
 	var localResult RateLimitResult
@@ -280,28 +302,27 @@ func (c *Cache) ConsumeRateLimitPolicy(ctx context.Context, key string, redisLim
 			localFallbackLimit = redisLimit
 		}
 		// A Redis outage must not reset attempts already seen on this replica.
-		localResult = c.consumeLocalRateLimit(key, localFallbackLimit, window)
+		localResult = c.consumeLocalRateLimitWithKeys(key, localFallbackLimit, window)
 	}
-	if redisKey, valid := c.redisKey("limit:" + key); c.redis != nil && valid {
+	if redisKeys, valid := c.quotaRedisKeys("limit:", key); c.redis != nil && valid {
 		started := time.Now()
-		result, err := c.redis.Eval(ctx, `
-local count=redis.call('INCR',KEYS[1])
-if count==1 then redis.call('PEXPIRE',KEYS[1],ARGV[2]) end
-local ttl=redis.call('PTTL',KEYS[1])
-return {count,ttl}
-`, []string{redisKey}, redisLimit, window.Milliseconds()).Int64Slice()
+		result, err := c.redis.Eval(ctx, rateLimitWindow+"return {count,ttl}", redisKeys, max(1, window.Milliseconds())).Int64Slice()
+		// A missing expiry or corrupt counter cannot establish a known quota.
+		if err == nil && (len(result) != 2 || result[0] < 1 || result[1] < 0 || result[1] > maxRateLimitMillis) {
+			err = errors.New("invalid Redis rate limit window")
+		}
 		c.recordRedisResult(started, err)
-		if err == nil && len(result) == 2 {
-			count := int(result[0])
-			retry := time.Duration(max(result[1], 0)) * time.Millisecond
+		if err == nil {
+			count := result[0]
+			retry := time.Duration(max(result[1], 1)) * time.Millisecond
 			return RateLimitResult{
-				Allowed: count <= redisLimit, Remaining: max(redisLimit-count, 0), RetryAfter: retry, Backend: "redis",
+				Allowed: count <= int64(redisLimit), Remaining: int(max(int64(redisLimit)-count, 0)), RetryAfter: retry, Backend: "redis",
 			}
 		}
 	}
 	if c.cfg.RateLimitFailClosed {
 		c.metrics.rateLimitFailClosed.Add(1)
-		return RateLimitResult{Allowed: false, RetryAfter: min(window, 5*time.Second), Backend: "unavailable"}
+		return unavailableRateLimit(window)
 	}
 	c.metrics.localFallbacks.Add(1)
 	c.metrics.rateLimitFallbacks.Add(1)
@@ -309,8 +330,8 @@ return {count,ttl}
 }
 
 func (c *Cache) ConsumeLocalRateLimit(key string, limit int, window time.Duration) RateLimitResult {
-	if c == nil {
-		return RateLimitResult{Allowed: false, Backend: "unavailable"}
+	if c == nil || c.cfg.RateLimitFailClosed || key == "" {
+		return unavailableRateLimit(window)
 	}
 	c.metrics.localFallbacks.Add(1)
 	c.metrics.rateLimitFallbacks.Add(1)
@@ -388,14 +409,16 @@ local ttl = tonumber(ARGV[1])
 // session connection budgets. Validated multi-instance configurations require
 // Redis; optional single-instance caching may use the bounded local lease table.
 // The HTTP server also applies its durable database admission fence.
-func (c *Cache) AcquireRealtimeLease(ctx context.Context, userID int64, sessionID string, totalLimit, userLimit, sessionLimit int, ttl time.Duration) (*RealtimeLease, bool) {
+func (c *Cache) AcquireRealtimeLease(ctx context.Context, userID int64, sessionID string, totalLimit, userLimit, sessionLimit int, ttl time.Duration) (*RealtimeLease, RateLimitResult) {
 	sessionID = strings.TrimSpace(sessionID)
 	if c == nil || userID <= 0 || sessionID == "" || len(sessionID) > 128 || totalLimit <= 0 || userLimit <= 0 || sessionLimit <= 0 || ttl <= 0 {
-		return nil, false
+		return nil, unavailableRateLimit(ttl)
 	}
-	lease := &RealtimeLease{
-		cache: c, id: newRealtimeLeaseID(), userID: userID, sessionID: sessionID, ttl: ttl,
+	id, err := newRealtimeLeaseID()
+	if err != nil {
+		return nil, unavailableRateLimit(ttl)
 	}
+	lease := &RealtimeLease{cache: c, id: id, userID: userID, sessionID: sessionID, ttl: ttl}
 	if allKey, allOK := c.redisKey("realtime:leases:all"); c.redis != nil && allOK {
 		userKey, userOK := c.redisKey("realtime:leases:user:" + strconv.FormatInt(userID, 10))
 		sessionKey, sessionOK := c.redisKey("realtime:leases:session:" + sessionID)
@@ -412,20 +435,25 @@ for _,key in ipairs(KEYS) do
 end
 return 1
 `, []string{allKey, userKey, sessionKey}, max(ttl.Milliseconds(), int64(1)), lease.id, totalLimit, userLimit, sessionLimit).Int()
+			if err == nil && allowed != 0 && allowed != 1 {
+				err = errors.New("invalid Redis realtime admission result")
+			}
 			c.recordRedisResult(started, err)
 			if err == nil {
 				if allowed != 1 {
-					return nil, false
+					return nil, RateLimitResult{RetryAfter: 30 * time.Second, Backend: "redis"}
 				}
 				lease.shared = true
-				return lease, true
+				return lease, RateLimitResult{Allowed: true, Backend: "redis"}
 			}
 		}
 	}
 	if c.cfg.Required || c.cfg.RateLimitFailClosed {
-		return nil, false
+		c.metrics.rateLimitFailClosed.Add(1)
+		return nil, unavailableRateLimit(ttl)
 	}
-	return c.acquireLocalRealtimeLease(lease, totalLimit, userLimit, sessionLimit)
+	local, allowed := c.acquireLocalRealtimeLease(lease, totalLimit, userLimit, sessionLimit)
+	return local, RateLimitResult{Allowed: allowed, RetryAfter: 30 * time.Second, Backend: "local"}
 }
 
 func (c *Cache) acquireLocalRealtimeLease(lease *RealtimeLease, totalLimit, userLimit, sessionLimit int) (*RealtimeLease, bool) {
@@ -527,12 +555,12 @@ func (lease *RealtimeLease) Release(ctx context.Context) {
 	lease.cache.mu.Unlock()
 }
 
-func newRealtimeLeaseID() string {
+func newRealtimeLeaseID() (string, error) {
 	var random [16]byte
-	if _, err := rand.Read(random[:]); err == nil {
-		return fmt.Sprintf("%x", random[:])
+	if _, err := io.ReadFull(rand.Reader, random[:]); err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+	return fmt.Sprintf("%x", random[:]), nil
 }
 
 // TouchPresence records an opaque visitor fingerprint in the short-lived
@@ -630,24 +658,7 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 		c.metrics.hits.Add(1)
 		return value, nil
 	}
-	if redisKey, valid := c.redisKey(key); c.redis != nil && valid {
-		started := time.Now()
-		value, redisErr := c.redis.Get(ctx, redisKey).Bytes()
-		c.recordRedisResult(started, redisErr)
-		if redisErr == nil {
-			c.metrics.redisHits.Add(1)
-			c.metrics.hits.Add(1)
-			c.setLocalTTL(key, value, ttl)
-			return value, nil
-		}
-		if errors.Is(redisErr, redis.Nil) {
-			c.metrics.redisMisses.Add(1)
-		}
-		if !errors.Is(redisErr, redis.Nil) {
-			c.metrics.localFallbacks.Add(1)
-		}
-	}
-	c.metrics.misses.Add(1)
+	ttl = jitterTTL(ttl)
 	type lookupOnly []byte
 	ranLoader := false
 	loaded, err, _ := c.group.Do(key, func() (any, error) {
@@ -655,6 +666,24 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 		if value, ok := c.getLocal(key); ok {
 			return value, nil
 		}
+		if redisKey, valid := c.redisKey(key); c.canQueryRedis() && valid {
+			value, ok, lease := c.sharedFill(ctx, redisKey, ttl)
+			if ok {
+				c.metrics.hits.Add(1)
+				if lease > 0 {
+					c.setLocalTTL(key, value, lease)
+				}
+				return value, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		c.metrics.misses.Add(1)
+		if err := c.acquireLoad(ctx); err != nil {
+			return nil, err
+		}
+		defer c.releaseLoad()
 		c.metrics.postgresLoads.Add(1)
 		value, cacheable, loadErr := loader(ctx)
 		if loadErr != nil {
@@ -664,10 +693,11 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 			return lookupOnly(value), nil
 		}
 		c.setLocalTTL(key, value, ttl)
-		if redisKey, valid := c.redisKey(key); c.redis != nil && valid {
+		if redisKey, valid := c.redisKey(key); c.canQueryRedis() && valid {
 			started := time.Now()
-			setErr := c.redis.Set(context.Background(), redisKey, value, ttl).Err()
+			setErr := c.redis.Set(ctx, redisKey, value, ttl).Err()
 			c.recordRedisResult(started, setErr)
+			c.pauseQueries(setErr)
 		}
 		return value, nil
 	})
@@ -681,6 +711,10 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 		// A result valid only for its originating request may have expired while
 		// this caller waited. Obtain a fresh answer outside that singleflight.
 		c.metrics.postgresLoads.Add(1)
+		if err := c.acquireLoad(ctx); err != nil {
+			return nil, err
+		}
+		defer c.releaseLoad()
 		fresh, _, loadErr := loader(ctx)
 		return fresh, loadErr
 	}
@@ -844,20 +878,35 @@ func (c *Cache) InvalidatePrefix(ctx context.Context, prefix string) {
 	if c.redis == nil {
 		return
 	}
-	var cursor uint64
-	for {
-		keys, next, err := c.redis.Scan(ctx, cursor, c.prefix+prefix+"*", 100).Result()
-		if err != nil {
-			return
-		}
-		if len(keys) > 0 {
-			_ = c.redis.Del(ctx, keys...).Err()
-		}
-		cursor = next
-		if cursor == 0 {
-			return
+	scan := func(ctx context.Context, node *redis.Client) error {
+		var cursor uint64
+		literal := c.prefix + prefix
+		pattern := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[").Replace(literal) + "*"
+		for {
+			keys, next, err := node.Scan(ctx, cursor, pattern, 100).Result()
+			if err != nil {
+				return err
+			}
+			if len(keys) > 0 {
+				if err = c.redis.Del(ctx, keys...).Err(); err != nil {
+					return err
+				}
+			}
+			if next == 0 {
+				return nil
+			}
+			cursor = next
 		}
 	}
+	started := time.Now()
+	var err error
+	switch client := c.redis.(type) {
+	case *redis.ClusterClient:
+		err = client.ForEachMaster(ctx, scan)
+	case *redis.Client:
+		err = scan(ctx, client)
+	}
+	c.recordRedisResult(started, err)
 }
 
 func (c *Cache) getLocal(key string) ([]byte, bool) {

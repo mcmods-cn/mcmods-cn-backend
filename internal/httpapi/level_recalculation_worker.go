@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -111,25 +112,25 @@ func (worker *LevelRecalculationWorker) Start(ctx context.Context) {
 	if worker == nil || worker.db == nil {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *LevelRecalculationWorker) run(ctx context.Context) {
-	worker.drain(ctx)
+	lifecycle.Run(ctx, func() { worker.drain(ctx) })
 	ticker := time.NewTicker(levelRecalculationScanInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			worker.drain(ctx)
+			lifecycle.Run(ctx, func() { worker.drain(ctx) })
 		}
 	}
 }
 
 func (worker *LevelRecalculationWorker) drain(ctx context.Context) {
-	for ctx.Err() == nil {
+	for lifecycle.CanClaim(ctx) {
 		job, claimed, err := worker.claim(ctx)
 		if err != nil {
 			slog.Error("claim level recalculation job", "module", "progression", "error", err)

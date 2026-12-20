@@ -3,10 +3,12 @@ package runtimelog
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"log/slog"
+	"mcmods-cn-backend/internal/diagnostic"
 	"os"
 	"strings"
 	"sync"
@@ -61,21 +63,51 @@ func NewStore(capacity int) *Store {
 // It must run before the first application log line is written.
 func Install() {
 	output := io.MultiWriter(os.Stderr, processStore)
-	logger := slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: slog.LevelInfo, ReplaceAttr: redactDatabaseError}))
+	logger := NewLogger(output, os.Getenv("LOG_FORMAT"))
 	slog.SetDefault(logger)
 	log.SetFlags(0)
 	log.SetPrefix("")
 	log.SetOutput(legacyLogBridge{logger: logger})
 }
 
+func NewLogger(out io.Writer, format string) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: slog.LevelInfo, ReplaceAttr: redactDatabaseError}
+	var h slog.Handler = slog.NewTextHandler(out, opts)
+	if format == "json" {
+		h = slog.NewJSONHandler(out, opts)
+	}
+	host, _ := os.Hostname()
+	env := func(k, d string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return d
+	}
+	return slog.New(h).With("service", "mcmods-cn-backend", "role", env("APP_ROLE", "all"), "zone", env("APP_ZONE", "local"), "pod", env("POD_NAME", host), "node", env("NODE_NAME", host), "release", env("APP_RELEASE", "dev"))
+}
+
 // PostgreSQL errors may include connection details, SQL or the offending data.
-func redactDatabaseError(_ []string, attr slog.Attr) slog.Attr {
+func redactDatabaseError(groups []string, attr slog.Attr) slog.Attr {
+	for _, group := range groups {
+		if diagnostic.SensitiveKey(group) {
+			return slog.Attr{}
+		}
+	}
+	if diagnostic.SensitiveKey(attr.Key) {
+		return slog.String(attr.Key, "[redacted]")
+	}
+	if attr.Value.Kind() == slog.KindString {
+		return slog.String(attr.Key, diagnostic.Safe(attr.Value.String()))
+	}
 	if attr.Value.Kind() != slog.KindAny {
 		return attr
 	}
 	err, ok := attr.Value.Any().(error)
 	if !ok {
-		return attr
+		if _, ok := attr.Value.Any().(slog.Level); ok {
+			return attr
+		}
+		return slog.String(attr.Key, "[redacted]")
 	}
 	var statement *pgconn.PgError
 	var connection *pgconn.ConnectError
@@ -88,7 +120,7 @@ func redactDatabaseError(_ []string, attr slog.Attr) slog.Attr {
 	case errors.As(err, &configuration):
 		err = configuration
 	default:
-		return attr
+		return slog.String(attr.Key, diagnostic.Safe(err.Error()))
 	}
 	attr.Value = slog.StringValue(database.RedactedError("database", err).Error())
 	return attr
@@ -99,7 +131,7 @@ type legacyLogBridge struct {
 }
 
 func (bridge legacyLogBridge) Write(payload []byte) (int, error) {
-	for _, line := range strings.Split(strings.TrimRight(string(payload), "\r\n"), "\n") {
+	for _, line := range strings.Split(diagnostic.Safe(strings.TrimRight(string(payload), "\r\n")), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -172,8 +204,19 @@ func (s *Store) appendLineLocked(payload []byte, truncated bool) {
 			createdAt = parsed
 		}
 	}
+	level := inferLevel(line)
+	if strings.HasPrefix(line, "{") {
+		var event struct {
+			Time  time.Time
+			Level string
+		}
+		if json.Unmarshal(payload, &event) == nil && !event.Time.IsZero() {
+			createdAt = event.Time
+			level = inferLevel("level=" + event.Level)
+		}
+	}
 	s.nextID++
-	entry := Entry{ID: s.nextID, CreatedAt: createdAt, Level: inferLevel(line), Line: line}
+	entry := Entry{ID: s.nextID, CreatedAt: createdAt, Level: level, Line: line}
 	if s.size < s.capacity {
 		s.entries[(s.start+s.size)%s.capacity] = entry
 		s.size++

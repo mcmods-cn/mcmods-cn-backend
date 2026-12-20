@@ -41,11 +41,12 @@ type NotificationWorker struct {
 	queue                 *queue.Client
 	fallback              config.SMTPConfig
 	settingsEncryptionKey string
+	previousSettingsKeys  []string
 	cache                 *querycache.Cache
 }
 
-func NewNotificationWorker(db *pgxpool.Pool, queueClient *queue.Client, cache *querycache.Cache, fallback config.SMTPConfig, settingsEncryptionKey string) *NotificationWorker {
-	return &NotificationWorker{db: db, queue: queueClient, cache: cache, fallback: fallback, settingsEncryptionKey: settingsEncryptionKey}
+func NewNotificationWorker(db *pgxpool.Pool, queueClient *queue.Client, cache *querycache.Cache, fallback config.SMTPConfig, settingsEncryptionKey string, previous ...string) *NotificationWorker {
+	return &NotificationWorker{db: db, queue: queueClient, cache: cache, fallback: fallback, settingsEncryptionKey: settingsEncryptionKey, previousSettingsKeys: append([]string(nil), previous...)}
 }
 
 func (worker *NotificationWorker) Start() error {
@@ -113,7 +114,7 @@ func (worker *NotificationWorker) createSystemNotification(ctx context.Context, 
 		event.Body,
 		event.SourceLocale,
 		string(rawData),
-		queue.EventIDFromContext(ctx),
+		queue.OperationIDFromContext(ctx),
 	).Scan(&noticeID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tx.Commit(ctx) // Remember a replay of a broadcast created by an older worker.
@@ -124,7 +125,7 @@ func (worker *NotificationWorker) createSystemNotification(ctx context.Context, 
 	if event.SendEmail {
 		// Capture the audience's upper ID boundary and the original content once.
 		sourceKey := "notice-" + strconv.FormatInt(noticeID, 10)
-		if eventID := queue.EventIDFromContext(ctx); eventID != "" {
+		if eventID := queue.OperationIDFromContext(ctx); eventID != "" {
 			sourceKey = "event-" + eventID
 		}
 		if _, err = tx.Exec(ctx, `insert into broadcast_email_fanouts(notification_id,source_event_key,through_user_id,title,body)
@@ -188,7 +189,7 @@ func (worker *NotificationWorker) createDirectNotification(ctx context.Context, 
 		strings.TrimSpace(event.Body),
 		defaultString(event.SourceLocale, "zh-CN"),
 		string(rawData),
-		queue.EventIDFromContext(ctx),
+		queue.OperationIDFromContext(ctx),
 		event.TemplateKey,
 		templateVersion,
 		defaultString(string(templateParams), "{}"),
@@ -405,11 +406,15 @@ func (worker *NotificationWorker) publishRealtime(userID int64, eventType string
 	if worker == nil || worker.queue == nil || userID <= 0 {
 		return
 	}
-	_ = worker.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), realtimeEvent{ID: randomHex(12), Type: eventType, Data: data})
+	broadcastID, randomErr := secureHex(12)
+	if randomErr != nil {
+		return
+	}
+	_ = worker.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), realtimeEvent{ID: broadcastID, Type: eventType, Data: data})
 }
 
 func claimProcessedEventTx(ctx context.Context, tx pgx.Tx, consumer string) (bool, error) {
-	eventID := queue.EventIDFromContext(ctx)
+	eventID := queue.OperationIDFromContext(ctx)
 	if eventID == "" {
 		return true, nil
 	}
@@ -446,9 +451,10 @@ func (worker *NotificationWorker) sendBroadcastEmailBatch(ctx context.Context, n
 	err = tx.QueryRow(ctx, `with page as materialized (
 		select id,status,email_verified from users where id>$1 and id<=$2 order by id limit $3
 	), queued as (
-		insert into nats_outbox(event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at)
+		insert into nats_outbox(event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at,operation_id,delivery_id)
 		select 'broadcast-'||$4::text||'-user-'||page.id::text,'notification.email.requested',1,$5,'user',page.id::text,'',
-			jsonb_build_object('action','email','recipientId',page.id,'title',$6::text,'body',$7::text),now(),'pending',now()
+			jsonb_build_object('action','email','recipientId',page.id,'title',$6::text,'body',$7::text),now(),'pending',now(),
+			'broadcast-email:'||$4::text||':'||page.id::text,gen_random_uuid()::text
 		from page join user_notification_settings settings on settings.user_id=page.id
 		where page.status='active' and page.email_verified and settings.email_enabled
 		on conflict(event_id) do nothing
@@ -495,11 +501,11 @@ func (worker *NotificationWorker) sendUserEmail(ctx context.Context, userID int6
 		if err != nil {
 			return err
 		}
-		return active.SendEvent(ctx, email, subject, body, queue.EventIDFromContext(ctx))
+		return active.SendEvent(ctx, email, subject, body, queue.OperationIDFromContext(ctx))
 	})
 }
 
 func (worker *NotificationWorker) activeMailer(ctx context.Context) (mailer.Mailer, error) {
-	payload, err := readMailSettings(ctx, worker.db, worker.fallback, worker.settingsEncryptionKey)
+	payload, err := readMailSettings(ctx, worker.db, worker.fallback, worker.settingsEncryptionKey, worker.previousSettingsKeys...)
 	return mailer.New(smtpConfigFromPayload(payload)), err
 }

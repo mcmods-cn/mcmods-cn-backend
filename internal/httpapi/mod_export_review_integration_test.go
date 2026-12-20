@@ -106,19 +106,14 @@ func TestModExportJobResponseRejectsWrongJSONShapesIntegration(t *testing.T) {
 	ctx := context.Background()
 	if _, err := db.Exec(ctx, `create temp table mods(id bigint primary key,slug text not null);
 		create temp table mod_content_versions(id bigint primary key,public_id text not null);
-		create temp table catalog_import_jobs(
-			id text primary key,mod_id bigint not null,package_id text not null,target_version_id bigint not null,
-			created_by bigint not null default 1,
-			overwrite_existing boolean not null,status text not null,progress integer not null,current_stage text not null,
-			error_code text not null,error_detail jsonb not null,created_at timestamptz not null default now(),updated_at timestamptz not null default now(),
-			configured_modids text[] not null,detected_modids jsonb not null,primary_detected_modid text not null,
-			modid_confirmation_required boolean not null,modid_analysis_hash text not null);
+		create temp table catalog_import_jobs(like public.catalog_import_jobs including all);
 		create temp table catalog_import_revisions(job_id text not null,status text not null,is_active boolean not null);
 		insert into mods values(1,'example-mod');
 		insert into mod_content_versions values(2,'version-public');
-		insert into catalog_import_jobs(id,mod_id,package_id,target_version_id,overwrite_existing,status,progress,current_stage,error_code,error_detail,
-			configured_modids,detected_modids,primary_detected_modid,modid_confirmation_required,modid_analysis_hash)
-			values('job-shape',1,'package',2,false,'ready',100,'ready','','{}',array['example'],'[]','example',false,'hash')`); err != nil {
+		insert into catalog_import_jobs(id,mod_id,package_id,target_version_id,importer_version,created_by,overwrite_existing,
+			status,progress,current_stage,error_code,error_detail,configured_modids,detected_modids,primary_detected_modid,
+			modid_confirmation_required,modid_analysis_hash)
+			values('job-shape',1,'package',2,'test',1,false,'ready',100,'ready','','{}',array['example'],'[]','example',false,'hash')`); err != nil {
 		t.Fatal(err)
 	}
 	server := &Server{db: db}
@@ -128,7 +123,7 @@ func TestModExportJobResponseRejectsWrongJSONShapesIntegration(t *testing.T) {
 	if _, err := db.Exec(ctx, `update catalog_import_jobs set configured_modids=null where id='job-shape'`); err == nil {
 		t.Fatal("configured Mod IDs accepted null despite the production not-null contract")
 	}
-	if _, err := db.Exec(ctx, `alter table catalog_import_jobs alter column configured_modids drop not null;
+	if _, err := db.Exec(ctx, `alter table pg_temp.catalog_import_jobs alter column configured_modids drop not null;
 		update catalog_import_jobs set configured_modids=null where id='job-shape'`); err != nil {
 		t.Fatal(err)
 	}

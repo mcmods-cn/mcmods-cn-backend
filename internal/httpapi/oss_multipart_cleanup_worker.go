@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -46,15 +47,46 @@ func (worker *OSSMultipartCleanupWorker) Start(ctx context.Context) error {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return nil
 	}
-	if err := worker.validateBucketLifecycle(ctx); err != nil {
+	if err := worker.validateBucketLifecycle(ctx); err != nil && worker.server.cfg.OSSStartupPolicy != "capability" {
 		return err
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 	return nil
 }
 
+// ValidateBucketLifecycle checks upload safety without starting a cleanup worker.
+func (worker *OSSMultipartCleanupWorker) ValidateBucketLifecycle(ctx context.Context) error {
+	return worker.validateBucketLifecycle(ctx)
+}
+
 func (worker *OSSMultipartCleanupWorker) validateBucketLifecycle(ctx context.Context) error {
-	cfg := worker.server.ossConfigFromSettings(ctx)
+	s := worker.server
+	gate := s.cfg.OSSGate
+	if gate != nil {
+		gate.Check.Lock()
+		defer gate.Check.Unlock()
+	}
+	check, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	cfg, err := readOSSConfig(check, s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+	if err != nil {
+		gate.Publish(OSSFailureState(err), cfg.revision)
+		return err
+	}
+	state := "ready"
+	if !cfg.Enabled {
+		state = "disabled"
+		if cfg.revision == [32]byte{} {
+			state = "unconfigured"
+		}
+	} else if err = verifyOSSLifecycle(check, cfg); err != nil {
+		gate.Publish("lifecycle_policy_error", cfg.revision)
+		return &OSSConfigError{"lifecycle_policy_error", err}
+	}
+	gate.Publish(state, cfg.revision)
+	return nil
+}
+func verifyOSSLifecycle(ctx context.Context, cfg ossConfigPayload) error {
 	if !cfg.Enabled {
 		return nil
 	}
@@ -96,19 +128,22 @@ func hasBoundedOSSMultipartLifecycle(rules []aliyunoss.LifecycleRule, objectPref
 func (worker *OSSMultipartCleanupWorker) run(ctx context.Context) {
 	ticker := time.NewTicker(ossMultipartCleanupPollInterval)
 	defer ticker.Stop()
-	worker.drain(ctx)
+	lifecycle.Run(ctx, func() { worker.drain(ctx) })
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			worker.drain(ctx)
+			lifecycle.Run(ctx, func() { worker.drain(ctx) })
 		}
 	}
 }
 
 func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
-	for i := 0; i < ossMultipartCleanupBatchSize; i++ {
+	if worker.server.cfg.OSSGate.Blocked() {
+		return
+	}
+	for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
 		more, err := worker.server.recoverOSSByteBindingAttempt(ctx)
 		if err != nil {
 			log.Printf("recover OSS upload byte binding: %v", err)
@@ -118,7 +153,7 @@ func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
 			break
 		}
 	}
-	for i := 0; i < ossMultipartCleanupBatchSize; i++ {
+	for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
 		more, err := worker.server.reconcileOSSByteBindingCleanup(ctx)
 		if err != nil {
 			log.Printf("reconcile OSS upload candidate cleanup: %v", err)
@@ -133,6 +168,9 @@ func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
 		return
 	}
 	for processed := 0; processed < ossMultipartCleanupBatchSize; processed++ {
+		if !lifecycle.CanClaim(ctx) {
+			return
+		}
 		job, err := worker.claim(ctx)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return
@@ -170,7 +208,10 @@ func (worker *OSSMultipartCleanupWorker) claim(ctx context.Context) (ossMultipar
 }
 
 func (worker *OSSMultipartCleanupWorker) abortProviderUpload(ctx context.Context, job ossMultipartCleanupJob) error {
-	cfg := worker.server.ossConfigFromSettings(ctx)
+	cfg, readErr := worker.server.ossConfigFromSettingsStrictWithQueryer(ctx, worker.server.db)
+	if readErr != nil {
+		return readErr
+	}
 	if !cfg.Enabled || cfg.AccessKeyID == "" || cfg.AccessKeySecret == "" {
 		return errOSSDeletionCredentialsUnavailable
 	}

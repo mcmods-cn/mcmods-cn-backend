@@ -7,12 +7,20 @@ import (
 
 func TestNATSOutboxSchemaIsDefinedOnceInFinalShape(t *testing.T) {
 	baseline := strings.ToLower(strings.Join(baselineSchemaStatements(), "\n"))
-	infrastructure := strings.ToLower(strings.Join(infrastructureSchemaStatements(), "\n"))
+	installation := strings.ToLower(strings.Join(schemaInstallationStatements(), "\n"))
+	if strings.Count(installation, "create table if not exists nats_outbox (") != 1 {
+		t.Fatal("fresh installation must define nats_outbox exactly once")
+	}
 	for _, required := range []string{
 		"event_type text not null default ''",
 		"schema_version integer not null default 1 check(schema_version > 0)",
 		"occurred_at timestamptz not null default now()",
 		"trace_id text not null default ''",
+		"operation_id text not null check(operation_id<>'')",
+		"delivery_id text not null default ''",
+		"consumed_at timestamptz",
+		"check_after timestamptz",
+		"unique(subject,operation_id)",
 		"status text not null default 'pending'",
 		"available_at timestamptz not null default now()",
 		"locked_at timestamptz",
@@ -33,7 +41,7 @@ func TestNATSOutboxSchemaIsDefinedOnceInFinalShape(t *testing.T) {
 		"update nats_outbox",
 		"drop index if exists idx_nats_outbox_pending",
 	} {
-		if strings.Contains(infrastructure, transition) {
+		if strings.Contains(installation, transition) {
 			t.Errorf("same-generation nats_outbox transition remains: %q", transition)
 		}
 	}

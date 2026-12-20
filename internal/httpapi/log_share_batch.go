@@ -26,6 +26,12 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 	prepared := make([]stagedFileLogShare, 0, len(publicIDs))
 	var directory string
 	var directoryInfo os.FileInfo
+	var releases []func()
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
 	defer func() {
 		if directory == "" {
 			return
@@ -42,7 +48,7 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 		if os.IsNotExist(err) {
 			return
 		}
-		if !current.IsDir() || current.Mode().Perm()&0077 != 0 || !os.SameFile(directoryInfo, current) {
+		if !current.IsDir() || !privateLogStage(directory, current) || !os.SameFile(directoryInfo, current) {
 			slog.Error("sanitized log stage ownership changed; cleanup refused")
 			return
 		}
@@ -50,9 +56,10 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 			slog.Error("sanitized log stage cleanup failed")
 		}
 	}()
+	var budget logExpansionBudget
 	for index, publicID := range publicIDs {
 		items[index] = map[string]any{"fileId": publicID, "status": "failed"}
-		p, err := prepareFileLogShare(r.Context(), s.db, s.readLogOSSObject, owner, publicID, nil)
+		p, err := budget.prepareFileLogShare(r.Context(), s.db, s.readLogOSSObject, owner, publicID, nil)
 		if err != nil {
 			items[index]["error"] = err.Error()
 			continue
@@ -60,7 +67,12 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 		staged := stagedFileLogShare{preparedFileLogShare: p, Index: index, PublicFileID: publicID}
 		if !p.AlreadyReady {
 			if directory == "" {
-				directory, err = os.MkdirTemp("", "mcmods-sanitized-log-batch-")
+				root, release, err := reserveTemp(4096)
+				if err != nil {
+					return nil, err
+				}
+				releases = append(releases, release)
+				directory, err = newLogStage(root)
 				if err != nil {
 					return nil, err
 				}
@@ -68,9 +80,17 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 				if err != nil {
 					return nil, err
 				}
+				if !directoryInfo.IsDir() || !privateLogStage(directory, directoryInfo) {
+					return nil, fmt.Errorf("log staging directory is not private")
+				}
 			}
 			for entryIndex := range staged.Entries {
 				name := filepath.Join(directory, fmt.Sprintf("%d-%d.txt", index, entryIndex))
+				_, release, err := reserveTemp(int64(len(staged.Entries[entryIndex].Text)) + 4096)
+				if err != nil {
+					return nil, err
+				}
+				releases = append(releases, release)
 				file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 				if err != nil {
 					return nil, err

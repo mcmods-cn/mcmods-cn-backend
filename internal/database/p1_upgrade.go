@@ -89,6 +89,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 		statements = generation174UpgradeStatements()
 	case 174:
 		expected = generation174Definition
+	case 175:
+		expected = "0abc51409db422697e4e350450e4293c6dcdaf84c3d04eda1d6791515471c988"
 	default:
 		// The ordinary baseline check handles current and unsupported versions.
 		return nil
@@ -103,7 +105,18 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	if current != recorded {
 		return fmt.Errorf("generation %d database catalog differs from its installed baseline", generation)
 	}
-	statements = append(statements, generation175UpgradeStatements()...)
+	if generation < 175 {
+		statements = append(statements, generation175UpgradeStatements()...)
+	}
+	// Only verified pre-176 databases lack these columns. New installations
+	// get the complete outbox in the original CREATE TABLE.
+	statements = append(statements,
+		`alter table nats_outbox add column operation_id text, add column delivery_id text not null default '',
+ add column consumed_at timestamptz, add column check_after timestamptz`,
+		`update nats_outbox set operation_id=event_id`,
+		`alter table nats_outbox alter column operation_id set not null, add check(operation_id<>''),add unique(subject,operation_id)`,
+	)
+	statements = append(statements, generation176Statements()...)
 	for index, statement := range statements {
 		if _, err = tx.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("upgrade schema generation %d statement %d: %w", generation, index+1, err)

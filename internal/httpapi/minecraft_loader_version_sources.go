@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/singleflight"
 
+	"mcmods-cn-backend/internal/database"
 	"mcmods-cn-backend/internal/diagnostic"
 )
 
@@ -154,8 +155,10 @@ func acquireMinecraftVersionSyncLease(ctx context.Context, db *pgxpool.Pool) (*m
 	}
 	var acquired bool
 	if err = connection.QueryRow(ctx, `select pg_try_advisory_lock($1)`, minecraftVersionSyncAdvisoryLockKey).Scan(&acquired); err != nil {
-		connection.Release()
-		return nil, fmt.Errorf("acquire Minecraft version synchronization lease: %w", err)
+		return nil, errors.Join(fmt.Errorf("acquire Minecraft version synchronization lease: %w", err), database.DiscardSession(connection))
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, errors.Join(err, database.DiscardSession(connection))
 	}
 	if !acquired {
 		connection.Release()
@@ -170,16 +173,8 @@ func (lease *minecraftVersionSyncLease) Release(ctx context.Context) error {
 	}
 	connection := lease.connection
 	lease.connection = nil
-	var released bool
-	err := connection.QueryRow(ctx, `select pg_advisory_unlock($1)`, minecraftVersionSyncAdvisoryLockKey).Scan(&released)
-	if err != nil {
-		raw := connection.Hijack()
-		_ = raw.Close(ctx)
+	if err := database.ReleaseAdvisoryLock(ctx, connection, `select pg_advisory_unlock($1)`, minecraftVersionSyncAdvisoryLockKey); err != nil {
 		return fmt.Errorf("release Minecraft version synchronization lease: %w", err)
-	}
-	connection.Release()
-	if !released {
-		return errors.New("Minecraft version synchronization lease was not held")
 	}
 	return nil
 }
@@ -190,9 +185,7 @@ func syncMinecraftVersionCatalog(ctx context.Context, db *pgxpool.Pool) (config 
 		return minecraftVersionConfig{}, err
 	}
 	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := lease.Release(releaseCtx); err != nil {
+		if err := lease.Release(ctx); err != nil {
 			returnErr = errors.Join(returnErr, err)
 		}
 	}()
@@ -485,7 +478,7 @@ func downloadMinecraftSource(ctx context.Context, sourceURL string) ([]byte, err
 			request.Header.Set("If-Modified-Since", stale.lastModified)
 		}
 	}
-	response, err := minecraftVersionHTTPClient.Do(request)
+	response, err := doProviderRequest(minecraftVersionHTTPClient, request)
 	if err != nil {
 		return nil, fmt.Errorf("request %s: %w", sourceURL, err)
 	}

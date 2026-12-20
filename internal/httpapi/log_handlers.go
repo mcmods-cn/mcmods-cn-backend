@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
+	"mcmods-cn-backend/internal/diagnostic"
 	"net"
 	"net/http"
 	"slices"
@@ -17,6 +19,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"mcmods-cn-backend/internal/database"
 
 	"mcmods-cn-backend/internal/runtimelog"
 )
@@ -109,11 +114,31 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		r = r.WithContext(diagnostic.RequestTrace(r.Context(), r.Header.Get("traceparent"), r.Header.Get("X-Request-ID")))
+		tr := diagnostic.From(r.Context())
+		w.Header().Set("X-Request-ID", tr.Request)
+		r.Header = r.Header.Clone()
+		r.Header.Set("X-Request-ID", tr.Request)
 		annotation := &requestActivity{}
 		r = r.WithContext(context.WithValue(r.Context(), requestActivityContextKey, annotation))
 		started := time.Now()
 		recorder := &responseRecorder{ResponseWriter: w}
+		if s.Metrics != nil {
+			finish := s.Metrics.Begin()
+			defer func() {
+				status := recorder.status
+				if status == 0 {
+					status = 200
+				}
+				finish(status)
+			}()
+		}
 		next.ServeHTTP(recorder, r)
+		// Bot classification can attach a child context to a cloned request.
+		// Resolve the pattern without dispatching again or storing a raw path.
+		if r.Pattern == "" && s.mux != nil {
+			_, r.Pattern = s.mux.Handler(r)
+		}
 		// Runtime-log polling is intentionally absent from API access logs. The
 		// endpoint reads an in-memory ring buffer; recording every poll would turn
 		// observability into a continuous PostgreSQL write source.
@@ -123,6 +148,9 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 		status := recorder.status
 		if status == 0 {
 			status = http.StatusOK
+		}
+		if status >= 400 || r.Method != http.MethodGet {
+			slog.Info("request completed", "trace_id", tr.ID, "span_id", tr.Span, "request_id", tr.Request, "route", r.Pattern, "status", status, "duration_ms", time.Since(started).Milliseconds())
 		}
 		if s.accessLogs != nil {
 			s.accessLogs.Capture(r.Method, r.URL.Path, status, s.accessLogRecord(r, status, time.Since(started), recorder.bytes))
@@ -135,18 +163,22 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 
 func (s *Server) accessLogRecord(r *http.Request, status int, latency time.Duration, responseBytes int) accessLogRecord {
 	payload := struct {
+		diagnostic.Trace
 		QueryPresent bool `json:"queryPresent"`
 		Bytes        int  `json:"bytes"`
-	}{QueryPresent: r.URL.RawQuery != "", Bytes: responseBytes}
+	}{Trace: diagnostic.From(r.Context()), QueryPresent: r.URL.RawQuery != "", Bytes: responseBytes}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		raw = []byte(`{}`)
 	}
-	pathValue := boundedAccessLogText(r.URL.Path, 2048)
+	pathValue := strings.TrimPrefix(r.Pattern, r.Method+" ")
+	if pathValue == "" {
+		pathValue = "/api/unmatched"
+	}
 	return accessLogRecord{
 		Category: "api_access", Level: levelForStatus(status), Action: boundedAccessLogText(r.Method, 16),
 		Target: pathValue, IP: boundedAccessLogText(s.requestClientLocation(r).IP, 64),
-		UserAgent: boundedAccessLogText(r.UserAgent(), 512), Method: boundedAccessLogText(r.Method, 16),
+		UserAgent: "", Method: boundedAccessLogText(r.Method, 16),
 		Path: pathValue, Status: status, LatencyMS: latency.Milliseconds(), Payload: raw, CreatedAt: time.Now().UTC(),
 	}
 }
@@ -253,7 +285,13 @@ func (s *Server) updateLogConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "日志清理配置格式不正确")
 		return
 	}
-	_, err = s.db.Exec(
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "failed to start log configuration update")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	_, err = tx.Exec(
 		r.Context(),
 		`insert into system_settings (key, value, updated_by, updated_at)
 		 values ('logs.retention', $1::jsonb, $2, now())
@@ -262,6 +300,16 @@ func (s *Server) updateLogConfig(w http.ResponseWriter, r *http.Request) {
 		string(raw),
 		currentClaims(r).Subject,
 	)
+	if err == nil {
+		_, err = tx.Exec(r.Context(), `insert into app_logs(category,level,actor_id,action,target,payload)
+			values ('admin_operation','info',$1,'update_log_retention','logs.retention',$2::jsonb)`, currentClaims(r).Subject, string(raw))
+	}
+	if err == nil {
+		err = enqueueRequestActivityTx(r, tx)
+	}
+	if err == nil {
+		err = tx.Commit(r.Context())
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "保存日志清理配置失败")
 		return
@@ -290,7 +338,8 @@ func (s *Server) writeAppLog(ctx context.Context, category string, level string,
 	if s.db == nil {
 		return
 	}
-	raw, _ := json.Marshal(payload)
+	raw := diagnostic.JSON(payload)
+	target = diagnostic.Safe(target)
 	var actor any
 	if actorID > 0 {
 		actor = actorID
@@ -298,13 +347,19 @@ func (s *Server) writeAppLog(ctx context.Context, category string, level string,
 	method, pathValue, ip, userAgent := "", "", "", ""
 	if r != nil {
 		method = r.Method
-		pathValue = r.URL.Path
+		pathValue = strings.TrimPrefix(r.Pattern, r.Method+" ")
+		if pathValue == "" && s.mux != nil {
+			_, pattern := s.mux.Handler(r)
+			pathValue = strings.TrimPrefix(pattern, r.Method+" ")
+		}
+		if target == r.URL.Path {
+			target = pathValue
+		}
 		ip = s.requestClientLocation(r).IP
-		userAgent = r.UserAgent()
 	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_, _ = s.db.Exec(
+	_, err := s.db.Exec(
 		timeoutCtx,
 		`insert into app_logs (category, level, actor_id, action, target, ip, user_agent, method, path, status, latency_ms, payload)
 		 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)`,
@@ -321,6 +376,10 @@ func (s *Server) writeAppLog(ctx context.Context, category string, level string,
 		latency.Milliseconds(),
 		string(raw),
 	)
+	if err != nil {
+		s.appLogFailures.Add(1)
+		slog.Error("application log write failed", "error_code", "app_log_write_failed", "category", category)
+	}
 }
 
 func (s *Server) querySimpleRows(r *http.Request, sql string, args ...any) ([]map[string]any, error) {
@@ -472,16 +531,19 @@ func (s *Server) cleanupLogs(ctx context.Context, cfg logRetentionConfig) (map[s
 	}
 	failedCategories := make([]string, 0)
 	failures := make([]error, 0)
-	for _, statement := range logCleanupStatements(cfg, logCleanupBatchSize) {
-		tag, err := s.db.Exec(ctx, statement.SQL, statement.Args...)
-		if err != nil {
-			failedCategories = append(failedCategories, statement.Label)
-			failures = append(failures, fmt.Errorf("%s: %w", statement.Label, err))
-			continue
+	err := database.WithAdvisoryLock(ctx, s.db, "mcmods-log-retention", true, func(conn *pgxpool.Conn) error {
+		for _, statement := range logCleanupStatements(cfg, logCleanupBatchSize) {
+			tag, err := conn.Exec(ctx, statement.SQL, statement.Args...)
+			if err != nil {
+				failedCategories = append(failedCategories, statement.Label)
+				failures = append(failures, fmt.Errorf("%s: %w", statement.Label, err))
+				continue
+			}
+			deleted[statement.Label] = tag.RowsAffected()
 		}
-		deleted[statement.Label] = tag.RowsAffected()
-	}
-	return deleted, failedCategories, errors.Join(failures...)
+		return errors.Join(failures...)
+	})
+	return deleted, failedCategories, err
 }
 
 func boundedLimit(raw string, fallback int, max int) int {

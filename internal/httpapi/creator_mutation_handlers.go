@@ -154,7 +154,10 @@ func (s *Server) applyCreatorSnapshotTx(
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		cfg := s.ossConfigFromSettingsWithQueryer(ctx, tx)
+		cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)
+		if configErr != nil {
+			return configErr
+		}
 		scope.AllowAnyUploader = err == nil && snapshot.AvatarURL == ossStoredObjectURL(cfg, currentKey) && creatorAvatarReferenceMatchesFile(cfg, currentReference, currentKey)
 		file, err := resolveTrustedRasterOSSFilePublicID(ctx, tx, *snapshot.AvatarFileID, scope)
 		if err != nil {
@@ -202,7 +205,11 @@ func (s *Server) resolveCreatorAvatarTx(
 	}
 	snapshot.AvatarFileID = &publicID
 	snapshot.AvatarInternalID = &file.ID
-	snapshot.AvatarURL = ossStoredObjectURL(s.ossConfigFromSettingsWithQueryer(ctx, tx), file.ObjectKey)
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)
+	if err != nil {
+		return err
+	}
+	snapshot.AvatarURL = ossStoredObjectURL(cfg, file.ObjectKey)
 	return nil
 }
 

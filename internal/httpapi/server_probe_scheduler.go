@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/serverprobe"
 )
 
@@ -30,11 +31,11 @@ type minecraftServerProbeClaim struct {
 // minutes for approved servers. Work is claimed with SKIP LOCKED so multiple
 // application instances do not probe the same server in the same interval.
 func StartMinecraftServerProbeScheduler(ctx context.Context, db *pgxpool.Pool) {
-	go func() {
+	lifecycle.Go(ctx, func() {
 		timer := time.NewTimer(15 * time.Second)
 		defer timer.Stop()
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-timer.C:
 		}
@@ -43,18 +44,18 @@ func StartMinecraftServerProbeScheduler(ctx context.Context, db *pgxpool.Pool) {
 		defer ticker.Stop()
 		cycles := 0
 		for {
-			probeDueMinecraftServers(ctx, db)
+			lifecycle.Run(ctx, func() { probeDueMinecraftServers(ctx, db) })
 			cycles++
 			if cycles%12 == 0 {
-				cleanupMinecraftServerSamples(ctx, db)
+				lifecycle.Run(ctx, func() { cleanupMinecraftServerSamples(ctx, db) })
 			}
 			select {
-			case <-ctx.Done():
+			case <-lifecycle.Stopping(ctx):
 				return
 			case <-ticker.C:
 			}
 		}
-	}()
+	})
 }
 
 func probeDueMinecraftServers(ctx context.Context, db *pgxpool.Pool) {
@@ -64,69 +65,101 @@ func probeDueMinecraftServers(ctx context.Context, db *pgxpool.Pool) {
 // Dependency injection stays private; production and owned integration tests
 // share the same claim transaction, concurrency budget and persistence path.
 func probeDueMinecraftServersWithProbe(ctx context.Context, db *pgxpool.Pool, probe minecraftServerProbeFunc) {
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		log.Printf("begin Minecraft server probe claims: %v", err)
-		return
-	}
-	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `with due as (
+	batch := func(limit int) (count int) {
+		reserved := limit
+		defer func() {
+			for range reserved {
+				<-minecraftServerProbeSlots
+			}
+		}()
+		if !lifecycle.CanClaim(ctx) {
+			return
+		}
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			log.Printf("begin Minecraft server probe claims: %v", err)
+			return
+		}
+		defer tx.Rollback(ctx)
+		rows, err := tx.Query(ctx, `with due as (
 		select id,address from minecraft_servers
 		where review_status='approved' and next_probe_at<=now()
 		order by next_probe_at,id
-		for update skip locked limit 1000
+		for update skip locked limit $1
 	)
 	update minecraft_servers server
 	set next_probe_at=now()+interval '5 minutes'
 	from due where server.id=due.id
-	returning server.id,due.address,server.next_probe_at`)
-	if err != nil {
-		log.Printf("claim Minecraft server probes: %v", err)
-		return
-	}
-	claims := make([]minecraftServerProbeClaim, 0)
-	for rows.Next() {
-		var claim minecraftServerProbeClaim
-		if err = rows.Scan(&claim.id, &claim.address, &claim.nextProbeAt); err != nil {
-			rows.Close()
+	returning server.id,due.address,server.next_probe_at`, limit)
+		if err != nil {
+			log.Printf("claim Minecraft server probes: %v", err)
+			return
+		}
+		claims := make([]minecraftServerProbeClaim, 0)
+		for rows.Next() {
+			var claim minecraftServerProbeClaim
+			if err = rows.Scan(&claim.id, &claim.address, &claim.nextProbeAt); err != nil {
+				rows.Close()
+				log.Printf("read Minecraft server probe claims: %v", err)
+				return
+			}
+			claims = append(claims, claim)
+		}
+		if err = finishRows(rows); err != nil {
 			log.Printf("read Minecraft server probe claims: %v", err)
 			return
 		}
-		claims = append(claims, claim)
-	}
-	if err = finishRows(rows); err != nil {
-		log.Printf("read Minecraft server probe claims: %v", err)
-		return
-	}
-	if err = tx.Commit(ctx); err != nil {
-		log.Printf("commit Minecraft server probe claims: %v", err)
-		return
-	}
-
-	var waitGroup sync.WaitGroup
-	for _, claim := range claims {
-		if ctx.Err() != nil {
-			break
+		if err = tx.Commit(ctx); err != nil {
+			log.Printf("commit Minecraft server probe claims: %v", err)
+			return
 		}
-		waitGroup.Add(1)
-		go func() {
-			defer waitGroup.Done()
+
+		count = len(claims)
+		for reserved > count {
+			<-minecraftServerProbeSlots
+			reserved--
+		}
+		var waitGroup sync.WaitGroup
+		for _, claim := range claims {
+			reserved--
+			waitGroup.Add(1)
+			go func() {
+				defer waitGroup.Done()
+				defer func() { <-minecraftServerProbeSlots }()
+				if ctx.Err() != nil {
+					return
+				}
+				result, probeErr := probe(ctx, claim.address)
+				if persistErr := persistMinecraftServerProbe(ctx, db, claim, result, probeErr); persistErr != nil {
+					log.Printf("persist Minecraft server %d probe: %v", claim.id, persistErr)
+				}
+			}()
+		}
+		waitGroup.Wait()
+		return
+	}
+	// Reserve before advancing next_probe_at. A stopped or saturated scheduler
+	// leaves unclaimed rows due for another worker.
+	for remaining := 1000; remaining > 0 && lifecycle.CanClaim(ctx); {
+		limit := 0
+	reserve:
+		for limit < min(remaining, lifecycle.ProbeBudget(ctx)) {
 			select {
 			case minecraftServerProbeSlots <- struct{}{}:
-			case <-ctx.Done():
-				return
+				limit++
+			default:
+				break reserve
 			}
-			defer func() { <-minecraftServerProbeSlots }()
-			if ctx.Err() != nil {
-				return
-			}
-			result, probeErr := probe(ctx, claim.address)
-			if persistErr := persistMinecraftServerProbe(ctx, db, claim, result, probeErr); persistErr != nil {
-				log.Printf("persist Minecraft server %d probe: %v", claim.id, persistErr)
-			}
-		}()
+		}
+		if limit == 0 {
+			return
+		}
+		count := batch(limit)
+		remaining -= count
+		if count < limit {
+			return
+		}
 	}
-	waitGroup.Wait()
 }
 
 func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim minecraftServerProbeClaim, result serverprobe.Result, probeErr error) error {

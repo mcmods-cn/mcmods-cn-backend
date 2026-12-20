@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaGeneration = 175
+const schemaGeneration = 176
 
 const applicationSearchPath = "public, pg_temp"
 
@@ -22,40 +23,83 @@ const schemaMetadataDDL = `create table schema_metadata (
 	installed_at timestamptz not null default now()
 )`
 
+type schemaAction uint8
+
+const (
+	checkOnly schemaAction = iota
+	installIfEmpty
+	installOrUpgrade
+	bootstrapInitialAdmin
+)
+
+// PrepareSchema is the runtime entry point. Only an explicit operator command
+// may upgrade an existing installation or bootstrap the administrator.
+func PrepareSchema(ctx context.Context, db *pgxpool.Pool, mode string) error {
+	switch mode {
+	case "", "auto":
+		return Initialize(ctx, db)
+	case "verify":
+		return VerifySchema(ctx, db)
+	default:
+		return errors.New("DB_SCHEMA_MODE must be auto or verify")
+	}
+}
+
+type schemaDatabase interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}
+
+// VerifySchema checks the metadata and the live public catalog under a shared
+// migration lock. Even an empty database is opened read-only. A health sampler
+// may pass its acquired connection to verify the exact server it probed.
+func VerifySchema(ctx context.Context, db schemaDatabase) error {
+	return initialize(ctx, db, checkOnly)
+}
+
 // Initialize installs the current schema and its first-boot seed data together.
 // An existing installation is checked without rewriting its settings or grants.
 func Initialize(ctx context.Context, db *pgxpool.Pool) error {
-	return initialize(ctx, db, false, false)
+	return initialize(ctx, db, installIfEmpty)
 }
 
 // InitializeOrUpgrade is the operator entry point. Application startup only
 // validates an existing installation; a new binary cannot migrate a live fleet
 // simply by starting against the old database.
 func InitializeOrUpgrade(ctx context.Context, db *pgxpool.Pool) error {
-	return initialize(ctx, db, false, true)
+	return initialize(ctx, db, installOrUpgrade)
 }
 
 // BootstrapAdmin is an explicit operator action available only until this
 // installation's initial administrator has been created once.
 func BootstrapAdmin(ctx context.Context, db *pgxpool.Pool) error {
-	return initialize(ctx, db, true, true)
+	return initialize(ctx, db, bootstrapInitialAdmin)
 }
 
-func initialize(ctx context.Context, db *pgxpool.Pool, bootstrapAdmin, allowUpgrade bool) error {
+func initialize(ctx context.Context, db schemaDatabase, action schemaAction) (operationErr error) {
 	// Each waiting installer must see the preceding commit after the lock is
 	// acquired, even if the database has a stricter default isolation level.
-	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	options := pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+	lockSQL := `select pg_advisory_xact_lock(hashtext('mcmods-cn-schema-migrations'))`
+	if action == checkOnly {
+		options.AccessMode = pgx.ReadOnly
+		lockSQL = `select pg_advisory_xact_lock_shared(hashtext('mcmods-cn-schema-migrations'))`
+	}
+	tx, err := db.BeginTx(ctx, options)
 	if err != nil {
 		return fmt.Errorf("begin database initialization: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		if rollbackErr := tx.Rollback(ctx); rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
+			operationErr = errors.Join(operationErr, fmt.Errorf("roll back schema transaction: %w", rollbackErr))
+		}
+	}()
 	// PostgreSQL deparses interval constants and identifiers using session
 	// display settings. Use one representation for installation and checks.
 	if _, err = tx.Exec(ctx, `select set_config('search_path',$1,true),
 		set_config('IntervalStyle','postgres',true), set_config('quote_all_identifiers','off',true)`, applicationSearchPath); err != nil {
 		return fmt.Errorf("set schema initialization session settings: %w", err)
 	}
-	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext('mcmods-cn-schema-migrations'))`); err != nil {
+	if _, err = tx.Exec(ctx, lockSQL); err != nil {
 		return fmt.Errorf("lock database initialization: %w", err)
 	}
 
@@ -64,7 +108,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool, bootstrapAdmin, allowUpgr
 		return fmt.Errorf("inspect database schema: %w", err)
 	}
 	if hasMetadata {
-		if allowUpgrade {
+		if action == installOrUpgrade || action == bootstrapInitialAdmin {
 			if err = upgradePreviousSchema(ctx, tx); err != nil {
 				return err
 			}
@@ -72,12 +116,14 @@ func initialize(ctx context.Context, db *pgxpool.Pool, bootstrapAdmin, allowUpgr
 		if err = checkInstalledSchema(ctx, tx); err != nil {
 			return err
 		}
-		if bootstrapAdmin {
+		if action == bootstrapInitialAdmin {
 			if err = claimInitialAdmin(ctx, tx); err != nil {
 				return err
 			}
 		}
-	} else if err = installEmptySchema(ctx, tx, bootstrapAdmin); err != nil {
+	} else if action == checkOnly {
+		return errors.New("database schema is not installed, run db-initialize before starting the application")
+	} else if err = installEmptySchema(ctx, tx, action == bootstrapInitialAdmin); err != nil {
 		return err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -101,24 +147,59 @@ func checkInstalledSchema(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
+// The DDL is immutable for the lifetime of the binary. Avoid regenerating it
+// on every sample of the primary database.
+var compiledDefinition = sync.OnceValue(func() string {
+	return definitionFingerprint(schemaInstallationStatements())
+})
+
+const readSchemaMetadata = ` from public.schema_metadata
+	where singleton and (select count(*) from public.schema_metadata)=1`
+
+// CheckSchemaGeneration is the cheap runtime check. It uses one statement and
+// never waits on the migration lock. Startup and recovery still need the full
+// VerifySchema check before a replica may serve traffic.
+func CheckSchemaGeneration(ctx context.Context, db schemaQueryer) error {
+	var generation int
+	var definition string
+	var writable, available bool
+	err := db.QueryRow(ctx, `select generation, definition_fingerprint,
+		not pg_catalog.pg_is_in_recovery() and pg_catalog.current_setting('transaction_read_only')='off',
+		pg_catalog.pg_try_advisory_xact_lock_shared(pg_catalog.hashtext('mcmods-cn-schema-migrations'))`+
+		readSchemaMetadata).Scan(&generation, &definition, &writable, &available)
+	if err != nil {
+		return fmt.Errorf("read primary database schema: %w", err)
+	}
+	if !writable {
+		return errors.New("primary database is read-only")
+	}
+	if !available {
+		return errors.New("database schema maintenance is in progress")
+	}
+	return checkDefinition(generation, definition)
+}
+
+func checkDefinition(generation int, definition string) error {
+	if generation != schemaGeneration {
+		return fmt.Errorf("database schema generation %d is incompatible with generation %d", generation, schemaGeneration)
+	}
+	if definition != compiledDefinition() {
+		return errors.New("installed schema definition differs from the application's baseline")
+	}
+	return nil
+}
+
 // Repair commands can verify the installed definition before looking at the
 // database objects they are meant to restore.
 func installedCatalogFingerprint(ctx context.Context, db schemaQueryer) (string, error) {
 	var generation int
-	err := db.QueryRow(ctx, `select generation from public.schema_metadata
-		where singleton and (select count(*) from public.schema_metadata)=1`).Scan(&generation)
-	if err != nil {
-		return "", fmt.Errorf("read installed schema version: %w", err)
-	}
-	if generation != schemaGeneration {
-		return "", fmt.Errorf("database schema generation %d is incompatible with generation %d", generation, schemaGeneration)
-	}
 	var definition, recorded string
-	if err = db.QueryRow(ctx, `select definition_fingerprint,catalog_fingerprint from public.schema_metadata where singleton`).Scan(&definition, &recorded); err != nil {
+	if err := db.QueryRow(ctx, `select generation,definition_fingerprint,catalog_fingerprint`+
+		readSchemaMetadata).Scan(&generation, &definition, &recorded); err != nil {
 		return "", fmt.Errorf("read installed schema fingerprint: %w", err)
 	}
-	if definition != definitionFingerprint(schemaInstallationStatements()) {
-		return "", errors.New("installed schema definition differs from the application's baseline")
+	if err := checkDefinition(generation, definition); err != nil {
+		return "", err
 	}
 	return recorded, nil
 }

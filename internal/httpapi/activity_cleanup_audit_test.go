@@ -13,7 +13,7 @@ func TestActivityCleanupDoesNotConfirmBeforeAuditStatePersists(t *testing.T) {
 	}
 	source := string(raw)
 	executeBody := goFunctionBody(t, source, "executeActivityCleanup")
-	pruneBody := goFunctionBody(t, source, "prune")
+	pruneBody := goFunctionBody(t, source, "pruneActivity")
 	for _, body := range []string{executeBody, pruneBody} {
 		if strings.Contains(body, "_, _ =") && strings.Contains(body, "activity_cleanup_runs set status") {
 			t.Fatal("cleanup final status persistence is still ignored")

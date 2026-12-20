@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- config.yaml
+- serviceaccount.yaml
+- api/deployment.yaml
+- api/service.yaml
+- web/deployment.yaml
+- web/service.yaml
+- disruption.yaml
+- gateway.yaml
+- routes.yaml
+- maintenance.yaml
+- networkpolicy.yaml
+patches:
+- path: probes.yaml
+- path: budgets.yaml
+- path: secret-refs.yaml

@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/queue"
 )
 
@@ -14,6 +16,20 @@ func runDatabaseRecoveryTask(ctx context.Context, client *queue.Client, code str
 		return run(ctx)
 	}
 	return client.RunTask(ctx, code, run)
+}
+
+// Registration precedes the first pass. Each later pass uses the current
+// replica and task policy, even after a failed initial scan or a hot reload.
+func startImportRecovery(ctx context.Context, client *queue.Client, code string, interval time.Duration, recoverJobs func(context.Context) error) error {
+	return lifecycle.StartRecovery(ctx, code, interval, func(ctx context.Context) error {
+		pass, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		err := client.RunTask(pass, code, recoverJobs)
+		if errors.Is(err, queue.ErrTaskDisabled) {
+			return nil
+		}
+		return err
+	})
 }
 
 func startDatabaseJobHeartbeat(parent context.Context, interval time.Duration, renew func(context.Context) error) (context.Context, func()) {

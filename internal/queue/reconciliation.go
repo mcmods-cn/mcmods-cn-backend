@@ -1,0 +1,143 @@
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
+	"mcmods-cn-backend/internal/config"
+	"time"
+)
+
+func (c *Client) SetReceiptStore(db *pgxpool.Pool) { c.mu.Lock(); c.receipts = db; c.mu.Unlock() }
+
+// The handler owns the transaction that claims its business key. This second
+// receipt closes the publication ledger only after that transaction committed.
+// A crash in between is safe through the handler's transactional claim/fence.
+func (c *Client) handleOperation(ctx context.Context, task string, e *EventEnvelope, body []byte, fn taskHandler) error {
+	c.mu.RLock()
+	db := c.receipts
+	c.mu.RUnlock()
+	if db == nil {
+		return fn(ctx, body)
+	}
+	var current, handled, consistent bool
+	err := db.QueryRow(ctx, `select coalesce(nullif(delivery_id,''),event_id)=$4, consumed_at is not null,
+		subject=$2 and operation_id=$3 and event_type=$5 and payload=$6::jsonb and aggregate_type=$7 and aggregate_id=$8
+		and schema_version=$9 and trace_id=$10 and occurred_at=$11
+		from nats_outbox where event_id=$1`, e.EventID, task, e.OperationID, e.DeliveryID, e.EventType, string(body),
+		e.AggregateType, e.AggregateID, e.SchemaVersion, e.TraceID, e.OccurredAt).Scan(&current, &handled, &consistent)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !consistent {
+		return ErrInvalidEventEnvelope
+	}
+	if err != nil || handled || !current {
+		return err
+	}
+	if err = fn(ctx, body); err != nil {
+		return err
+	}
+	_, err = db.Exec(ctx, `update nats_outbox set consumed_at=now(),check_after=null
+ where event_id=$1 and subject=$2 and operation_id=$3 and consumed_at is null
+ and coalesce(nullif(delivery_id,''),event_id)=$4`, e.EventID, task, e.OperationID, e.DeliveryID)
+	return err
+}
+
+// MaxAge can expire both an original and its advisory during a long outage.
+// Check the published intent independently and retain an inspectable envelope.
+// Never rerun a provider operation automatically from this path.
+func (d *OutboxDispatcher) reconcileExpired(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	_, err := d.db.Exec(ctx, `with expired as (
+ select id from nats_outbox where status='published' and consumed_at is null and check_after<now()
+ order by check_after,id limit 32 for update skip locked
+ ),due as (update nats_outbox o set check_after=null from expired where o.id=expired.id returning o.*)
+ insert into dead_letter_events(event_id,operation_id,delivery_id,event_type,subject,payload,failure_stage,aggregate_type,aggregate_id,attempts,last_error)
+ select event_id,operation_id,delivery_id,event_type,subject,
+ jsonb_build_object('event_id',event_id,'operation_id',operation_id,'delivery_id',delivery_id,'event_type',event_type,
+ 'schema_version',schema_version,'occurred_at',occurred_at,'aggregate_type',aggregate_type,'aggregate_id',aggregate_id,'trace_id',trace_id,'payload',payload),
+ 'consumer:'||subject,aggregate_type,aggregate_id,attempts,'broker retention elapsed without a committed receipt; reconcile before replay'
+ from due on conflict(event_id,failure_stage) do update set replayed_at=null,failed_at=now(),last_error=excluded.last_error,
+ delivery_id=excluded.delivery_id,payload=excluded.payload where dead_letter_events.replayed_at is not null and dead_letter_events.delivery_id<>excluded.delivery_id`)
+	return err
+}
+func (c *Client) persistExhausted(letter DeadLetter) error {
+	c.mu.RLock()
+	sink := c.deadLetterSink
+	c.mu.RUnlock()
+	if sink == nil {
+		return ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(c.workCtx, 3*time.Second)
+	defer cancel()
+	return sink(WithOperationID(WithEventID(ctx, letter.EventID), letter.OperationID), letter)
+}
+
+type maximumDeliveries struct {
+	Stream     string `json:"stream"`
+	Consumer   string `json:"consumer"`
+	Sequence   uint64 `json:"stream_seq"`
+	Deliveries int    `json:"deliveries"`
+}
+
+func (c *Client) subscribeAdvisories(js nats.JetStreamContext, cfg config.NATSConfig, generation uint64, gate *activationGate) error {
+	stream := cfg.JetStream.Stream
+	group := cleanDurable(cfg.SubjectPrefix + "-max-deliveries")
+	return c.bindPush(js, stream+"_DLQ", nats.ConsumerConfig{
+		Durable: group, DeliverGroup: group, FilterSubject: advisorySubject(stream), MaxAckPending: 8, AckWait: 15 * time.Second, MaxDeliver: -1, AckPolicy: nats.AckExplicitPolicy,
+	}, func(msg *nats.Msg) {
+		if !gate.wait() {
+			return
+		}
+		finish := c.beginDelivery(generation)
+		if finish == nil {
+			return
+		}
+		defer finish()
+		var a maximumDeliveries
+		if json.Unmarshal(msg.Data, &a) != nil || a.Stream != stream || a.Sequence == 0 || a.Consumer == "" {
+			c.setGenerationError(generation, errors.New("invalid max delivery advisory"))
+			_ = msg.Term()
+			return
+		}
+		if err := c.restoreExhausted(js, cfg, a); err != nil {
+			c.setGenerationError(generation, err)
+			_ = msg.NakWithDelay(10 * time.Second)
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.workCtx, 3*time.Second)
+		defer cancel()
+		if err := msg.AckSync(nats.Context(ctx)); err != nil {
+			c.setGenerationError(generation, err)
+		}
+	}, gate)
+}
+func (c *Client) restoreExhausted(js nats.JetStreamContext, cfg config.NATSConfig, a maximumDeliveries) error {
+	raw, err := js.GetMsg(a.Stream, a.Sequence)
+	if err != nil && !errors.Is(err, nats.ErrMsgNotFound) {
+		return err
+	}
+	for _, task := range cfg.Tasks {
+		if cleanDurable(task.QueueGroup) != a.Consumer {
+			continue
+		}
+		l := DeadLetter{EventID: fmt.Sprintf("%s:%d", a.Stream, a.Sequence), EventType: "broker.unresolved", TaskCode: task.Code, FailureStage: "consumer:" + task.Code, Attempts: max(1, a.Deliveries), LastError: "maximum deliveries exceeded; missing committed receipt"}
+		if raw == nil {
+			l.Payload, _ = json.Marshal(a)
+		} else {
+			if raw.Subject != fullSubject(cfg.SubjectPrefix, task.Subject) {
+				return ErrInvalidEventEnvelope
+			}
+			l.Payload = raw.Data
+			if _, e, err := UnwrapEvent(raw.Data); err == nil {
+				l.EventID, l.OperationID, l.DeliveryID = e.EventID, e.OperationID, e.DeliveryID
+				l.EventType, l.AggregateType, l.AggregateID = e.EventType, e.AggregateType, e.AggregateID
+			}
+		}
+		return c.persistExhausted(l)
+	}
+	return fmt.Errorf("%w: unknown advisory consumer", ErrStreamDrift)
+}

@@ -22,7 +22,7 @@ func oct02AIDeliveryPool(t *testing.T) *pgxpool.Pool {
 	 create table auth_sessions(like public.auth_sessions including defaults including constraints);
 	 insert into permissions values(4,'ai.read'),(5,'ai.task.enqueue');
 	 insert into user_permissions select 42,id,true,'manual',null from permissions where id in (4,5);
-	 create table nats_outbox(id bigint generated always as identity primary key,event_id text unique,event_type text,
+	 create table nats_outbox(id bigint generated always as identity primary key,operation_id text,delivery_id text not null default '',event_id text unique,event_type text,
 	 subject text,aggregate_type text,aggregate_id text,payload jsonb,status text,published_at timestamptz,
 	 attempts integer default 10,last_error text default '',available_at timestamptz default now(),
 	 locked_at timestamptz,locked_by text default '',updated_at timestamptz default now());

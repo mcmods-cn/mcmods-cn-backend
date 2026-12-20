@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"mcmods-cn-backend/internal/diagnostic"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -105,6 +106,9 @@ type ProjectionProcessor interface {
 }
 
 type Options struct {
+	// CanDrain gates durable projection claims. API-only instances still
+	// accept local views and write durable outbox records.
+	CanDrain              func() bool
 	BatchSize             int
 	QueueCapacity         int
 	FlushInterval         time.Duration
@@ -362,6 +366,9 @@ func (m *Monitor) flushAll(ctx context.Context, pending []Event) error {
 }
 
 func (m *Monitor) drainDurable(previousDelay time.Duration) (time.Time, time.Duration) {
+	if m.options.CanDrain != nil && !m.options.CanDrain() {
+		return time.Time{}, 0
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), m.options.WriteTimeout)
 	count, err := m.store.DrainDurable(ctx, m.options.BatchSize)
 	cancel()
@@ -464,6 +471,10 @@ type PoolSnapshot struct {
 type poolSnapshotProvider interface{ PoolSnapshot() PoolSnapshot }
 
 func (m *Monitor) Snapshot(ctx context.Context) Snapshot {
+	return m.snapshot(ctx, true)
+}
+func (m *Monitor) LocalSnapshot() Snapshot { return m.snapshot(context.Background(), false) }
+func (m *Monitor) snapshot(ctx context.Context, durable bool) Snapshot {
 	if m == nil {
 		return Snapshot{}
 	}
@@ -483,10 +494,10 @@ func (m *Monitor) Snapshot(ctx context.Context) Snapshot {
 		timestamp := time.Unix(value, 0).UTC()
 		result.LastFlushAt = &timestamp
 	}
-	if m.store != nil {
+	if durable && m.store != nil {
 		count, oldest, err := m.store.DurableBacklog(ctx)
 		if err != nil {
-			result.BacklogQueryError = err.Error()
+			result.BacklogQueryError = diagnostic.Safe(err.Error())
 		} else {
 			result.DurableBacklog, result.OldestDurableAt = count, oldest
 		}
@@ -502,7 +513,7 @@ func (m *Monitor) recordError(operation string, err error) {
 	if err == nil {
 		return
 	}
-	m.metrics.lastError.Store(err.Error())
+	m.metrics.lastError.Store(diagnostic.Safe(err.Error()))
 	now := time.Now().Unix()
 	last := m.metrics.lastFailureLogUnix.Load()
 	if now-last >= 60 && m.metrics.lastFailureLogUnix.CompareAndSwap(last, now) {

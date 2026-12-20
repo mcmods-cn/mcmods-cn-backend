@@ -24,6 +24,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
@@ -53,23 +55,27 @@ func (worker *ProjectAutomationWorker) Start(ctx context.Context) {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return
 	}
-	go worker.run(ctx)
+	lifecycle.Go(ctx, func() { worker.run(ctx) })
 }
 
 func (worker *ProjectAutomationWorker) run(ctx context.Context) {
-	if err := worker.tick(ctx); err != nil {
-		log.Printf("project automation tick: %v", err)
-	}
+	lifecycle.Run(ctx, func() {
+		if err := worker.tick(ctx); err != nil {
+			log.Printf("project automation tick: %v", err)
+		}
+	})
 	ticker := time.NewTicker(projectAutomationTick)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			if err := worker.tick(ctx); err != nil {
-				log.Printf("project automation tick: %v", err)
-			}
+			lifecycle.Run(ctx, func() {
+				if err := worker.tick(ctx); err != nil {
+					log.Printf("project automation tick: %v", err)
+				}
+			})
 		}
 	}
 }
@@ -84,7 +90,7 @@ func (worker *ProjectAutomationWorker) tick(ctx context.Context) error {
 	if err := worker.promoteCleanMirrors(ctx); err != nil {
 		return fmt.Errorf("reconcile project mirror scans: %w", err)
 	}
-	for index := 0; index < 4; index++ {
+	for index := 0; index < 4 && lifecycle.CanClaim(ctx); index++ {
 		processed, err := worker.processOne(ctx)
 		if err != nil {
 			return fmt.Errorf("process project automation run: %w", err)
@@ -1085,10 +1091,11 @@ func providerFileHashSignature(file providerProjectFile) string {
 }
 
 type spooledProviderFile struct {
-	File   *os.File
-	Path   string
-	Size   int64
-	SHA256 string
+	release func()
+	File    *os.File
+	Path    string
+	Size    int64
+	SHA256  string
 }
 
 func (file *spooledProviderFile) Close() {
@@ -1100,6 +1107,9 @@ func (file *spooledProviderFile) Close() {
 	}
 	if file.Path != "" {
 		_ = os.Remove(file.Path)
+	}
+	if file.release != nil {
+		file.release()
 	}
 }
 
@@ -1168,7 +1178,7 @@ func downloadProviderFileWithClientFactory(ctx context.Context, file providerPro
 		return nil, err
 	}
 	request.Header.Set("User-Agent", cfg.UserAgent)
-	response, err := client.Do(request)
+	response, err := doProviderRequest(client, request)
 	if err != nil {
 		return nil, err
 	}
@@ -1189,11 +1199,26 @@ func spoolProviderFile(source io.Reader, file providerProjectFile, maximumBytes 
 	if maximumBytes < 1 || maximumBytes > projectAutomationMaxFileBytes {
 		return nil, errors.New("invalid provider file limit")
 	}
-	temporary, err := os.CreateTemp("", "mcmods-project-mirror-*")
+	root, release, err := reserveTemp(maximumBytes + 1)
 	if err != nil {
 		return nil, err
 	}
-	result := &spooledProviderFile{File: temporary, Path: temporary.Name()}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
+	temporary, err := os.CreateTemp(root, "mcmods-project-mirror-*")
+	if err != nil {
+		return nil, err
+	}
+	result := &spooledProviderFile{File: temporary, Path: temporary.Name(), release: release}
+	defer func() {
+		if !handedOff {
+			result.Close()
+		}
+	}()
 	fail := func(cause error) (*spooledProviderFile, error) {
 		result.Close()
 		return nil, cause
@@ -1227,12 +1252,13 @@ func spoolProviderFile(source io.Reader, file providerProjectFile, maximumBytes 
 	}
 	result.Size = written
 	result.SHA256 = hex.EncodeToString(sha256Hash.Sum(nil))
+	handedOff = true
 	return result, nil
 }
 
 type projectAutomationMirrorSlot struct {
 	connection *pgxpool.Conn
-	index      int
+	unlock     func() error
 }
 
 func acquireProjectAutomationMirrorSlot(ctx context.Context, db *pgxpool.Pool) (*projectAutomationMirrorSlot, error) {
@@ -1250,11 +1276,15 @@ func acquireProjectAutomationMirrorSlot(ctx context.Context, db *pgxpool.Pool) (
 			var acquired bool
 			err = connection.QueryRow(ctx, `select pg_try_advisory_lock(hashtext('mcmods.project_auto_update.mirror'),$1::integer)`, index).Scan(&acquired)
 			if err != nil {
-				connection.Release()
-				return nil, err
+				return nil, errors.Join(err, database.DiscardSession(connection))
+			}
+			if err = ctx.Err(); err != nil {
+				return nil, errors.Join(err, database.DiscardSession(connection))
 			}
 			if acquired {
-				return &projectAutomationMirrorSlot{connection: connection, index: index}, nil
+				return &projectAutomationMirrorSlot{connection: connection, unlock: func() error {
+					return database.ReleaseAdvisoryLock(ctx, connection, `select pg_advisory_unlock(hashtext('mcmods.project_auto_update.mirror'),$1::integer)`, index)
+				}}, nil
 			}
 		}
 		connection.Release()
@@ -1270,19 +1300,13 @@ func (slot *projectAutomationMirrorSlot) Release() {
 	if slot == nil || slot.connection == nil {
 		return
 	}
-	connection := slot.connection
 	slot.connection = nil
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	var released bool
-	err := connection.QueryRow(ctx, `select pg_advisory_unlock(hashtext('mcmods.project_auto_update.mirror'),$1::integer)`, slot.index).Scan(&released)
-	cancel()
-	if err != nil || !released {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = connection.Hijack().Close(closeCtx)
-		closeCancel()
-		return
+	// The upload may already be durable. Report a discarded lease without
+	// telling the caller to repeat an otherwise successful upload.
+	if err := slot.unlock(); err != nil {
+		log.Printf("release project mirror slot: %v", err)
 	}
-	connection.Release()
+	slot.unlock = nil
 }
 
 func (worker *ProjectAutomationWorker) promoteCleanMirrors(ctx context.Context) error {

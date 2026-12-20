@@ -61,6 +61,8 @@ func (m Mailer) Send(to string, subject string, body string) error {
 	return m.SendEvent(context.Background(), to, subject, body, "")
 }
 
+func DeliveryID(operation string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(operation))) }
+
 func (m Mailer) SendEvent(ctx context.Context, to, subject, body, eventID string) error {
 	if !m.Enabled() {
 		return fmt.Errorf("mail system is not configured")
@@ -87,7 +89,7 @@ func (m Mailer) SendEvent(ctx context.Context, to, subject, body, eventID string
 	}
 	if eventID != "" {
 		domain := fromAddress.Address[strings.LastIndexByte(fromAddress.Address, '@')+1:]
-		headers = append(headers, fmt.Sprintf("Message-ID: <mcmods.%x@%s>", sha256.Sum256([]byte(eventID)), domain))
+		headers = append(headers, fmt.Sprintf("Message-ID: <mcmods.%s@%s>", DeliveryID(eventID), domain), "X-MCMods-Delivery-ID: "+DeliveryID(eventID))
 	}
 	message := strings.Join(headers, "\r\n") + "\r\n\r\n" + body
 
@@ -159,7 +161,7 @@ func sendSMTP(ctx context.Context, addr string, host string, auth smtp.Auth, fro
 		return err
 	}
 	if _, err := writer.Write(msg); err != nil {
-		return err
+		return errors.Join(ErrAcceptanceUnknown, err)
 	}
 	if err := writer.Close(); err != nil {
 		var reply *textproto.Error

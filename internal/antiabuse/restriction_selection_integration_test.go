@@ -53,14 +53,14 @@ func TestAccountRestrictionsAreSelectedForEveryRequestedActionIntegration(t *tes
 	cache := querycache.New(config.RedisConfig{})
 	defer cache.Close()
 	service := New(ctx, config.AntiAbuseConfig{}, pool, cache)
-	commentProfile, err := service.account(ctx, userID, "", "", "comment.create")
+	commentProfile, err := service.account(ctx, userID, nil, nil, "comment.create")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !restrictionApplies(commentProfile, now) || commentProfile.RestrictionMode != "cooldown" {
 		t.Fatal("older comment restriction was hidden by the newer message restriction")
 	}
-	messageProfile, err := service.account(ctx, userID, "", "", "message.send")
+	messageProfile, err := service.account(ctx, userID, nil, nil, "message.send")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestAccountRestrictionsAreSelectedForEveryRequestedActionIntegration(t *tes
 			t.Fatalf("%s decision=%+v; want active temporary restriction", action, decision)
 		}
 	}
-	unrelatedProfile, err := service.account(ctx, userID, "", "", "upload.create")
+	unrelatedProfile, err := service.account(ctx, userID, nil, nil, "upload.create")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,14 +92,14 @@ func TestAccountRestrictionsAreSelectedForEveryRequestedActionIntegration(t *tes
 		userID, now.Add(-8*time.Minute), now.Add(-3*time.Minute), now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	reviewProfile, err := service.account(ctx, userID, "", "", "review.submit")
+	reviewProfile, err := service.account(ctx, userID, nil, nil, "review.submit")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if restrictionApplies(reviewProfile, now) || !reviewProfile.RestrictionChallengeEnd.After(now) || !reviewProfile.RestrictionModerationEnd.After(now) {
 		t.Fatalf("challenge and moderation restrictions were not combined: %+v", reviewProfile)
 	}
-	commentProfile, err = service.account(ctx, userID, "", "", "comment.create")
+	commentProfile, err = service.account(ctx, userID, nil, nil, "comment.create")
 	if err != nil || !restrictionApplies(commentProfile, now) {
 		t.Fatalf("newest relevant restriction was not selected: %+v err=%v", commentProfile, err)
 	}
@@ -110,7 +110,7 @@ func TestAccountRestrictionsAreSelectedForEveryRequestedActionIntegration(t *tes
 		userID, now.Add(-20*time.Minute), now.Add(-time.Minute), now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	globalProfile, err := service.account(ctx, userID, "", "", "upload.create")
+	globalProfile, err := service.account(ctx, userID, nil, nil, "upload.create")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestAccountRestrictionsAreSelectedForEveryRequestedActionIntegration(t *tes
 		t.Fatal(err)
 	}
 	for _, action := range []string{"comment.create", "review.submit"} {
-		before, err := service.account(ctx, changingID, "", "", action)
+		before, err := service.account(ctx, changingID, nil, nil, action)
 		if err != nil || before.RestrictionMode != "temporary_ban" || before.RestrictionModerationEnd.After(time.Now()) {
 			t.Fatalf("initial %s rules=%+v err=%v", action, before, err)
 		}
@@ -144,11 +144,11 @@ func TestAccountRestrictionsAreSelectedForEveryRequestedActionIntegration(t *tes
 	if _, err := pool.Exec(ctx, "select pg_sleep_until($1)", transition); err != nil {
 		t.Fatal(err)
 	}
-	commentProfile, err = service.account(ctx, changingID, "", "", "comment.create")
+	commentProfile, err = service.account(ctx, changingID, nil, nil, "comment.create")
 	if err != nil || commentProfile.RestrictionMode != "no_comment" {
 		t.Fatalf("longer restriction after temporary ban: mode=%s err=%v", commentProfile.RestrictionMode, err)
 	}
-	reviewProfile, err = service.account(ctx, changingID, "", "", "review.submit")
+	reviewProfile, err = service.account(ctx, changingID, nil, nil, "review.submit")
 	if err != nil || reviewProfile.RestrictionMode != "" || !reviewProfile.RestrictionModerationEnd.After(time.Now()) {
 		t.Fatalf("scheduled moderation after temporary ban: profile=%+v err=%v", reviewProfile, err)
 	}
@@ -191,7 +191,7 @@ func TestAccountRiskReadsCommittedStateAcrossInstancesIntegration(t *testing.T) 
 	checkBoth := func(want string, trusted bool) {
 		t.Helper()
 		for _, service := range []*Service{writer, reader} {
-			p, err := service.account(ctx, userID, "network-fixture", "device-fixture", "comment.create")
+			p, err := service.account(ctx, userID, []string{"network-fixture"}, []string{"device-fixture"}, "comment.create")
 			if err != nil || p.RestrictionMode != want || p.ManuallyTrusted != trusted {
 				t.Fatalf("current risk mode=%q trusted=%v err=%v, want %q/%v", p.RestrictionMode, p.ManuallyTrusted, err, want, trusted)
 			}
