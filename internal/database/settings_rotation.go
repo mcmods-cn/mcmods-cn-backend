@@ -3,8 +3,11 @@ package database
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -32,8 +35,10 @@ type settingsReader interface {
 
 // Match known documents even when a damaged envelope lost its version marker.
 // Never rewrite plaintext settings or append-only audit evidence.
+var encryptedSettingNames = []string{"ai.config", "mail.smtp", "nats.config", "oss.aliyun", "auth.oauth", "mods.import_sources", "minecraft.yggdrasil"}
+
 const encryptedSettings = `select key,value from public.system_settings
-	where key in ('ai.config','mail.smtp','nats.config','oss.aliyun','auth.oauth','mods.import_sources','minecraft.yggdrasil')
+	where key=any($1::text[])
 	or (jsonb_typeof(value)='object' and value ? '_encryption')
 	order by key`
 
@@ -43,13 +48,14 @@ type settingReplacement struct {
 }
 
 func inspectSettings(ctx context.Context, reader settingsReader, cfg config.Config, reseal bool) (SettingsKeyUsage, []settingReplacement, error) {
-	rows, err := reader.Query(ctx, encryptedSettings)
+	rows, err := reader.Query(ctx, encryptedSettings, encryptedSettingNames)
 	if err != nil {
 		return SettingsKeyUsage{}, nil, RedactedError("read encrypted settings", err)
 	}
 	defer rows.Close()
 	var usage SettingsKeyUsage
 	var replacements []settingReplacement
+	var failures []error
 	for rows.Next() {
 		var name string
 		var envelope []byte
@@ -66,7 +72,15 @@ func inspectSettings(ctx context.Context, reader settingsReader, cfg config.Conf
 			raw, err = security.DecryptSetting(cfg.SettingsEncryptionKeyPrevious, envelope)
 		}
 		if err != nil || !json.Valid(raw) || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
-			return SettingsKeyUsage{}, nil, errors.New("encrypted setting failed authentication or decoding")
+			stage := "json"
+			if err != nil {
+				stage = "authentication"
+			}
+			if !slices.Contains(encryptedSettingNames, name) {
+				name = fmt.Sprintf("unknown-%x", sha256.Sum256([]byte(name)))[:20]
+			}
+			failures = append(failures, fmt.Errorf("encrypted setting failed authentication or decoding (%s, %s)", name, stage))
+			continue
 		}
 		usage.Encrypted++
 		if old {
@@ -82,6 +96,9 @@ func inspectSettings(ctx context.Context, reader settingsReader, cfg config.Conf
 	}
 	if err := rows.Err(); err != nil {
 		return SettingsKeyUsage{}, nil, RedactedError("read encrypted settings", err)
+	}
+	if len(failures) > 0 {
+		return SettingsKeyUsage{}, nil, errors.Join(failures...)
 	}
 	return usage, replacements, nil
 }

@@ -2,28 +2,12 @@ package database
 
 import (
 	"context"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
 
 func seedPermissionAccessType(permission seedPermission) string {
-	if permission.AccessType != "" {
-		return permission.AccessType
-	}
-	code := strings.ToLower(permission.Code)
-	switch {
-	case strings.Contains(code, "write"), strings.Contains(code, "create"), strings.Contains(code, "edit"), strings.Contains(code, "delete"), strings.Contains(code, "publish"), strings.Contains(code, "upload"), strings.Contains(code, "run"):
-		return "write"
-	case strings.Contains(code, "review"), strings.Contains(code, "moderate"):
-		return "moderation"
-	case strings.HasPrefix(code, "admin."):
-		return "administration"
-	case strings.HasPrefix(code, "security."):
-		return "security"
-	default:
-		return "read"
-	}
+	return permission.AccessType
 }
 
 func seedGovernanceAutomationDefaults(ctx context.Context, tx pgx.Tx) error {

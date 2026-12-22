@@ -98,7 +98,7 @@ func parseCommunityPostPageRequest(values url.Values, claims security.Claims) (c
 	}
 	sortField, validSort := parseCatalogSort(rawSort)
 	direction, validDirection := parseCatalogSortDirection(values.Get("order"), sortField)
-	if !validSort || !validDirection {
+	if !validSort || !validDirection || sortField == catalogSortRating || sortField == catalogSortFavorites || sortField == catalogSortDownloads {
 		return communityPostPageRequest{}, errors.New("invalid community post sort")
 	}
 	limit, validLimit := parsePageLimit(values.Get("limit"), 24, 100)

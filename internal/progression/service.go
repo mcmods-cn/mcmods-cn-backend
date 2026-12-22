@@ -63,6 +63,7 @@ func (s *Service) ProcessActivityBatch(ctx context.Context, events []activity.Ev
 	if s == nil || s.db == nil || len(events) == 0 {
 		return nil
 	}
+	events = slices.Clone(events)
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -82,6 +83,9 @@ func (s *Service) ProcessActivityBatchTx(ctx context.Context, tx pgx.Tx, events 
 	if s == nil || tx == nil || len(events) == 0 {
 		return nil
 	}
+	for i := range events {
+		events[i].RoleChanged = false
+	}
 	tasks, err := s.activeTasks(ctx, tx)
 	if err != nil || len(tasks) == 0 {
 		return err
@@ -90,11 +94,19 @@ func (s *Service) ProcessActivityBatchTx(ctx context.Context, tx pgx.Tx, events 
 	if err != nil {
 		return err
 	}
+	type target struct{ action, object int16 }
+	byTarget := make(map[target][]taskDefinition)
+	for _, task := range tasks {
+		k := target{activitycatalog.ActionID(task.Condition.Action), activitycatalog.ObjectTypeID(task.Condition.ObjectType)}
+		if k.action > 0 && k.object > 0 {
+			byTarget[k] = append(byTarget[k], task)
+		}
+	}
 	locations := batchLocations{"": time.UTC}
 	deltas := make(map[progressKey]progressDelta)
 	for _, event := range events {
 		location := locations.resolve(timezones[event.UserID])
-		for _, task := range tasks {
+		for _, task := range byTarget[target{event.ActionID, event.ObjectTypeID}] {
 			if !matchesTask(task.Condition, event) {
 				continue
 			}
@@ -123,11 +135,43 @@ func (s *Service) ProcessActivityBatchTx(ctx context.Context, tx pgx.Tx, events 
 	slices.SortFunc(keys, func(a, b progressKey) int {
 		return cmp.Or(cmp.Compare(a.UserID, b.UserID), cmp.Compare(a.TaskID, b.TaskID), cmp.Compare(a.PeriodKey, b.PeriodKey))
 	})
-	for _, key := range keys {
-		delta := deltas[key]
-		if err = s.applyTaskProgress(ctx, tx, key, delta); err != nil {
+	users, tasksIDs, amounts := make([]int64, len(keys)), make([]int64, len(keys)), make([]int64, len(keys))
+	periods := make([]string, len(keys))
+	for i, key := range keys {
+		users[i], tasksIDs[i], periods[i], amounts[i] = key.UserID, key.TaskID, key.PeriodKey, deltas[key].Amount
+	}
+	rows, err := tx.Query(ctx, `insert into user_task_progress(user_id,task_id,period_key,progress,updated_at)
+ select u,t,p,n,now() from unnest($1::bigint[],$2::bigint[],$3::text[],$4::bigint[]) as input(u,t,p,n)
+ order by u,t,p collate "C" on conflict(user_id,task_id,period_key) do update
+ set progress=user_task_progress.progress+excluded.progress,updated_at=now()
+ returning user_id,task_id,period_key,progress,rewarded_at is null`, users, tasksIDs, periods, amounts)
+	if err != nil {
+		return err
+	}
+	eligible := map[progressKey]bool{}
+	for rows.Next() {
+		var key progressKey
+		var progress int64
+		var unpaid bool
+		if err = rows.Scan(&key.UserID, &key.TaskID, &key.PeriodKey, &progress, &unpaid); err != nil {
+			rows.Close()
 			return err
 		}
+		eligible[key] = unpaid && progress >= deltas[key].Task.Condition.Target
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	changed := map[int64]bool{}
+	for _, key := range keys {
+		if eligible[key] {
+			if err = s.rewardProgress(ctx, tx, key, deltas[key], changed); err != nil {
+				return err
+			}
+		}
+	}
+	for i := range events {
+		events[i].RoleChanged = changed[events[i].UserID]
 	}
 	return nil
 }
@@ -143,7 +187,7 @@ func (s *Service) ActivityBatchCommitted(ctx context.Context, events []activity.
 	seen := make(map[int64]struct{}, len(events))
 	keys := make([]string, 0, len(events))
 	for _, event := range events {
-		if event.UserID <= 0 {
+		if !event.RoleChanged || event.UserID <= 0 {
 			continue
 		}
 		if _, exists := seen[event.UserID]; exists {
@@ -304,20 +348,9 @@ func PeriodKey(refreshPeriod string, timestamp time.Time, location *time.Locatio
 	}
 }
 
-func (s *Service) applyTaskProgress(ctx context.Context, tx pgx.Tx, key progressKey, delta progressDelta) error {
-	var progress int64
-	var rewardedAt *time.Time
-	err := tx.QueryRow(ctx, `insert into user_task_progress(user_id,task_id,period_key,progress,updated_at)
-		values($1,$2,$3,$4,now())
-		on conflict(user_id,task_id,period_key) do update
-		set progress=user_task_progress.progress+excluded.progress,updated_at=now()
-		returning progress,rewarded_at`,
-		key.UserID, key.TaskID, key.PeriodKey, delta.Amount,
-	).Scan(&progress, &rewardedAt)
-	if err != nil || progress < delta.Task.Condition.Target || rewardedAt != nil {
-		return err
-	}
+func (s *Service) rewardProgress(ctx context.Context, tx pgx.Tx, key progressKey, delta progressDelta, changed map[int64]bool) error {
 	var rewarded time.Time
+	var err error
 	err = tx.QueryRow(ctx, `update user_task_progress
 		set completed_at=coalesce(completed_at,now()),rewarded_at=now(),updated_at=now()
 		where user_id=$1 and task_id=$2 and period_key=$3 and rewarded_at is null
@@ -330,7 +363,7 @@ func (s *Service) applyTaskProgress(ctx context.Context, tx pgx.Tx, key progress
 	}
 	referenceKey := strconv.FormatInt(key.TaskID, 10) + ":" + key.PeriodKey
 	if delta.Task.Rewards.Experience > 0 {
-		if err = s.grantExperience(ctx, tx, key.UserID, delta.Task.Rewards.Experience, "task_reward", referenceKey); err != nil {
+		if err = s.grantExperience(ctx, tx, key.UserID, delta.Task.Rewards.Experience, "task_reward", referenceKey, changed); err != nil {
 			return err
 		}
 	}
@@ -346,7 +379,7 @@ func (s *Service) applyTaskProgress(ctx context.Context, tx pgx.Tx, key progress
 	return nil
 }
 
-func (s *Service) grantExperience(ctx context.Context, tx pgx.Tx, userID, amount int64, reason, referenceKey string) error {
+func (s *Service) grantExperience(ctx context.Context, tx pgx.Tx, userID, amount int64, reason, referenceKey string, changed map[int64]bool) error {
 	var experience int64
 	err := tx.QueryRow(ctx, `insert into user_experience(user_id,experience,level,updated_at)
 		values($1,$2,0,now())
@@ -361,14 +394,18 @@ func (s *Service) grantExperience(ctx context.Context, tx pgx.Tx, userID, amount
 		return err
 	}
 	level := LevelForExperience(experience, thresholds)
-	if _, err = tx.Exec(ctx, `update user_experience set level=$2,updated_at=now() where user_id=$1`, userID, level); err != nil {
+	if _, err = tx.Exec(ctx, `update user_experience set level=$2,updated_at=now() where user_id=$1 and level is distinct from $2`, userID, level); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `insert into experience_transactions(user_id,amount_delta,experience_after,reason,reference_type,reference_key)
 		values($1,$2,$3,$4,'task',$5)`, userID, amount, experience, reason, referenceKey); err != nil {
 		return err
 	}
-	return SyncTrackRole(ctx, tx, userID, trackCode, level)
+	modified, err := syncTrackRole(ctx, tx, userID, trackCode, level)
+	if modified {
+		changed[userID] = true
+	}
+	return err
 }
 
 func levelConfiguration(ctx context.Context, tx pgx.Tx) ([]int64, string, error) {
@@ -399,44 +436,42 @@ func LevelForExperience(experience int64, thresholds []int64) int {
 }
 
 func SyncTrackRole(ctx context.Context, tx pgx.Tx, userID int64, trackCode string, level int) error {
-	var lockedUserID int64
-	if err := tx.QueryRow(ctx, `select id from users where id=$1 for update`, userID).Scan(&lockedUserID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `delete from user_role_bindings where user_id=$1 and source='level_track'`, userID); err != nil {
-		return err
-	}
-	if trackCode == "" || level <= 0 {
-		return nil
-	}
-	rows, err := tx.Query(ctx, `select role_id from permission_role_track_roles where track_code=$1 order by position`, trackCode)
-	if err != nil {
-		return err
-	}
-	roleIDs := make([]int64, 0)
-	for rows.Next() {
-		var roleID int64
-		if err = rows.Scan(&roleID); err != nil {
-			rows.Close()
-			return err
-		}
-		roleIDs = append(roleIDs, roleID)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	if len(roleIDs) == 0 {
-		return nil
-	}
-	position := level - 1
-	if position >= len(roleIDs) {
-		position = len(roleIDs) - 1
-	}
-	_, err = tx.Exec(ctx, `insert into user_role_bindings(user_id,role_id,source,source_key)
-		values($1,$2,'level_track',$3)`, userID, roleIDs[position], trackCode)
+	_, err := syncTrackRole(ctx, tx, userID, trackCode, level)
 	return err
+}
+
+func syncTrackRole(ctx context.Context, tx pgx.Tx, userID int64, trackCode string, level int) (bool, error) {
+	var locked int64
+	if err := tx.QueryRow(ctx, `select id from users where id=$1 for no key update`, userID).Scan(&locked); err != nil {
+		return false, err
+	}
+	var desired *int64
+	if level > 0 && trackCode != "" {
+		if err := tx.QueryRow(ctx, `select (select role_id from
+ (select role_id,position from permission_role_track_roles where track_code=$1 order by position limit $2) roles
+ order by position desc limit 1)`, trackCode, level).Scan(&desired); err != nil {
+			return false, err
+		}
+	}
+	var total, matching int
+	if err := tx.QueryRow(ctx, `select count(*),count(*) filter(where role_id=$2 and source_key=$3)
+ from user_role_bindings where user_id=$1 and source='level_track'`, userID, desired, trackCode).Scan(&total, &matching); err != nil {
+		return false, err
+	}
+	if total == matching && (desired == nil || matching == 1) {
+		return false, nil
+	}
+	if total > 0 {
+		if _, err := tx.Exec(ctx, `delete from user_role_bindings where user_id=$1 and source='level_track'`, userID); err != nil {
+			return false, err
+		}
+	}
+	if desired != nil {
+		if _, err := tx.Exec(ctx, `insert into user_role_bindings(user_id,role_id,source,source_key) values($1,$2,'level_track',$3)`, userID, desired, trackCode); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func grantCurrency(ctx context.Context, tx pgx.Tx, userID int64, currencyCode string, amount int64, transactionType, referenceType, referenceKey string) error {

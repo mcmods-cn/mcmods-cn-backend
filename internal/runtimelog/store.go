@@ -131,7 +131,13 @@ type legacyLogBridge struct {
 }
 
 func (bridge legacyLogBridge) Write(payload []byte) (int, error) {
-	for _, line := range strings.Split(diagnostic.Safe(strings.TrimRight(string(payload), "\r\n")), "\n") {
+	raw := strings.TrimRight(string(payload), "\r\n")
+	clean := diagnostic.Safe(raw)
+	if clean == "[redacted]" {
+		bridge.logger.Log(context.Background(), legacySlogLevel(raw), clean)
+		return len(payload), nil
+	}
+	for _, line := range strings.Split(clean, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue

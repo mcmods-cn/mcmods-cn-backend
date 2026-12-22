@@ -24,7 +24,7 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context) (bool, erro
 	defer tx.Rollback(ctx)
 	b := &ossUploadByteBinding{}
 	err = tx.QueryRow(ctx, `select id::text,run_token,sealed_source_key,stored_object_key,bucket,endpoint,region,use_cname
- from oss_upload_byte_bindings where status in ('cleanup_pending','discarded') and file_id is null and lease_expires_at<=clock_timestamp()
+ from oss_upload_byte_bindings where status in ('cleanup_pending','discarded') and file_id is null and lease_expires_at<=statement_timestamp()
  order by lease_expires_at,id for update skip locked limit 1`).Scan(&b.ID, &b.Token, &b.SourceKey, &b.StoredKey, &b.cfg.Bucket, &b.cfg.Endpoint, &b.cfg.Region, &b.cfg.UseCName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil

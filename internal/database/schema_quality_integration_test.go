@@ -71,7 +71,7 @@ func TestEveryForeignKeyHasLeadingIndex(t *testing.T) {
 				  )
 				)
 			  )
-			  and index_row.indexprs is null
+			  and exists(select from pg_class idx join pg_am am on am.oid=idx.relam where idx.oid=index_row.indexrelid and am.amname='btree')
 			  and index_row.indnkeyatts>=cardinality(constraint_row.conkey)
 			  and not exists (
 				select 1

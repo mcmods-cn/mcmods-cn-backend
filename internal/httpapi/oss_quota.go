@@ -105,7 +105,7 @@ func (s *Server) loadOSSUserQuotaAdmissionSnapshots(ctx context.Context, userID 
 		return ossUserQuotaSnapshot{}, ossUserQuotaSnapshot{}, err
 	}
 	if err := s.db.QueryRow(ctx, `select active_source_bytes,active_stored_bytes,reserved_source_bytes,reserved_stored_bytes
-		from oss_user_daily_quota_usage where user_id=$1 and usage_date=current_date`, userID).Scan(
+		from oss_user_daily_quota_usage where user_id=$1 and usage_date=(current_timestamp at time zone 'UTC')::date`, userID).Scan(
 		&daily.activeSource, &daily.activeStored, &daily.reservedSource, &daily.reservedStored,
 	); errors.Is(err, pgx.ErrNoRows) {
 		daily = ossUserQuotaSnapshot{}
@@ -238,7 +238,7 @@ func lockOSSUserQuotaTx(ctx context.Context, tx pgx.Tx, userID int64) (time.Time
 		return time.Time{}, err
 	}
 	var usageDate time.Time
-	if err := tx.QueryRow(ctx, `select current_date`).Scan(&usageDate); err != nil {
+	if err := tx.QueryRow(ctx, `select (current_timestamp at time zone 'UTC')::date`).Scan(&usageDate); err != nil {
 		return time.Time{}, err
 	}
 	if _, err := tx.Exec(ctx, `insert into oss_user_daily_quota_usage(user_id,usage_date) values($1,$2) on conflict do nothing`, userID, usageDate); err != nil {

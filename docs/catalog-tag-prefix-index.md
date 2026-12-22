@@ -46,8 +46,7 @@ exact confirmed database name and a new metadata path:
 Inspection is read-only and reports `exists`, `matches`, `ready` and `valid`.
 Apply checks the exact configured and connected database names and the
 installed generation marker against the current compiled DDL. The tool
-shares the baseline installer’s PostgreSQL advisory lock, using a session lock
-because concurrent DDL runs outside a transaction.
+holds the migration lock in shared mode and takes an exclusive session lock for this repair. Existing replicas can continue their generation probes. Reserve time for two index scans and any wait for old snapshots. Avoid restarting replicas until the build completes because full startup verification rejects an absent or invalid index. Incompatible schema changes wait for this repair to finish.
 Before any DDL, the tool durably creates a new mode-0600 metadata file containing
 the prior index state, database name, generation and change identifier
 `20261003_01`. It opens the metadata file exclusively. Preserve a separate
@@ -56,8 +55,7 @@ verified database backup for business-data recovery.
 An already matching, ready and valid index is a no-op: it retains the same
 index identity and does not create another metadata file. A same-named object
 with a different table, expression, key order, operator class, collation,
-predicate or sort option causes refusal. A generation marker is not proof of
-whole-schema correctness; this tool verifies only its target index boundary.
+predicate or sort option causes refusal. Both the no-op and completed repair paths verify the entire catalog against the installed baseline before reporting success.
 
 ## Interrupted builds
 

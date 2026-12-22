@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"log"
+	"log/slog"
 	"mcmods-cn-backend/internal/observability"
 	"net"
 	"net/http"
@@ -24,7 +25,8 @@ func Run() {
 	cfg := config.Load()
 	runtimelog.Install()
 	if err := cfg.Validate(); err != nil {
-		log.Fatalf("invalid configuration: %v", err)
+		slog.Error("startup validation failed", "stage", "configuration", "class", "invalid_configuration")
+		os.Exit(1)
 	}
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

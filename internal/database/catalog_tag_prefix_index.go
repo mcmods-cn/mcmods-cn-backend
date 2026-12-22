@@ -86,11 +86,11 @@ func ApplyCatalogTagPrefixIndex(ctx context.Context, pool *pgxpool.Pool, confirm
 	if _, err := conn.Exec(ctx, `select pg_catalog.set_config('search_path','pg_catalog',false)`); err != nil {
 		return fmt.Errorf("secure index repair search path: %w", err)
 	}
-	if _, err := conn.Exec(ctx, `select pg_advisory_lock(hashtext('mcmods-cn-schema-migrations'))`); err != nil {
+	if _, err := conn.Exec(ctx, `select pg_advisory_lock_shared(hashtext('mcmods-cn-schema-migrations')),pg_advisory_lock(hashtext('mcmods-cn-tag-prefix-maintenance'))`); err != nil {
 		return fmt.Errorf("lock tag prefix index change: %w", err)
 	}
 	defer func() {
-		operationErr = errors.Join(operationErr, unlockSession(ctx, conn, `select pg_advisory_unlock(hashtext('mcmods-cn-schema-migrations'))`))
+		operationErr = errors.Join(operationErr, unlockSession(ctx, conn, `select pg_advisory_unlock(hashtext('mcmods-cn-tag-prefix-maintenance')) and pg_advisory_unlock_shared(hashtext('mcmods-cn-schema-migrations'))`))
 	}()
 	var actualDatabase string
 	if err := conn.QueryRow(ctx, `select current_database()`).Scan(&actualDatabase); err != nil {
@@ -111,7 +111,7 @@ func ApplyCatalogTagPrefixIndex(ctx context.Context, pool *pgxpool.Pool, confirm
 			return errors.New("tag prefix index name has a different definition; no change applied")
 		}
 		if state.Ready && state.Valid {
-			return nil
+			return VerifySchema(ctx, conn)
 		}
 		if !repairInvalid {
 			return errors.New("tag prefix index is invalid or not ready; inspect failed build before explicit repair-invalid")
@@ -144,5 +144,5 @@ func ApplyCatalogTagPrefixIndex(ctx context.Context, pool *pgxpool.Pool, confirm
 	if !state.Exists || !state.Matches || !state.Ready || !state.Valid {
 		return errors.New("tag prefix index build did not produce the reviewed valid index")
 	}
-	return nil
+	return VerifySchema(ctx, conn)
 }

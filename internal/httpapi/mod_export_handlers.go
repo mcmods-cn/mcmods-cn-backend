@@ -1212,7 +1212,7 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 					scheduledObjects[media.ObjectKey] = struct{}{}
 					pendingUploads = append(pendingUploads, modExportUploadAsset{
 						ObjectKey: media.ObjectKey, Original: media.Original, Digest: media.Digest,
-						ContentType: "image/png", ByteLength: media.ByteLength, Data: data,
+						ContentType: "image/png", Width: media.Width, Height: media.Height, ByteLength: media.ByteLength, Data: data,
 					})
 				}
 			case ".json", ".obj", ".mtl", ".snbt", ".mcmeta":
@@ -1247,6 +1247,9 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 				artifactFileIDs[objectKey] = fileID
 			}
 			for _, upload := range pendingUploads {
+				if upload.Reused {
+					continue
+				}
 				pngPool.submitAsset(upload.ObjectKey, upload.Original, upload.Digest, upload.ContentType, upload.Data)
 			}
 		}

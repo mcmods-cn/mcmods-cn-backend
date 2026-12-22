@@ -26,9 +26,9 @@ func (c *Client) handleOperation(ctx context.Context, task string, e *EventEnvel
 	}
 	var current, handled, consistent bool
 	err := db.QueryRow(ctx, `select coalesce(nullif(delivery_id,''),event_id)=$4, consumed_at is not null,
-		subject=$2 and operation_id=$3 and event_type=$5 and payload=$6::jsonb and aggregate_type=$7 and aggregate_id=$8
-		and schema_version=$9 and trace_id=$10 and occurred_at=$11
-		from nats_outbox where event_id=$1`, e.EventID, task, e.OperationID, e.DeliveryID, e.EventType, string(body),
+		subject=$2 and operation_id=$3 and event_type=$5 and coalesce(a.payload,o.payload)=$6::jsonb and aggregate_type=$7 and aggregate_id=$8
+		and schema_version=$9 and coalesce(a.trace_id,o.trace_id)=$10 and occurred_at=$11
+		from nats_outbox o left join outbox_archive a using(event_id) where event_id=$1`, e.EventID, task, e.OperationID, e.DeliveryID, e.EventType, string(body),
 		e.AggregateType, e.AggregateID, e.SchemaVersion, e.TraceID, e.OccurredAt).Scan(&current, &handled, &consistent)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !consistent {
 		return ErrInvalidEventEnvelope

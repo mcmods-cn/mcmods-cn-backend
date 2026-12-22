@@ -834,7 +834,7 @@ var communityDocumentsSQL = `select post.id,post.kind,` +
 var creatorDocumentsSQL = `select creator.id,creator.kind,creator.name,` +
 	boundedSearchArraySQL(`select creator.description_markdown,0 union all
 		select content_markdown,row_number() over(order by locale collate "C") from content_localizations
-		where subject_type='creator' and subject_id=creator.id`) + `,
+		where subject_type=creator.kind and subject_id=creator.id`) + `,
 	creator.review_status,coalesce(creator.created_by,0),coalesce((select claim.user_id from creator_claims claim
 		where claim.creator_id=creator.id and claim.status='approved' order by claim.id limit 1),0),creator.updated_at
 	from creators creator where creator.id=any($1::bigint[])`

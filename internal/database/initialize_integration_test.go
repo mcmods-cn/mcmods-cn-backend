@@ -373,6 +373,9 @@ func TestInitializeRejectsUnknownAndDriftedSchemasIntegration(t *testing.T) {
 	}
 	var backedUp bool
 	if err := ApplyCatalogTagPrefixIndex(ctx, pool, pool.Config().ConnConfig.Database, false, func(prior CatalogTagPrefixIndexBackup) error {
+		if err := CheckSchemaGeneration(ctx, pool); err != nil {
+			t.Fatalf("online index repair blocked ready replica: %v", err)
+		}
 		backedUp = !prior.PriorState.Exists && prior.Generation == schemaGeneration
 		return nil
 	}); err != nil || !backedUp {

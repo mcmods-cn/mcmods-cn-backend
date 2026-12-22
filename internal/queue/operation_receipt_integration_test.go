@@ -87,6 +87,18 @@ func TestOperationReceiptFencesStaleDeliveryAndCommitsAfterEffectIntegration(t *
 	if err = db.QueryRow(ctx, `select consumed_at is not null and check_after is null and exists(select 1 from processed_events p where p.event_id=o.operation_id and p.processed_at<=o.consumed_at) from nats_outbox o where event_id=$1`, id).Scan(&done); err != nil || !done || calls != 2 {
 		t.Fatalf("effect/receipt order: %v %v calls=%d", done, err, calls)
 	}
+	if _, err = db.Exec(ctx, `with archived as(insert into outbox_archive(event_id,payload,trace_id) select event_id,payload,trace_id from nats_outbox where event_id=$1 returning event_id)
+ update nats_outbox set payload='null',trace_id='' where event_id in(table archived)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err = run(e); err != nil || calls != 2 {
+		t.Fatal("archive replayed", err, calls)
+	}
+	forged := e
+	forged.TraceID = "forged"
+	if !errors.Is(run(forged), ErrInvalidEventEnvelope) {
+		t.Fatal("archive bypassed envelope validation")
+	}
 }
 
 func TestStreamCapacityThresholdsAndReadOnlyAPISample(t *testing.T) {

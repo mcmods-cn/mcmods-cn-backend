@@ -115,7 +115,7 @@ func TestSearchProjectionBoundsMultilingualRowsBeforeTransfer(t *testing.T) {
 		insert into community_post_project_refs values(1,2,'mod',1,1),(2,0,'mod',2,1),(3,1,'mod',2,1);
 		insert into public_routes values('one','mod',1),('two','mod',2);
 		insert into creators values(2,'author','名字','首发','approved',1,now());
-		insert into content_localizations select 'creator',2,locale,body_markdown from community_post_translations;`)
+		insert into content_localizations values('team',2,'en','unrelated');insert into content_localizations select 'author',2,locale,body_markdown from community_post_translations;`)
 	if err != nil {
 		t.Fatal(err)
 	}

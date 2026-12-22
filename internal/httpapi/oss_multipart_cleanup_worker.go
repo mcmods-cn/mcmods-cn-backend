@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
@@ -32,9 +33,10 @@ type ossMultipartCleanupJob struct {
 }
 
 type OSSMultipartCleanupWorker struct {
-	server   *Server
-	workerID string
-	abortFn  func(context.Context, ossMultipartCleanupJob) error
+	nextClaim atomic.Uint32
+	server    *Server
+	workerID  string
+	abortFn   func(context.Context, ossMultipartCleanupJob) error
 }
 
 func NewOSSMultipartCleanupWorker(cfg config.Config, db *pgxpool.Pool) *OSSMultipartCleanupWorker {
@@ -47,7 +49,7 @@ func (worker *OSSMultipartCleanupWorker) Start(ctx context.Context) error {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return nil
 	}
-	if err := worker.validateBucketLifecycle(ctx); err != nil && worker.server.cfg.OSSStartupPolicy != "capability" {
+	if err := worker.checkBucketLifecycle(ctx, true); err != nil && worker.server.cfg.OSSStartupPolicy != "capability" {
 		return err
 	}
 	lifecycle.Go(ctx, func() { worker.run(ctx) })
@@ -60,6 +62,9 @@ func (worker *OSSMultipartCleanupWorker) ValidateBucketLifecycle(ctx context.Con
 }
 
 func (worker *OSSMultipartCleanupWorker) validateBucketLifecycle(ctx context.Context) error {
+	return worker.checkBucketLifecycle(ctx, false)
+}
+func (worker *OSSMultipartCleanupWorker) checkBucketLifecycle(ctx context.Context, reuse bool) error {
 	s := worker.server
 	gate := s.cfg.OSSGate
 	if gate != nil {
@@ -72,6 +77,9 @@ func (worker *OSSMultipartCleanupWorker) validateBucketLifecycle(ctx context.Con
 	if err != nil {
 		gate.Publish(OSSFailureState(err), cfg.revision)
 		return err
+	}
+	if prior := gate.Health(); reuse && !prior.Blocked() && !prior.CheckedAt.IsZero() && time.Since(prior.CheckedAt) < 15*time.Second && prior.Revision == cfg.revision {
+		return nil
 	}
 	state := "ready"
 	if !cfg.Enabled {
@@ -193,18 +201,26 @@ func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
 
 func (worker *OSSMultipartCleanupWorker) claim(ctx context.Context) (ossMultipartCleanupJob, error) {
 	job := ossMultipartCleanupJob{LockToken: worker.workerID + ":" + newExportID()}
-	err := worker.server.db.QueryRow(ctx, `update oss_multipart_sessions set status='aborting',attempts=attempts+1,
+	// Each head is an ordered index probe. Rotate priority even under a permanent backlog.
+	heads := [...]string{
+		"status='active' and expires_at<=statement_timestamp() order by expires_at,id",
+		"status='cleanup_pending' and next_attempt_at<=statement_timestamp() order by next_attempt_at,id",
+		"status='aborting' and lease_expires_at<statement_timestamp() order by lease_expires_at,id",
+		"status='completing' and greatest(expires_at,lease_expires_at)<statement_timestamp() and lease_expires_at is not null order by greatest(expires_at,lease_expires_at),id",
+	}
+	first := int(worker.nextClaim.Add(1)-1) % len(heads)
+	for i := range heads {
+		err := worker.server.db.QueryRow(ctx, `update oss_multipart_sessions set status='aborting',attempts=attempts+1,
 		locked_by=$2,lease_expires_at=now()+make_interval(secs => $1),updated_at=now()
-		where id=(select id from oss_multipart_sessions where attempts<max_attempts and (
-			(status='active' and expires_at<=now()) or
-			(status='cleanup_pending' and next_attempt_at<=now()) or
-			(status='aborting' and lease_expires_at<now()) or
-			(status='completing' and expires_at<=now() and lease_expires_at<now()))
-			order by coalesce(lease_expires_at,next_attempt_at,expires_at),id for update skip locked limit 1)
-		returning id,bucket,endpoint,region,use_cname,object_key,upload_id,attempts,max_attempts`,
-		int(ossMultipartCleanupLease/time.Second), job.LockToken).
-		Scan(&job.ID, &job.Bucket, &job.Endpoint, &job.Region, &job.UseCName, &job.ObjectKey, &job.UploadID, &job.Attempts, &job.MaxAttempts)
-	return job, err
+		where id=(select id from oss_multipart_sessions where attempts<max_attempts and `+heads[(first+i)%len(heads)]+` for update skip locked limit 1)
+ returning id,bucket,endpoint,region,use_cname,object_key,upload_id,attempts,max_attempts`,
+			int(ossMultipartCleanupLease/time.Second), job.LockToken).
+			Scan(&job.ID, &job.Bucket, &job.Endpoint, &job.Region, &job.UseCName, &job.ObjectKey, &job.UploadID, &job.Attempts, &job.MaxAttempts)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return job, err
+		}
+	}
+	return job, pgx.ErrNoRows
 }
 
 func (worker *OSSMultipartCleanupWorker) abortProviderUpload(ctx context.Context, job ossMultipartCleanupJob) error {

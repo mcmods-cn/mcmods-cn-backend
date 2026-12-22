@@ -429,7 +429,7 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 			uploadedObjects[item.ObjectKey] = struct{}{}
 			pendingUploads = append(pendingUploads, modExportUploadAsset{
 				ObjectKey: item.ObjectKey, Original: item.Original, Digest: item.Digest,
-				ContentType: "image/png", ByteLength: item.ByteLength, Data: pngByPath[item.AssetPath],
+				ContentType: "image/png", Width: item.Width, Height: item.Height, ByteLength: item.ByteLength, Data: pngByPath[item.AssetPath],
 			})
 		}
 		registered, registerErr := s.registerCatalogImportArtifacts(
@@ -443,6 +443,9 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 			artifactFileIDs[objectKey] = fileID
 		}
 		for _, upload := range pendingUploads {
+			if upload.Reused {
+				continue
+			}
 			pool.submitAsset(upload.ObjectKey, upload.Original, upload.Digest, upload.ContentType, upload.Data)
 		}
 		if uploadErr := pool.wait(); uploadErr != nil {
@@ -750,18 +753,21 @@ func buildEmbeddedIconImport(ctx context.Context, cfg ossConfigPayload, uniqueID
 		}
 		defer release()
 		small, smallErr := decodeEmbeddedIconPNG(entry.SmallIcon)
-		large, largeErr := decodeEmbeddedIconPNG(entry.LargeIcon)
+		large, largeErr := small, smallErr
+		if entry.LargeIcon != entry.SmallIcon {
+			large, largeErr = decodeEmbeddedIconPNG(entry.LargeIcon)
+		}
 		if smallErr != nil && largeErr != nil {
 			return embeddedIconImportBuild{}, catalogImportFileHint(fmt.Errorf("decode icons: small=%v, large=%v", smallErr, largeErr), "the icon for the catalog resource", entry.RegisterName)
 		}
 		for _, size := range []int{32, 128, 256} {
-			sourceImage := large
+			sourceImage, input := large, entry.LargeIcon
 			if size == 32 && smallErr == nil {
-				sourceImage = small
+				sourceImage, input = small, entry.SmallIcon
 			} else if largeErr != nil {
-				sourceImage = small
+				sourceImage, input = small, entry.SmallIcon
 			}
-			rendered, err := renderEmbeddedIconPNG(sourceImage, size)
+			rendered, err := cachedCatalogPNG(cfg, uniqueID, source, input, sourceImage, size)
 			if err != nil {
 				return embeddedIconImportBuild{}, err
 			}

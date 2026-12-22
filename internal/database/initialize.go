@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaGeneration = 176
+const schemaGeneration = 177
 
 const applicationSearchPath = "public, pg_temp"
 
@@ -30,6 +30,7 @@ const (
 	installIfEmpty
 	installOrUpgrade
 	bootstrapInitialAdmin
+	bootstrapInstalled
 )
 
 // PrepareSchema is the runtime entry point. Only an explicit operator command
@@ -66,13 +67,17 @@ func Initialize(ctx context.Context, db *pgxpool.Pool) error {
 // validates an existing installation; a new binary cannot migrate a live fleet
 // simply by starting against the old database.
 func InitializeOrUpgrade(ctx context.Context, db *pgxpool.Pool) error {
-	return initialize(ctx, db, installOrUpgrade)
+	return operatorInstall(ctx, db, installOrUpgrade)
 }
 
 // BootstrapAdmin is an explicit operator action available only until this
 // installation's initial administrator has been created once.
 func BootstrapAdmin(ctx context.Context, db *pgxpool.Pool) error {
-	return initialize(ctx, db, bootstrapInitialAdmin)
+	return operatorInstall(ctx, db, bootstrapInitialAdmin)
+}
+
+func BootstrapInstalledAdmin(ctx context.Context, db *pgxpool.Pool) error {
+	return initialize(ctx, db, bootstrapInstalled)
 }
 
 func initialize(ctx context.Context, db schemaDatabase, action schemaAction) (operationErr error) {
@@ -116,12 +121,15 @@ func initialize(ctx context.Context, db schemaDatabase, action schemaAction) (op
 		if err = checkInstalledSchema(ctx, tx); err != nil {
 			return err
 		}
-		if action == bootstrapInitialAdmin {
+		if err = ensureNotificationIncarnation(ctx, tx, action == installOrUpgrade); err != nil {
+			return err
+		}
+		if action == bootstrapInitialAdmin || action == bootstrapInstalled {
 			if err = claimInitialAdmin(ctx, tx); err != nil {
 				return err
 			}
 		}
-	} else if action == checkOnly {
+	} else if action == checkOnly || action == bootstrapInstalled {
 		return errors.New("database schema is not installed, run db-initialize before starting the application")
 	} else if err = installEmptySchema(ctx, tx, action == bootstrapInitialAdmin); err != nil {
 		return err
@@ -162,13 +170,16 @@ const readSchemaMetadata = ` from public.schema_metadata
 func CheckSchemaGeneration(ctx context.Context, db schemaQueryer) error {
 	var generation int
 	var definition string
-	var writable, available bool
+	var incarnation, writable, available bool
 	err := db.QueryRow(ctx, `select generation, definition_fingerprint,
-		not pg_catalog.pg_is_in_recovery() and pg_catalog.current_setting('transaction_read_only')='off',
+		exists(select 1 from public.notification_incarnation where cluster_id=(select system_identifier from pg_catalog.pg_control_system()) and relation_oid=tableoid and installed_xid=xmin), not pg_catalog.pg_is_in_recovery() and pg_catalog.current_setting('transaction_read_only')='off',
 		pg_catalog.pg_try_advisory_xact_lock_shared(pg_catalog.hashtext('mcmods-cn-schema-migrations'))`+
-		readSchemaMetadata).Scan(&generation, &definition, &writable, &available)
+		readSchemaMetadata).Scan(&generation, &definition, &incarnation, &writable, &available)
 	if err != nil {
 		return fmt.Errorf("read primary database schema: %w", err)
+	}
+	if !incarnation {
+		return errors.New("notification restore requires offline db-initialize")
 	}
 	if !writable {
 		return errors.New("primary database is read-only")

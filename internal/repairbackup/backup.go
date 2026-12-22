@@ -36,12 +36,39 @@ func WriteExclusiveJSON(path string, value any) (err error) {
 
 // CheckPrivate requires an owner-only regular backup, without following links.
 func CheckPrivate(path string) error {
-	info, err := os.Lstat(path)
+	f, err := OpenPrivate(path)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() {
-		return errors.New("backup is not a regular file")
-	}
-	return checkPermissions(path, info)
+	return f.Close()
 }
+
+// OpenPrivate validates the same handle that will supply the bytes.
+func OpenPrivate(path string) (*os.File, error) {
+	prior, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !prior.Mode().IsRegular() {
+		return nil, errors.New("private file must be regular")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && (!info.Mode().IsRegular() || !os.SameFile(prior, info)) {
+		err = errors.New("private file identity changed")
+	}
+	if err == nil {
+		err = checkPermissions(f, info)
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
+}
+
+// CreatePrivate reserves the final path exclusively before a maintenance
+// operation can mutate data. The caller must sync and close the report.
+func CreatePrivate(path string) (*os.File, error) { return createPrivate(path) }

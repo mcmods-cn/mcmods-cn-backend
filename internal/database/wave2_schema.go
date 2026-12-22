@@ -2,7 +2,9 @@ package database
 
 // Existing producers (including recipient fanout) already have unique,
 // deterministic event keys. Use those for operations unless explicitly set.
-func generation176Statements() []string {
+func generation176Statements() []string { return deliveryAndJobDDL() }
+
+func deliveryAndJobDDL() []string {
 	return []string{
 		// Permission history remains immutable until the configured retention
 		// deadline. A blanket DELETE guard used to abort every subsequent batch.

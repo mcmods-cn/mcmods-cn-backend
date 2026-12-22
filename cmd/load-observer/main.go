@@ -49,10 +49,11 @@ func main() {
 }
 
 func defaultObserverRuntime() observerRuntime {
+	cfg := config.Load()
 	return observerRuntime{
 		getenv: os.Getenv,
 		openPool: func(ctx context.Context) (observerPool, error) {
-			return database.ConnectLoadObserver(ctx, config.Load())
+			return database.ConnectLoadObserver(ctx, cfg)
 		},
 		marshal:   jsonMarshalIndent,
 		writeFile: os.WriteFile,

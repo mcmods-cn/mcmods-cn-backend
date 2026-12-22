@@ -6,7 +6,9 @@ import (
 )
 
 // These statement bindings are shared by fresh schema installation and the
-// explicit generation-168 forward repair. Updates deliberately have no column
+// current-baseline repair after metadata verification. Generation 168 is
+// a historical fixture in projection_function_repair_integration_test.go.
+// Updates deliberately have no column
 // restriction: unchanged published groups cancel in the transition-table delta,
 // while changes of author or target must update both affected route facts.
 var commentPopularityTriggerDefinitions = map[string]string{

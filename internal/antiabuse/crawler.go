@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/singleflight"
 
 	"mcmods-cn-backend/internal/querycache"
 )
@@ -25,6 +26,7 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+var dnsLookups singleflight.Group
 var crawlerDNSCache = struct {
 	sync.Mutex
 	values map[string]dnsCacheEntry
@@ -157,7 +159,12 @@ func (s *Service) botRules(ctx context.Context) ([]botRule, error) {
 	if s.db == nil {
 		return nil, nil
 	}
-	raw, err := s.cache.GetOrLoad(ctx, botRulesCacheKey, func(loadCtx context.Context) ([]byte, error) {
+	key, err := s.policyKey(ctx, botRulesCacheKey)
+	if err != nil {
+		s.botRuleLoadFailed.Add(1)
+		return nil, err
+	}
+	raw, err := s.cache.GetOrLoad(ctx, key, func(loadCtx context.Context) ([]byte, error) {
 		values, loadErr := loadBotRules(loadCtx, s.db)
 		if loadErr != nil {
 			return nil, loadErr
@@ -251,6 +258,20 @@ func (s *Service) verifySearchEngineDNS(ctx context.Context, ip string, suffixes
 		return cached.class == VerifiedSearchEngine
 	}
 	crawlerDNSCache.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	result := dnsLookups.DoChan(cacheKey, func() (any, error) {
+		return s.lookupCrawler(ctx, ip, suffixes, cacheKey, now), nil
+	})
+	select {
+	case <-ctx.Done():
+		return false
+	case r := <-result:
+		return r.Val.(bool)
+	}
+}
+func (s *Service) lookupCrawler(ctx context.Context, ip string, suffixes []string, cacheKey string, now time.Time) bool {
 	lookupCtx, cancel := context.WithTimeout(ctx, s.cfg.DNSLookupTimeout)
 	defer cancel()
 	hosts, err := s.resolver.LookupAddr(lookupCtx, ip)
@@ -263,6 +284,7 @@ func (s *Service) verifySearchEngineDNS(ctx context.Context, ip string, suffixes
 			}
 			addresses, forwardErr := s.resolver.LookupHost(lookupCtx, host)
 			if forwardErr != nil {
+				err = forwardErr
 				continue
 			}
 			for _, address := range addresses {
@@ -276,6 +298,13 @@ func (s *Service) verifySearchEngineDNS(ctx context.Context, ip string, suffixes
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return false
+	}
+	ttl := s.cfg.DNSCacheTTL
+	if err != nil && !verified {
+		ttl = min(ttl, 15*time.Second)
+	}
 	class := SuspiciousBot
 	if verified {
 		class = VerifiedSearchEngine
@@ -287,7 +316,7 @@ func (s *Service) verifySearchEngineDNS(ctx context.Context, ip string, suffixes
 			break
 		}
 	}
-	crawlerDNSCache.values[cacheKey] = dnsCacheEntry{class: class, expiresAt: now.Add(s.cfg.DNSCacheTTL)}
+	crawlerDNSCache.values[cacheKey] = dnsCacheEntry{class: class, expiresAt: now.Add(ttl)}
 	crawlerDNSCache.Unlock()
 	return verified
 }

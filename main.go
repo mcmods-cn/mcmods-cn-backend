@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"log"
 	"mcmods-cn-backend/internal/app"
 	"mcmods-cn-backend/internal/config"
@@ -17,7 +19,7 @@ func main() {
 		switch os.Args[1] {
 		case "-object-check":
 			if err := objectCheck(); err != nil {
-				log.Fatal("OSS validation failed: ", httpapi.OSSFailureState(err))
+				log.Fatal(err)
 			}
 			return
 		case "-image-check":
@@ -38,6 +40,10 @@ func main() {
 			return
 		}
 	}
+	if len(os.Args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: mcmods-cn-backend [-object-check | -image-check]")
+		os.Exit(2)
+	}
 	app.Run()
 }
 
@@ -46,15 +52,18 @@ func objectCheck() error {
 	defer cancel()
 	cfg := config.Load()
 	if err := cfg.Validate(); err != nil {
-		return err
+		return errors.New("object_check_configuration_failed")
 	}
 	db, err := database.ConnectMaintenance(ctx, cfg)
 	if err != nil {
-		return err
+		return errors.New("object_check_database_connect_failed")
 	}
 	defer db.Close()
 	if err = database.VerifySchema(ctx, db); err != nil {
-		return err
+		return errors.New("object_check_database_schema_failed")
 	}
-	return httpapi.NewOSSMultipartCleanupWorker(cfg, db).ValidateBucketLifecycle(ctx)
+	if err = httpapi.NewOSSMultipartCleanupWorker(cfg, db).ValidateBucketLifecycle(ctx); err != nil {
+		return errors.New("object_check_bucket_" + httpapi.OSSFailureState(err))
+	}
+	return nil
 }

@@ -1002,44 +1002,51 @@ func ensurePlaceholderGameResourceTx(ctx context.Context, tx pgx.Tx, kindCode, r
 	if kindCode == "" || rawResourceID == "" || len(rawResourceID) > 255 {
 		return 0, errCatalogEditorReference
 	}
-	var existingID int64
-	err := tx.QueryRow(ctx, `select entity_id from game_resources
-		where kind_code=$1 and canonical_id=$2`, kindCode, rawResourceID).Scan(&existingID)
-	if err == nil {
-		return existingID, nil
+	findResource := func() (int64, error) {
+		var id int64
+		err := tx.QueryRow(ctx, `select entity_id from game_resources
+			where kind_code=$1 and canonical_id=$2`, kindCode, rawResourceID).Scan(&id)
+		return id, err
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return 0, err
+	if id, err := findResource(); !errors.Is(err, pgx.ErrNoRows) {
+		return id, err
 	}
 	family := kindCode
 	if separator := strings.LastIndex(kindCode, "."); separator >= 0 && separator+1 < len(kindCode) {
 		family = kindCode[separator+1:]
 	}
-	if _, err = tx.Exec(ctx, `insert into resource_kinds(code,family,user_visible)
+	if _, err := tx.Exec(ctx, `insert into resource_kinds(code,family,user_visible)
 		values($1,$2,true) on conflict(code) do nothing`, kindCode, family); err != nil {
 		return 0, err
 	}
 	identityKey := "placeholder:resource:" + sha256Hex([]byte(kindCode+"\x00"+strings.ToLower(rawResourceID)))
-	var entityID int64
-	if err = tx.QueryRow(ctx, `insert into catalog_entities(identity_key,entity_type,status)
-		values($1,'resource','placeholder')
-		on conflict(identity_key) do update set updated_at=now()
-		returning id`, identityKey).Scan(&entityID); err != nil {
-		return 0, err
-	}
 	namespace, resourcePath := "", rawResourceID
 	if separator := strings.Index(rawResourceID, ":"); separator > 0 {
 		namespace, resourcePath = rawResourceID[:separator], rawResourceID[separator+1:]
 	}
-	if _, err = tx.Exec(ctx, `insert into game_resources(
-		entity_id,kind_code,canonical_id,namespace,resource_path,resolved
-	) values($1,$2,$3,$4,$5,false)
-	on conflict(kind_code,canonical_id) do nothing`,
-		entityID, kindCode, rawResourceID, namespace, resourcePath); err != nil {
-		return 0, err
+	// The owner of a canonical resource may use a different identity key
+	// (e.g. a concurrent import). Roll back both the entity and its public
+	// ID reservation if either unique key is lost, then read the winner.
+	var entityID int64
+	err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+		err := sp.QueryRow(ctx, `select id from catalog_entities where identity_key=$1 for key share`, identityKey).Scan(&entityID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = sp.QueryRow(ctx, `insert into catalog_entities(identity_key,entity_type,status)
+				values($1,'resource','placeholder') on conflict(identity_key) do nothing returning id`, identityKey).Scan(&entityID)
+		}
+		if err != nil {
+			return err
+		}
+		return sp.QueryRow(ctx, `insert into game_resources(
+			entity_id,kind_code,canonical_id,namespace,resource_path,resolved
+		) values($1,$2,$3,$4,$5,false)
+		on conflict(kind_code,canonical_id) do nothing returning entity_id`,
+			entityID, kindCode, rawResourceID, namespace, resourcePath).Scan(&entityID)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return findResource()
 	}
-	if err = tx.QueryRow(ctx, `select entity_id from game_resources
-		where kind_code=$1 and canonical_id=$2`, kindCode, rawResourceID).Scan(&entityID); err != nil {
+	if err != nil {
 		return 0, err
 	}
 	return entityID, nil

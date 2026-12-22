@@ -25,7 +25,12 @@ func TestStartupMetricsIndependentOfDependencies(t *testing.T) {
 
 func TestGlobalMetricsLeadershipIntegration(t *testing.T) {
 	cfg, _ := integrationRuntimeConfig(t, "api")
-	db, err := pgxpool.New(t.Context(), cfg.DB.URL)
+	one, err := pgxpool.ParseConfig(cfg.DB.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one.MaxConns = 1
+	db, err := pgxpool.NewWithConfig(t.Context(), one)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +61,11 @@ func TestGlobalMetricsLeadershipIntegration(t *testing.T) {
 	a, stopA := start()
 	defer stopA()
 	wait(a)
+	probe, cancel := context.WithTimeout(t.Context(), time.Second)
+	if err := db.Ping(probe); err != nil {
+		t.Fatal("metrics starved a single-connection pool", err)
+	}
+	cancel()
 	b, stopB := start()
 	defer stopB()
 	time.Sleep(300 * time.Millisecond)
@@ -64,7 +74,7 @@ func TestGlobalMetricsLeadershipIntegration(t *testing.T) {
 	}
 	stopA()
 	wait(b)
-	if !strings.Contains(scrape(a), "mcmods_snapshot_up 0") {
+	if !strings.Contains(scrape(a), "mcmods_snapshot_up 0") || strings.Contains(scrape(a), "mcmods_global_") {
 		t.Fatal("released leader still advertising a current sample")
 	}
 }

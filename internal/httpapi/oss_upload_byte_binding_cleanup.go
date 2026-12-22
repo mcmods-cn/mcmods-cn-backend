@@ -74,7 +74,7 @@ func (s *Server) recoverOSSByteBindingAttempt(ctx context.Context) (bool, error)
 	}
 	defer tx.Rollback(ctx)
 	b := &ossUploadByteBinding{}
-	err = tx.QueryRow(ctx, `select id::text,run_token,sealed_source_key,stored_object_key,bucket,endpoint,region,use_cname from oss_upload_byte_bindings where status='preparing' and lease_expires_at<=clock_timestamp() order by lease_expires_at,id for update skip locked limit 1`).Scan(&b.ID, &b.Token, &b.SourceKey, &b.StoredKey, &b.cfg.Bucket, &b.cfg.Endpoint, &b.cfg.Region, &b.cfg.UseCName)
+	err = tx.QueryRow(ctx, `select id::text,run_token,sealed_source_key,stored_object_key,bucket,endpoint,region,use_cname from oss_upload_byte_bindings where status='preparing' and lease_expires_at<=statement_timestamp() order by lease_expires_at,id for update skip locked limit 1`).Scan(&b.ID, &b.Token, &b.SourceKey, &b.StoredKey, &b.cfg.Bucket, &b.cfg.Endpoint, &b.cfg.Region, &b.cfg.UseCName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}

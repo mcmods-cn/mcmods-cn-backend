@@ -290,23 +290,64 @@ func (c *Cache) ConsumeRateLimitPolicy(ctx context.Context, key string, redisLim
 // ConsumeRateLimitPolicyWithKeys reads both active windows atomically during
 // rotation. Switching the signing key cannot replenish the remaining quota.
 func (c *Cache) ConsumeRateLimitPolicyWithKeys(ctx context.Context, key QuotaKey, redisLimit, localFallbackLimit int, window time.Duration) RateLimitResult {
-	if c == nil || key.Current == "" {
-		return unavailableRateLimit(window)
-	}
-	if redisLimit <= 0 || window <= 0 {
-		return RateLimitResult{Allowed: true, Remaining: max(redisLimit-1, 0), Backend: "disabled"}
-	}
-	var localResult RateLimitResult
-	if !c.cfg.RateLimitFailClosed {
-		if localFallbackLimit <= 0 || localFallbackLimit > redisLimit {
-			localFallbackLimit = redisLimit
+	return c.ConsumeRateWindows(ctx, []RateWindow{{key, redisLimit, localFallbackLimit, window}})[0]
+}
+
+type RateWindow struct {
+	Key               QuotaKey
+	Limit, LocalLimit int
+	Window            time.Duration
+}
+
+// Charge every applicable dimension for each attempt, even on rejection.
+// Redis Cluster pipelines group commands by node. Each command keeps the
+// rotation pair atomic and uses the same slot validation as a single check.
+func (c *Cache) ConsumeRateWindows(ctx context.Context, checks []RateWindow) []RateLimitResult {
+	results := make([]RateLimitResult, len(checks))
+	for offset := 0; offset < len(checks); offset += 16 {
+		batch := checks[offset:min(offset+16, len(checks))]
+		var pipe redis.Pipeliner
+		if c != nil && c.redis != nil {
+			pipe = c.redis.Pipeline()
 		}
-		// A Redis outage must not reset attempts already seen on this replica.
-		localResult = c.consumeLocalRateLimitWithKeys(key, localFallbackLimit, window)
-	}
-	if redisKeys, valid := c.quotaRedisKeys("limit:", key); c.redis != nil && valid {
+		var commands [16]*redis.Cmd
 		started := time.Now()
-		result, err := c.redis.Eval(ctx, rateLimitWindow+"return {count,ttl}", redisKeys, max(1, window.Milliseconds())).Int64Slice()
+		for i, check := range batch {
+			key, window, limit := check.Key, check.Window, check.Limit
+			if c == nil || key.Current == "" {
+				results[offset+i] = unavailableRateLimit(window)
+				continue
+			}
+			if limit <= 0 || window <= 0 {
+				results[offset+i] = RateLimitResult{Allowed: true, Remaining: max(limit-1, 0), Backend: "disabled"}
+				continue
+			}
+			if !c.cfg.RateLimitFailClosed {
+				local := check.LocalLimit
+				if local <= 0 || local > limit {
+					local = limit
+				}
+				results[offset+i] = c.consumeLocalRateLimitWithKeys(key, local, window)
+			}
+			if keys, valid := c.quotaRedisKeys("limit:", key); pipe != nil && valid {
+				commands[i] = pipe.Eval(ctx, rateLimitWindow+"return {count,ttl}", keys, max(1, window.Milliseconds()))
+			}
+		}
+		if pipe != nil {
+			_, _ = pipe.Exec(ctx)
+		}
+		for i, check := range batch {
+			if c != nil && check.Key.Current != "" && check.Limit > 0 && check.Window > 0 {
+				results[offset+i] = c.windowResult(commands[i], started, check.Limit, check.Window, results[offset+i])
+			}
+		}
+	}
+	return results
+}
+
+func (c *Cache) windowResult(cmd *redis.Cmd, started time.Time, redisLimit int, window time.Duration, localResult RateLimitResult) RateLimitResult {
+	if cmd != nil {
+		result, err := cmd.Int64Slice()
 		// A missing expiry or corrupt counter cannot establish a known quota.
 		if err == nil && (len(result) != 2 || result[0] < 1 || result[1] < 0 || result[1] > maxRateLimitMillis) {
 			err = errors.New("invalid Redis rate limit window")

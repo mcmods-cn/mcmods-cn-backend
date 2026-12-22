@@ -5,7 +5,8 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"mcmods-cn-backend/internal/database"
+
 	"mcmods-cn-backend/internal/auditdata"
 	"mcmods-cn-backend/internal/config"
 	"os"
@@ -25,7 +26,7 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, config.Load().DB.ConnString())
+	pool, err := database.ConnectMaintenance(ctx, config.Load())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "invalid database configuration")
 		os.Exit(1)

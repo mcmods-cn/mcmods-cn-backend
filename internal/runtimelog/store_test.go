@@ -107,3 +107,14 @@ func BenchmarkStoreLongCompletedLine(b *testing.B) {
 		_, _ = store.Write(record)
 	}
 }
+
+func TestLegacyFailureRetainsSeverityAfterRedaction(t *testing.T) {
+	var out strings.Builder
+	bridge := legacyLogBridge{logger: slog.New(slog.NewTextHandler(&out, nil))}
+	if _, err := bridge.Write([]byte("database failed: postgres://user:sensitive-value@localhost/db")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "level=ERROR") || strings.Contains(out.String(), "sensitive-value") {
+		t.Fatalf("unsafe legacy log or lost severity: %q", out.String())
+	}
+}

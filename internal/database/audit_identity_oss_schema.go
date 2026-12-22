@@ -2,9 +2,9 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -25,47 +25,40 @@ func inspectAuditIdentityOSS(ctx context.Context, q schemaQueryer) (AuditIdentit
 	if state.Generation != schemaGeneration {
 		return state, fmt.Errorf("identity and OSS audit requires schema generation %d", schemaGeneration)
 	}
-	for table, column := range map[string]string{"oss_files": "source_hash_verified", "oss_object_deletion_outbox": "public_id", "oss_rehome_jobs": "public_id", "oss_multipart_sessions": "public_id"} {
-		var present bool
-		if err := q.QueryRow(ctx, `select exists(select 1 from information_schema.columns where table_schema='public' and table_name=$1 and column_name=$2)`, table, column).Scan(&present); err != nil {
-			return state, err
-		}
-		state.Columns[table+"."+column] = present
-		if present {
-			var dataType, nullable, defaultValue string
-			if err := q.QueryRow(ctx, `select data_type,is_nullable,coalesce(column_default,'') from information_schema.columns where table_schema='public' and table_name=$1 and column_name=$2`, table, column).Scan(&dataType, &nullable, &defaultValue); err != nil {
-				return state, err
-			}
-			if nullable != "NO" || (table == "oss_files" && (dataType != "boolean" || defaultValue != "false")) || (table != "oss_files" && (dataType != "text" || !strings.Contains(defaultValue, "new_public_id()"))) {
-				return state, fmt.Errorf("incompatible identity/OSS column definition: %s.%s", table, column)
-			}
-			if table != "oss_files" {
-				var unique bool
-				if err := q.QueryRow(ctx, `select exists(select 1 from pg_index index_row join pg_attribute attribute on attribute.attrelid=index_row.indrelid and attribute.attname=$2 where index_row.indrelid=to_regclass('public.'||$1) and index_row.indisunique and index_row.indisvalid and index_row.indisready and index_row.indpred is null and index_row.indexprs is null and index_row.indnkeyatts=1 and index_row.indkey[0]=attribute.attnum)`, table, column).Scan(&unique); err != nil {
-					return state, err
-				}
-				if !unique {
-					return state, fmt.Errorf("public OSS queue identity is missing its unique constraint: %s", table)
-				}
-			}
-		}
-
-	}
-	var storedHashPresent bool
-	if err := q.QueryRow(ctx, `select exists(select 1 from information_schema.columns where table_schema='public' and table_name='oss_files' and column_name='stored_sha256')`).Scan(&storedHashPresent); err != nil {
+	var raw []byte
+	if err := q.QueryRow(ctx, `with expected(tbl,col) as (values
+ ('oss_files','source_hash_verified'),('oss_files','stored_sha256'),('oss_object_deletion_outbox','public_id'),
+ ('oss_rehome_jobs','public_id'),('oss_multipart_sessions','public_id'))
+ select jsonb_object_agg(tbl||'.'||col,jsonb_build_array(a.attnum is not null,coalesce(a.attnotnull and case col
+ when 'source_hash_verified' then a.atttypid='bool'::regtype and pg_get_expr(d.adbin,d.adrelid)='false'
+ when 'stored_sha256' then a.atttypid='text'::regtype and pg_get_expr(d.adbin,d.adrelid)=$1
+ else a.atttypid='text'::regtype and pg_get_expr(d.adbin,d.adrelid) like '%new_public_id()%' end,false),
+ col<>'public_id' or exists(select from pg_index i where i.indrelid=a.attrelid and i.indisunique and i.indisvalid and i.indisready
+ and i.indpred is null and i.indnkeyatts=1 and i.indkey[0]=a.attnum)))
+ from expected left join pg_attribute a on a.attrelid=to_regclass('public.'||tbl) and a.attname=col and not a.attisdropped
+ left join pg_attrdef d on d.adrelid=a.attrelid and d.adnum=a.attnum`, "''::text").Scan(&raw); err != nil {
 		return state, err
 	}
-	state.Columns["oss_files.stored_sha256"] = storedHashPresent
-	if storedHashPresent {
-		var valid bool
-		if err := q.QueryRow(ctx, `select data_type='text' and is_nullable='NO' and column_default=$1 from information_schema.columns where table_schema='public' and table_name='oss_files' and column_name='stored_sha256'`, "''::text").Scan(&valid); err != nil {
-			return state, err
+	var checks map[string][3]bool
+	if err := json.Unmarshal(raw, &checks); err != nil {
+		return state, err
+	}
+	var failures []error
+	for key, ok := range checks {
+		state.Columns[key] = ok[0]
+		if !ok[0] {
+			continue
 		}
-		if !valid {
-			return state, errors.New("incompatible stored byte-hash column definition")
+		if !ok[1] {
+			failures = append(failures, fmt.Errorf("incompatible identity/OSS column definition: %s", key))
+		}
+		if !ok[2] {
+			failures = append(failures, fmt.Errorf("public OSS queue identity is missing its unique constraint: %s", key))
 		}
 	}
-
+	if len(failures) > 0 {
+		return state, errors.Join(failures...)
+	}
 	if state.Columns["oss_files.source_hash_verified"] {
 		if err := q.QueryRow(ctx, `select count(*) from public.oss_files where status='active' and not source_hash_verified`).Scan(&state.UnverifiedActiveFiles); err != nil {
 			return state, err

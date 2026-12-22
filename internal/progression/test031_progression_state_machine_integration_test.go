@@ -105,7 +105,21 @@ func TestTEST031ProgressionRewardsRolesVersionsAndFailureReplayIntegration(t *te
 		t.Fatal("successful progression commit retained a stale permission-version cache entry")
 	}
 
-	cache.Set(ctx, concurrentCacheKey, []byte("stale-again"), time.Minute)
+	stable, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := syncTrackRole(ctx, stable, concurrentUserID, trackCode, 2); err != nil || changed {
+		stable.Rollback(ctx)
+		t.Fatal("replaced unchanged role", changed, err)
+	}
+	if err = stable.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if version := test031PermissionVersion(t, ctx, pool, concurrentUserID); version != concurrentVersion+1 {
+		t.Fatal("no-op role sync wrote permissions", version)
+	}
+	cache.Set(ctx, concurrentCacheKey, []byte("current-version"), time.Minute)
 	if _, exists := cache.Get(ctx, concurrentCacheKey); !exists {
 		t.Fatal("could not re-prime TEST031 permission-version cache")
 	}
@@ -117,8 +131,8 @@ func TestTEST031ProgressionRewardsRolesVersionsAndFailureReplayIntegration(t *te
 	if version := test031PermissionVersion(t, ctx, pool, concurrentUserID); version != concurrentVersion+1 {
 		t.Fatalf("completed replay changed permission version to %d", version)
 	}
-	if _, exists := cache.Get(ctx, concurrentCacheKey); exists {
-		t.Fatal("completed replay did not invalidate its activity user's version cache")
+	if value, exists := cache.Get(ctx, concurrentCacheKey); !exists || string(value) != "current-version" {
+		t.Fatal("completed replay invalidated an unchanged permission version")
 	}
 
 	if _, err := pool.Exec(ctx, `update task_definitions set status='disabled' where id=$1`, concurrentTaskID); err != nil {

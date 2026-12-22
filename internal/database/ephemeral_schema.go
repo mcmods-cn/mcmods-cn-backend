@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -54,22 +55,16 @@ func InstallEphemeralSchema(ctx context.Context, db *pgxpool.Pool) error {
 	qualifyFunctions := ephemeralSchemaFunctionQualifier(namespace, functionNames)
 	for _, raw := range statements {
 		statement := ephemeralTableDeclarationPattern.ReplaceAllString(raw, "create temporary table")
-		statement = strings.ReplaceAll(statement, "on public.%I", "on %I")
+		statement = strings.ReplaceAll(statement, "on public.%I", "on "+namespace+".%I")
+		statement = strings.ReplaceAll(statement, "column_info.table_schema='public'", "column_info.table_schema='"+namespace+"'")
 		statement = strings.ReplaceAll(statement, "namespace_row.nspname='public'", "namespace_row.oid=pg_my_temp_schema()")
 		statement = qualifyFunctions(statement)
 		if _, err = tx.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("install ephemeral schema generation %d: %w", schemaGeneration, err)
 		}
 	}
-	if _, err = tx.Exec(ctx, `create temporary table schema_metadata (
-		singleton boolean primary key default true check(singleton),
-		generation integer not null,
-		installed_at timestamptz not null default now()
-	)`); err != nil {
-		return fmt.Errorf("create ephemeral schema metadata: %w", err)
-	}
-	if _, err = tx.Exec(ctx, `insert into schema_metadata(singleton,generation) values(true,$1)`, schemaGeneration); err != nil {
-		return fmt.Errorf("record ephemeral schema generation: %w", err)
+	if err = installTestMetadata(ctx, tx, namespace, statements); err != nil {
+		return err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit ephemeral schema generation: %w", err)
@@ -184,4 +179,18 @@ func DropEphemeralSchema(ctx context.Context, db *pgxpool.Pool) error {
 		return fmt.Errorf("restore schema search path: %w", err)
 	}
 	return nil
+}
+
+func installTestMetadata(ctx context.Context, tx pgx.Tx, namespace string, statements []string) error {
+	ddl := strings.Replace(schemaMetadataDDL, "table schema_metadata", "table "+pgx.Identifier{namespace, "schema_metadata"}.Sanitize(), 1)
+	if _, err := tx.Exec(ctx, ddl); err != nil {
+		return err
+	}
+	fingerprint, err := catalogFingerprint(ctx, tx, namespace)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `insert into schema_metadata(singleton,generation,definition_fingerprint,catalog_fingerprint,admin_bootstrapped)
+ values(true,$1,$2,$3,false)`, schemaGeneration, definitionFingerprint(statements), fingerprint)
+	return err
 }

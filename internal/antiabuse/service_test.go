@@ -143,3 +143,23 @@ func TestNetworkAndClientSignals(t *testing.T) {
 		t.Fatal("client signal classification is incorrect")
 	}
 }
+
+func TestDecisionStatePriority(t *testing.T) {
+	now := time.Now()
+	profile := accountProfile{RestrictionChallengeEnd: now.Add(time.Hour)}
+	cfg := DefaultSettings()
+	for _, c := range []struct {
+		passed, down, admin bool
+		score               int
+		code                string
+	}{
+		{false, false, false, 0, "challenge_required"}, {true, false, false, 0, "challenge_passed"},
+		{false, true, false, 0, "moderation_required"}, {false, false, true, 0, "administrator_allowed"},
+		{false, false, true, cfg.DenyThreshold, "request_denied"},
+	} {
+		d := resolveDecision(profile, cfg, Evaluation{Administrator: c.admin, Now: now}, c.score, nil, c.passed, c.down)
+		if d.Code != c.code {
+			t.Errorf("decision %v got %s", c, d.Code)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package antiabuse
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -74,5 +75,42 @@ func TestExpensiveReadBudgetAlsoAppliesToHumanClients(t *testing.T) {
 	result := service.ExpensiveReadLimit(context.Background(), "mod-content-graph", "198.51.100.8", 3, time.Minute)
 	if !result.Allowed {
 		t.Fatal("independent expensive-read scope shared a budget")
+	}
+}
+
+type failingLookup struct{ fakeResolver }
+
+func (f failingLookup) LookupAddr(context.Context, string) ([]string, error) {
+	return nil, errors.New("temporary DNS failure")
+}
+func TestTemporaryDNSFailureHasShortTTL(t *testing.T) {
+	ip := "192.0.2.205"
+	suffix := []string{".crawler.test"}
+	key := ip + "\x00" + suffix[0]
+	crawlerDNSCache.Lock()
+	delete(crawlerDNSCache.values, key)
+	crawlerDNSCache.Unlock()
+	s := crawlerTestService(failingLookup{})
+	defer s.Close(context.Background())
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if s.verifySearchEngineDNS(cancelled, ip, suffix) {
+		t.Fatal("cancelled lookup accepted")
+	}
+	crawlerDNSCache.Lock()
+	_, ok := crawlerDNSCache.values[key]
+	crawlerDNSCache.Unlock()
+	if ok || s.verifySearchEngineDNS(t.Context(), ip, suffix) {
+		t.Fatal("cancelled or failed cached as success")
+	}
+	s.resolver = fakeResolver{reverse: map[string][]string{ip: {"valid.crawler.test."}}, forward: map[string][]string{"valid.crawler.test": {ip}}}
+	if s.verifySearchEngineDNS(t.Context(), ip, suffix) {
+		t.Fatal("negative storm not throttled")
+	}
+	now = now.Add(16 * time.Second)
+	if !s.verifySearchEngineDNS(t.Context(), ip, suffix) {
+		t.Fatal("transient error poisoned long cache")
 	}
 }

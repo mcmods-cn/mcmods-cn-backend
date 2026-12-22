@@ -43,6 +43,7 @@ func (r *applicationRuntime) canClaim() bool {
 }
 
 type runtimeInitializationError struct {
+	Stage         string
 	Component     string
 	Code          string
 	PublicMessage string
@@ -75,9 +76,9 @@ func waitForApplicationRuntime(ctx context.Context, cfg config.Config, availabil
 		}
 		failedAttempts++
 		failure := runtimeInitializationFailure(err)
-		availability.reportIssue(failure.Component, failure.Code, failure.PublicMessage)
+		availability.replaceStartupIssue(failure.Component, failure.Code, failure.PublicMessage)
 		delay := jitterRetry(runtimeRetryDelay(failedAttempts))
-		slog.Error("backend initialization failed", "component", failure.Component, "error_code", failure.Code, "attempt", failedAttempts, "retry", delay)
+		slog.Error("backend initialization failed", "component", failure.Component, "stage", failure.Stage, "class", database.RedactedError("startup", failure.Err).Error(), "error_code", failure.Code, "attempt", failedAttempts, "retry", delay)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -127,7 +128,7 @@ func initializeApplicationRuntime(ctx context.Context, cfg config.Config) (*appl
 
 	var err error
 	if r.db, err = database.ConnectRuntime(ctx, cfg); err != nil {
-		return nil, &runtimeInitializationError{Component: "database", Code: "database_unavailable", PublicMessage: "database is unavailable", Err: err}
+		return nil, &runtimeInitializationError{Stage: "connect", Component: "database", Code: "database_unavailable", PublicMessage: "database is unavailable", Err: err}
 	}
 	if err = database.PrepareSchema(ctx, r.db, cfg.DB.SchemaMode); err != nil {
 		return nil, databaseInitializationError("check application database baseline", err)
@@ -290,13 +291,14 @@ func (r *applicationRuntime) registerWorkers(cfg config.Config, search *searchin
 	consumer("project_update_notifications", httpapi.NewProjectUpdateNotificationWorker(db, queueClient, r.cache).Start)
 	schedule("outbox", func(ctx context.Context) { queue.NewOutboxDispatcher(db, queueClient).Start(ctx) })
 	schedule("search-index", searchindex.NewWorker(db, search).Start)
+	schedule("retention", func(ctx context.Context) { apiServer.StartRetention(ctx) })
 	schedule("maintenance", func(ctx context.Context) { httpapi.NewMaintenanceWorker(apiServer).Start(ctx) })
 	return group
 }
 
 func databaseInitializationError(action string, err error) error {
 	return &runtimeInitializationError{
-		Component: "database", Code: "database_initialization_failed",
+		Stage: action, Component: "database", Code: "database_initialization_failed",
 		PublicMessage: "database initialization failed", Err: fmt.Errorf("%s: %w", action, err),
 	}
 }

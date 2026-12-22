@@ -125,6 +125,18 @@ func TestOperatorInterruptedUpgradeRollsBackBeforeRetryIntegration(t *testing.T)
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// Finish the independently durable concurrent build before opening an old
+	// snapshot. PostgreSQL waits for old snapshots at the end of CREATE INDEX
+	// CONCURRENTLY, so holding one during preparation would mask the ALTER.
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = prepareOperationColumns(ctx, conn, 174)
+	conn.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
 	barrier, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)

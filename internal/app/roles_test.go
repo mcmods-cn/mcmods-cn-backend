@@ -30,7 +30,7 @@ func TestRoleRegistration(t *testing.T) {
 			r := &applicationRuntime{api: httpapi.NewProbeServer(cfg)}
 			names := r.registerWorkers(cfg, nil).Names()
 			want := map[string]bool{"oss-health": true, "nats-reload": true, "unread": role != "worker", "search-reader": role == "api"}
-			for _, name := range []string{"multipart", "minecraft-versions", "server-probes", "popularity", "oss-deletion", "oss-rehome", "log-retention", "levels", "crawler", "automation", "activity-retention", "dead-letters", "outbox", "search-index", "maintenance"} {
+			for _, name := range []string{"multipart", "minecraft-versions", "server-probes", "popularity", "oss-deletion", "oss-rehome", "log-retention", "levels", "crawler", "automation", "activity-retention", "dead-letters", "outbox", "search-index", "retention", "maintenance"} {
 				want[name] = role != "api"
 			}
 			for _, task := range queue.DefaultTaskConfigs() {
@@ -267,5 +267,19 @@ func TestWorkerRuntimeStartsAndQuiescesIntegration(t *testing.T) {
 	}
 	if err = r.db.Ping(ctx); err != nil {
 		t.Fatalf("pool closed before service buffers: %v", err)
+	}
+}
+
+func TestStartupIssuesReplaceRecoveredStage(t *testing.T) {
+	h := newAvailabilityHandler(config.Config{})
+	h.replaceStartupIssue("db", "connect", "unavailable")
+	first := h.issues["db"].Since
+	h.replaceStartupIssue("db", "connect", "retry")
+	if !first.Equal(h.issues["db"].Since) {
+		t.Fatal("failure age reset")
+	}
+	h.replaceStartupIssue("oss", "lifecycle", "unavailable")
+	if len(h.issues) != 1 || h.issues["oss"].Code != "lifecycle" {
+		t.Fatal("recovered stage remained unhealthy", h.issues)
 	}
 }

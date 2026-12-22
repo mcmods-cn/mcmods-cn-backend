@@ -9,16 +9,17 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/repairbackup"
 	"os"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/httpapi"
 )
 
 func readPlan(path string) (httpapi.OSSByteMaintenancePlan, error) {
 	var plan httpapi.OSSByteMaintenancePlan
-	f, err := os.Open(path)
+	f, err := repairbackup.OpenPrivate(path)
 	if err != nil {
 		return plan, err
 	}
@@ -27,7 +28,7 @@ func readPlan(path string) (httpapi.OSSByteMaintenancePlan, error) {
 	if err != nil {
 		return plan, err
 	}
-	if !stat.Mode().IsRegular() || stat.Mode().Perm()&0077 != 0 || stat.Size() > 1<<20 {
+	if !stat.Mode().IsRegular() || stat.Size() > 1<<20 {
 		return plan, errors.New("plan must be a private regular file of at most1MiB")
 	}
 	decoder := json.NewDecoder(io.LimitReader(f, 1<<20))
@@ -82,13 +83,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "database confirmation does not match reviewed plan")
 		os.Exit(1)
 	}
-	reportFile, err := os.OpenFile(*reportPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	reportFile, err := repairbackup.CreatePrivate(*reportPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "report must be a new private writable file")
 		os.Exit(1)
 	}
 	cfg := config.Load()
-	pool, err := pgxpool.New(context.Background(), cfg.DB.ConnString())
+	pool, err := database.ConnectMaintenance(context.Background(), cfg)
 	if err != nil {
 		reportFile.Close()
 		fmt.Fprintln(os.Stderr, "invalid database configuration")

@@ -64,13 +64,13 @@ func TestVerifiedBackupDeclarationChecksActualBytesAndExactTarget(t *testing.T) 
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256(data))
 	target := strings.Repeat("a", 64)
-	if _, err := verifiedBackup(path, digest, target, target); err != nil {
+	if _, err := verifiedBackup(t.Context(), path, digest, target, target); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := verifiedBackup(path, digest, strings.Repeat("b", 64), target); err == nil {
+	if _, err := verifiedBackup(t.Context(), path, digest, strings.Repeat("b", 64), target); err == nil {
 		t.Fatal("backup declaration for a different database target must reject")
 	}
-	if _, err := verifiedBackup(path, strings.Repeat("0", 64), target, target); err == nil {
+	if _, err := verifiedBackup(t.Context(), path, strings.Repeat("0", 64), target, target); err == nil {
 		t.Fatal("actual backup checksum mismatch must reject")
 	}
 }

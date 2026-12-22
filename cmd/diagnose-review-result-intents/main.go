@@ -7,12 +7,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"mcmods-cn-backend/internal/database"
 	"os"
 	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+
 	"mcmods-cn-backend/internal/auditdiag"
 	"mcmods-cn-backend/internal/config"
 )
@@ -33,6 +34,10 @@ func run() error {
 	schema := flag.String("schema", "public", "exact reviewed schema")
 	showSQL := flag.Bool("sql", false, "print SELECT for review without connecting")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
 	if *showSQL {
 		fmt.Println(auditdiag.ReviewResultsSQL)
 		return nil
@@ -54,7 +59,7 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, config.Load().DB.ConnString())
+	pool, err := database.ConnectMaintenance(ctx, config.Load())
 	if err != nil {
 		return errors.New("database configuration unavailable")
 	}

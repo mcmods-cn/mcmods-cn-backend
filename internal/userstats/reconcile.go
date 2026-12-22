@@ -10,6 +10,8 @@ import (
 )
 
 type Options struct {
+	AfterID      int64
+	Progress     func(int, int64)
 	UserPublicID string
 	BatchSize    int
 }
@@ -40,7 +42,7 @@ func Reconcile(ctx context.Context, db *pgxpool.Pool, options Options) (int, err
 		return 1, nil
 	}
 	processed := 0
-	lastUserID := int64(0)
+	lastUserID := options.AfterID
 	for {
 		rows, queryErr := db.Query(ctx, `select id from users where id>$1 order by id limit $2`, lastUserID, options.BatchSize)
 		if queryErr != nil {
@@ -69,6 +71,9 @@ func Reconcile(ctx context.Context, db *pgxpool.Pool, options Options) (int, err
 			}
 			processed++
 			lastUserID = userID
+			if options.Progress != nil {
+				options.Progress(processed, lastUserID)
+			}
 		}
 	}
 }
@@ -85,15 +90,13 @@ func reconcileUser(ctx context.Context, db *pgxpool.Pool, userID int64) error {
 	if _, err = tx.Exec(ctx, reconcileUserLockSQL, userID); err != nil {
 		return err
 	}
+	batch := &pgx.Batch{}
 	for _, statement := range contentFactStatements {
-		if _, err = tx.Exec(ctx, statement, userID); err != nil {
-			return err
-		}
+		batch.Queue(statement, userID)
 	}
-	if _, err = tx.Exec(ctx, activityDailyBackfillSQL, userID); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, activityTotalReconcileSQL, userID); err != nil {
+	batch.Queue(activityDailyBackfillSQL, userID)
+	batch.Queue(activityTotalReconcileSQL, userID)
+	if err = tx.SendBatch(ctx, batch).Close(); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -104,21 +107,31 @@ const reconcileUserLockSQL = `select 1 from users where id=$1 for update`
 var contentFactStatements = []string{
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at)
 	 select 'mod',project_code,submitted_by,review_status,true,created_at from mods where submitted_by=$1
-	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()`,
+	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()
+ where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
+ is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at)
 	 select 'modpack',public_id,submitted_by,review_status,true,created_at from modpacks where submitted_by=$1
-	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()`,
+	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()
+ where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
+ is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at)
 	 select project_type,public_id,submitted_by,review_status,true,created_at from simple_projects where submitted_by=$1
-	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()`,
+	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()
+ where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
+ is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at)
 	 select 'server',public_id,submitted_by,review_status,true,created_at from minecraft_servers where submitted_by=$1
-	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()`,
+	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()
+ where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
+ is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at,deleted_at)
 	 select kind,public_id,author_id,review_status,status='active',created_at,case when status='deleted' then updated_at end
 	 from community_posts where author_id=$1
 	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,
-	 current_exists=excluded.current_exists,deleted_at=excluded.deleted_at,updated_at=now()`,
+	 current_exists=excluded.current_exists,deleted_at=excluded.deleted_at,updated_at=now()
+ where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
+ is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 }
 
 const activityDailyBackfillSQL = `with per_action_sources as (
@@ -158,7 +171,9 @@ on conflict(user_id,stat_date) do update set
 	create_count=excluded.create_count,delete_count=excluded.delete_count,
 	markdown_added_bytes=excluded.markdown_added_bytes,markdown_deleted_bytes=excluded.markdown_deleted_bytes,
 	action_counts=excluded.action_counts,first_activity_at=excluded.first_activity_at,
-	last_activity_at=excluded.last_activity_at,updated_at=now()`
+	last_activity_at=excluded.last_activity_at,updated_at=now()
+ where (user_statistics_daily.action_count,user_statistics_daily.view_count,user_statistics_daily.edit_count,user_statistics_daily.create_count,user_statistics_daily.delete_count,user_statistics_daily.markdown_added_bytes,user_statistics_daily.markdown_deleted_bytes,user_statistics_daily.action_counts,user_statistics_daily.first_activity_at,user_statistics_daily.last_activity_at)
+ is distinct from (excluded.action_count,excluded.view_count,excluded.edit_count,excluded.create_count,excluded.delete_count,excluded.markdown_added_bytes,excluded.markdown_deleted_bytes,excluded.action_counts,excluded.first_activity_at,excluded.last_activity_at)`
 
 const activityTotalReconcileSQL = `insert into user_statistics_totals(user_id,action_count,view_count,edit_count,create_count,delete_count,
 	markdown_added_bytes,markdown_deleted_bytes,action_counts,first_activity_at,last_activity_at,last_edit_at,last_comment_at)
@@ -190,4 +205,6 @@ on conflict(user_id) do update set action_count=excluded.action_count,view_count
 	edit_count=excluded.edit_count,create_count=excluded.create_count,delete_count=excluded.delete_count,
 	markdown_added_bytes=excluded.markdown_added_bytes,markdown_deleted_bytes=excluded.markdown_deleted_bytes,
 	action_counts=excluded.action_counts,first_activity_at=excluded.first_activity_at,last_activity_at=excluded.last_activity_at,
-	last_edit_at=excluded.last_edit_at,last_comment_at=excluded.last_comment_at,updated_at=now()`
+	last_edit_at=excluded.last_edit_at,last_comment_at=excluded.last_comment_at,updated_at=now()
+ where (user_statistics_totals.action_count,user_statistics_totals.view_count,user_statistics_totals.edit_count,user_statistics_totals.create_count,user_statistics_totals.delete_count,user_statistics_totals.markdown_added_bytes,user_statistics_totals.markdown_deleted_bytes,user_statistics_totals.action_counts,user_statistics_totals.first_activity_at,user_statistics_totals.last_activity_at,user_statistics_totals.last_edit_at,user_statistics_totals.last_comment_at)
+ is distinct from (excluded.action_count,excluded.view_count,excluded.edit_count,excluded.create_count,excluded.delete_count,excluded.markdown_added_bytes,excluded.markdown_deleted_bytes,excluded.action_counts,excluded.first_activity_at,excluded.last_activity_at,excluded.last_edit_at,excluded.last_comment_at)`

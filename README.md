@@ -63,7 +63,7 @@ go test -race -p 1 ./internal/queue ./internal/querycache -count=1
 
 ## 数据库安装、发布和恢复
 
-在已确认用途的 PostgreSQL 18.6 空库配置服务端环境。当前基线为 generation 175。从同一提交构建维护程序 `go build -o db-initialize ./cmd/db-initialize`。生产环境在单独的 Job 中使用具备 DDL 权限的账号执行 `./db-initialize -timeout 30m`，完成后再启动 API 与 Worker。命令沿用应用配置校验，默认时限为 2 分钟。首次安装 DDL、必需权限和禁用密码登录的系统身份共用一个事务。对同一代库重复执行会复核结构，保留账号、授权与业务数据。
+在已确认用途的 PostgreSQL 18.6 空库配置服务端环境。当前基线为 generation 177。参阅[升级、逻辑恢复与数据保留](docs/database-177.md)。从同一提交构建维护程序 `go build -o db-initialize ./cmd/db-initialize`。生产环境在单独的 Job 中使用具备 DDL 权限的账号执行 `./db-initialize -timeout 30m`，完成后再启动 API 与 Worker。命令独立检查数据库配置，默认时限为 2 分钟。首次安装 DDL、必需权限和禁用密码登录的系统身份共用一个事务。对同一代库重复执行会复核结构，保留账号、授权与业务数据。
 
 服务设置 `DB_SCHEMA_MODE=verify` 时，启动过程在只读事务内检查 `public.schema_metadata` 唯一行、代际、DDL 定义指纹和实时目录指纹。空库或任一项不符时拒绝接流。单机开发默认 `auto`，允许在空库安装。两种启动模式都不会升级旧库。独立命令不继承服务启动模式，传 `-verify` 可仅做上述只读校验，此时禁止同时使用 `-bootstrap-admin`。活动清理、日志保留和搜索重建等任务需要 PostgreSQL 直连或能保持同一后端会话的连接代理。
 
@@ -82,7 +82,7 @@ go run ./cmd/db-initialize -verify
 go run ./cmd/db-initialize --bootstrap-admin
 ```
 
-`--bootstrap-admin` 可在空库直接执行，已有安装只能成功一次。部署配置在操作结束后撤掉初始密码。重启保留管理员变更过的权限、账号状态和站点设置。[功能与验证台账](docs/governance.md#当前版本与验收) · [数据库函数恢复](docs/database-function-repair.md)
+先执行 `db-initialize` 安装或升级，再使用 `--bootstrap-admin`。该选项只在已核验的当前代库上创建首位管理员，且只能成功一次。部署配置在操作结束后撤掉初始密码。重启保留管理员变更过的权限、账号状态和站点设置。[功能与验证台账](docs/governance.md#当前版本与验收) · [数据库函数恢复](docs/database-function-repair.md)
 
 将与源码配对的 PostgreSQL 备份恢复到隔离空库，再以目标库的 `DATABASE_URL` 运行配套版本的 `go run ./cmd/db-initialize -verify` 复核版本和结构指纹。备份和恢复的参数使用 `pg_dump --format=custom --no-owner --no-privileges` 和 `pg_restore --single-transaction --exit-on-error --no-owner --no-privileges`。恢复后核对样本业务记录，并校对独立托管的数据库授权、对象版本、密钥版本和队列进度，再接入应用。回退时保留与对应源码版本配套的镜像和快照。[实库恢复验收](docs/governance.md#当前版本与验收) · [对象生命周期](docs/oss-object-layout.md)
 

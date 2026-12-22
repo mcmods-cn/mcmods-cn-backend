@@ -25,12 +25,17 @@ func TestSessionTokenRoundTripAndRandomIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	payload, e := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+	var fields map[string]any
+	if e != nil || json.Unmarshal(payload, &fields) != nil || len(fields) != 5 || fields["email"] != nil || fields["username"] != nil {
+		t.Fatal("session payload contains profile fields")
+	}
 	parsed, err := ParseToken(secret, token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if parsed.PublicSubject != first.PublicSubject || parsed.SessionID != first.SessionID ||
-		parsed.AuthVersion != first.AuthVersion || parsed.Username != first.Username || parsed.Email != first.Email ||
+		parsed.AuthVersion != first.AuthVersion || parsed.Username != "" || parsed.Email != "" ||
 		parsed.IssuedAt != first.IssuedAt || parsed.ExpiresAt != first.ExpiresAt {
 		t.Fatalf("parsed claims = %#v, want %#v", parsed, first)
 	}

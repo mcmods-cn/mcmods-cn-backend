@@ -118,6 +118,7 @@ type Evaluation struct {
 }
 
 type Decision struct {
+	fingerprint derivedContent
 	// A source ID is assigned only when evaluation issues a new restriction.
 	restrictionSource string
 	Outcome           Outcome        `json:"outcome"`

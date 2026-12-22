@@ -14,12 +14,14 @@ import (
 var errCatalogImportArtifactState = errors.New("catalog import artifact state changed")
 
 type modExportUploadAsset struct {
-	ObjectKey   string
-	Original    string
-	Digest      string
-	ContentType string
-	ByteLength  int64
-	Data        []byte
+	ObjectKey     string
+	Original      string
+	Digest        string
+	ContentType   string
+	ByteLength    int64
+	Data          []byte
+	Width, Height int
+	Reused        bool
 }
 
 // registerCatalogImportArtifacts records both the pending OSS file and its
@@ -41,6 +43,11 @@ func (s *Server) registerCatalogImportArtifacts(
 	}
 	byObjectKey := make(map[string]modExportUploadAsset, len(assets))
 	for _, asset := range assets {
+		if asset.Width > 0 || asset.Height > 0 {
+			if asset.ContentType != "image/png" || asset.Width < 1 || asset.Height < 1 || asset.ByteLength != int64(len(asset.Data)) || sha256Hex(asset.Data) != asset.Digest {
+				return nil, errors.New("catalog media digest or dimensions invalid")
+			}
+		}
 		asset.ObjectKey = strings.TrimSpace(asset.ObjectKey)
 		if asset.ObjectKey == "" || asset.Digest == "" || asset.ByteLength < 0 || asset.ContentType == "" {
 			return nil, errors.New("catalog import artifact metadata is incomplete")
@@ -70,6 +77,18 @@ func (s *Server) registerCatalogImportArtifacts(
 	for _, objectKey := range objectKeys {
 		asset := byObjectKey[objectKey]
 		var fileID int64
+		if asset.Width > 0 && uploaderID > 0 {
+			fileID, err = reuseCatalogMedia(ctx, tx, cfg, jobID, runToken, uploaderID, source, asset)
+			if err != nil {
+				return nil, err
+			}
+			if fileID > 0 {
+				asset.Reused = true
+				byObjectKey[objectKey] = asset
+				result[objectKey] = fileID
+				continue
+			}
+		}
 		err = tx.QueryRow(ctx, `insert into oss_files(
 			bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
 			content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
@@ -83,8 +102,8 @@ func (s *Server) registerCatalogImportArtifacts(
 				join oss_files file on file.id=artifact.oss_file_id
 				where artifact.job_id=$1 and artifact.run_token=$2 and artifact.object_key=$3
 				  and artifact.status='planned' and file.status='pending'
-				  and file.sha256=$4 and file.size_bytes=$5 and file.content_type=$6`,
-				jobID, runToken, objectKey, asset.Digest, asset.ByteLength, asset.ContentType).Scan(&fileID)
+				  and file.sha256=$4 and file.size_bytes=$5 and file.content_type=$6 and file.bucket=$7 and file.endpoint=$8 and file.uploader_id is not distinct from $9`,
+				jobID, runToken, objectKey, asset.Digest, asset.ByteLength, asset.ContentType, cfg.Bucket, cfg.Endpoint, nullableUserID(uploaderID)).Scan(&fileID)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, fmt.Errorf("catalog import artifact object key is already owned: %s", objectKey)
 			}
@@ -96,10 +115,18 @@ func (s *Server) registerCatalogImportArtifacts(
 			values($1,$2,$3,$4) on conflict(job_id,run_token,object_key) do nothing`, jobID, runToken, objectKey, fileID); err != nil {
 			return nil, err
 		}
+		if asset.Width > 0 {
+			if _, err = tx.Exec(ctx, `insert into catalog_media_keys(file_id,encoder,width,height,digest) values($1,$2,$3,$4,$5) on conflict(file_id) do nothing`, fileID, catalogPNGEncoder, asset.Width, asset.Height, asset.Digest); err != nil {
+				return nil, err
+			}
+		}
 		result[objectKey] = fileID
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+	for i := range assets {
+		assets[i].Reused = byObjectKey[assets[i].ObjectKey].Reused
 	}
 	return result, nil
 }

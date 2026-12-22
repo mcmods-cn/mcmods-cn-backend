@@ -88,7 +88,10 @@ func TestProofChallengePersistsCompleteStateWithoutMetadataUpdateIntegration(t *
 			nonce, answerHash == service.challengeAnswerHash(nonce, answer), status)
 	}
 	input.ChallengeProof = challenge.ID + ":" + answer
-	passed, available := service.verifyChallenge(ctx, input, sessionHash, ipHash)
+	passed, available, storageErr := service.verifyChallenge(ctx, input, sessionHash, ipHash)
+	if storageErr != nil {
+		t.Fatal(storageErr)
+	}
 	if !passed || !available {
 		t.Fatalf("complete proof challenge passed=%t available=%t", passed, available)
 	}

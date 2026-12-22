@@ -142,6 +142,12 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "读取 OSS 配置失败，原配置未更改")
 		return
 	}
+	if payload.Bucket != "" && payload.Endpoint != "" {
+		if err = reserveLocationPrefix(r.Context(), tx, current, &payload); err != nil {
+			writeAPIError(w, 503, "oss_namespace_unavailable", "无法确认存储位置的独立路径，原配置未更改", 0, nil)
+			return
+		}
+	}
 	if payload.AccessKeySecret == "" {
 		payload.AccessKeySecret = current.AccessKeySecret
 	}

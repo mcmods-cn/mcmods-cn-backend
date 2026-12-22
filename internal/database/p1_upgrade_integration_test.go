@@ -153,7 +153,7 @@ func installPriorSchema(t *testing.T, ctx context.Context, tx pgx.Tx, generation
 	if _, err := tx.Exec(ctx, schemaMetadataDDL); err != nil {
 		t.Fatal(err)
 	}
-	prior, err := catalogFingerprint(ctx, tx, "public")
+	prior, err := catalogFingerprintVersion(ctx, tx, "public", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,5 +190,23 @@ func TestGeneration173UpgradeAddsReportIndexesAndEmailFanoutsIntegration(t *test
 		and to_regclass('broadcast_email_fanouts') is not null from schema_metadata`,
 		schemaGeneration, definitionFingerprint(schemaInstallationStatements())).Scan(&installed); err != nil || !installed {
 		t.Fatalf("installation complete=%t err=%v", installed, err)
+	}
+}
+
+func TestFrozenInstallInputs(t *testing.T) {
+	for _, item := range []struct {
+		gen        int
+		statements []string
+		expected   string
+	}{
+		{172, generation172Statements(), generation172Definition},
+		{173, generation173Statements(), generation173Definition},
+		{174, generation174Statements(), generation174Definition},
+		{175, append(generation174Statements(), generation175UpgradeStatements()...), "0abc51409db422697e4e350450e4293c6dcdaf84c3d04eda1d6791515471c988"},
+		{176, generation176Baseline(), generation176Definition},
+	} {
+		if fp := definitionFingerprint(item.statements); fp != item.expected {
+			t.Errorf("changed definition %d: %s", item.gen, fp)
+		}
 	}
 }

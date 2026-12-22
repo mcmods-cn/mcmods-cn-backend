@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -14,7 +15,9 @@ const generation173Definition = "74b34a554c133d608e5da561ec4ee999c3e31482759c94c
 
 const generation174Definition = "118bc25e51ba1af11cc59a9bf395712bde07b660fffc52f086157a6ae93761fd"
 
-func generation175UpgradeStatements() []string {
+func generation175UpgradeStatements() []string { return taskAndSectionDDL() }
+
+func taskAndSectionDDL() []string {
 	return []string{
 		`alter table ai_tasks add column if not exists retry_of_task_uid text`,
 		`create unique index if not exists idx_ai_tasks_business_retry on ai_tasks(retry_of_task_uid) where retry_of_task_uid is not null`,
@@ -44,7 +47,9 @@ func generation175UpgradeStatements() []string {
 	}
 }
 
-func generation174UpgradeStatements() []string {
+func generation174UpgradeStatements() []string { return commentContextAndFanoutDDL() }
+
+func commentContextAndFanoutDDL() []string {
 	return []string{
 		`create index idx_comments_report_context_before on comments(target_type,target_id,coalesce(target_version_id,0),created_at desc,id)
 			where status in ('published','deleted')`,
@@ -89,6 +94,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 		statements = generation174UpgradeStatements()
 	case 174:
 		expected = generation174Definition
+	case 176:
+		expected = generation176Definition
 	case 175:
 		expected = "0abc51409db422697e4e350450e4293c6dcdaf84c3d04eda1d6791515471c988"
 	default:
@@ -98,7 +105,18 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	if definition != expected {
 		return fmt.Errorf("database schema generation %d definition is incompatible with generation %d", generation, schemaGeneration)
 	}
-	current, err := catalogFingerprint(ctx, tx, "public")
+	var staged bool
+	if generation < 176 {
+		if err := tx.QueryRow(ctx, `select to_regclass('public.operation_backfill') is not null`).Scan(&staged); err != nil {
+			return err
+		}
+	}
+	if staged {
+		if err := tx.QueryRow(ctx, `select fingerprint from operation_backfill where singleton and phase='ready'`).Scan(&recorded); err != nil {
+			return err
+		}
+	}
+	current, err := fingerprintCatalog(ctx, tx, "public", staged, staged)
 	if err != nil {
 		return err
 	}
@@ -108,19 +126,47 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	if generation < 175 {
 		statements = append(statements, generation175UpgradeStatements()...)
 	}
-	// Only verified pre-176 databases lack these columns. New installations
-	// get the complete outbox in the original CREATE TABLE.
-	statements = append(statements,
-		`alter table nats_outbox add column operation_id text, add column delivery_id text not null default '',
- add column consumed_at timestamptz, add column check_after timestamptz`,
-		`update nats_outbox set operation_id=event_id`,
-		`alter table nats_outbox alter column operation_id set not null, add check(operation_id<>''),add unique(subject,operation_id)`,
-	)
-	statements = append(statements, generation176Statements()...)
+	if generation < 176 {
+		if !staged {
+			return fmt.Errorf("outbox preparation incomplete")
+		}
+		statements = append(statements,
+			`drop trigger operation_dual_write on nats_outbox`, `drop trigger operation_dual_write on dead_letter_events`,
+			`drop function prepare_operation_identity()`,
+			`alter table nats_outbox alter column operation_id set not null,add constraint nats_outbox_subject_operation_id_key unique using index pending_operation_identity`,
+			`alter table nats_outbox drop constraint operation_present`,
+			`alter table dead_letter_events alter column operation_id set not null`,
+			`alter table dead_letter_events drop constraint operation_present`,
+			`drop table operation_backfill`)
+		for _, statement := range generation176Statements() {
+			if strings.HasPrefix(statement, "alter table dead_letter_events") || strings.HasPrefix(statement, "update dead_letter_events") {
+				continue
+			}
+			statements = append(statements, statement)
+		}
+	}
+	statements = append(statements, `drop index if exists idx_fk_community_post_project_refs_community_post_proj_cefd4ba1,
+ idx_fk_community_post_resource_refs_community_post_res_f5cb87dc,idx_fk_simple_project_parent_refs_simple_project_paren_4a05d95c,
+ idx_fk_user_drafts_user_drafts_user_id_fkey_283a2c58`)
+	statements = append(statements, coreSchemaStatements()...)
+	statements = append(statements, currentForeignKeyIndexes())
 	for index, statement := range statements {
 		if _, err = tx.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("upgrade schema generation %d statement %d: %w", generation, index+1, err)
 		}
+	}
+	// A pre-anchor database may itself be a logical restore. Resolve source
+	// snapshots once while the operator has the migration lock.
+	if err = rebaseNotificationReceipts(ctx, tx); err != nil {
+		return err
+	}
+	var codes, kinds []string
+	for _, p := range seedPermissions {
+		codes = append(codes, p.Code)
+		kinds = append(kinds, p.AccessType)
+	}
+	if _, err = tx.Exec(ctx, `update permissions p set access_type=v.kind from unnest($1::text[],$2::text[]) v(code,kind) where p.code=v.code and p.access_type<>v.kind`, codes, kinds); err != nil {
+		return err
 	}
 	current, err = catalogFingerprint(ctx, tx, "public")
 	if err != nil {

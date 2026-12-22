@@ -1,6 +1,24 @@
 package database
 
+import "strings"
+
 func schemaInstallationStatements() []string {
+	// This manifest builds the current catalog directly. No release-specific
+	// migration chain, old FK planner, data repairs or operation backfill.
+	statements := installationDomains(baselineSchemaStatements())
+	statements = append(statements, ReviewAuthorizationStatements()...)
+	statements = append(statements, communityP1UpgradeStatements()...)
+	statements = append(statements, catalogP1RepairStatements()...)
+	statements = append(statements, creatorRenameSearchStatements()...)
+	statements = append(statements, commentContextAndFanoutDDL()...)
+	statements = append(statements, taskAndSectionDDL()...)
+	statements = append(statements, deliveryAndJobDDL()...)
+	statements = append(statements, coreSchemaStatements()...)
+	return append(freshDefinitions(statements), currentForeignKeyIndexes())
+}
+
+// Frozen input to the last pre-177 release.
+func generation176Baseline() []string {
 	statements := baseInstallationStatements(baselineSchemaStatements())
 	statements = append(statements, generation173UpgradeStatements()...)
 	statements = append(statements, generation174UpgradeStatements()...)
@@ -22,6 +40,10 @@ func generation172Statements() []string {
 }
 
 func baseInstallationStatements(baseline []string) []string {
+	return append(installationDomains(baseline), foreignKeyIndexStatement())
+}
+
+func installationDomains(baseline []string) []string {
 	statements := append([]string(nil), baseline...)
 	statements = append(statements, catalogImportArtifactSchemaStatements()...)
 	statements = append(statements, catalogSchemaStatements()...)
@@ -60,9 +82,14 @@ func baseInstallationStatements(baseline []string) []string {
 	statements = append(statements, stickerReferenceSchemaStatements()...)
 	statements = append(statements, notificationVisibilitySchemaStatements()...)
 	statements = append(statements, OSSUploadByteBindingSchemaStatements()...)
-	return append(statements, foreignKeyIndexStatement())
+	return statements
 }
 
+func currentForeignKeyIndexes() string {
+	return strings.Replace(foreignKeyIndexStatement(), "index_row.indexprs is null", `exists(select from pg_class idx join pg_am am on am.oid=idx.relam where idx.oid=index_row.indexrelid and am.amname='btree')`, 1)
+}
+
+// Historical definition. The prefix test is shared with the current planner.
 func foreignKeyIndexStatement() string {
 	return `do $$
 	declare

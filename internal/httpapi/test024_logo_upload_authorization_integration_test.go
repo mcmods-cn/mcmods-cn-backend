@@ -105,7 +105,14 @@ func TestTEST024LogoDelegationIsOpaqueScopedExpiringAndSessionBoundIntegration(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(encoded, []byte(parent.SessionID)) || bytes.Contains(encoded, []byte(parent.PublicSubject)) || bytes.Contains(encoded, []byte(parent.Email)) {
+	var email string
+	if err = pool.QueryRow(ctx, `select email from users where id=$1`, userID).Scan(&email); err != nil || email == "" {
+		t.Fatal("missing identity fixture", err)
+	}
+	if parent.Email != "" || parent.Username != "" {
+		t.Fatal("session exposes profile fields")
+	}
+	if bytes.Contains(encoded, []byte(parent.SessionID)) || bytes.Contains(encoded, []byte(parent.PublicSubject)) || bytes.Contains(encoded, []byte(email)) {
 		t.Fatal("opaque credential exposes session or user facts")
 	}
 	request(credential, "", "", http.MethodGet, "/api/v1/admin/config/general/logo-upload-access", http.StatusNoContent)

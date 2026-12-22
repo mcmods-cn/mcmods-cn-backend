@@ -169,8 +169,14 @@ func TestCommunityCoverApprovalAndDraftCompletionReplayIntegration(t *testing.T)
 	if err := f.db.QueryRow(f.ctx, `select count(*) from user_drafts where user_id=$1 and submitted_at is not null`, owner).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("completed records=%d error=%v", count, err)
 	}
+	if _, err := f.db.Exec(f.ctx, `update user_drafts set completion_key=null where user_id=$1`, owner); err == nil || !strings.Contains(err.Error(), "immutable completion identity") {
+		t.Fatalf("cleared a marked completion: %v", err)
+	}
 	// A surviving historical copy still represents this submission after the marked copy is removed.
-	if _, err := f.db.Exec(f.ctx, `update user_drafts set completion_key=null where user_id=$1`, owner); err != nil {
+	if _, err := f.db.Exec(f.ctx, `with removed as (
+		delete from user_drafts where user_id=$1 and completion_key is not null returning *
+	) insert into user_drafts(user_id,draft_key,project_key,kind,edit_url,payload,change_request_id,submitted_status,submitted_at,expires_at)
+	  select user_id,draft_key,project_key,kind,edit_url,payload,change_request_id,submitted_status,submitted_at,expires_at from removed`, owner); err != nil {
 		t.Fatal(err)
 	}
 	f.require(t, f.editor, op.method, op.route, op.body, http.StatusOK)
