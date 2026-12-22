@@ -2,6 +2,16 @@ package database
 
 func searchProjectionsStatements() []string {
 	return []string{
+		`create table search_index_collections (
+          collection_name text primary key,
+          collection_kind text not null,
+          schema_version integer not null check(schema_version>0),
+          previous_target text not null default '',
+          phase text not null check(phase in ('building','activating','active','retired')),
+          updated_at timestamptz not null default now()
+        )`,
+		`create unique index search_one_activation on search_index_collections(collection_kind) where phase='activating'`,
+		`create index search_retired_collections on search_index_collections(updated_at) where phase='retired'`,
 		`drop trigger trg_search_mod_identifiers on mod_identifiers`,
 		`drop trigger trg_search_mod_loaders on mod_loader_compatibilities`,
 		`drop trigger trg_search_mod_tags on mod_tags`,

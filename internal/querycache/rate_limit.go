@@ -3,7 +3,9 @@ package querycache
 import (
 	"context"
 	"errors"
+	"hash/crc32"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -12,6 +14,14 @@ import (
 type QuotaKey struct {
 	Current  string
 	Previous string
+	bucket   string
+}
+
+// Use a coarse, non-secret bucket of the canonical identity. Rotating
+// either HMAC does not move a live window. Never retain the input here.
+func (k QuotaKey) WithBucket(identity string) QuotaKey {
+	k.bucket = strconv.Itoa(int(crc32.ChecksumIEEE([]byte(identity)) % 256))
+	return k
 }
 
 func (k QuotaKey) WithPrefix(prefix string) QuotaKey {
@@ -19,6 +29,9 @@ func (k QuotaKey) WithPrefix(prefix string) QuotaKey {
 		k.Previous = prefix + k.Previous
 	} else {
 		k.Previous = ""
+	}
+	if k.bucket != "" {
+		k.bucket = prefix + k.bucket
 	}
 	k.Current = prefix + k.Current
 	return k
@@ -29,10 +42,17 @@ func (c *Cache) quotaRedisKeys(prefix string, k QuotaKey) ([]string, bool) {
 	if !valid {
 		return nil, false
 	}
+	bucket := prefix + k.bucket
+	if c.cfg.Mode == "cluster" {
+		active = c.bucketKey(prefix+k.Current, bucket)
+	}
 	if k.Previous == "" || k.Previous == k.Current {
 		return []string{active}, true
 	}
 	previous, valid := c.redisKey(prefix + k.Previous)
+	if c.cfg.Mode == "cluster" {
+		previous = c.bucketKey(prefix+k.Previous, bucket)
+	}
 	return []string{active, previous}, valid && previous != active
 }
 

@@ -133,9 +133,10 @@ func TestCreatorRenameRefreshesBoundProjectDocumentsIntegration(t *testing.T) {
 		values('author','Previous author','previous author','approved');
 		insert into mods(project_code,slug,primary_name,review_status) values('rename001','rename-mod','Mod','approved');
 		insert into modpacks(slug,primary_name,review_status) values('rename-pack','Pack','approved');
-		insert into content_creator_bindings(subject_type,subject_id,creator_id,status)
+		insert into simple_projects(project_type,slug,primary_name,review_status) values('plugin','rename-plugin','Plugin','approved');
+ insert into content_creator_bindings(subject_type,subject_id,creator_id,status)
 		select route.entity_type,route.internal_id,creator.id,'approved' from public_routes route cross join creators creator
-		where route.entity_type in ('mod','modpack') and creator.name='Previous author'`); err != nil {
+		where route.entity_type in ('mod','modpack','plugin') and creator.name='Previous author'`); err != nil {
 		t.Fatal(err)
 	}
 	provider := newTEST030Typesense(t)
@@ -152,17 +153,20 @@ func TestCreatorRenameRefreshesBoundProjectDocumentsIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		var pending int
-		if err := pool.QueryRow(ctx, `select count(*) from search_index_queue where document_type in ('mod','modpack')`).Scan(&pending); err != nil || pending != 0 {
+		if err := pool.QueryRow(ctx, `select count(*) from search_index_queue where document_type in ('mod','modpack','simple_project')`).Scan(&pending); err != nil || pending != 0 {
 			t.Fatalf("pending project documents %d, err=%v", pending, err)
 		}
 		provider.mutex.Lock()
 		defer provider.mutex.Unlock()
 		documents := provider.collections[provider.aliases[client.Alias("projects")]]
-		if len(documents) != 2 {
+		if len(documents) != 3 {
 			t.Fatalf("project documents=%v", documents)
 		}
 		for id, document := range documents {
 			names, ok := document["creators"].([]any)
+			if want == "" && ok && len(names) == 0 {
+				continue
+			}
 			if !ok || len(names) != 1 || names[0] != want {
 				t.Errorf("project %s authors=%v, want %q", id, names, want)
 			}
@@ -173,4 +177,14 @@ func TestCreatorRenameRefreshesBoundProjectDocumentsIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkProjectDocuments("Current author")
+	for _, status := range []string{"rejected", "pending", "approved", "revoked"} {
+		if _, err := pool.Exec(ctx, `update content_creator_bindings set status=$1`, status); err != nil {
+			t.Fatal(err)
+		}
+		if status == "approved" {
+			checkProjectDocuments("Current author")
+		} else {
+			checkProjectDocuments("")
+		}
+	}
 }

@@ -359,7 +359,7 @@ func (s *Server) updateUserProfileSettings(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	s.cache.Delete(r.Context(), publicUserCardCacheKey(claims.Subject))
+	s.cache.Delete(r.Context(), publicUserCardCacheKey(claims.Subject, baseRevisionID))
 	settings, err := s.loadUserProfileSettings(r.Context(), claims.Subject)
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "PROFILE_SETTINGS_REFRESH_FAILED", "用户设置已保存，请重新加载用户设置", 0,

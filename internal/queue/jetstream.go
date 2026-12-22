@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+
 	"mcmods-cn-backend/internal/config"
 )
 
@@ -17,6 +18,7 @@ var ErrStreamDrift = errors.New("JetStream configuration drift")
 func advisorySubject(stream string) string {
 	return "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES." + stream + ".>"
 }
+
 func streamPolicies(cfg config.NATSConfig) ([]nats.StreamConfig, error) {
 	j := cfg.JetStream
 	if err := j.ValidateLimits(); err != nil {
@@ -41,6 +43,7 @@ func streamPolicies(cfg config.NATSConfig) ([]nats.StreamConfig, error) {
 	dead.MaxBytes = j.DeadLetterMaxBytes
 	return []nats.StreamConfig{main, dead}, nil
 }
+
 func validateStream(info *nats.StreamInfo, w nats.StreamConfig) error {
 	a := info.Config
 	got, want := slices.Clone(a.Subjects), slices.Clone(w.Subjects)
@@ -54,7 +57,7 @@ func validateStream(info *nats.StreamInfo, w nats.StreamConfig) error {
 		{"storage", a.Storage, w.Storage}, {"replicas", a.Replicas, w.Replicas}, {"retention", a.Retention, w.Retention}, {"discard", a.Discard, w.Discard},
 		{"maxBytes", a.MaxBytes, w.MaxBytes}, {"maxAge", a.MaxAge, w.MaxAge}, {"duplicates", a.Duplicates, w.Duplicates},
 		{"maxMsgs", a.MaxMsgs, int64(-1)}, {"maxMsgsPerSubject", a.MaxMsgsPerSubject, int64(-1)}, {"maxMsgSize", a.MaxMsgSize, int32(-1)},
-		{"sealed", a.Sealed, false}, {"discardNewPerSubject", a.DiscardNewPerSubject, false},
+		{"noAck", a.NoAck, false}, {"sealed", a.Sealed, false}, {"discardNewPerSubject", a.DiscardNewPerSubject, false},
 	} {
 		if pair.actual != pair.expected {
 			drift = append(drift, fmt.Sprintf("%s=%v expected %v", pair.name, pair.actual, pair.expected))
@@ -74,9 +77,11 @@ func validateStream(info *nats.StreamInfo, w nats.StreamConfig) error {
 	}
 	return nil
 }
+
 func initializeJetStream(conn *nats.Conn, cfg config.NATSConfig) (nats.JetStreamContext, error) {
 	return preflightJetStream(conn, NormalizeConfig(cfg), true)
 }
+
 func preflightJetStream(conn *nats.Conn, cfg config.NATSConfig, create bool) (nats.JetStreamContext, error) {
 	js, err := conn.JetStream(nats.MaxWait(3 * time.Second))
 	if err != nil {
@@ -166,6 +171,7 @@ func (c *Client) StreamUsage(ctx context.Context) *StreamUsage {
 	}
 	return usage
 }
+
 func streamSample(info *nats.StreamInfo) *StreamUsage {
 	return &StreamUsage{Replicas: info.Config.Replicas, Name: info.Config.Name, CapacityState: streamCapacityState(info), Messages: info.State.Msgs, Bytes: info.State.Bytes,
 		MaxBytes: info.Config.MaxBytes, MaxMessages: info.Config.MaxMsgs, MaxAgeSeconds: int64(info.Config.MaxAge / time.Second),

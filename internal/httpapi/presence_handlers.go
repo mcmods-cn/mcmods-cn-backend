@@ -77,13 +77,13 @@ func (s *Server) touchSitePresence(w http.ResponseWriter, r *http.Request) {
 func (s *Server) presenceIdentity(userID int64, ip, userAgent string) (token, visitor string, source querycache.QuotaKey) {
 	if userID > 0 {
 		visitor = "user:" + strconv.FormatInt(userID, 10)
-		return "", visitor, querycache.QuotaKey{Current: visitor}
+		return "", visitor, querycache.QuotaKey{Current: visitor}.WithBucket(visitor)
 	}
 	token, visitor, source.Current = anonymousPresenceIdentity(s.cfg.AntiAbuse.HMACSecret, ip, userAgent, "")
 	if previous := s.cfg.AntiAbuse.HMACSecretPrevious; previous != "" {
 		_, _, source.Previous = anonymousPresenceIdentity(previous, ip, userAgent, "")
 	}
-	return token, visitor, source
+	return token, visitor, source.WithBucket(strings.TrimSpace(ip))
 }
 
 func anonymousPresenceIdentity(secret, clientIP, userAgent, _ string) (token, fingerprint, source string) {

@@ -194,10 +194,11 @@ func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim mi
 		}
 		return tx.Commit(ctx)
 	}
+	playersOnline, playersMax := result.PlayerSample()
 	if _, err = tx.Exec(ctx, `insert into minecraft_server_status_samples(
 		server_id,online,latency_ms,players_online,players_max,minecraft_version,protocol
 	) values($1,true,$2,$3,$4,$5,$6)`, serverID, result.LatencyMS,
-		result.PlayersOnline, result.PlayersMax, result.MinecraftVersion, result.Protocol); err != nil {
+		playersOnline, playersMax, result.MinecraftVersion, result.Protocol); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `update minecraft_servers set

@@ -294,7 +294,8 @@ func (s *Server) recordContentRouteView(ctx context.Context, r *http.Request, ta
 	}
 	viewerHash := sha256.Sum256([]byte(viewerIdentity.Current))
 	pageHash := sha256.Sum256([]byte(pageKey))
-	deduplicationKey := querycache.QuotaKey{Current: hex.EncodeToString(viewerHash[:8])}
+	deduplicationKey := viewerIdentity
+	deduplicationKey.Current = hex.EncodeToString(viewerHash[:8])
 	if viewerIdentity.Previous != "" {
 		previousHash := sha256.Sum256([]byte(viewerIdentity.Previous))
 		deduplicationKey.Previous = hex.EncodeToString(previousHash[:8])

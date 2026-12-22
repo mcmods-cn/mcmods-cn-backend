@@ -20,7 +20,7 @@ func TestRawJSONStringUTF16PreservesSurrogates(t *testing.T) {
 }
 
 func TestDecodeForgeOptimizedWritesFinalPartialByte(t *testing.T) {
-	decoded, err := decodeForgeOptimized([]uint16{2, 0, 0x41})
+	decoded, err := decodeForgeOptimized([]uint16{2, 0, 0x41, 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,5 +71,16 @@ func TestParseForgeStringChannelVersion(t *testing.T) {
 	}
 	if got := mods[0].Channels[0].Version; got != "ALLOWVANILLA" {
 		t.Fatalf("channel version = %q", got)
+	}
+}
+
+func TestForgeSizeAndPaddingAreExact(t *testing.T) {
+	for _, units := range [][]uint16{{2, 0, 0x41}, {1, 0, 0x41, 0}, {1, 0, 0x141}, {0, 128}, {0, 0, 0}, {1, 0, 0x8001}} {
+		if _, err := decodeForgeOptimized(units); err == nil {
+			t.Errorf("accepted %v", units)
+		}
+	}
+	if b, err := decodeForgeOptimized([]uint16{2, 0, 0x41, 1}); err != nil || !bytes.Equal(b, []byte{0x41, 0x80}) {
+		t.Fatal(b, err)
 	}
 }

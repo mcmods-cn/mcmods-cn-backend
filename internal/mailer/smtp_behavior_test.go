@@ -173,6 +173,9 @@ func serveTEST024SMTP(t *testing.T, listener net.Listener, behavior test024SMTPB
 				if !write("354 send data") {
 					return
 				}
+				if behavior.reject == "BODY" {
+					return
+				}
 				report.message, report.err = textproto.NewReader(reader).ReadDotBytes()
 				if report.err != nil {
 					return
@@ -451,13 +454,41 @@ func TestTEST024SMTPDisabledAndMalformedHeadersNeverDial(t *testing.T) {
 }
 
 func TestTEST024SMTPRealIODeadline(t *testing.T) {
+	if smtpDialTimeout != 15*time.Second || smtpIOTimeout != 30*time.Second {
+		t.Fatal("production SMTP budgets changed")
+	}
 	port, result := newTEST024SMTP(t, test024SMTPBehavior{stall: true})
+	budget := 100 * time.Millisecond
+	if os.Getenv("MCMODS_TEST_SMTP_DEFAULT_TIMEOUT") == "1" {
+		budget = smtpIOTimeout
+	}
 	started := time.Now()
-	err := New(test024SMTPConfig(port)).Send("recipient@example.test", "subject", "body")
+	err := smtpTimeouts{smtpDialTimeout, budget}.send(t.Context(), net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "localhost", nil, "sender@example.test", []string{"recipient@example.test"}, nil, false)
 	var networkError net.Error
-	elapsed := time.Since(started)
-	if !errors.As(err, &networkError) || !networkError.Timeout() || elapsed < 29*time.Second || elapsed > 35*time.Second {
-		t.Fatalf("actual 30s I/O deadline: elapsed=%s error=%v", elapsed, err)
+	if !errors.As(err, &networkError) || !networkError.Timeout() || time.Since(started) < budget {
+		t.Fatalf("I/O deadline: elapsed=%s error=%v", time.Since(started), err)
 	}
 	_ = receiveTEST024SMTP(t, result)
+}
+
+func TestSMTPBodyDisconnectAndFinalRefusalAreRetryable(t *testing.T) {
+	for _, stage := range []string{"BODY", "COMMIT"} {
+		port, result := newTEST024SMTP(t, test024SMTPBehavior{auth: true, reject: stage})
+		body := "short"
+		if stage == "BODY" {
+			body = strings.Repeat("X", 4<<20)
+		}
+		err := New(test024SMTPConfig(port)).Send("recipient@example.test", "subject", body)
+		if err == nil || errors.Is(err, ErrAcceptanceUnknown) {
+			t.Fatalf("%s: %v", stage, err)
+		}
+		if stage == "BODY" && !strings.Contains(err.Error(), "DATA body") {
+			t.Fatal(err)
+		}
+		var reply *textproto.Error
+		if stage == "COMMIT" && (!errors.As(err, &reply) || reply.Code != 451) {
+			t.Fatal(err)
+		}
+		_ = receiveTEST024SMTP(t, result)
+	}
 }

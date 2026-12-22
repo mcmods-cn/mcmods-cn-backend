@@ -50,8 +50,14 @@ type publicCardMetrics struct {
 	Values map[string]int64 `json:"values"`
 }
 
-func publicUserCardCacheKey(userID int64) string {
-	return fmt.Sprintf("user-card:metrics:v1:%d", userID)
+// Read the revision with the public slots. A failed Redis invalidation or
+// a concurrent fill cannot make a pre-commit card visible under a new revision.
+func publicUserCardCacheKey(userID int64, revision *int64) string {
+	var version int64
+	if revision != nil {
+		version = *revision
+	}
+	return fmt.Sprintf("user-card:metrics:v2:%d:%d", userID, version)
 }
 
 func normalizePublicCardSlots(values []string) ([]string, error) {
@@ -84,9 +90,10 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 	var status string
 	var slots []string
 	var showOnline bool
-	err := s.db.QueryRow(r.Context(), `select account.id,account.status,account.show_online_status,account.username,account.avatar_url,account.public_card_stat_slots
+	var revision *int64
+	err := s.db.QueryRow(r.Context(), `select account.id,account.status,account.show_online_status,account.username,account.avatar_url,account.public_card_stat_slots,account.profile_revision_id
 		from public_routes route join users account on account.id=route.internal_id
-		where route.public_id=$1 and route.entity_type='user'`, publicID).Scan(&userID, &status, &showOnline, &response.Username, &response.AvatarURL, &slots)
+		where route.public_id=$1 and route.entity_type='user'`, publicID).Scan(&userID, &status, &showOnline, &response.Username, &response.AvatarURL, &slots, &revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusBadRequest, "用户 ID 不正确")
 		return
@@ -108,7 +115,7 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 	}
 	var raw []byte
 	if s.cache.Config().UserCardCacheEnabled {
-		raw, err = s.cache.GetOrLoadTTL(r.Context(), publicUserCardCacheKey(userID), s.cache.Config().UserCardTTL, loader)
+		raw, err = s.cache.GetOrLoadTTL(r.Context(), publicUserCardCacheKey(userID, revision), s.cache.Config().UserCardTTL, loader)
 	} else {
 		raw, err = loader(r.Context())
 	}
@@ -122,7 +129,7 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 	}
 	var cached publicCardMetrics
 	if err = json.Unmarshal(raw, &cached); err != nil {
-		s.cache.Delete(r.Context(), publicUserCardCacheKey(userID))
+		s.cache.Delete(r.Context(), publicUserCardCacheKey(userID, revision))
 		writeError(w, http.StatusServiceUnavailable, "failed to decode user card cache")
 		return
 	}

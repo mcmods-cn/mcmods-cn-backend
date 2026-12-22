@@ -27,6 +27,7 @@ type test015ChangingResolver struct {
 func (r *test015ChangingResolver) LookupSRV(context.Context, string, string, string) (string, []*net.SRV, error) {
 	return "", nil, errors.New("owned fixture has no SRV")
 }
+
 func (r *test015ChangingResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -569,7 +570,15 @@ func TestTEST015MillionRegistryCountOverConfigurationTCP(t *testing.T) {
 		if err := packet.writePacket(7, payload.Bytes()); err != nil {
 			return err
 		}
-		return packet.writePacket(3, nil)
+		// A malformed registry must terminate the session immediately. Do
+		// not depend on a racing write of a second packet to a closed socket.
+		if err := packet.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			return err
+		}
+		if _, err := packet.reader.ReadByte(); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("expected immediate disconnect, got %v", err)
+		}
+		return nil
 	}, nil)
 	if err != nil || !result.Online || result.ModListComplete || len(result.Mods) != 0 || !strings.Contains(result.DetectionDiagnostic, "count") {
 		t.Fatalf("hostile count did not fail closed at actual TCP parser: %+v err=%v", result, err)

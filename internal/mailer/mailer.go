@@ -112,13 +112,22 @@ func ParseMailbox(value string) (*mail.Address, error) {
 }
 
 func sendSMTP(ctx context.Context, addr string, host string, auth smtp.Auth, from string, to []string, msg []byte, requireTLS bool) error {
-	connection, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", addr)
+	return smtpTimeouts{smtpDialTimeout, smtpIOTimeout}.send(ctx, addr, host, auth, from, to, msg, requireTLS)
+}
+
+const smtpDialTimeout = 15 * time.Second
+const smtpIOTimeout = 30 * time.Second
+
+type smtpTimeouts struct{ dial, io time.Duration }
+
+func (b smtpTimeouts) send(ctx context.Context, addr, host string, auth smtp.Auth, from string, to []string, msg []byte, requireTLS bool) error {
+	connection, err := (&net.Dialer{Timeout: b.dial}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
-	if err = connection.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+	if err = connection.SetDeadline(time.Now().Add(b.io)); err != nil {
 		_ = connection.Close()
 		return err
 	}
@@ -161,7 +170,8 @@ func sendSMTP(ctx context.Context, addr string, host string, auth smtp.Auth, fro
 		return err
 	}
 	if _, err := writer.Write(msg); err != nil {
-		return errors.Join(ErrAcceptanceUnknown, err)
+		// DotWriter only sends the terminating line on Close. Abort the socket without closing the writer.
+		return fmt.Errorf("SMTP DATA body: %w", err)
 	}
 	if err := writer.Close(); err != nil {
 		var reply *textproto.Error

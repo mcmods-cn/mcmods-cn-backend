@@ -399,10 +399,10 @@ func (s *Server) createMinecraftServer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	playersOnline, playersMax := probe.PlayerSample()
 	if _, err = tx.Exec(r.Context(), `insert into minecraft_server_status_samples(
 		server_id,online,latency_ms,players_online,players_max,minecraft_version,protocol
-	) values($1,true,$2,$3,$4,$5,$6)`, serverID, probe.LatencyMS, probe.PlayersOnline,
-		probe.PlayersMax, probe.MinecraftVersion, probe.Protocol); err != nil {
+	) values($1,true,$2,$3,$4,$5,$6)`, serverID, probe.LatencyMS, playersOnline, playersMax, probe.MinecraftVersion, probe.Protocol); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存服务器状态失败")
 		return
 	}

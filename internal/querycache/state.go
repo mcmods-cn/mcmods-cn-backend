@@ -28,33 +28,15 @@ func (c *Cache) TouchUserPresence(ctx context.Context, userID int64, sessionHash
 		ttl = 150 * time.Second
 	}
 	c.metrics.presenceWrites.Add(1)
-	c.mu.Lock()
-	entries := c.pruneUserPresenceLocked(now.Add(-ttl))
-	if _, exists := c.userPresence[userID][sessionHash]; !exists && entries >= maxLocalPresenceEntries {
-		// This is only the bounded, approximate local fallback. Redis remains
-		// authoritative and authentication/session lifetime is not changed.
-		var oldestUser int64
-		var oldestSession string
-		var oldest time.Time
-		for candidateUser, candidates := range c.userPresence {
-			for candidateSession, seenAt := range candidates {
-				if oldestUser == 0 || seenAt.Before(oldest) {
-					oldestUser, oldestSession, oldest = candidateUser, candidateSession, seenAt
-				}
-			}
-		}
-		delete(c.userPresence[oldestUser], oldestSession)
-		if len(c.userPresence[oldestUser]) == 0 {
-			delete(c.userPresence, oldestUser)
-		}
-	}
+	c.presenceMu.Lock()
+	c.sessions.touch(presenceKey{userID, sessionHash}, now, now.Add(-ttl), c.dropSession)
 	sessions := c.userPresence[userID]
 	if sessions == nil {
 		sessions = make(map[string]time.Time)
 		c.userPresence[userID] = sessions
 	}
 	sessions[sessionHash] = now
-	c.mu.Unlock()
+	c.presenceMu.Unlock()
 	if c.redis == nil || !c.cfg.PresenceEnabled {
 		c.metrics.localFallbacks.Add(1)
 		return
@@ -87,14 +69,11 @@ func (c *Cache) RemoveUserPresence(ctx context.Context, userID int64, sessionHas
 	if ttl <= 0 {
 		ttl = 150 * time.Second
 	}
-	c.mu.Lock()
-	if sessions := c.userPresence[userID]; sessions != nil {
-		delete(sessions, sessionHash)
-		if len(sessions) == 0 {
-			delete(c.userPresence, userID)
-		}
-	}
-	c.mu.Unlock()
+	c.presenceMu.Lock()
+	k := presenceKey{userID, sessionHash}
+	c.sessions.remove(k)
+	c.dropSession(k)
+	c.presenceMu.Unlock()
 	if c.redis == nil || !c.cfg.PresenceEnabled {
 		return
 	}
@@ -146,8 +125,8 @@ func (c *Cache) UsersOnline(ctx context.Context, userIDs []int64, now time.Time,
 	}
 	c.metrics.localFallbacks.Add(1)
 	cutoff := now.Add(-ttl)
-	c.mu.Lock()
-	c.pruneUserPresenceLocked(cutoff)
+	c.presenceMu.Lock()
+	c.sessions.prune(cutoff, maxLocalPresenceEntries, c.dropSession)
 	for _, userID := range userIDs {
 		for _, seenAt := range c.userPresence[userID] {
 			if !seenAt.Before(cutoff) {
@@ -156,24 +135,8 @@ func (c *Cache) UsersOnline(ctx context.Context, userIDs []int64, now time.Time,
 			}
 		}
 	}
-	c.mu.Unlock()
+	c.presenceMu.Unlock()
 	return result
-}
-
-func (c *Cache) pruneUserPresenceLocked(cutoff time.Time) int {
-	entries := 0
-	for userID, sessions := range c.userPresence {
-		for session, seenAt := range sessions {
-			if seenAt.Before(cutoff) {
-				delete(sessions, session)
-			}
-		}
-		if len(sessions) == 0 {
-			delete(c.userPresence, userID)
-		}
-		entries += len(sessions)
-	}
-	return entries
 }
 
 func (c *Cache) TouchChatPresence(ctx context.Context, userID, conversationID int64, ttl time.Duration) {
@@ -185,23 +148,10 @@ func (c *Cache) TouchChatPresence(ctx context.Context, userID, conversationID in
 	}
 	now := time.Now()
 	expiresAt := now.Add(ttl)
-	c.mu.Lock()
-	var oldestUser int64
-	var oldestExpiry time.Time
-	for candidateUser, entry := range c.chatPresence {
-		if !now.Before(entry.expiresAt) {
-			delete(c.chatPresence, candidateUser)
-			continue
-		}
-		if oldestUser == 0 || entry.expiresAt.Before(oldestExpiry) {
-			oldestUser, oldestExpiry = candidateUser, entry.expiresAt
-		}
-	}
-	if _, exists := c.chatPresence[userID]; !exists && len(c.chatPresence) >= maxLocalPresenceEntries {
-		delete(c.chatPresence, oldestUser)
-	}
+	c.presenceMu.Lock()
+	c.chats.touch(presenceKey{id: userID}, expiresAt, now, func(k presenceKey) { delete(c.chatPresence, k.id) })
 	c.chatPresence[userID] = chatPresenceEntry{conversationID: conversationID, expiresAt: expiresAt}
-	c.mu.Unlock()
+	c.presenceMu.Unlock()
 	if c.redis == nil || !c.cfg.PresenceEnabled {
 		c.metrics.localFallbacks.Add(1)
 		return
@@ -233,10 +183,11 @@ func (c *Cache) ChatPresence(ctx context.Context, userID int64) (int64, bool) {
 			}
 		}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.presenceMu.Lock()
+	defer c.presenceMu.Unlock()
 	entry, ok := c.chatPresence[userID]
 	if !ok || time.Now().After(entry.expiresAt) {
+		c.chats.remove(presenceKey{id: userID})
 		delete(c.chatPresence, userID)
 		return 0, false
 	}
@@ -251,12 +202,12 @@ func (c *Cache) LoadUnread(ctx context.Context, userID int64, loader func(contex
 		return loader(ctx)
 	}
 	leader := false
-	result, err, _ := c.unreadGroup.Do(strconv.FormatInt(userID, 10), func() (any, error) {
+	result, err := coalesce(ctx, &c.unreadGroup, strconv.FormatInt(userID, 10), func(ctx context.Context) (any, error) {
 		leader = true
 		return c.unreadSnapshot(ctx, userID, loader)
 	})
 	value, _ := result.(UnreadSummary)
-	if !leader && err == nil {
+	if err == nil && !leader {
 		// A caller may have joined after a peer invalidated this snapshot.
 		// Recheck its generation before using the leader's answer.
 		current, check := c.unreadSnapshot(ctx, userID, nil)
@@ -277,7 +228,10 @@ var errUnreadCacheMiss = errors.New("unread summary is not cached")
 
 func (c *Cache) unreadSnapshot(ctx context.Context, userID int64, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
 	if c.redis != nil && c.cfg.UnreadCounterEnabled {
-		if loader != nil && !c.canQueryRedis() {
+		if c.unreadDirty(userID) || !c.canQueryRedis() {
+			if loader == nil {
+				return UnreadSummary{}, errUnreadCacheMiss
+			}
 			return c.loadUnreadTruth(ctx, loader)
 		}
 		return c.sharedUnreadSnapshot(ctx, userID, loader)
@@ -332,62 +286,90 @@ func (c *Cache) loadUnreadTruth(ctx context.Context, loader func(context.Context
 	return value, err
 }
 
+// A missing epoch is initialized with a fresh value so eviction cannot
+// resurrect pre-invalidation hashes. A separate random reservation fences
+// expiry, eviction and replacement of the per-user key during the SQL read.
+const readUnread = `
+local epoch=redis.call('GET',KEYS[1])
+if not epoch then epoch=ARGV[1];redis.call('SET',KEYS[1],epoch) end
+local h=redis.call('HMGET',KEYS[2],'epoch','version','notifications','messages')
+if h[1]==epoch and h[2]=='2' and h[3] and h[4] then return {epoch,h[3],h[4]} end
+if ARGV[2]=='1' then redis.call('SET',KEYS[3],ARGV[3],'PX',10000) end
+return {epoch}`
+
+const commitUnread = `
+if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('GET',KEYS[3])~=ARGV[2] then return 0 end
+redis.call('HSET',KEYS[2],'version','2','epoch',ARGV[1],'notifications',ARGV[3],'messages',ARGV[4])
+redis.call('PEXPIRE',KEYS[2],ARGV[5])
+redis.call('DEL',KEYS[3])
+return 1`
+
+func (c *Cache) unreadKeys(id int64) []string {
+	epoch, _ := c.redisKey("unread:global-epoch")
+	key, _ := c.redisKey("unread:user:" + strconv.FormatInt(id, 10))
+	return []string{epoch, key, fillKey(key)}
+}
+
 func (c *Cache) sharedUnreadSnapshot(ctx context.Context, userID int64, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
-	key, _ := c.redisKey("unread:user:" + strconv.FormatInt(userID, 10))
-	epochKey := c.prefix + "unread:global-epoch"
-	var value UnreadSummary
-	var epoch int64
-	var loadErr error
-	started := time.Now()
-	err := c.redis.Watch(ctx, func(tx *redis.Tx) error {
-		pipe := tx.Pipeline()
-		version := pipe.Get(ctx, epochKey)
-		hash := pipe.HGetAll(ctx, key)
-		_, err := pipe.Exec(ctx)
-		if err != nil && !errors.Is(err, redis.Nil) {
-			return err
-		}
-		if epoch, err = version.Int64(); err != nil && !errors.Is(err, redis.Nil) {
-			return err
-		}
-		fields, err := hash.Result()
-		if err != nil {
-			return err
-		}
-		notifications, nErr := strconv.ParseInt(fields["notifications"], 10, 64)
-		messages, mErr := strconv.ParseInt(fields["messages"], 10, 64)
-		if fields["version"] == "2" && fields["epoch"] == strconv.FormatInt(epoch, 10) && nErr == nil && mErr == nil {
-			c.metrics.redisHits.Add(1)
-			c.metrics.hits.Add(1)
-			value = UnreadSummary{Notifications: max(0, notifications), Messages: max(0, messages)}
-			return nil
-		}
-		c.metrics.redisMisses.Add(1)
-		if loader == nil {
-			return errUnreadCacheMiss
-		}
-		if value, loadErr = c.loadUnreadTruth(ctx, loader); loadErr != nil {
-			return loadErr
-		}
-		_, err = tx.TxPipelined(ctx, func(batch redis.Pipeliner) error {
-			batch.HSet(ctx, key, "version", "2", "epoch", epoch, "notifications", value.Notifications, "messages", value.Messages)
-			batch.PExpire(ctx, key, jitterTTL(c.unreadTTL()))
-			return nil
-		})
-		return err
-	}, epochKey, key)
-	if loadErr != nil || errors.Is(err, errUnreadCacheMiss) || errors.Is(err, redis.TxFailedErr) {
+	keys := c.unreadKeys(userID)
+	token, err := newRealtimeLeaseID()
+	if err != nil {
+		c.pauseQueries(nil)
 		return UnreadSummary{}, err
 	}
-	c.recordRedisResult(started, err)
+	seed, _ := strconv.ParseInt(token[:15], 16, 64)
+	start := time.Now()
+	data, err := c.redis.Eval(ctx, readUnread, keys, seed, loader != nil, token).StringSlice()
+	c.recordRedisResult(start, err)
+	c.pauseQueries(err)
 	if err != nil {
-		c.pauseQueries(err)
-		// Without a shared generation, a process-local copy cannot observe a
-		// peer's commit. Serve the authoritative query during the outage.
 		if loader == nil {
 			return UnreadSummary{}, err
 		}
 		return c.loadUnreadTruth(ctx, loader)
+	}
+	epoch, err := strconv.ParseInt(data[0], 10, 64)
+	if err != nil {
+		return UnreadSummary{}, err
+	}
+	var value UnreadSummary
+	if len(data) == 3 {
+		n, nerr := strconv.ParseInt(data[1], 10, 64)
+		m, merr := strconv.ParseInt(data[2], 10, 64)
+		if nerr != nil || merr != nil {
+			if loader == nil {
+				return UnreadSummary{}, errUnreadCacheMiss
+			}
+			if err := c.invalidateUnread(ctx, userID); err != nil {
+				return c.loadUnreadTruth(ctx, loader)
+			}
+			return UnreadSummary{}, redis.TxFailedErr
+		}
+		value = UnreadSummary{max(n, 0), max(m, 0)}
+		c.metrics.redisHits.Add(1)
+		c.metrics.hits.Add(1)
+	} else {
+		c.metrics.redisMisses.Add(1)
+		if loader == nil {
+			return UnreadSummary{}, errUnreadCacheMiss
+		}
+		value, err = c.loadUnreadTruth(ctx, loader)
+		if err != nil {
+			return UnreadSummary{}, err
+		}
+		if c.unreadDirty(userID) {
+			return UnreadSummary{}, redis.TxFailedErr
+		}
+		start = time.Now()
+		ok, err := c.redis.Eval(ctx, commitUnread, keys, data[0], token, value.Notifications, value.Messages, max(1, jitterTTL(c.unreadTTL()).Milliseconds())).Bool()
+		c.recordRedisResult(start, err)
+		c.pauseQueries(err)
+		if err != nil {
+			return value, nil
+		}
+		if !ok {
+			return UnreadSummary{}, redis.TxFailedErr
+		}
 	}
 	c.mu.Lock()
 	c.storeLocalUnreadLocked(userID, value, epoch)
@@ -472,17 +454,7 @@ func (c *Cache) invalidateUnread(ctx context.Context, userID int64) error {
 	if c.redis == nil || !c.cfg.UnreadCounterEnabled {
 		return nil
 	}
-	key, _ := c.redisKey("unread:user:" + strconv.FormatInt(userID, 10))
-	// Even a missing key must register a mutation for concurrent WATCH
-	// readers. This tombstone carries no partial counts and expires normally.
-	started := time.Now()
-	_, err := c.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.HIncrBy(ctx, key, "generation", 1)
-		pipe.HDel(ctx, key, "version", "notifications", "messages", "epoch")
-		pipe.Expire(ctx, key, c.unreadTTL())
-		return nil
-	})
-	c.recordRedisResult(started, err)
+	_, err := c.sendInvalidation(userID)
 	return err
 }
 
@@ -497,17 +469,107 @@ func (c *Cache) BumpUnreadEpoch(ctx context.Context) int64 {
 	if c.redis == nil || !c.cfg.UnreadCounterEnabled {
 		return epoch
 	}
-	key, valid := c.redisKey("unread:global-epoch")
-	if !valid {
+	value, err := c.sendInvalidation(0)
+	if err != nil {
 		return epoch
 	}
-	started := time.Now()
-	value, err := c.redis.Incr(ctx, key).Result()
-	c.recordRedisResult(started, err)
-	if err == nil {
-		return value
+	return value
+}
+
+func (c *Cache) unreadDirty(id int64) bool {
+	c.repairMu.Lock()
+	defer c.repairMu.Unlock()
+	return c.dirty[0] != 0 || c.dirty[id] != 0
+}
+
+// Record before I/O. Never let completion of an older retry clear a newer
+// commit. Saturation collapses the set to a global epoch bump.
+func (c *Cache) sendInvalidation(id int64) (int64, error) {
+	c.repairMu.Lock()
+	c.sequence++
+	seq := c.sequence
+	if len(c.dirty) >= maxLocalEntries || c.dirty[0] != 0 {
+		id = 0
 	}
-	return epoch
+	if id == 0 {
+		clear(c.dirty)
+	}
+	c.dirty[id] = seq
+	c.repairMu.Unlock()
+	return c.flushInvalidation(id, seq)
+}
+
+// A bump can be the first access after eviction. Starting again at one
+// would make any surviving hash with that epoch look current. Return the
+// stored decimal string to avoid rounding a bigint through a Lua number.
+const advanceUnreadEpoch = `
+redis.call('SET',KEYS[1],ARGV[1],'NX')
+redis.call('INCR',KEYS[1])
+return redis.call('GET',KEYS[1])`
+
+func (c *Cache) flushInvalidation(id int64, seq uint64) (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	keys := c.unreadKeys(id)
+	started := time.Now()
+	var n int64
+	var err error
+	if id == 0 {
+		var token string
+		token, err = newRealtimeLeaseID()
+		if err == nil {
+			seed, _ := strconv.ParseInt(token[:15], 16, 64)
+			n, err = c.redis.Eval(ctx, advanceUnreadEpoch, keys[:1], seed).Int64()
+		}
+	} else {
+		n, err = c.redis.Del(ctx, keys[1:]...).Result()
+	}
+	c.recordRedisResult(started, err)
+	c.repairMu.Lock()
+	defer c.repairMu.Unlock()
+	if err == nil {
+		if c.dirty[id] == seq {
+			delete(c.dirty, id)
+		}
+	} else {
+		c.metrics.unreadFailures.Add(1)
+		if !c.repairing && !c.closed {
+			c.repairing = true
+			c.repairs.Go(c.retryInvalidations)
+		}
+	}
+	return n, err
+}
+
+func (c *Cache) retryInvalidations() {
+	for delay := 100 * time.Millisecond; ; delay = min(5*time.Second, delay*2) {
+		select {
+		case <-c.stopRepair:
+			return
+		case <-time.After(jitterTTL(delay)):
+		}
+		c.repairMu.Lock()
+		if len(c.dirty) == 0 {
+			c.repairing = false
+			c.repairMu.Unlock()
+			return
+		}
+		pending := make(map[int64]uint64, len(c.dirty))
+		for id, seq := range c.dirty {
+			pending[id] = seq
+		}
+		c.repairMu.Unlock()
+		for id, seq := range pending {
+			select {
+			case <-c.stopRepair:
+				return
+			default:
+			}
+			if _, err := c.flushInvalidation(id, seq); err != nil {
+				break
+			}
+		}
+	}
 }
 
 func (c *Cache) storeLocalUnreadLocked(userID int64, value UnreadSummary, epoch int64) {

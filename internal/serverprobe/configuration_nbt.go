@@ -14,7 +14,7 @@ func parseConfigurationDynamicRegistry(data []byte) (string, []string, error) {
 
 func parseConfigurationDynamicRegistryWithBudget(data []byte, budget *configurationParseBudget) (string, []string, error) {
 	reader := bytes.NewReader(data)
-	registryName, err := readProtocolString(reader, maxConfigurationPacketBytes)
+	registryName, err := budget.readString(reader, 32767)
 	if err != nil {
 		return "", nil, err
 	}
@@ -27,7 +27,7 @@ func parseConfigurationDynamicRegistryWithBudget(data []byte, budget *configurat
 	}
 	entries := make([]string, 0, min(int(count), 256))
 	for index := int32(0); index < count; index++ {
-		id, readErr := readProtocolString(reader, maxConfigurationPacketBytes)
+		id, readErr := budget.readString(reader, 32767)
 		if readErr != nil {
 			return "", nil, readErr
 		}
@@ -82,8 +82,7 @@ func skipConfigurationNBTPayload(reader *bytes.Reader, tagType byte, depth int, 
 		}
 		return skipConfigurationArray(reader, length, 1)
 	case 8:
-		_, err := readConfigurationNBTString(reader)
-		return err
+		return skipConfigurationNBTString(reader)
 	case 9:
 		elementType, err := reader.ReadByte()
 		if err != nil {
@@ -111,7 +110,7 @@ func skipConfigurationNBTPayload(reader *bytes.Reader, tagType byte, depth int, 
 			if childType == 0 {
 				return nil
 			}
-			if _, err = readConfigurationNBTString(reader); err != nil {
+			if err = skipConfigurationNBTString(reader); err != nil {
 				return err
 			}
 			if err = skipConfigurationNBTPayload(reader, childType, depth+1, remainingNodes); err != nil {
@@ -135,16 +134,12 @@ func skipConfigurationNBTPayload(reader *bytes.Reader, tagType byte, depth int, 
 	}
 }
 
-func readConfigurationNBTString(reader *bytes.Reader) (string, error) {
-	var length uint16
-	if err := binary.Read(reader, binary.BigEndian, &length); err != nil {
-		return "", err
+func skipConfigurationNBTString(reader *bytes.Reader) error {
+	var header [2]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
+		return err
 	}
-	data := make([]byte, int(length))
-	if _, err := io.ReadFull(reader, data); err != nil {
-		return "", err
-	}
-	return string(data), nil
+	return skipConfigurationBytes(reader, int64(binary.BigEndian.Uint16(header[:])))
 }
 
 func readConfigurationInt32(reader *bytes.Reader) (int32, error) {

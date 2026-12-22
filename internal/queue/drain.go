@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -14,6 +15,8 @@ import (
 // Options are process policy. A settings reload cannot turn an API instance
 // into a consumer or override the process-wide task budget.
 type Options struct {
+	pendingBytes int64 // optional tighter push budget
+
 	FileBlocked   func() bool
 	BroadcastOnly bool
 	MaxConcurrent int
@@ -160,12 +163,8 @@ func (c *Client) bindPush(js nats.JetStreamContext, stream string, policy nats.C
 	} else if err != nil {
 		return err
 	}
-	existing := info.Config
-	if existing.FilterSubject != policy.FilterSubject || existing.MaxDeliver != policy.MaxDeliver ||
-		existing.AckPolicy != policy.AckPolicy || existing.DeliverGroup != policy.DeliverGroup ||
-		existing.AckWait != policy.AckWait || policy.MaxAckPending > 0 && existing.MaxAckPending != policy.MaxAckPending ||
-		!slices.Equal(existing.BackOff, policy.BackOff) {
-		return errors.New("existing task consumer has an incompatible delivery policy")
+	if err := validateConsumer(info.Config, policy); err != nil {
+		return err
 	}
 	sub, err := js.QueueSubscribe(policy.FilterSubject, policy.DeliverGroup, handle, nats.Bind(stream, policy.Durable), nats.ManualAck(), nats.AckExplicit())
 	if err != nil {
@@ -188,9 +187,35 @@ func stopPush(subscriptions []*nats.Subscription) {
 }
 
 func (c *Client) taskBlocked(code string) bool {
+	return fileTask(code) && c.options.FileBlocked != nil && c.options.FileBlocked()
+}
+
+func fileTask(code string) bool {
 	switch code {
 	case "mod_export_import", "mod_metadata_import", "blueprint_convert", "favorite_modpack_export", "comment_log_attachment":
-		return c.options.FileBlocked != nil && c.options.FileBlocked()
+		return true
 	}
 	return false
+}
+
+func validateConsumer(got, want nats.ConsumerConfig) error {
+	for _, p := range []struct {
+		name      string
+		got, want any
+	}{
+		{"filterSubject", got.FilterSubject, want.FilterSubject}, {"filterSubjects", len(got.FilterSubjects), 0},
+		{"maxDeliver", got.MaxDeliver, want.MaxDeliver}, {"ackPolicy", got.AckPolicy, want.AckPolicy},
+		{"ackWait", got.AckWait, want.AckWait}, {"deliverGroup", got.DeliverGroup, want.DeliverGroup},
+		{"deliverSubject", got.DeliverSubject != "", true}, {"maxAckPending", got.MaxAckPending, want.MaxAckPending},
+		{"headersOnly", got.HeadersOnly, false}, {"deliverPolicy", got.DeliverPolicy, want.DeliverPolicy},
+		{"startSequence", got.OptStartSeq, uint64(0)}, {"startTime", got.OptStartTime != nil, false},
+		{"flowControl", got.FlowControl, false}, {"heartbeat", got.Heartbeat, time.Duration(0)},
+		{"rateLimit", got.RateLimit, uint64(0)}, {"replayPolicy", got.ReplayPolicy, want.ReplayPolicy},
+		{"inactiveThreshold", got.InactiveThreshold, time.Duration(0)}, {"backOff", slices.Equal(got.BackOff, want.BackOff), true},
+	} {
+		if p.got != p.want {
+			return fmt.Errorf("%w: consumer %s incompatible %s", ErrStreamDrift, want.Durable, p.name)
+		}
+	}
+	return nil
 }

@@ -3,10 +3,13 @@ package querycache
 import (
 	"context"
 	"errors"
-	"github.com/redis/go-redis/v9"
 	"math/rand/v2"
-	"mcmods-cn-backend/internal/config"
 	"time"
+
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
+
+	"mcmods-cn-backend/internal/config"
 )
 
 func redisClient(c config.RedisConfig) (redis.UniversalClient, error) {
@@ -75,11 +78,59 @@ func jitterTTL(ttl time.Duration) time.Duration {
 }
 
 func (c *Cache) canQueryRedis() bool {
-	return c.redis != nil && time.Now().UnixNano() >= c.queryRetryAt.Load()
+	if c.redis == nil {
+		return false
+	}
+	c.circuitMu.Lock()
+	defer c.circuitMu.Unlock()
+	if c.queryRetryAt.IsZero() {
+		return true
+	}
+	if c.probe || time.Now().Before(c.queryRetryAt) {
+		return false
+	}
+	c.probe = true
+	return true
 }
+
 func (c *Cache) pauseQueries(err error) {
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, redis.Nil) {
-		c.queryRetryAt.Store(time.Now().Add(750*time.Millisecond + rand.N(250*time.Millisecond)).UnixNano())
+	c.circuitMu.Lock()
+	defer c.circuitMu.Unlock()
+	c.probe = false
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	if err == nil || errors.Is(err, redis.Nil) {
+		if !c.queryRetryAt.IsZero() {
+			c.metrics.closes.Add(1)
+		}
+		c.failures = 0
+		c.queryRetryAt = time.Time{}
+		return
+	}
+	c.failures++
+	if c.failures >= 3 {
+		if c.queryRetryAt.IsZero() {
+			c.metrics.opens.Add(1)
+		}
+		c.queryRetryAt = time.Now().Add(750*time.Millisecond + rand.N(250*time.Millisecond))
+	}
+}
+
+func coalesce(ctx context.Context, g *singleflight.Group, key string, load func(context.Context) (any, error)) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := g.DoChan(key, func() (any, error) {
+		work, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		return load(work)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-result:
+		return r.Val, r.Err
 	}
 }
 
@@ -97,12 +148,13 @@ func (c *Cache) acquireLoad(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
+
 func (c *Cache) releaseLoad() { <-c.loads }
 
 // SettingsVersion coalesces simultaneous authoritative reads without keeping
 // a stale version pointer on each replica after a peer's commit.
 func (c *Cache) SettingsVersion(ctx context.Context, load func(context.Context) (int64, error)) (int64, error) {
-	v, err, _ := c.group.Do("\x00version:settings", func() (any, error) {
+	v, err := coalesce(ctx, &c.group, "\x00version:settings", func(ctx context.Context) (any, error) {
 		if err := c.acquireLoad(ctx); err != nil {
 			return nil, err
 		}
@@ -113,47 +165,88 @@ func (c *Cache) SettingsVersion(ctx context.Context, load func(context.Context) 
 	return version, err
 }
 
-// Read the value and remaining lifetime in the same Redis operation. On a
-// cold key one replica gets a short head start. This marker is a hint, never
-// a write lease or proof of authority. Its TTL also covers a dead loader.
-// The bounded wait falls through to the local origin limiter on expiry.
-const lookupAndReserve = `
-local v = redis.call('GET', KEYS[1])
-if v then return {1, v, redis.call('PTTL', KEYS[1])} end
-if redis.call('SET', KEYS[2], '1', 'NX', 'PX', 300) then return {0} end
-return {-1}`
+// A unique, expiring lease is also the write fence. DEL removes both keys
+// in the same slot. Never let an expired or canceled owner release its successor.
+type fillReservation struct {
+	cache      *Cache
+	key, token string
+}
 
-func (c *Cache) sharedFill(ctx context.Context, key string, ttl time.Duration) ([]byte, bool, time.Duration) {
-	keys := []string{key, c.prefix + "fill:" + key}
-	for _, delay := range [...]time.Duration{0, 15 * time.Millisecond, 35 * time.Millisecond, 80 * time.Millisecond} {
-		if delay > 0 {
-			select {
-			case <-ctx.Done():
-				return nil, false, 0
-			case <-time.After(delay):
-			}
-		}
+func fillKey(k string) string { return k + "\x00fill" }
+
+const lookupAndReserve = `local v=redis.call('GET',KEYS[1])
+if v then return {1,v} end
+if redis.call('SET',KEYS[2],ARGV[1],'NX','PX',ARGV[2]) then return {0} end
+return {-1,redis.call('PTTL',KEYS[2])}`
+
+func (c *Cache) sharedFill(ctx context.Context, key string) ([]byte, bool, *fillReservation) {
+	token, err := newRealtimeLeaseID()
+	if err != nil {
+		c.pauseQueries(nil)
+		return nil, false, nil
+	}
+	const lease = 2 * time.Second
+	until := time.Now().Add(lease)
+	waiting := false
+	for {
 		start := time.Now()
-		data, err := c.redis.Eval(ctx, lookupAndReserve, keys).Slice()
+		row, err := c.redis.Eval(ctx, lookupAndReserve, []string{key, fillKey(key)}, token, lease.Milliseconds()).Slice()
 		c.recordRedisResult(start, err)
-		if err != nil {
+		c.pauseQueries(err)
+		if err != nil || len(row) == 0 {
 			c.metrics.localFallbacks.Add(1)
-			c.pauseQueries(err)
-			return nil, false, 0
+			return nil, false, nil
 		}
-		if len(data) == 3 {
-			v, ok := data[1].(string)
-			ms, _ := data[2].(int64)
-			if ok && ms >= 0 {
-				c.metrics.redisHits.Add(1)
-				return []byte(v), true, min(ttl, time.Duration(ms)*time.Millisecond-time.Since(start))
+		switch row[0] {
+		case int64(1):
+			if waiting {
+				c.metrics.waitHits.Add(1)
 			}
-			break
+			c.metrics.redisHits.Add(1)
+			return []byte(row[1].(string)), true, nil
+		case int64(0):
+			c.metrics.redisMisses.Add(1)
+			if waiting {
+				c.metrics.contended.Add(1)
+			}
+			return nil, false, &fillReservation{c, key, token}
 		}
-		if len(data) != 1 || data[0] != int64(-1) {
-			break
+		waiting = true
+		remaining := min(time.Until(until), time.Duration(row[1].(int64))*time.Millisecond)
+		if remaining <= 0 {
+			c.metrics.contended.Add(1)
+			return nil, false, nil
+		}
+		delay := min(remaining, 25*time.Millisecond+rand.N(40*time.Millisecond))
+		select {
+		case <-ctx.Done():
+			return nil, false, nil
+		case <-time.After(delay):
 		}
 	}
-	c.metrics.redisMisses.Add(1)
-	return nil, false, 0
+}
+
+func (r *fillReservation) commit(ctx context.Context, value []byte, ttl time.Duration) bool {
+	started := time.Now()
+	ok, err := r.cache.redis.Eval(ctx, `if redis.call('GET',KEYS[2])~=ARGV[1] then return 0 end
+ redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3])
+ redis.call('DEL',KEYS[2])
+ return 1`, []string{r.key, fillKey(r.key)}, r.token, value, max(1, ttl.Milliseconds())).Bool()
+	r.cache.recordRedisResult(started, err)
+	r.cache.pauseQueries(err)
+	if err == nil {
+		r.token = ""
+	}
+	return err == nil && ok
+}
+
+func (r *fillReservation) release() {
+	if r.token == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := r.cache.redis.Eval(ctx, `if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0`, []string{fillKey(r.key)}, r.token).Err()
+	r.cache.recordRedisResult(start, err)
 }

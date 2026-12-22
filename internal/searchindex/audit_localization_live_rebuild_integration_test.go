@@ -130,6 +130,9 @@ func TestAuditGRR02RealTypesenseRebuildRemovesLegacyNonapprovedTermsIntegration(
 	if _, err := db.Exec(ctx, `insert into search_index_state(collection_kind,schema_version,collection_name) values('resources',5,$1)`, oldSchema.Name); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(ctx, `insert into search_index_collections(collection_name,collection_kind,schema_version,phase) values($1,'resources',5,'active')`, oldSchema.Name); err != nil {
+		t.Fatal(err)
+	}
 	client.SetReady(true)
 	search := func(term string, want int) {
 		t.Helper()
@@ -149,12 +152,12 @@ func TestAuditGRR02RealTypesenseRebuildRemovesLegacyNonapprovedTermsIntegration(
 	}
 	var version int
 	var current string
-	if err := db.QueryRow(ctx, `select schema_version,collection_name from search_index_state where collection_kind='resources'`).Scan(&version, &current); err != nil || version != 6 || current == oldSchema.Name {
+	if err := db.QueryRow(ctx, `select schema_version,collection_name from search_index_state where collection_kind='resources'`).Scan(&version, &current); err != nil || version != 7 || current == oldSchema.Name {
 		t.Fatalf("rebuild state version=%d new=%v err=%v", version, current != oldSchema.Name, err)
 	}
 	target, err := client.AliasTarget(ctx, client.Alias("resources"))
 	if err != nil || target != current {
-		t.Fatalf("resource alias did not switch to committed v6 collection: %v", err)
+		t.Fatalf("resource alias did not switch to committed v7 collection: %v", err)
 	}
 	// Exercise independent API discovery on the live Typesense fixture.
 	reader := New(client.config)
@@ -169,6 +172,13 @@ func TestAuditGRR02RealTypesenseRebuildRemovesLegacyNonapprovedTermsIntegration(
 	search("approvedcobalt", 1)
 	search("legacyprivatequartz", 0)
 	search("legacyhiddenopal", 0)
+	if err := client.request(ctx, http.MethodGet, "/collections/"+url.PathEscape(oldSchema.Name), nil, nil, nil); err != nil {
+		t.Fatal("premature cleanup", err)
+	}
+	if _, err := db.Exec(ctx, `update search_index_collections set updated_at=now()-interval '2 hours' where collection_name=$1`, oldSchema.Name); err != nil {
+		t.Fatal(err)
+	}
+	worker.collectRetired(ctx)
 	if err := client.request(ctx, http.MethodGet, "/collections/"+url.PathEscape(oldSchema.Name), nil, nil, nil); !isStatus(err, 404) {
 		t.Fatalf("owned superseded v5 collection remains: %v", err)
 	}
@@ -183,5 +193,5 @@ func TestAuditGRR02RealTypesenseRebuildRemovesLegacyNonapprovedTermsIntegration(
 	if err := db.QueryRow(ctx, `select collection_name from search_index_state where collection_kind='resources'`).Scan(&current); err != nil || current != currentBefore {
 		t.Fatalf("repeat rebuild unnecessarily replaced current projection: %v", err)
 	}
-	t.Log(fmt.Sprintf("real PostgreSQL + Typesense: v5 legacy terms observed, business Worker rebuilt v6, alias switched, approved name retained, two nonapproved names absent, superseded collection removed, rows preserved, repeat idempotent; prefix=%s", prefix))
+	t.Log(fmt.Sprintf("real PostgreSQL + Typesense: v5 legacy terms observed, business Worker rebuilt v7, alias switched, approved name retained, two nonapproved names absent, superseded collection removed, rows preserved, repeat idempotent; prefix=%s", prefix))
 }

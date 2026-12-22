@@ -159,6 +159,14 @@ func TestDeadLetterReplayKeepsUnrecoverableEvidenceIntegration(t *testing.T) {
 	server := &Server{db: pool}
 	event := queue.EventEnvelope{SchemaVersion: 1, OccurredAt: time.Now().UTC(), EventID: "original",
 		EventType: "test.consume", AggregateType: "test", AggregateID: "fixture", Payload: json.RawMessage(`{"item":"sample"}`)}
+	var quarantined int64
+	if err := pool.QueryRow(ctx, `insert into dead_letter_events(event_id,event_type,subject,payload,failure_stage,attempts,last_error)
+		values('quarantine-1','broker.quarantined','quarantine','{"base64":"AA=="}','quarantine',1,'fixture') returning id`).Scan(&quarantined); err != nil {
+		t.Fatal(err)
+	}
+	if resp := replayDeadLetter(t, server, quarantined, 1001); resp.Code != http.StatusConflict || !strings.Contains(resp.Body.String(), `"code":"REPLAY_BLOCKED"`) {
+		t.Fatalf("quarantined delivery replay: HTTP %d %s", resp.Code, resp.Body.String())
+	}
 	for _, test := range []struct {
 		name    string
 		prepare func(*queue.EventEnvelope)

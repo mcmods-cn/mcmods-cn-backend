@@ -35,6 +35,7 @@ type Field struct {
 	Facet    bool   `json:"facet,omitempty"`
 	Infix    bool   `json:"infix,omitempty"`
 	Index    *bool  `json:"index,omitempty"`
+	Sort     *bool  `json:"sort,omitempty"`
 	Optional bool   `json:"optional,omitempty"`
 }
 
@@ -131,6 +132,9 @@ func (client *Client) AliasTarget(ctx context.Context, alias string) (string, er
 		Collection string `json:"collection_name"`
 	}
 	err := client.request(ctx, http.MethodGet, "/aliases/"+url.PathEscape(alias), nil, nil, &response)
+	if err == nil && response.Collection == "" {
+		return "", errors.New("empty Typesense alias target")
+	}
 	return response.Collection, err
 }
 
@@ -138,12 +142,43 @@ func (client *Client) CreateCollection(ctx context.Context, schema CollectionSch
 	return client.request(ctx, http.MethodPost, "/collections", nil, schema, nil)
 }
 
-func (client *Client) CollectionExists(ctx context.Context, collection string) (bool, error) {
-	err := client.request(ctx, http.MethodGet, "/collections/"+url.PathEscape(collection), nil, nil, nil)
-	if isStatus(err, http.StatusNotFound) {
+func (client *Client) matchesSchema(ctx context.Context, name string, want CollectionSchema) (bool, error) {
+	var got CollectionSchema
+	err := client.request(ctx, http.MethodGet, "/collections/"+url.PathEscape(name), nil, nil, &got)
+	if isStatus(err, 404) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	if got.Name != name || got.DefaultSortingField != want.DefaultSortingField {
+		return false, nil
+	}
+	fields := map[string]Field{}
+	for _, f := range got.Fields {
+		if _, exists := fields[f.Name]; exists {
+			return false, nil
+		}
+		fields[f.Name] = f
+	}
+	indexed := func(f Field) bool { return f.Index == nil || *f.Index }
+	sortable := func(f Field) bool {
+		if f.Sort != nil {
+			return *f.Sort
+		}
+		switch f.Type {
+		case "int32", "int64", "float", "bool":
+			return indexed(f)
+		}
+		return false
+	}
+	for _, w := range want.Fields {
+		g, ok := fields[w.Name]
+		if !ok || g.Type != w.Type || g.Facet != w.Facet || g.Optional != w.Optional || g.Infix != w.Infix || indexed(g) != indexed(w) || sortable(g) != sortable(w) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (client *Client) DeleteCollection(ctx context.Context, collection string) error {
@@ -160,49 +195,110 @@ func (client *Client) UpsertAlias(ctx context.Context, alias, collection string)
 }
 
 func (client *Client) ImportDocuments(ctx context.Context, collection string, documents []map[string]any) error {
-	if len(documents) == 0 {
-		return nil
+	_, results := client.importBatches(ctx, collection, documents)
+	return errors.Join(results...)
+}
+
+type rejectedDocument struct {
+	code   int
+	reason string
+}
+
+func (e *rejectedDocument) Error() string {
+	return fmt.Sprintf("typesense rejected a document (%d): %s", e.code, e.reason)
+}
+
+func (e *rejectedDocument) permanent() bool {
+	switch e.code {
+	case 400, 409, 413, 422:
+		return true
 	}
-	var body bytes.Buffer
-	encoder := json.NewEncoder(&body)
+	return false
+}
+
+// Encode each document once. The spans, wire body and progress counters
+// include the same terminating newline and use the same HTML escaping.
+func (c *Client) importBatches(ctx context.Context, collection string, docs []map[string]any) (int64, []error) {
+	results := make([]error, len(docs))
+	var encoded, batch bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
 	encoder.SetEscapeHTML(false)
-	for _, document := range documents {
-		if err := encoder.Encode(document); err != nil {
-			return fmt.Errorf("encode Typesense document: %w", err)
+	var total int64
+	first := 0
+	flush := func(end int) {
+		if end == first {
+			return
 		}
+		n := batch.Len()
+		acks, err := c.importRows(ctx, collection, &batch, end-first)
+		if err != nil {
+			// A truncated or malformed response cannot safely be mapped by ordinal.
+			for i := first; i < end; i++ {
+				results[i] = err
+			}
+		} else {
+			copy(results[first:end], acks)
+			total += int64(n)
+		}
+		first = end
+		batch.Reset()
 	}
-	query := url.Values{"action": {"upsert"}}
-	var raw json.RawMessage
-	if err := client.requestWithContentType(ctx, http.MethodPost,
-		"/collections/"+url.PathEscape(collection)+"/documents/import", query, "text/plain", &body, &raw); err != nil {
-		if isStatus(err, http.StatusNotFound) {
-			client.SetReady(false)
+	for i, doc := range docs {
+		encoded.Reset()
+		err := encoder.Encode(doc)
+		if err != nil || encoded.Len() > searchImportByteBudget {
+			flush(i)
+			if err == nil {
+				err = &rejectedDocument{413, "search document exceeds import budget"}
+			}
+			results[i] = err
+			first = i + 1
+			continue
 		}
-		return err
+		if batch.Len()+encoded.Len() > searchImportByteBudget {
+			flush(i)
+		}
+		batch.Write(encoded.Bytes())
+	}
+	flush(len(docs))
+	return total, results
+}
+
+func (c *Client) importRows(ctx context.Context, collection string, body io.Reader, count int) ([]error, error) {
+	var raw json.RawMessage
+	err := c.requestWithContentType(ctx, http.MethodPost, "/collections/"+url.PathEscape(collection)+"/documents/import",
+		url.Values{"action": {"upsert"}}, "text/plain", body, &raw)
+	if err != nil {
+		if isStatus(err, 404) {
+			c.SetReady(false)
+		}
+		return nil, err
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 64*1024), 2<<20)
-	acknowledged := 0
+	scanner.Buffer(make([]byte, 64<<10), 2<<20)
+	results := make([]error, 0, count)
 	for scanner.Scan() {
-		var result struct {
-			Success bool   `json:"success"`
+		var row struct {
+			Success *bool  `json:"success"`
+			Code    int    `json:"code"`
 			Error   string `json:"error"`
 		}
-		if err := json.Unmarshal(scanner.Bytes(), &result); err != nil {
-			return fmt.Errorf("decode Typesense import result: %w", err)
+		if len(results) >= count || json.Unmarshal(scanner.Bytes(), &row) != nil || row.Success == nil {
+			return nil, errors.New("invalid Typesense import receipt")
 		}
-		if !result.Success {
-			return fmt.Errorf("typesense rejected a document: %s", result.Error)
+		var rejection error
+		if !*row.Success {
+			rejection = &rejectedDocument{row.Code, truncateSearchString(row.Error, 512)}
 		}
-		acknowledged++
+		results = append(results, rejection)
 	}
 	if err := scanner.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	if acknowledged != len(documents) {
-		return fmt.Errorf("typesense acknowledged %d of %d documents", acknowledged, len(documents))
+	if len(results) != count {
+		return nil, fmt.Errorf("typesense acknowledged %d of %d documents", len(results), count)
 	}
-	return nil
+	return results, nil
 }
 
 func (client *Client) DeleteDocument(ctx context.Context, collection, documentID string) error {
@@ -229,6 +325,13 @@ func (client *Client) Search(ctx context.Context, request SearchRequest) (Search
 		"num_typos":        {"2"},
 		"drop_tokens_mode": {"both_sides:3"},
 	}
+	fields := "internal_id"
+	if request.Collection == "servers" {
+		fields += ",created_at,updated_at,heat_sort_asc,heat_sort_desc,download_count,favorite_count,rating_score,rating_count,view_count,comment_count"
+	}
+	query.Set("include_fields", fields)
+	query.Set("highlight_fields", "none")
+	query.Set("enable_highlight_v1", "false")
 	if request.FilterBy != "" {
 		query.Set("filter_by", request.FilterBy)
 	}
@@ -242,7 +345,7 @@ func (client *Client) Search(ctx context.Context, request SearchRequest) (Search
 		query.Set("infix", strings.Join(request.Infix, ","))
 	}
 	var response struct {
-		Found int `json:"found"`
+		Found *int `json:"found"`
 		Hits  []struct {
 			Document SearchHit `json:"document"`
 		} `json:"hits"`
@@ -262,15 +365,19 @@ func (client *Client) Search(ctx context.Context, request SearchRequest) (Search
 		}
 		return SearchResult{}, err
 	}
+	if response.Found == nil || *response.Found < 0 || response.Hits == nil || len(response.Hits) > *response.Found {
+		return SearchResult{}, errors.New("incomplete Typesense search response")
+	}
 	result := SearchResult{
-		Found: response.Found, IDs: make([]int64, 0, len(response.Hits)),
+		Found: *response.Found, IDs: make([]int64, 0, len(response.Hits)),
 		Hits: make([]SearchHit, 0, len(response.Hits)), Facets: make(map[string]map[string]int),
 	}
 	for _, hit := range response.Hits {
-		if hit.Document.InternalID > 0 {
-			result.IDs = append(result.IDs, hit.Document.InternalID)
-			result.Hits = append(result.Hits, hit.Document)
+		if hit.Document.InternalID <= 0 {
+			return SearchResult{}, errors.New("missing Typesense candidate ID")
 		}
+		result.IDs = append(result.IDs, hit.Document.InternalID)
+		result.Hits = append(result.Hits, hit.Document)
 	}
 	for _, facet := range response.FacetCounts {
 		values := make(map[string]int, len(facet.Counts))
@@ -340,9 +447,12 @@ func (client *Client) requestWithContentType(ctx context.Context, method, path s
 		client.SetReady(false)
 		return fmt.Errorf("%w: Typesense returned an unexpected HTTP %d response", ErrUnavailable, response.StatusCode)
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(response.Body, 8<<20))
+	raw, readErr := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
 	if readErr != nil {
 		return readErr
+	}
+	if len(raw) > 8<<20 {
+		return errors.New("Typesense response exceeds 8 MiB")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		responseError := &statusError{Status: response.StatusCode, Body: strings.TrimSpace(string(raw))}
@@ -352,7 +462,10 @@ func (client *Client) requestWithContentType(ctx context.Context, method, path s
 		}
 		return responseError
 	}
-	if output == nil || len(raw) == 0 {
+	if output != nil && len(bytes.TrimSpace(raw)) == 0 {
+		return errors.New("empty Typesense response")
+	}
+	if output == nil {
 		return nil
 	}
 	if targetRaw, ok := output.(*json.RawMessage); ok {

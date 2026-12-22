@@ -64,7 +64,8 @@ func TestSearchDrainDefersClaimWhileAnotherWorkerRebuildsIntegration(t *testing.
 		create table search_index_state (
 			collection_kind text primary key,schema_version integer not null,
 			collection_name text not null,rebuilt_at timestamptz not null default now());
-		create table creators (
+		create table search_index_collections(collection_kind text,collection_name text,previous_target text,schema_version int,phase text);
+ create table creators (
 			id bigint primary key,kind text not null,name text not null,description_markdown text not null,
 			review_status text not null,created_by bigint,updated_at timestamptz not null);
 		create table content_localizations (

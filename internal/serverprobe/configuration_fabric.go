@@ -37,99 +37,67 @@ func parseFabricRegistrySyncWithBudget(data []byte, budget *configurationParseBu
 
 	var registryNames, entries []fabricRegistryGroup
 	for groupIndex := int32(0); groupIndex < namespaceGroupCount; groupIndex++ {
-		registryNamespace, err := readProtocolString(reader, maxConfigurationPacketBytes)
+		at := func(err error) error {
+			return fmt.Errorf("registry group %d offset %d: %w", groupIndex, len(data)-reader.Len(), err)
+		}
+		registryNamespace, err := budget.readString(reader, 128)
 		if err != nil {
-			return nil, nil, fmt.Errorf("registry namespace group %d: %w", groupIndex, err)
+			return nil, nil, at(err)
 		}
 		registryNamespace = unoptimizeFabricNamespace(registryNamespace)
 
 		registryCount, err := readBoundedConfigurationVarInt(reader, "registry", maximumConfigurationIdentifiers)
 		if err != nil {
-			return nil, nil, fmt.Errorf("registry namespace %q: %w", registryNamespace, err)
+			return nil, nil, at(err)
 		}
 		if err = budget.claim("registry", registryCount, reader.Len(), 2); err != nil {
-			return nil, nil, fmt.Errorf("registry namespace %q: %w", registryNamespace, err)
+			return nil, nil, at(err)
 		}
 		registryGroup := fabricRegistryGroup{namespace: registryNamespace}
 		for registryIndex := int32(0); registryIndex < registryCount; registryIndex++ {
-			registryPath, err := readProtocolString(reader, maxConfigurationPacketBytes)
+			registryPath, err := budget.readString(reader, 32767)
 			if err != nil {
-				return nil, nil, fmt.Errorf("registry %s #%d path: %w", registryNamespace, registryIndex, err)
+				return nil, nil, at(err)
 			}
 			registryGroup.paths = append(registryGroup.paths, registryPath)
 
 			entryNamespaceCount, err := readBoundedConfigurationVarInt(reader, "entry namespace", maximumConfigurationIdentifiers)
 			if err != nil {
-				return nil, nil, fmt.Errorf("registry %s:%s: %w", registryNamespace, registryPath, err)
+				return nil, nil, at(err)
 			}
 			if err = budget.claim("entry namespace", entryNamespaceCount, reader.Len(), 2); err != nil {
-				return nil, nil, fmt.Errorf("registry %s:%s: %w", registryNamespace, registryPath, err)
+				return nil, nil, at(err)
 			}
 			for entryNamespaceIndex := int32(0); entryNamespaceIndex < entryNamespaceCount; entryNamespaceIndex++ {
-				entryNamespace, err := readProtocolString(reader, maxConfigurationPacketBytes)
+				entryNamespace, err := budget.readString(reader, 128)
 				if err != nil {
-					return nil, nil, fmt.Errorf(
-						"registry %s:%s entry namespace %d: %w",
-						registryNamespace,
-						registryPath,
-						entryNamespaceIndex,
-						err,
-					)
+					return nil, nil, at(err)
 				}
 				entryNamespace = unoptimizeFabricNamespace(entryNamespace)
 
 				bulkCount, err := readBoundedConfigurationVarInt(reader, "raw id bulk", maximumConfigurationIdentifiers)
 				if err != nil {
-					return nil, nil, fmt.Errorf(
-						"registry %s:%s namespace %s: %w",
-						registryNamespace,
-						registryPath,
-						entryNamespace,
-						err,
-					)
+					return nil, nil, at(err)
 				}
 				if err = budget.claim("raw id bulk", bulkCount, reader.Len(), 2); err != nil {
-					return nil, nil, fmt.Errorf("registry %s:%s namespace %s: %w",
-						registryNamespace, registryPath, entryNamespace, err)
+					return nil, nil, at(err)
 				}
 				entryGroup := fabricRegistryGroup{namespace: entryNamespace}
 				for bulkIndex := int32(0); bulkIndex < bulkCount; bulkIndex++ {
 					if _, err = readVarInt(reader); err != nil {
-						return nil, nil, fmt.Errorf(
-							"registry %s:%s namespace %s bulk %d raw id delta: %w",
-							registryNamespace,
-							registryPath,
-							entryNamespace,
-							bulkIndex,
-							err,
-						)
+						return nil, nil, at(err)
 					}
 					bulkSize, err := readBoundedConfigurationVarInt(reader, "raw id bulk entry", maximumConfigurationIdentifiers)
 					if err != nil {
-						return nil, nil, fmt.Errorf(
-							"registry %s:%s namespace %s bulk %d: %w",
-							registryNamespace,
-							registryPath,
-							entryNamespace,
-							bulkIndex,
-							err,
-						)
+						return nil, nil, at(err)
 					}
 					if err = budget.claim("raw id bulk entry", bulkSize, reader.Len(), 1); err != nil {
 						return nil, nil, err
 					}
 					for entryIndex := int32(0); entryIndex < bulkSize; entryIndex++ {
-						entryPath, err := readProtocolString(reader, maxConfigurationPacketBytes)
+						entryPath, err := budget.readString(reader, 32767)
 						if err != nil {
-							return nil, nil, fmt.Errorf(
-								"registry %s:%s namespace %s bulk %d entry %d: %w",
-								registryNamespace,
-								registryPath,
-								entryNamespace,
-								bulkIndex,
-								entryIndex,
-								err,
-							)
+							return nil, nil, at(err)
 						}
 						entryGroup.paths = append(entryGroup.paths, entryPath)
 					}
@@ -144,8 +112,7 @@ func parseFabricRegistrySyncWithBudget(data []byte, budget *configurationParseBu
 		}
 	}
 	if reader.Len() != 0 {
-		padding := make([]byte, reader.Len())
-		_, _ = io.ReadFull(reader, padding)
+		padding := data[len(data)-reader.Len():]
 		for _, value := range padding {
 			if value != 0 {
 				return nil, nil, fmt.Errorf("%d non-padding trailing bytes in Fabric registry sync", len(padding))
@@ -156,9 +123,13 @@ func parseFabricRegistrySyncWithBudget(data []byte, budget *configurationParseBu
 }
 
 func recordFabricRegistryNamespaces(target map[string]int, groups []fabricRegistryGroup) error {
+	return newConfigurationParseBudget().recordFabric(target, groups)
+}
+
+func (b *configurationParseBudget) recordFabric(target map[string]int, groups []fabricRegistryGroup) error {
 	for _, group := range groups {
 		namespace, _, _ := strings.Cut(group.namespace, ":")
-		if err := recordConfigurationNamespace(target, strings.ToLower(namespace), len(group.paths)); err != nil {
+		if err := b.recordNamespace(target, namespace, len(group.paths)); err != nil {
 			return err
 		}
 	}

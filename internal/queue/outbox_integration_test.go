@@ -150,20 +150,19 @@ func TestOutboxRetriesAfterJetStreamDisconnectIntegration(t *testing.T) {
 	harness.stop()
 	waitForNATSStatus(t, client, false)
 	dispatcher := NewOutboxDispatcher(pool, client)
-	if count, dispatchErr := dispatcher.DispatchBatch(ctx, 1); dispatchErr != nil || count != 1 {
-		t.Fatalf("disconnect dispatch result=%d/%v", count, dispatchErr)
-	}
-	var status, lastError string
-	if err = pool.QueryRow(ctx, `select status,last_error from nats_outbox where event_id=$1`, eventID).Scan(&status, &lastError); err != nil {
+	var original, status string
+	if err = pool.QueryRow(ctx, `select delivery_id from nats_outbox where event_id=$1`, eventID).Scan(&original); err != nil {
 		t.Fatal(err)
 	}
-	if status != "failed" || lastError == "" {
-		t.Fatalf("disconnect was not persisted as retryable failure: status=%q error=%q", status, lastError)
+	for range 15 {
+		if count, dispatchErr := dispatcher.DispatchBatch(ctx, 1); dispatchErr != nil || count != 0 {
+			t.Fatalf("offline claimed %d: %v", count, dispatchErr)
+		}
 	}
-	if metrics := dispatcher.Metrics(); metrics.Failed != 1 || metrics.Retried != 1 || metrics.Published != 0 {
-		t.Fatalf("unexpected disconnect metrics: %#v", metrics)
+	var intact bool
+	if err = pool.QueryRow(ctx, `select status='pending' and attempts=0 and delivery_id=$2 and locked_at is null and not exists(select 1 from dead_letter_events) from nats_outbox where event_id=$1`, eventID, original).Scan(&intact); err != nil || !intact || dispatcher.Metrics() != (OutboxMetrics{}) {
+		t.Fatalf("offline spent delivery: %v %+v", err, dispatcher.Metrics())
 	}
-
 	harness.start(t)
 	waitForNATSStatus(t, client, true)
 	if _, err = pool.Exec(ctx, `update nats_outbox set available_at=now() where event_id=$1`, eventID); err != nil {
@@ -177,10 +176,10 @@ func TestOutboxRetriesAfterJetStreamDisconnectIntegration(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("reconnected JetStream event was not consumed")
 	}
-	if err = pool.QueryRow(ctx, `select status from nats_outbox where event_id=$1`, eventID).Scan(&status); err != nil || status != "published" {
+	if err = pool.QueryRow(ctx, `select status from nats_outbox where event_id=$1 and delivery_id=$2 and attempts=1`, eventID, original).Scan(&status); err != nil || status != "published" {
 		t.Fatalf("reconnected outbox status=%q err=%v", status, err)
 	}
-	if metrics := dispatcher.Metrics(); metrics.Failed != 1 || metrics.Retried != 1 || metrics.Published != 1 {
+	if metrics := dispatcher.Metrics(); metrics.Failed != 0 || metrics.Retried != 0 || metrics.Published != 1 {
 		t.Fatalf("unexpected reconnect metrics: %#v", metrics)
 	}
 }

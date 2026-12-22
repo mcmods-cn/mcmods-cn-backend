@@ -8,9 +8,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
-	"mcmods-cn-backend/internal/config"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -20,6 +17,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+
+	"mcmods-cn-backend/internal/config"
 )
 
 func TestRedisBlackholeAndLoadBudget(t *testing.T) {
@@ -49,6 +51,7 @@ func TestRedisBlackholeAndLoadBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
 func TestClusterTagAndSentinel(t *testing.T) {
 	store := miniredis.RunT(t)
 	cfg := config.RedisConfig{Enabled: true, Mode: "cluster", Namespace: "test", Addrs: []string{store.Addr()}, UnreadCounterEnabled: true}
@@ -59,7 +62,8 @@ func TestClusterTagAndSentinel(t *testing.T) {
 	}
 	for _, key := range []string{"unread:global-epoch", "unread:user:1", "realtime:all", "presence:{x}"} {
 		k, _ := c.redisKey(key)
-		if !strings.HasPrefix(k, "{mcmods:test}:") {
+		family, _, _ := strings.Cut(key, ":")
+		if !strings.HasPrefix(k, "mcmods:test:v2:{"+family+"}:") {
 			t.Fatal(k)
 		}
 	}
@@ -83,6 +87,7 @@ func TestClusterTagAndSentinel(t *testing.T) {
 		t.Fatal(store.Keys())
 	}
 }
+
 func TestTTLJitterWithinMaximum(t *testing.T) {
 	values := map[time.Duration]bool{}
 	for range 20 {
@@ -234,8 +239,11 @@ func TestOwnedRedisSentinelAndCluster(t *testing.T) {
 		if err = c.DeleteShared(ctx, "other:a", "other:b"); err != nil {
 			t.Fatal(err)
 		}
-		if count, err := c.redis.Exists(ctx, c.prefix+"group:a", c.prefix+"group:b", c.prefix+"other:a").Result(); err != nil || count != 0 {
-			t.Fatal(mode, count, err)
+		for _, logical := range []string{"group:a", "group:b", "other:a", "other:b"} {
+			key, _ := c.redisKey(logical)
+			if count, err := c.redis.Exists(ctx, key).Result(); err != nil || count != 0 {
+				t.Fatal(mode, count, err)
+			}
 		}
 		connect := func(addr string) *redis.Client {
 			client := redis.NewClient(&redis.Options{Addr: addr, Password: password, MaxRetries: -1, ReadTimeout: time.Second})
@@ -284,7 +292,7 @@ func TestOwnedRedisSentinelAndCluster(t *testing.T) {
 		cfg.Namespace = "movetest"
 		moving := New(cfg)
 		defer moving.Close()
-		key := moving.prefix + "moved"
+		key, _ := moving.redisKey("moved")
 		slot, err := admin.ClusterKeySlot(ctx, key).Result()
 		if err != nil {
 			t.Fatal(err)
@@ -343,7 +351,8 @@ func TestPeerFillAndLocalExpiry(t *testing.T) {
 	}
 	store.SetTTL(second.prefix+"short", time.Second)
 	_, err = second.GetOrLoad(t.Context(), "short", func(context.Context) ([]byte, error) { return nil, errors.New("unexpected load") })
-	if err != nil || time.Until(second.local["short"].expiresAt) > time.Second {
+	store.FastForward(time.Second)
+	if _, stale := second.Get(t.Context(), "short"); err != nil || stale || time.Until(second.local["short"].expiresAt) > time.Second {
 		t.Fatal("local expiry extended", err)
 	}
 }

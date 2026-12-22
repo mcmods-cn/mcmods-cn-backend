@@ -260,6 +260,7 @@ type test030Typesense struct {
 	t           *testing.T
 	mutex       sync.Mutex
 	collections map[string]map[string]map[string]any
+	schemas     map[string]CollectionSchema
 	aliases     map[string]string
 	creates     map[string]int
 	createCount int
@@ -272,7 +273,7 @@ type test030Typesense struct {
 
 func newTEST030Typesense(t *testing.T) *test030Typesense {
 	return &test030Typesense{
-		t: t, collections: make(map[string]map[string]map[string]any), aliases: make(map[string]string),
+		t: t, schemas: make(map[string]CollectionSchema), collections: make(map[string]map[string]map[string]any), aliases: make(map[string]string),
 		creates: make(map[string]int),
 	}
 }
@@ -284,6 +285,14 @@ func (typesense *test030Typesense) ServeHTTP(response http.ResponseWriter, reque
 	parts := strings.Split(path, "/")
 	if request.Method == http.MethodGet && path == "health" {
 		_, _ = response.Write([]byte(`{"ok":true}`))
+		return
+	}
+	if path == "aliases" && request.Method == http.MethodGet {
+		aliases := []map[string]string{}
+		for name, target := range typesense.aliases {
+			aliases = append(aliases, map[string]string{"name": name, "collection_name": target})
+		}
+		_ = json.NewEncoder(response).Encode(map[string]any{"aliases": aliases})
 		return
 	}
 	if len(parts) == 2 && parts[0] == "aliases" {
@@ -319,6 +328,7 @@ func (typesense *test030Typesense) ServeHTTP(response http.ResponseWriter, reque
 			http.Error(response, "invalid collection", http.StatusBadRequest)
 			return
 		}
+		typesense.schemas[schema.Name] = schema
 		typesense.collections[schema.Name] = make(map[string]map[string]any)
 		typesense.creates[schema.Name]++
 		typesense.createCount++
@@ -337,7 +347,7 @@ func (typesense *test030Typesense) ServeHTTP(response http.ResponseWriter, reque
 					http.Error(response, "missing collection", http.StatusNotFound)
 					return
 				}
-				response.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(response).Encode(typesense.schemas[collection])
 				return
 			case http.MethodDelete:
 				delete(typesense.collections, collection)

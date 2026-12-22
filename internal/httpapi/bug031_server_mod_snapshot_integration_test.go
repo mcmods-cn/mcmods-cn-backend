@@ -119,12 +119,18 @@ func TestBUG031CompleteProbeReplacesOnlyMachineEvidenceIntegration(t *testing.T)
 		t.Fatal(err)
 	}
 	if err = persistMinecraftServerProbe(ctx, pool, claim, serverprobe.Result{
-		Online: true, Modded: true, ModListComplete: false,
+		Online: true, Modded: true, ModListComplete: false, PlayersKnown: true, PlayersOnline: 0, PlayersMax: 20,
 		Mods: []serverprobe.Mod{{ID: "current_machine_mod", Version: "newer", Source: "agent", Confidence: "exact"}},
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertBUG031Evidence(t, ctx, pool, serverID, "incomplete_retained_mod", map[string]string{"configuration": ""})
+	var unknown, empty int
+	if err := pool.QueryRow(ctx, `select count(*) filter(where players_online is null and players_max is null),
+		count(*) filter(where players_online=0 and players_max=20)
+		from minecraft_server_status_samples where server_id=$1 and online`, serverID).Scan(&unknown, &empty); err != nil || unknown != 1 || empty != 1 {
+		t.Fatalf("expected one unknown sample and one known empty server, got %d/%d: %v", unknown, empty, err)
+	}
 }
 
 func assertBUG031Evidence(t *testing.T, ctx context.Context, pool *pgxpool.Pool, serverID int64, modID string, want map[string]string) {

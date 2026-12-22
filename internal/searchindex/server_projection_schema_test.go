@@ -6,8 +6,8 @@ import (
 )
 
 func TestServerProjectionContainsEveryCatalogFilterAndStableSortKey(t *testing.T) {
-	if projectionSchemaVersion != 6 {
-		t.Fatalf("projection schema version=%d want 6", projectionSchemaVersion)
+	if projectionSchemaVersion != 7 {
+		t.Fatalf("projection schema version=%d want 7", projectionSchemaVersion)
 	}
 	schema := collectionSchemas()["servers"]
 	raw, err := json.Marshal(schema)

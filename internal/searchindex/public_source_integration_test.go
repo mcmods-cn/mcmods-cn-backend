@@ -76,6 +76,32 @@ func TestPublicSearchDocumentsExcludeUnapprovedSourceMetadataIntegration(t *test
 		!strings.Contains(terms, "PublishedIdentifierNeedle") || !strings.Contains(terms, "observed_private_id") {
 		t.Errorf("public observation must retain raw observed ID and exclude unpublished associated metadata: %s", terms)
 	}
+	// Exercise more source terms than the projection budget. Canonical names
+	// and observed IDs take precedence over alphabetically earlier aliases.
+	if _, err = pool.Exec(ctx, `update resource_import_snapshots set names=names ||
+		(select jsonb_object_agg('l'||i, 'alias_'||i) from generate_series(1,128)i)
+		where id='r010-public-snapshot';
+		insert into minecraft_server_mods(server_id,raw_mod_id)
+			select 3001,'raw_'||lpad(i::text,3,'0') from generate_series(1,128)i`); err != nil {
+		t.Fatal(err)
+	}
+	resources, err = worker.loadResourceDocuments(ctx, []int64{1001})
+	if err != nil || len(resources) != 1 {
+		t.Fatal(err, resources)
+	}
+	names := resources[0]["names"].([]string)
+	if len(names) != searchDocumentArrayItemLimit || names[0] != "ApprovedCanonicalResourceNeedle" {
+		t.Fatal(names)
+	}
+	servers, err = worker.loadServerDocuments(ctx, []int64{3001})
+	if err != nil || len(servers) != 1 {
+		t.Fatal(err, servers)
+	}
+	mods := servers[0]["mods"].([]string)
+	if len(mods) != searchDocumentArrayItemLimit || mods[0] != "observed_private_id" || mods[1] != "observed_public_id" || mods[2] != "raw_001" || mods[len(mods)-1] != "raw_062" {
+		t.Fatal(mods)
+	}
+
 	if _, err = pool.Exec(ctx, `update mods set review_status='pending' where id=101`); err != nil {
 		t.Fatal(err)
 	}

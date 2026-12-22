@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"image/png"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -17,10 +18,12 @@ import (
 	"unicode/utf8"
 
 	"mcmods-cn-backend/internal/catalogpolicy"
+	"mcmods-cn-backend/internal/diagnostic"
 )
 
 const (
 	defaultMinecraftPort = 25565
+	maxDiagnosticBytes   = 512
 	maxStatusPacketBytes = 2 << 20
 )
 
@@ -41,6 +44,7 @@ type Result struct {
 	LatencyMS                int    `json:"latencyMs"`
 	PlayersOnline            int    `json:"playersOnline"`
 	PlayersMax               int    `json:"playersMax"`
+	PlayersKnown             bool   `json:"playersKnown"`
 	MOTD                     string `json:"motd"`
 	MinecraftVersion         string `json:"minecraftVersion"`
 	DetectedMinecraftVersion string `json:"detectedMinecraftVersion,omitempty"`
@@ -51,6 +55,14 @@ type Result struct {
 	ModListComplete          bool   `json:"modListComplete"`
 	Mods                     []Mod  `json:"mods"`
 	DetectionDiagnostic      string `json:"detectionDiagnostic,omitempty"`
+}
+
+// PlayerSample keeps omitted player data distinct from an empty server.
+func (r Result) PlayerSample() (*int, *int) {
+	if !r.PlayersKnown && r.PlayersOnline == 0 && r.PlayersMax == 0 {
+		return nil, nil
+	}
+	return &r.PlayersOnline, &r.PlayersMax
 }
 
 type Target struct {
@@ -114,7 +126,9 @@ func probeWithTransport(ctx context.Context, address string, discoverNamespaces 
 	if contextDeadline, ok := deadlineCtx.Deadline(); ok && contextDeadline.Before(deadline) {
 		deadline = contextDeadline
 	}
-	_ = conn.SetDeadline(deadline)
+	if err = conn.SetDeadline(deadline); err != nil {
+		return result, err
+	}
 	stopCancellation := context.AfterFunc(deadlineCtx, func() { _ = conn.SetDeadline(time.Now()) })
 	defer stopCancellation()
 
@@ -185,6 +199,7 @@ func probeWithTransport(ctx context.Context, address string, discoverNamespaces 
 			}
 		}
 	}
+	result.DetectionDiagnostic = diagnostic.Text(result.DetectionDiagnostic, maxDiagnosticBytes)
 	return result, nil
 }
 
@@ -201,7 +216,7 @@ func probeConfigurationNamespacesWithSlot(ctx context.Context, target Target, pr
 }
 
 func ResolveTarget(ctx context.Context, resolver Resolver, address string) (Target, error) {
-	host, port, explicitPort, normalized, err := ParseAddress(address)
+	host, port, _, normalized, err := ParseAddress(address)
 	if err != nil {
 		return Target{}, err
 	}
@@ -213,8 +228,13 @@ func ResolveTarget(ctx context.Context, resolver Resolver, address string) (Targ
 		ConnectHost:       host,
 		ConnectPort:       port,
 	}
-	if !explicitPort && net.ParseIP(host) == nil {
+	// The canonical address always includes the port. Re-parsing it must
+	// select the same SRV mode as the original spelling.
+	if port == defaultMinecraftPort && net.ParseIP(host) == nil {
 		if _, records, lookupErr := resolver.LookupSRV(ctx, "minecraft", "tcp", host); lookupErr == nil && len(records) > 0 {
+			if records[0] == nil || records[0].Port == 0 || records[0].Target == "" || records[0].Target == "." {
+				return Target{}, errors.New("invalid Minecraft SRV destination")
+			}
 			target.ConnectHost = strings.TrimSuffix(strings.ToLower(records[0].Target), ".")
 			target.ConnectPort = int(records[0].Port)
 		}
@@ -325,22 +345,42 @@ func parseStatusJSON(payload []byte, result *Result) error {
 			Name     string `json:"name"`
 			Protocol int    `json:"protocol"`
 		} `json:"version"`
-		Players struct {
-			Max    int `json:"max"`
-			Online int `json:"online"`
-		} `json:"players"`
+		Players     json.RawMessage `json:"players"`
 		Description json.RawMessage `json:"description"`
 		Favicon     string          `json:"favicon"`
 		IsModded    bool            `json:"isModded"`
 	}
+	if !utf8.Valid(payload) {
+		return errors.New("invalid Minecraft status encoding")
+	}
 	if err := json.Unmarshal(payload, &status); err != nil {
 		return fmt.Errorf("decode status response: %w", err)
 	}
-	result.MinecraftVersion = strings.TrimSpace(status.Version.Name)
+	name := strings.TrimSpace(status.Version.Name)
+	description := bytes.TrimSpace(status.Description)
+	if name == "" || strings.ContainsRune(name, 0) || status.Version.Protocol <= 0 || status.Version.Protocol > math.MaxInt32 ||
+		len(description) == 0 || !strings.ContainsRune(`"[{`, rune(description[0])) {
+		return errors.New("invalid Minecraft status: version, protocol or description")
+	}
+	result.PlayersKnown, result.PlayersMax, result.PlayersOnline = false, 0, 0
+	if len(status.Players) > 0 {
+		var players struct {
+			Max    *int64 `json:"max"`
+			Online *int64 `json:"online"`
+		}
+		if err := json.Unmarshal(status.Players, &players); err != nil || players.Max == nil || players.Online == nil || *players.Max < 0 || *players.Max > math.MaxInt32 || *players.Online < 0 || *players.Online > math.MaxInt32 {
+			return errors.New("invalid Minecraft status: player counts")
+		}
+		result.PlayersKnown = true
+		result.PlayersMax = int(*players.Max)
+		result.PlayersOnline = int(*players.Online)
+	}
+	result.MinecraftVersion = name
 	result.Protocol = status.Version.Protocol
-	result.PlayersMax = max(0, status.Players.Max)
-	result.PlayersOnline = max(0, status.Players.Online)
-	result.MOTD = flattenChatComponent(status.Description)
+	result.MOTD = flattenChatComponent(description)
+	if strings.ContainsRune(result.MOTD, 0) {
+		return errors.New("invalid Minecraft status: description")
+	}
 	result.IconDataURI = safeFavicon(status.Favicon)
 	result.Modded = status.IsModded
 
@@ -355,15 +395,31 @@ func parseStatusJSON(payload []byte, result *Result) error {
 		// Some proxies expose an empty forgeData object as a compatibility
 		// marker. It proves that the route is modded, but it is not a complete
 		// empty Mod list and must not suppress the active Configuration probe.
-		result.ModListComplete = len(forge.Mods) > 0 && !forge.Truncated
+		valid, ignored, invalid := 0, 0, 0
+		seen := make(map[string]bool)
 		for _, mod := range forge.Mods {
 			id := catalogpolicy.NormalizeModIdentifier(mod.ModID)
-			if id == "" || isLoaderNamespace(id) {
+			if id == "" || strings.ContainsRune(mod.Marker, 0) || seen[id] {
+				invalid++
 				continue
 			}
+			seen[id] = true
+			if isLoaderNamespace(id) {
+				ignored++
+				continue
+			}
+			if valid >= maximumConfigurationNamespaces {
+				invalid++
+				break
+			}
+			valid++
 			result.Mods = append(result.Mods, Mod{
 				ID: id, Version: mod.Marker, Source: "forge_status", Confidence: "exact",
 			})
+		}
+		result.ModListComplete = valid > 0 && invalid == 0 && !forge.Truncated
+		if invalid > 0 || forge.Truncated {
+			result.DetectionDiagnostic = fmt.Sprintf("模组列表不完整，已识别 %d 项，忽略 %d 项，异常 %d 项", valid, ignored, invalid)
 		}
 	}
 	return nil
@@ -442,7 +498,10 @@ func writePacket(writer io.Writer, packetID int32, payload []byte) error {
 	frame := new(bytes.Buffer)
 	writeVarInt(frame, int32(packet.Len()))
 	_, _ = frame.Write(packet.Bytes())
-	_, err := writer.Write(frame.Bytes())
+	n, err := writer.Write(frame.Bytes())
+	if err == nil && n != frame.Len() {
+		return io.ErrShortWrite
+	}
 	return err
 }
 

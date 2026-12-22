@@ -46,7 +46,11 @@ func TestAuthenticationRateDimensionsNormalizeAndHash(t *testing.T) {
 }
 
 func TestPublicUserCardKeyIsPermissionNeutral(t *testing.T) {
-	if got := publicUserCardCacheKey(42); got != "user-card:metrics:v1:42" {
+	revision := int64(1)
+	if got := publicUserCardCacheKey(42, nil); got != "user-card:metrics:v2:42:0" {
+		t.Fatalf("unexpected initial card key %q", got)
+	}
+	if got := publicUserCardCacheKey(42, &revision); got != "user-card:metrics:v2:42:1" {
 		t.Fatalf("unexpected user card key %q", got)
 	}
 }

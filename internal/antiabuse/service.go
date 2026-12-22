@@ -113,6 +113,7 @@ type netResolver struct{ value *net.Resolver }
 func (r netResolver) LookupAddr(ctx context.Context, value string) ([]string, error) {
 	return r.value.LookupAddr(ctx, value)
 }
+
 func (r netResolver) LookupHost(ctx context.Context, value string) ([]string, error) {
 	return r.value.LookupHost(ctx, value)
 }
@@ -323,7 +324,7 @@ func mapDecision(score int, rules []string, settings Settings) Decision {
 }
 
 func (s *Service) quotaKey(namespace, value string) querycache.QuotaKey {
-	key := querycache.QuotaKey{Current: s.privateHash(namespace, value)}
+	key := querycache.QuotaKey{Current: s.privateHash(namespace, value)}.WithBucket(namespace + "\x00" + strings.TrimSpace(strings.ToLower(value)))
 	if previous := s.cfg.IPHashSecretPrevious; previous != "" {
 		key.Previous = privateHashWithKey(previous, namespace, value)
 	}
@@ -338,7 +339,7 @@ func (s *Service) applyLimits(ctx context.Context, input Evaluation, policy Acti
 		multiplier int
 	}
 	dimensions := []dimension{
-		{"user", querycache.QuotaKey{Current: strconv.FormatInt(input.UserID, 10)}, 1},
+		{"user", querycache.QuotaKey{Current: strconv.FormatInt(input.UserID, 10)}.WithBucket(strconv.FormatInt(input.UserID, 10)), 1},
 		{"session", session, 1}, {"ip", ip, 4},
 		{"subnet", s.quotaKey("subnet", subnetForIP(input.IP)), 8}, {"device", device, 2},
 	}
@@ -1217,6 +1218,7 @@ func deriveContent(input Evaluation, normalized string) derivedContent {
 	}
 	return f
 }
+
 func prepareRecord(input *Evaluation, decision *Decision) {
 	if !decision.fingerprint.ready {
 		decision.fingerprint = deriveContent(*input, NormalizeContent(duplicateFingerprintContent(*input)))
@@ -1233,12 +1235,14 @@ func firstString(values []string) string {
 	}
 	return values[0]
 }
+
 func bounded(value, minimum, maximum, fallback int) int {
 	if value < minimum || value > maximum {
 		return fallback
 	}
 	return value
 }
+
 func boundedAllowZero(value, maximum int) int {
 	if value < 0 || value > maximum {
 		return 0
