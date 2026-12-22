@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -12,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,7 +86,11 @@ func test039PNG(t *testing.T, width, height int, variation uint8) []byte {
 
 func (f test039Fixture) upload(t *testing.T, token, name string, raw []byte) string {
 	t.Helper()
-	ticket := f.ticket(t, token, "/api/v1/users/me/oss/uploads/presign", name, "image/png", "skin", raw)
+	return f.uploadRaster(t, token, name, "minecraft_skin", raw)
+}
+func (f test039Fixture) uploadRaster(t *testing.T, token, name, source string, raw []byte) string {
+	t.Helper()
+	ticket := f.ticket(t, token, "/api/v1/users/me/oss/uploads/presign", name, "image/png", source, raw)
 	f.put(t, ticket, raw)
 	file := decodeTEST022Data[struct {
 		ID string `json:"id"`
@@ -91,9 +98,9 @@ func (f test039Fixture) upload(t *testing.T, token, name string, raw []byte) str
 	if file.ID == "" {
 		t.Fatal("actual PNG upload did not register source")
 	}
-	// This is an owned clean scan state, not a claim of running a virus scanner.
-	if _, err := f.db.Exec(f.ctx, "update oss_files set scan_status='clean' where public_id=$1", file.ID); err != nil {
-		t.Fatal(err)
+	var scan string
+	if err := f.db.QueryRow(f.ctx, "select scan_status from oss_files where public_id=$1", file.ID).Scan(&scan); err != nil || scan != "clean" {
+		t.Fatalf("web upload trust: %q %v", scan, err)
 	}
 	return file.ID
 }
@@ -589,7 +596,7 @@ func TestTEST039ConcurrentFullHTTPLibraryAndProfileLimitsSerializeExactlyIntegra
 func TestTEST039FullHTTPInputPermissionAndDailyCreateBudgetsDoNotMutateFactsIntegration(t *testing.T) {
 	f := newTEST039Fixture(t)
 	file := f.upload(t, f.editor, "valid.png", test039PNG(t, 64, 64, 8))
-	invalid := f.upload(t, f.editor, "noncanonical.png", test039PNG(t, 65, 64, 9))
+	invalid := f.uploadRaster(t, f.editor, "noncanonical.png", "avatar", test039PNG(t, 65, 64, 9))
 	before := f.facts(t)
 	request := skinAssetCreateRequest{FileID: file, Kind: "skin", Name: "bounded skin", Visibility: "public"}
 	f.require(t, "", http.MethodPost, "/api/v1/skins", request, 401)
@@ -691,4 +698,143 @@ func TestTEST039ActualPGTextureLineageReadFailureIsObservableAndRecoversFullHTTP
 	f.conditionalTexture(t, asset.TextureURL, asset.TextureHash, 304)
 	f.require(t, "", http.MethodGet, detail, nil, http.StatusOK)
 	f.unchanged(t, before)
+}
+
+func TestWave05WebTextureTrustedBinding(t *testing.T) {
+	f := newTEST039Fixture(t)
+	for _, tc := range []struct {
+		source, mime, code string
+		size               int64
+		status             int
+	}{
+		{"minecraft_skin", "image/png", "OSS_RASTER_LIMIT", maxMinecraftTextureUploadBytes + 1, 413},
+		{"minecraft_cape", "image/jpeg", "TEXTURE_PNG_REQUIRED", 256, 422},
+		{"site_logo", "image/png", "OSS_RESERVED_SOURCE", 256, 400},
+		{"site_logo_pending", "image/png", "OSS_RESERVED_SOURCE", 256, 400},
+	} {
+		req := ossDirectUploadRequest{OriginalName: "test.png", ContentType: tc.mime, SizeBytes: tc.size, Source: tc.source, SHA256: strings.Repeat("a", 64)}
+		result := f.require(t, f.editor, "POST", "/api/v1/users/me/oss/uploads/presign", req, tc.status)
+		if !strings.Contains(string(result), tc.code) {
+			t.Fatalf("%s: %s", tc.source, result)
+		}
+	}
+	for i, kind := range []string{"skin", "cape"} {
+		h, w := 64, 64
+		if kind == "cape" {
+			w, h = 22, 17
+		}
+		raw := test039PNG(t, w, h, uint8(35+i))
+		file := f.uploadRaster(t, f.editor, kind+".png", "minecraft_"+kind, raw)
+		req := skinAssetCreateRequest{FileID: file, Kind: kind, Name: kind, Visibility: "public", DefaultLocale: "en-US"}
+		f.require(t, f.otherEditor, http.MethodPost, "/api/v1/skins", req, 400)
+		asset := decodeTEST022Data[playerTextureResponse](t, f.require(t, f.editor, http.MethodPost, "/api/v1/skins", req, 201))
+		f.pendingRevision(t, asset.PublicID)
+		if len(asset.TextureHash) != 64 {
+			t.Fatal("missing sanitized texture")
+		}
+		bad := test039PNG(t, 65, 64, uint8(40+i))
+		ticket := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", kind+".png", "image/png", "minecraft_"+kind, bad)
+		f.put(t, ticket, bad)
+		f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 422)
+	}
+}
+
+func TestWave05SkinDefaultTranslationBounds(t *testing.T) {
+	for _, c := range []string{"a", "汉"} {
+		for _, n := range []int{0, 1} {
+			loc := catalogLocalizationEdit{Locale: "en-US", Name: strings.Repeat(c, 80+n), Summary: strings.Repeat(c, 1000+n)}
+			req := skinAssetCreateRequest{FileID: randomCatalogPublicID(), Kind: "skin", DefaultLocale: "en-US", Localizations: []catalogLocalizationEdit{loc}}
+			if (normalizeSkinAssetCreate(&req) == nil) != (n == 0) {
+				t.Fatal("creation", n)
+			}
+			if (applySkinAssetUpdate(&skinAssetRecord{}, skinAssetUpdateRequest{Name: &loc.Name, Description: &loc.Summary}) == nil) != (n == 0) {
+				t.Fatal("edit", n)
+			}
+		}
+	}
+}
+
+func TestWave05SkinCapacityAndReadFailures(t *testing.T) {
+	f := newTEST039Fixture(t)
+	file := f.upload(t, f.editor, "wardrobe.png", test039PNG(t, 64, 64, 114))
+	create := skinAssetCreateRequest{FileID: file, Kind: "skin", Name: "Wardrobe", Visibility: "public", DefaultLocale: "en-US"}
+	f.store.shortReads.Store(true)
+	body := f.require(t, f.editor, "POST", "/api/v1/skins", create, 503)
+	f.store.shortReads.Store(false)
+	if !strings.Contains(string(body), "MEDIA_READ_RETRY") {
+		t.Fatal(string(body))
+	}
+	base := f.asset(t, f.editor, file, "existing", "public")
+	if _, err := f.db.Exec(f.ctx, `with added as (
+ insert into skin_assets(public_id,owner_id,kind,model,blob_hash,display_name,visibility,review_status,status)
+ select 'w'||lpad(value::text,8,'0'),$1,'skin','default',$2,'another asset','public','approved','active' from generate_series(1,$3::int) value returning id)
+ insert into skin_wardrobe(user_id,asset_id) select $4,id from added`, f.userIDs[f.otherEditor], base.TextureHash, maximumSkinWardrobeItems-1, f.userIDs[f.editor]); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		usage := decodeTEST022Data[struct{ WardrobeCount, WardrobeLimit, AssetCount int }](t, f.require(t, f.editor, "GET", "/api/v1/skin-service", nil, 200))
+		if usage.WardrobeCount != maximumSkinWardrobeItems || usage.WardrobeLimit != usage.WardrobeCount || usage.AssetCount != want {
+			t.Fatalf("usage %+v", usage)
+		}
+	}
+	check(1)
+	create.FileID = f.upload(t, f.editor, "new.png", test039PNG(t, 64, 64, 116))
+	reads := f.store.objectReads.Load()
+	body = f.require(t, f.editor, "POST", "/api/v1/skins", create, 403)
+	if reads != f.store.objectReads.Load() {
+		t.Fatal("full wardrobe performed OSS reads")
+	}
+	if !strings.Contains(string(body), "WARDROBE_FULL") {
+		t.Fatal(string(body))
+	}
+	check(1)
+	create.LibraryOnly = true
+	f.require(t, f.editor, "POST", "/api/v1/skins", create, 201)
+	check(2)
+}
+
+func TestWave05StickerReadErrorsRetainTheUpload(t *testing.T) {
+	f := newTEST039Fixture(t)
+	raw := test039PNG(t, 64, 64, 29)
+	ticket := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "sticker.png", "image/png", "sticker-upload", raw)
+	f.put(t, ticket, raw)
+	file := decodeTEST022Data[struct{ ID string }](t, f.require(t, f.editor, "POST", "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201))
+	if _, err := f.server.validateStickerOSSFile(f.ctx, file.ID, f.userIDs[f.otherEditor]); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("foreign file: %v", err)
+	}
+	f.store.shortReads.Store(true)
+	if _, err := f.server.validateStickerOSSFile(f.ctx, file.ID, f.userIDs[f.editor]); !errors.Is(err, errMediaRead) {
+		t.Fatalf("temporary short read: %v", err)
+	}
+	f.store.shortReads.Store(false)
+	if img, err := f.server.validateStickerOSSFile(f.ctx, file.ID, f.userIDs[f.editor]); err != nil || img.Width != 64 || len(img.SanitizedData) == 0 {
+		t.Fatalf("retry: %v", err)
+	}
+}
+
+func TestWave05TextEditsDoNotWaitForEquippedProfiles(t *testing.T) {
+	f := newTEST039Fixture(t)
+	file := f.upload(t, f.editor, "editable.png", test039PNG(t, 64, 64, 51))
+	a := f.asset(t, f.editor, file, "original", "public")
+	f.review(t, a.PublicID, "approved")
+	p := f.profile(t, f.editor, "TextEdit", "public")
+	f.require(t, f.editor, "PUT", "/api/v1/users/me/player-profiles/"+p.PublicID+"/textures", map[string]any{"skinPublicId": a.PublicID}, 200)
+	locker, err := f.db.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Rollback(f.ctx)
+	if tag, err := locker.Exec(f.ctx, `select id from player_profiles where public_id=$1 for update`, p.PublicID); err != nil || tag.RowsAffected() != 1 {
+		t.Fatal(tag, err)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 3*time.Second)
+	defer cancel()
+	copy := f
+	copy.ctx = ctx
+	copy.require(t, f.editor, "PUT", "/api/v1/skins/"+a.PublicID, map[string]string{"name": "updated text"}, 200)
+	if err = locker.Rollback(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.require(t, f.editor, "PUT", "/api/v1/skins/"+a.PublicID, map[string]string{"visibility": "private"}, 409)
 }

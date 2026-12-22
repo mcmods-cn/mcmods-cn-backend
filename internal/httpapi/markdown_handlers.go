@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -78,19 +79,31 @@ func (s *Server) adminMarkdownConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updateMarkdownConfig(w http.ResponseWriter, r *http.Request) {
-	var payload markdownConfigPayload
-	if err := decodeJSON(r, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式不正确")
+	var fields map[string]json.RawMessage
+	if err := decodeJSON(r, &fields); err != nil || len(fields) == 0 {
+		writeError(w, 400, "请提交需要修改的 Markdown 设置")
 		return
 	}
-	if err := validatePlantUMLProxyPath(payload.PlantUMLServer); err != nil {
-		writeError(w, http.StatusBadRequest, "PlantUML 仅支持本站 /plantuml 自建代理")
-		return
-	}
-	payload = normalizeMarkdownConfig(payload)
-	raw, err := json.Marshal(payload)
+	raw, err := json.Marshal(fields)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "Markdown 配置格式不正确")
+		writeError(w, 400, "配置格式不正确")
+		return
+	}
+	var patch markdownConfigPayload
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&patch) != nil {
+		writeError(w, 400, "配置字段不正确")
+		return
+	}
+	for _, value := range fields {
+		if string(value) == "null" {
+			writeError(w, 400, "配置字段不能为 null")
+			return
+		}
+	}
+	if err := validatePlantUMLProxyPath(patch.PlantUMLServer); err != nil {
+		writeError(w, 400, "PlantUML 仅支持本站 /plantuml 自建代理")
 		return
 	}
 	claims := currentClaims(r)
@@ -100,9 +113,23 @@ func (s *Server) updateMarkdownConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, markdownConfigSettingKey); err != nil {
+		writeError(w, 503, "settings unavailable")
+		return
+	}
 	current := defaultMarkdownConfig()
 	if err = checkEditableSettingTx(r.Context(), tx, markdownConfigSettingKey, &current); err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "MARKDOWN_SETTINGS_UNAVAILABLE", "Markdown settings are temporarily unavailable", 0, nil)
+		return
+	}
+	if err = json.Unmarshal(raw, &current); err != nil {
+		writeError(w, 400, "配置格式不正确")
+		return
+	}
+	payload := normalizeMarkdownConfig(current)
+	raw, err = json.Marshal(payload)
+	if err != nil {
+		writeError(w, 500, "配置编码失败")
 		return
 	}
 	_, err = tx.Exec(

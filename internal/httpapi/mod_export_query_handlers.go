@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -501,8 +502,18 @@ func (s *Server) modExportAssetIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid asset cursor")
 		return
 	}
+	if pathsOnly && !strings.Contains(w.Header().Get("Cache-Control"), "no-store") {
+		// Asset paths are immutable within an export revision. Private revalidation
+		// keeps read permission changes effective for every page, including 304s.
+		digest := sha256.Sum256([]byte(fmt.Sprintf("paths-v1/%s/%d/%s", revisionID, limit, cursor.First)))
+		w.Header().Set("Cache-Control", "private, no-cache, must-revalidate")
+		if respondNotModified(w, r, fmt.Sprintf(`"%x"`, digest)) {
+			return
+		}
+	}
 	rows, hasMore, err := loadModExportAssetPage(r.Context(), s.db, revisionID, pathsOnly, cursor.First, cursor.Ordinal, limit)
 	if err != nil {
+		w.Header().Del("ETag")
 		writeError(w, http.StatusInternalServerError, "failed to read asset index")
 		return
 	}

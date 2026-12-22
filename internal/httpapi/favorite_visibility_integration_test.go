@@ -34,7 +34,7 @@ func TestFavoriteTargetsRevalidateVisibilityForEveryViewer(t *testing.T) {
 			slug text not null,review_status text not null,submitted_by bigint not null,updated_at timestamptz not null default now()
 		) on commit drop`,
 		`create temp table blueprints(
-			id bigint primary key,public_id text not null,title text not null,cover_object_key text not null default '',status text not null,
+			id bigint primary key,public_id text not null,title text not null,cover_object_key text not null default '',cover_file_id bigint,status text not null,
 			review_status text not null,owner_id bigint not null,updated_at timestamptz not null default now()
 		) on commit drop`,
 		`create temp table favorite_collections(

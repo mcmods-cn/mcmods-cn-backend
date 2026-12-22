@@ -296,9 +296,17 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 		category = "misc"
 	}
 	source := strings.TrimSpace(req.Source)
+	if reservedLogoSource(source) {
+		writeAPIError(w, 400, "OSS_RESERVED_SOURCE", "reserved upload source", 0, nil)
+		return
+	}
 	isCatalogImageUpload := scope == "user" && requiresSynchronousCatalogImageValidation(source)
-	if isCatalogImageUpload && req.SizeBytes > maximumSynchronousRasterBytes {
-		writeAPIError(w, 413, "OSS_RASTER_LIMIT", "图片超过处理上限", 0, map[string]any{"maxInputBytes": maximumSynchronousRasterBytes, "maxOutputBytes": maximumSynchronousRasterBytes})
+	if webTextureKind(source) != "" && (ext != ".png" || normalizeRasterContentType(req.ContentType) != "image/png") {
+		writeAPIError(w, 422, "TEXTURE_PNG_REQUIRED", "texture must be a PNG", 0, nil)
+		return
+	}
+	if limit := synchronousRasterLimit(source); isCatalogImageUpload && req.SizeBytes > limit {
+		writeAPIError(w, 413, "OSS_RASTER_LIMIT", "图片超过处理上限", 0, map[string]any{"maxInputBytes": limit, "maxOutputBytes": limit})
 		return
 	}
 	coverBlueprintID, coverPublicID := int64(0), ""
@@ -529,39 +537,6 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 
 var errReusableBlueprintCoverChanged = errors.New("reusable blueprint cover changed")
 
-func bindReusableBlueprintCoverTx(ctx context.Context, tx pgx.Tx, blueprintID, ownerID int64, filePublicID, objectKey string) error {
-	var err error
-	var locked int64
-	var draft bool
-	if err = tx.QueryRow(ctx, `select id,published_revision_id is null and cover_file_id is null and status in ('uploading','queued') from blueprints where id=$1 and owner_id=$2 and status<>'deleted' for update`, blueprintID, ownerID).Scan(&locked, &draft); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return errReusableBlueprintCoverChanged
-		}
-		return err
-	}
-	file, err := resolveTrustedRasterOSSFilePublicID(ctx, tx, filePublicID, ossRasterBindingScope{UploaderID: ownerID})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errOSSFileNotBindable) {
-			return errReusableBlueprintCoverChanged
-		}
-		return err
-	}
-	if file.ObjectKey != objectKey {
-		return errReusableBlueprintCoverChanged
-	}
-	if !draft {
-		return nil
-	}
-	command, err := tx.Exec(ctx, `update blueprints set cover_file_id=$2,cover_object_key=$3,updated_at=now() where id=$1`, locked, file.ID, file.ObjectKey)
-	if err != nil {
-		return err
-	}
-	if command.RowsAffected() != 1 {
-		return errReusableBlueprintCoverChanged
-	}
-	return nil
-}
-
 func (s *Server) completeOSSDirectUpload(w http.ResponseWriter, r *http.Request) {
 	s.completeOSSDirectUploadWithScope(w, r, "")
 }
@@ -777,7 +752,24 @@ func (s *Server) prepareStoredUpload(w http.ResponseWriter, r *http.Request, cli
 			storedSHA256 = sha256Hex(data)
 			byteBinding.pngAnimated = nil
 		}
-		contentType, err = validateRasterImageBytes(data, contentType)
+		if kind := webTextureKind(req.Source); kind != "" {
+			// Only sealed, digest-verified static PNGs accepted by the launcher
+			// sanitizer may become trusted through the web texture upload path.
+			release, ok := acquireMinecraftTextureProcessing(r.Context())
+			if !ok {
+				writeAPIError(w, 429, "TEXTURE_BUSY", "texture processing service is busy", 1, nil)
+				return preparedOSSUpload{}, false
+			}
+			if normalizeRasterContentType(contentType) != "image/png" || converted || validateStaticPNG(data) != nil {
+				err = errors.New("expected a static PNG")
+			} else {
+				_, err = sanitizeMinecraftTexture(bytes.NewReader(data), kind, maxMinecraftTextureUploadBytes)
+				contentType = "image/png"
+			}
+			release()
+		} else {
+			contentType, err = validateRasterImageBytes(data, contentType)
+		}
 		if err == nil {
 			err = validateModResourceImageSpec(data, contentType, req.Source)
 		}
@@ -942,6 +934,12 @@ func (s *Server) adoptPreparedUpload(w http.ResponseWriter, r *http.Request, cfg
 			_ = registrationTx.Rollback(r.Context())
 			writeError(w, http.StatusInternalServerError, "登记举报附件失败")
 			return
+		}
+	}
+	if antiAbuseModerationRequired(r) && isBlueprintExtension(filepath.Ext(sourceOriginalName)) {
+		if _, err = registrationTx.Exec(r.Context(), `update blueprints set forced_review_reason='anti_abuse:upload.complete' where owner_id=$1 and original_object_key=$2 and status='uploading' and forced_review_reason=''`, currentClaims(r).Subject, uploadObjectKey); err != nil {
+			writeError(w, 503, "failed to persist upload review")
+			return false
 		}
 	}
 	blueprint, blueprintErr := s.completeBlueprintUploadTx(r.Context(), registrationTx, fileID, currentClaims(r).Subject, req.ObjectKey, sourceOriginalName, contentType, size, req.SHA256, uploadObjectKey)
@@ -1128,26 +1126,6 @@ func validateReportEvidenceZIPContext(parent context.Context, raw []byte) error 
 		total += uint64(count)
 	}
 	return nil
-}
-
-func writeBlueprintUploadAssociationError(w http.ResponseWriter, err error, fallback string) {
-	switch {
-	case errors.Is(err, errBlueprintUserJobLimit):
-		writeAPIError(w, http.StatusTooManyRequests, "BLUEPRINT_JOB_CONCURRENCY_LIMIT", "too many blueprint jobs are already active", 60, nil)
-	case errors.Is(err, errBlueprintSourceTooLarge):
-		writeAPIError(w, http.StatusRequestEntityTooLarge, "BLUEPRINT_SOURCE_SIZE_LIMIT", "blueprint source exceeds the processing size limit", 0, nil)
-	default:
-		writeError(w, http.StatusInternalServerError, fallback)
-	}
-}
-
-func blueprintCoverPublicID(source string) (string, bool) {
-	source = strings.ToLower(strings.TrimSpace(source))
-	if !strings.HasPrefix(source, "blueprint_cover:") {
-		return "", false
-	}
-	publicID := strings.TrimPrefix(source, "blueprint_cover:")
-	return publicID, validCatalogPublicID(publicID)
 }
 
 func persistedWebPObjectKey(sourceObjectKey string) string {
@@ -1347,6 +1325,10 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 	rawCategory := strings.TrimSpace(req.Category)
 	req.Category = normalizeObjectSegment(rawCategory)
 	req.Source = strings.TrimSpace(req.Source)
+	if reservedLogoSource(req.Source) {
+		writeAPIError(w, 400, "OSS_RESERVED_SOURCE", "reserved upload source", 0, nil)
+		return req, false
+	}
 	modExportUniqueID := strings.TrimPrefix(scope, ossModExportScopePrefix)
 	isModExport := modExportUniqueID != scope && modExportUniqueID != ""
 	modCatalogUniqueID := strings.TrimPrefix(scope, ossModCatalogScopePrefix)
@@ -1399,7 +1381,15 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 	}
 	if scope == "user" {
 		blueprintPrefix := path.Join(ossRoot(cfg.Prefix), ossProjectDirectory, normalizeOSSProjectKind("blueprint"))
-		isBlueprintObject := isAllowedObjectKey(req.ObjectKey, blueprintPrefix) && (s.userOwnsPendingBlueprintObject(r.Context(), currentClaims(r).Subject, req.ObjectKey) || s.userOwnsBlueprintObject(r.Context(), currentClaims(r).Subject, req.ObjectKey))
+		isBlueprintObject := false
+		if isAllowedObjectKey(req.ObjectKey, blueprintPrefix) {
+			owned, lookupErr := s.userOwnsBlueprintObject(r.Context(), currentClaims(r).Subject, req.ObjectKey, cfg)
+			if lookupErr != nil {
+				writeAPIError(w, 503, "BLUEPRINT_LOOKUP_RETRY", "blueprint ownership unavailable", 1, nil)
+				return req, false
+			}
+			isBlueprintObject = owned
+		}
 		// A successful cancellation removes its pending blueprint. The immutable
 		// uploader-bound session still authorizes an idempotent abort response.
 		if !isBlueprintObject && isAllowedObjectKey(req.ObjectKey, blueprintPrefix) && req.MultipartAction == "abort" && req.MultipartUploadID != "" {

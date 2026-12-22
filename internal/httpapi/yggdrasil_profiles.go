@@ -288,8 +288,20 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var pendingTextureUpload *pendingTextureUpload
+	storageClient, storageConfig, storageErr := s.ossClient(r.Context())
+	if storageErr != nil {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	var inLocation bool
+	if reusable {
+		if err = s.db.QueryRow(r.Context(), `select exists(select 1`+textureLocationSQL+`)`, texture.Hash, storageConfig.Bucket, storageConfig.Endpoint, storageConfig.Region).Scan(&inLocation); err != nil {
+			writeYggdrasilInternalError(w)
+			return
+		}
+	}
 	defer func() { s.compensateUncommittedMinecraftTextureUpload(pendingTextureUpload) }()
-	if !reusable {
+	if !reusable || !inLocation {
 		_, rules, e := s.resolveUserRootPermissions(r.Context(), userID)
 		if e != nil {
 			writeYggdrasilInternalError(w)
@@ -297,11 +309,6 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		}
 		if !permissionRulesAllow(rules, "skin.library.upload") {
 			writeTextureDenied(w)
-			return
-		}
-		storageClient, storageConfig, e := s.ossClient(r.Context())
-		if e != nil {
-			writeYggdrasilInternalError(w)
 			return
 		}
 		pendingTextureUpload, err = stageMinecraftTexture(r.Context(), s.db, storageClient, storageConfig, texture)
@@ -362,7 +369,7 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilError(w, http.StatusConflict, "ForbiddenOperationException", errPrivateSkinProfileConflict.Error(), "")
 		return
 	}
-	if createAsset {
+	if createAsset || pendingTextureUpload != nil {
 		resolved, e := resolveUsersRootPermissionsQuery(r.Context(), tx, []int64{userID})
 		if e != nil {
 			writeYggdrasilInternalError(w)
@@ -379,17 +386,23 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 			writeYggdrasilInternalError(w)
 			return
 		}
-		if assetCount >= assetLimit || recentCreates >= maximumSkinAssetCreatesPerDay {
+		if createAsset && (assetCount >= assetLimit || recentCreates >= maximumSkinAssetCreatesPerDay) {
 			writeYggdrasilError(w, http.StatusForbidden, "ForbiddenOperationException", "Skin library creation limit reached.", "")
 			return
 		}
-		blob, uploadedTexture, persistErr := persistSanitizedMinecraftTextureTx(r.Context(), tx, pendingTextureUpload, texture)
-		adopted = uploadedTexture != nil
-		if persistErr != nil {
-			log.Printf("persist launcher skin texture for user %d: %v", userID, persistErr)
-			writeYggdrasilInternalError(w)
-			return
-		}
+	}
+	if e := s.lockOSSSettingsRevision(r.Context(), tx, storageConfig); e != nil {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	blob, uploadedTexture, persistErr := persistSanitizedMinecraftTextureTx(r.Context(), tx, pendingTextureUpload, texture, storageConfig)
+	adopted = uploadedTexture != nil
+	if persistErr != nil {
+		log.Printf("persist launcher skin texture for user %d: %v", userID, persistErr)
+		writeYggdrasilInternalError(w)
+		return
+	}
+	if createAsset {
 		err = tx.QueryRow(r.Context(),
 			`insert into skin_assets
 			 (owner_id,blob_hash,kind,model,display_name,visibility,review_status,status)
@@ -606,13 +619,15 @@ func (s *Server) yggdrasilTextureContent(w http.ResponseWriter, r *http.Request)
 	}
 	var objectKey string
 	var sizeBytes int64
-	err := s.db.QueryRow(r.Context(), `select blob.object_key,blob.size_bytes
-		from skin_texture_blobs blob join oss_files file on file.id=blob.oss_file_id and file.status='active'
-		where blob.hash=$1 and exists (
-            select 1 from skin_assets asset where asset.blob_hash=blob.hash and asset.status='active'
-            and ((asset.review_status='approved' and asset.visibility<>'private') or asset.owner_id=$2 or $3::boolean)
-        )`, hash, currentClaims(r).Subject, isSkinAdmin(currentClaims(r))).
-		Scan(&objectKey, &sizeBytes)
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if err != nil || !cfg.Enabled {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	err = s.db.QueryRow(r.Context(), `select file.object_key,file.size_bytes`+textureLocationSQL+` and exists (
+ select 1 from skin_assets asset where asset.blob_hash=blob.hash and asset.status='active'
+ and ((asset.review_status='approved' and asset.visibility<>'private') or asset.owner_id=$5 or $6::boolean)
+ ) order by file.id desc limit 1`, hash, cfg.Bucket, cfg.Endpoint, cfg.Region, currentClaims(r).Subject, isSkinAdmin(currentClaims(r))).Scan(&objectKey, &sizeBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeYggdrasilError(w, http.StatusNotFound, "NotFoundException", "Texture not found.", "")
 		return
@@ -639,8 +654,7 @@ func (s *Server) yggdrasilTextureContent(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(200)
 		return
 	}
-	cfg := s.ossConfigFromSettings(r.Context())
-	client, err := configuredOSSClient(cfg, false)
+	client, err := configuredOSSClient(cfg, cfg.UseCName)
 	if err != nil {
 		writeYggdrasilInternalError(w)
 		return

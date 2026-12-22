@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -45,7 +44,7 @@ type favoriteCollectionItemRow struct {
 	entityType, entityPublicID, primaryName, secondaryName, iconURL, slug string
 	modpackPrimaryName, modpackSecondaryName, modpackIconURL              string
 	modpackSlug, title, publicID                                          string
-	blueprintCoverAt                                                      *time.Time
+	blueprintCoverVersion                                                 *string
 }
 
 type favoriteQueryer interface {
@@ -712,8 +711,8 @@ func (s *Server) writeFavoriteCollectionItems(w http.ResponseWriter, r *http.Req
 			metadata = map[string]any{"primaryName": row.modpackPrimaryName, "secondaryName": row.modpackSecondaryName, "iconUrl": row.modpackIconURL, "slug": row.modpackSlug}
 		case "blueprint":
 			cover := ""
-			if row.blueprintCoverAt != nil {
-				cover = blueprintCoverPath(row.publicID, *row.blueprintCoverAt)
+			if row.blueprintCoverVersion != nil {
+				cover = blueprintCoverPath(row.publicID, *row.blueprintCoverVersion)
 			}
 			metadata = map[string]any{"title": row.title, "publicId": row.publicID, "iconUrl": cover}
 		}

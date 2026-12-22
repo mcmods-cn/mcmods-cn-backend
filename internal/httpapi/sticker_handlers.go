@@ -7,9 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/gif"
 	"image/png"
-	"io"
 	"log"
 	"net/http"
 	"path"
@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -523,6 +522,14 @@ func (s *Server) mutateSticker(w http.ResponseWriter, r *http.Request, update bo
 		}
 		image, err = s.validateStickerOSSFile(r.Context(), request.ImageFileID, currentClaims(r).Subject)
 		if err != nil {
+			if errors.Is(err, errMediaRead) {
+				writeMediaReadFailure(w, err)
+				return
+			}
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeAPIError(w, 404, "STICKER_NOT_FOUND", "uploaded sticker is unavailable", 0, nil)
+				return
+			}
 			writeAPIError(w, 422, "STICKER_IMAGE_INVALID", err.Error(), 0, nil)
 			return
 		}
@@ -959,16 +966,17 @@ func sanitizeStickerImage(data []byte, declaredContentType string, limits config
 func (s *Server) validateStickerOSSFile(ctx context.Context, publicID string, uploaderID int64) (stickerImageMeta, error) {
 	limits := normalizedStickerLimits(s.cfg.Sticker)
 	var result stickerImageMeta
+	var bucket, endpoint, region string
 	var originalName, sourceObjectKey, sourceContentType, sourceSHA256, source string
 	var sourceSize int64
-	err := s.db.QueryRow(ctx, `select id,object_key,content_type,size_bytes,sha256,original_name,source from oss_files
-		where public_id=$1 and uploader_id=$2 and status='active'`, strings.TrimSpace(publicID), uploaderID).
-		Scan(&result.SourceFileID, &sourceObjectKey, &sourceContentType, &sourceSize, &sourceSHA256, &originalName, &source)
-	if err != nil {
-		return result, errors.New("uploaded sticker file does not exist")
+	err := s.db.QueryRow(ctx, `select id,object_key,content_type,size_bytes,stored_sha256,original_name,source,bucket,`+userFileStorageEndpoint+`,region from oss_files file
+		where public_id=$1 and uploader_id=$2 and status='active' and scan_status in ('pending','clean','trusted_generated') and length(stored_sha256)=64`, strings.TrimSpace(publicID), uploaderID).
+		Scan(&result.SourceFileID, &sourceObjectKey, &sourceContentType, &sourceSize, &sourceSHA256, &originalName, &source, &bucket, &endpoint, &region)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return result, fmt.Errorf("%w: %w", errMediaRead, err)
 	}
-	if !isTemporaryStickerUploadSource(source) {
-		return result, errors.New("uploaded sticker file does not exist")
+	if err != nil || !isTemporaryStickerUploadSource(source) {
+		return result, pgx.ErrNoRows
 	}
 	ext := strings.ToLower(filepath.Ext(originalName))
 	if ext != ".png" && ext != ".gif" {
@@ -978,21 +986,15 @@ func (s *Server) validateStickerOSSFile(ctx context.Context, publicID string, up
 		return result, errors.New("sticker file exceeds the configured size limit")
 	}
 	client, cfg, err := s.ossClient(ctx)
-	if err != nil {
-		return result, errors.New("sticker storage is unavailable")
+	if err != nil || !fileMatchesConfig(cfg, bucket, endpoint, region) {
+		return result, errMediaRead
 	}
-	object, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(sourceObjectKey)})
-	if err != nil {
-		return result, errors.New("failed to read uploaded sticker")
-	}
-	defer object.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(object.Body, limits.MaxBytes+1))
-	if err != nil || int64(len(data)) != sourceSize {
-		return result, errors.New("sticker file size does not match upload")
-	}
-	digest := sha256.Sum256(data)
-	if hex.EncodeToString(digest[:]) != sourceSHA256 {
+	data, err := readBoundedOSSRaster(ctx, client, cfg, sourceObjectKey, sourceSize, sourceSHA256, limits.MaxBytes)
+	if errors.Is(err, errOSSByteMismatch) {
 		return result, errors.New("sticker file hash does not match upload")
+	}
+	if err != nil {
+		return result, fmt.Errorf("%w: %w", errMediaRead, err)
 	}
 	declared := normalizeRasterContentType(sourceContentType)
 	if ext == ".png" && declared != "image/png" || ext == ".gif" && declared != "image/gif" {

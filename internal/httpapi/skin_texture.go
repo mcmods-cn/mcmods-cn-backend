@@ -64,6 +64,7 @@ type minecraftTextureBlob struct {
 // and launcher uploads retain the unique key until the business transaction commits.
 type pendingTextureUpload struct {
 	ExpiryID  int64
+	Verified  bool
 	Hash      string
 	Config    ossConfigPayload
 	ObjectKey string
@@ -139,7 +140,7 @@ func sanitizeMinecraftTexture(reader io.Reader, kind string, maxBytes int64) (sa
 	result = sanitizedMinecraftTexture{
 		Kind:      kind,
 		Hash:      hex.EncodeToString(digest[:]),
-		Data:      append([]byte(nil), encoded.Bytes()...),
+		Data:      encoded.Bytes(),
 		Width:     targetWidth,
 		Height:    targetHeight,
 		SizeBytes: int64(encoded.Len()),
@@ -203,23 +204,38 @@ func (s *Server) loadMinecraftTextureUpload(ctx context.Context, file trustedRas
 		return texture, nil, emptyConfig, fmt.Errorf("texture file size is invalid")
 	}
 	client, cfg, err := s.ossClient(ctx)
+	if err != nil || !fileMatchesConfig(cfg, file.Bucket, file.Endpoint, file.Region) {
+		return texture, nil, emptyConfig, errMediaRead
+	}
+	raw, err := readOSSUploadedRaster(ctx, client, cfg, file.ObjectKey, file.SizeBytes, file.StoredSHA)
 	if err != nil {
+		return texture, nil, emptyConfig, fmt.Errorf("%w: %w", errMediaRead, err)
+	}
+	if err = validateStaticPNG(raw); err != nil {
 		return texture, nil, emptyConfig, err
 	}
-	object, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{
-		Bucket: aliyunoss.Ptr(cfg.Bucket),
-		Key:    aliyunoss.Ptr(file.ObjectKey),
-	})
-	if err != nil {
-		return texture, nil, emptyConfig, fmt.Errorf("read private texture object: %w", err)
-	}
-	defer object.Body.Close()
-	texture, err = sanitizeMinecraftTexture(object.Body, kind, maxMinecraftTextureUploadBytes)
+	texture, err = sanitizeMinecraftTexture(bytes.NewReader(raw), kind, maxMinecraftTextureUploadBytes)
 	if err != nil {
 		return texture, nil, emptyConfig, err
 	}
 	return texture, client, cfg, nil
 }
+
+var errMediaRead = errors.New("image storage unavailable")
+
+// File IDs retain the immutable location and byte receipt of each verified
+// copy. Never use a new endpoint with a historical key or revive a rejected blob.
+const trustedTextureSQL = `file.status='active' and file.scan_status in ('trusted_generated','clean')
+ and file.source='minecraft_texture_derived' and file.content_type='image/png'
+ and file.stored_sha256=blob.hash and file.size_bytes=blob.size_bytes`
+const textureLocationSQL = ` from skin_texture_blobs blob
+ join oss_files current_file on current_file.id=blob.oss_file_id and current_file.status='active'
+  and current_file.scan_status in ('trusted_generated','clean') and current_file.object_key=blob.object_key
+  and current_file.stored_sha256=blob.hash and current_file.size_bytes=blob.size_bytes
+ join skin_texture_locations loc on loc.blob_hash=blob.hash
+ join oss_files file on file.id=loc.file_id
+ where blob.hash=$1 and ` + trustedTextureSQL + `
+ and file.bucket=$2 and file.api_endpoint=$3 and file.region=$4`
 
 var textureUploads = make(chan struct{}, 4)
 
@@ -228,7 +244,7 @@ var textureUploads = make(chan struct{}, 4)
 func stageMinecraftTexture(ctx context.Context, db databaseQuery, client *aliyunoss.Client, cfg ossConfigPayload, texture sanitizedMinecraftTexture) (*pendingTextureUpload, error) {
 	computedHash, kind := texture.Hash, texture.Kind
 	var active bool
-	if err := db.QueryRow(ctx, `select exists(select from skin_texture_blobs b join oss_files f on f.id=b.oss_file_id where b.hash=$1 and f.status='active')`, computedHash).Scan(&active); err != nil || active {
+	if err := db.QueryRow(ctx, `select exists(select 1`+textureLocationSQL+`)`, computedHash, cfg.Bucket, cfg.Endpoint, cfg.Region).Scan(&active); err != nil || active {
 		return nil, err
 	}
 	select {
@@ -265,9 +281,13 @@ func stageMinecraftTexture(ctx context.Context, db databaseQuery, client *aliyun
 		return pendingUpload, fmt.Errorf("store sanitized texture: %w", err)
 	}
 
+	if err = verifyOSSUploadedSourceBytes(ctx, client, cfg, objectKey, texture.SizeBytes, computedHash); err != nil {
+		return pendingUpload, fmt.Errorf("verify stored texture: %w", err)
+	}
+	pendingUpload.Verified = true
 	return pendingUpload, nil
 }
-func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingUpload *pendingTextureUpload, texture sanitizedMinecraftTexture) (minecraftTextureBlob, *pendingTextureUpload, error) {
+func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingUpload *pendingTextureUpload, texture sanitizedMinecraftTexture, cfg ossConfigPayload) (minecraftTextureBlob, *pendingTextureUpload, error) {
 	var result minecraftTextureBlob
 	kind, err := normalizeMinecraftTextureKind(texture.Kind)
 	if err != nil {
@@ -299,7 +319,17 @@ func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingU
 	existing, fileStatus, err := minecraftTextureBlobByHashStore(ctx, tx, computedHash)
 	hasExisting := err == nil
 	if hasExisting && fileStatus == "active" {
-		return existing, nil, nil
+		var key string
+		var id int64
+		err = tx.QueryRow(ctx, `select file.id,file.object_key`+textureLocationSQL+` order by file.id desc limit 1 for share of file`, computedHash, cfg.Bucket, cfg.Endpoint, cfg.Region).Scan(&id, &key)
+		if err == nil {
+			existing.OSSFileID = id
+			existing.ObjectKey = key
+			return existing, nil, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return result, nil, err
+		}
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		if err != nil {
@@ -309,10 +339,10 @@ func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingU
 			return result, nil, fmt.Errorf("texture blob file has invalid status %q", fileStatus)
 		}
 	}
-	if pendingUpload == nil || pendingUpload.Hash != computedHash {
+	if pendingUpload == nil || !pendingUpload.Verified || pendingUpload.Hash != computedHash || !fileMatchesConfig(cfg, pendingUpload.Config.Bucket, pendingUpload.Config.Endpoint, pendingUpload.Config.Region) {
 		return result, nil, errors.New("texture must be staged again")
 	}
-	objectKey, cfg := pendingUpload.ObjectKey, pendingUpload.Config
+	objectKey := pendingUpload.ObjectKey
 	if err = adoptOSSCandidate(ctx, tx, pendingUpload.ExpiryID, objectKey); err != nil {
 		return result, pendingUpload, err
 	}
@@ -320,9 +350,9 @@ func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingU
 	var fileID int64
 	err = tx.QueryRow(ctx, `insert into oss_files(
 		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-		content_type,size_bytes,source_size_bytes,sha256,status,scan_status,api_endpoint,use_cname)
-		values($1,$2,$3,$4,$5,'minecraft_texture_derived',$6,$6,'image/png',$7,0,$8,'active','trusted_generated',$9,$10)
-		returning id`, cfg.Bucket, cfg.Endpoint, cfg.Region, objectKey, textureCategory, computedHash+".png",
+		content_type,size_bytes,source_size_bytes,sha256,stored_sha256,status,scan_status,api_endpoint,use_cname)
+		values($1,$2,$3,$4,$5,'minecraft_texture_derived',$6,$6,'image/png',$7,0,$8,$8,'active','trusted_generated',$9,$10)
+		returning id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, textureCategory, computedHash+".png",
 		len(texture.Data), computedHash, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&fileID)
 	if err != nil {
 		return result, pendingUpload, fmt.Errorf("record sanitized texture: %w", err)
@@ -338,6 +368,9 @@ func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingU
 	if err != nil {
 		return result, pendingUpload, fmt.Errorf("record texture blob: %w", err)
 	}
+	if _, err = tx.Exec(ctx, `insert into skin_texture_locations(blob_hash,file_id) values ($1,$2)`, computedHash, fileID); err != nil {
+		return result, pendingUpload, err
+	}
 	result = minecraftTextureBlob{Hash: computedHash, OSSFileID: fileID, ObjectKey: objectKey,
 		Width: texture.Width, Height: texture.Height, SizeBytes: int64(len(texture.Data))}
 	return result, pendingUpload, nil
@@ -346,7 +379,7 @@ func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingU
 func minecraftTextureBlobByHashStore(ctx context.Context, store minecraftTextureStore, hash string) (minecraftTextureBlob, string, error) {
 	var result minecraftTextureBlob
 	var fileStatus string
-	err := store.QueryRow(ctx, `select blob.hash,blob.oss_file_id,blob.object_key,blob.width,blob.height,blob.size_bytes,file.status
+	err := store.QueryRow(ctx, `select blob.hash,blob.oss_file_id,blob.object_key,blob.width,blob.height,blob.size_bytes,case when file.status='active' and not (`+trustedTextureSQL+` and file.object_key=blob.object_key) then 'untrusted' else file.status end
 		from skin_texture_blobs blob join oss_files file on file.id=blob.oss_file_id
 		where blob.hash=$1 for update of blob,file`, hash).Scan(&result.Hash, &result.OSSFileID, &result.ObjectKey,
 		&result.Width, &result.Height, &result.SizeBytes, &fileStatus)
@@ -386,7 +419,20 @@ func (s *Server) tombstoneUnreferencedMinecraftTextureBlobTx(ctx context.Context
 		_, err = tx.Exec(ctx, `update skin_texture_blobs set active_reference_count=$2 where hash=$1`, hash, actualReferences)
 		return err
 	}
-	return s.tombstoneOSSFileTx(ctx, tx, fileID, reason)
+	rows, err := tx.Query(ctx, `select file_id from skin_texture_locations where blob_hash=$1 union select $2::bigint order by 1`, hash, fileID)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err = s.tombstoneOSSFileTx(ctx, tx, id, reason); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func lockMinecraftTextureLifecycleStore(ctx context.Context, store minecraftTextureStore, hash string) error {

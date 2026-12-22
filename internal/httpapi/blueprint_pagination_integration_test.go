@@ -37,7 +37,7 @@ func TestBlueprintCatalogKeysetCursorTraversesEverySortBeyondSixtyIntegration(t 
 		create temporary table users (
 			id bigint primary key, public_id text not null unique, username text not null, avatar_url text not null default ''
 		);
-		create temporary table blueprints (
+		create temporary table oss_files(id bigint primary key,public_id text);create temporary table blueprints (cover_file_id bigint,
 			id bigint primary key, public_id text not null, title text not null,
 			description_markdown text not null default '', source_format text not null default 'nbt',
 			status text not null default 'ready', review_status text not null default 'approved',

@@ -140,7 +140,7 @@ func (s *Server) attachCompletedOSSUploadAssociations(ctx context.Context, respo
 		return err
 	}
 	response["blueprintId"] = publicID
-	response["blueprint"] = map[string]any{"id": publicID, "status": status}
+	response["blueprint"] = blueprintReceipt(publicID, status, "owned")
 	return nil
 }
 
@@ -163,7 +163,7 @@ func (s *Server) completeBlueprintUploadTx(ctx context.Context, tx pgx.Tx, fileI
 		return nil, errBlueprintSourceTooLarge
 	}
 	if status == "queued" {
-		return map[string]any{"id": publicID, "status": status}, nil
+		return blueprintReceipt(publicID, status, "owned"), nil
 	}
 	lockKey := fmt.Sprintf("blueprint:%d:%d", ownerID, fileID)
 	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1, 0))`, lockKey); err != nil {
@@ -175,7 +175,7 @@ func (s *Server) completeBlueprintUploadTx(ctx context.Context, tx pgx.Tx, fileI
 		return nil, err
 	}
 	if status == "queued" {
-		return map[string]any{"id": publicID, "status": status}, nil
+		return blueprintReceipt(publicID, status, "owned"), nil
 	}
 	if status != "uploading" && status != "failed" {
 		return nil, errBlueprintNotFound
@@ -188,16 +188,16 @@ func (s *Server) completeBlueprintUploadTx(ctx context.Context, tx pgx.Tx, fileI
 		if _, err = tx.Exec(ctx, `delete from blueprints where id=$1`, blueprintID); err != nil {
 			return nil, err
 		}
-		return map[string]any{"id": existingPublicID, "status": existingStatus}, nil
+		return blueprintReceipt(existingPublicID, existingStatus, "owned"), nil
 	}
 	if !errors.Is(existingErr, pgx.ErrNoRows) {
 		return nil, existingErr
 	}
-	if _, err = tx.Exec(ctx, `update blueprints set original_file_id=$2,status='queued',upload_expires_at=null,last_error='',updated_at=now() where id=$1`, blueprintID, fileID); err != nil {
+	if _, err = tx.Exec(ctx, `update blueprints set original_file_id=$2,original_object_key=$3,status='queued',upload_expires_at=null,last_error='',updated_at=now() where id=$1`, blueprintID, fileID, objectKey); err != nil {
 		return nil, err
 	}
 	if _, err = tx.Exec(ctx, `insert into blueprint_variants(blueprint_id,format,file_id,object_key,original,recommended,status,original_name,content_type,size_bytes,sha256,created_by)
-		values($1,$2,$3,$4,true,true,'ready',$5,$6,$7,$8,$9) on conflict(blueprint_id,object_key) do update set file_id=excluded.file_id,status='ready'`,
+		values($1,$2,$3,$4,true,true,'processing',$5,$6,$7,$8,$9) on conflict(blueprint_id,object_key) do update set file_id=excluded.file_id,status='processing'`,
 		blueprintID, format, fileID, objectKey, originalName, contentType, size, sha, ownerID); err != nil {
 		return nil, err
 	}
@@ -205,7 +205,9 @@ func (s *Server) completeBlueprintUploadTx(ctx context.Context, tx pgx.Tx, fileI
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"id": publicID, "status": "queued", "jobId": jobPublicID}, nil
+	result := blueprintReceipt(publicID, "queued", "new")
+	result["jobId"] = jobPublicID
+	return result, nil
 }
 
 func (s *Server) bindOSSBlueprintCoverTx(ctx context.Context, tx pgx.Tx, coverPublicID string, fileID, ownerID int64) error {

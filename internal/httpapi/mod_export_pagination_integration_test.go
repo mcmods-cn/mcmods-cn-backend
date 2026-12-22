@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -279,4 +281,46 @@ func explainModExportPlan(t *testing.T, ctx context.Context, db *pgxpool.Pool, q
 		t.Fatal(err)
 	}
 	return plan.String()
+}
+
+func TestWave05ManifestRevalidationChecksVisibilityFirst(t *testing.T) {
+	f, id := newModExportPaginationFixture(t, "Manifest revalidation")
+	get := func(limit, tag, viewer string, want int) http.Header {
+		t.Helper()
+		req, err := http.NewRequestWithContext(f.ctx, "GET", f.origin.URL+"/api/v1/export-revisions/"+id+"/assets?pathsOnly=1&limit="+limit, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tag != "" {
+			req.Header.Set("If-None-Match", tag)
+		}
+		if viewer != "" {
+			req.Header.Set("Authorization", "Bearer "+viewer)
+		}
+		resp, err := f.origin.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want || want == 304 && len(body) != 0 {
+			t.Fatalf("manifest status=%d want=%d body=%s err=%v", resp.StatusCode, want, body, err)
+		}
+		return resp.Header
+	}
+	tag := get("2", "", "", 200).Get("ETag")
+	if tag == "" {
+		t.Fatal("missing manifest version")
+	}
+	get("2", "W/"+tag, "", 304)
+	if get("3", tag, "", 200).Get("ETag") == tag {
+		t.Fatal("ETag crossed page limits")
+	}
+	if _, err := f.db.Exec(f.ctx, `update catalog_import_revisions set is_active=false where id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	get("2", tag, "", 403)
+	if control := get("2", tag, f.editor, 200).Get("Cache-Control"); !strings.Contains(control, "no-store") {
+		t.Fatalf("restricted asset cache %q", control)
+	}
 }

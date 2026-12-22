@@ -592,6 +592,7 @@ func (s *Server) adminSettingsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/admin/config", s.requirePermission("admin.config.read", s.adminConfig))
 	s.mux.HandleFunc("POST /api/v1/admin/config/general/logo-upload-authorization", s.requirePermission("admin.config.write", s.issueSiteLogoUploadAuthorization))
 	s.mux.HandleFunc("GET /api/v1/admin/config/general/logo-upload-access", s.requireSiteLogoUploadPermission(s.siteLogoUploadAccess))
+	s.mux.HandleFunc("GET /api/v1/admin/config/general/logo/{id}", s.requirePermission("admin.config.write", s.previewSiteLogo))
 	s.mux.HandleFunc("POST /api/v1/admin/config/general/logo", s.requireSiteLogoUploadPermission(s.uploadSiteLogo))
 	s.mux.HandleFunc("PUT /api/v1/admin/config/general", s.requirePermission("admin.config.write", s.updateSiteGeneralConfig))
 	s.mux.HandleFunc("GET /api/v1/admin/config/yggdrasil", s.requirePermission("admin.config.read", s.getYggdrasilConfig))

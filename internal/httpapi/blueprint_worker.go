@@ -69,7 +69,7 @@ func (worker *BlueprintWorker) Start(ctx context.Context) error {
 			return staleErr
 		}
 		_, artifactErr := worker.recoverOrphanedBlueprintArtifacts(ctx)
-		return errors.Join(staleErr, artifactErr)
+		return errors.Join(staleErr, artifactErr, worker.retireBlueprintArtifacts(ctx))
 	})
 	if worker.queue == nil {
 		return errors.Join(recoveryErr, queue.ErrUnavailable)
@@ -155,7 +155,9 @@ func (worker *BlueprintWorker) claimBlueprintJob(ctx context.Context, jobID int6
 	err = worker.db.QueryRow(ctx, `select status,last_error,attempts,max_attempts,coalesce(lease_expires_at>now(),false)
 		from blueprint_jobs where id=$1`, jobID).
 		Scan(&status, &lastError, &attempts, &maxAttempts, &leaseActive)
-	if errors.Is(err, pgx.ErrNoRows) || status == "completed" {
+		// Early terminal decisions are already durable. Exhausted transient jobs
+	// still return a delivery error so the queue can dead-letter them.
+	if errors.Is(err, pgx.ErrNoRows) || status == "completed" || (status == "failed" && attempts < maxAttempts) {
 		return claimedBlueprintJob{}, false, nil
 	}
 	if err != nil {
@@ -249,7 +251,7 @@ func (worker *BlueprintWorker) failBlueprintJob(ctx context.Context, job claimed
 		return false, err
 	}
 	withdrawn := errors.Is(cause, errBlueprintJobWithdrawn)
-	terminal := withdrawn || job.attempts >= job.maxAttempts || errors.Is(cause, errBlueprintEntityDataWouldBeLost) || errors.Is(cause, errBlueprintCoordinateConflict)
+	terminal := withdrawn || errors.Is(cause, errBlueprintInput) || job.attempts >= job.maxAttempts || errors.Is(cause, errBlueprintEntityDataWouldBeLost) || errors.Is(cause, errBlueprintCoordinateConflict)
 	lastError := diagnostic.Text(cause.Error(), 2000)
 	if terminal && !withdrawn {
 		if err = worker.notifyAuthorizedBlueprintFailureTx(ctx, tx, job.blueprintID, job.createdBy, job.operation, lastError); err != nil {
@@ -333,6 +335,8 @@ func authorizeBlueprintJobTx(ctx context.Context, tx pgx.Tx, blueprintID, actorI
 	return nil
 }
 
+var errBlueprintInput = errors.New("invalid blueprint, correct the file and upload again")
+
 func (worker *BlueprintWorker) normalizeBlueprint(ctx context.Context, jobID int64, attempt int, runToken string, blueprintID, createdBy int64) error {
 	var publicID, objectKey, sourceFormat, title, description, coverKey string
 	var coverFileID int64
@@ -362,24 +366,25 @@ func (worker *BlueprintWorker) normalizeBlueprint(ctx context.Context, jobID int
 	if err = startTx.Commit(ctx); err != nil {
 		return err
 	}
-	raw, _, err := worker.readOSSObject(ctx, objectKey, maxBlueprintSourceBytes)
+	input, err := worker.readBlueprintInput(ctx, blueprintID, true)
 	if err != nil {
 		return err
 	}
+	raw := input.data
 	if err = worker.updateBlueprintJobProgress(ctx, jobID, runToken, 25); err != nil {
 		return err
 	}
 	document, err := decodeBlueprint(raw, sourceFormat, title)
 	if err != nil {
-		return fmt.Errorf("decode %s blueprint: %w", sourceFormat, err)
-	}
-	materials, err := blueprintMaterials(document)
-	if err != nil {
-		return err
+		return fmt.Errorf("%w: decode %s: %w", errBlueprintInput, sourceFormat, err)
 	}
 	normalized, _, err := encodeBlueprint(document, "json")
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errBlueprintInput, err)
+	}
+	materials, err := blueprintMaterials(document)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBlueprintInput, err)
 	}
 	if err = worker.updateBlueprintJobProgress(ctx, jobID, runToken, 55); err != nil {
 		return err
@@ -423,13 +428,25 @@ func (worker *BlueprintWorker) normalizeBlueprint(ctx context.Context, jobID int
 	if err = authorizeBlueprintJobTx(ctx, tx, blueprintID, createdBy, "normalize"); err != nil {
 		return err
 	}
-	var existingReviewStatus string
+	if err = worker.recheckBlueprintInput(ctx, tx, blueprintID, input, true); err != nil {
+		return err
+	}
+	if input.scan == "pending" {
+		// Only the sealed, validated source of this normalization may be promoted.
+		if _, err = tx.Exec(ctx, `update oss_files set scan_status='clean',updated_at=now() where id=$1 and scan_status='pending'`, input.id); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `update blueprint_variants set status='ready' where blueprint_id=$1 and file_id=$2 and original and status='processing'`, blueprintID, input.id); err != nil {
+		return err
+	}
+	var existingReviewStatus, forcedReason string
 	var existingPublishedRevisionID *int64
 	var currentCoverFileID, currentNormalizedFileID int64
 	var currentCoverKey string
 	if err = tx.QueryRow(ctx, `select review_status,published_revision_id,coalesce(cover_file_id,0),cover_object_key,
-		coalesce(normalized_file_id,0) from blueprints where id=$1 for update`, blueprintID).
-		Scan(&existingReviewStatus, &existingPublishedRevisionID, &currentCoverFileID, &currentCoverKey, &currentNormalizedFileID); err != nil {
+		coalesce(normalized_file_id,0),forced_review_reason from blueprints where id=$1 for update`, blueprintID).
+		Scan(&existingReviewStatus, &existingPublishedRevisionID, &currentCoverFileID, &currentCoverKey, &currentNormalizedFileID, &forcedReason); err != nil {
 		return err
 	}
 	if currentCoverFileID > 0 || currentCoverKey != "" {
@@ -486,7 +503,7 @@ func (worker *BlueprintWorker) normalizeBlueprint(ctx context.Context, jobID int
 		publishedRevisionID = *existingPublishedRevisionID
 	}
 	if revisionCount == 0 {
-		reviewRequired := loadReviewConfig(ctx, tx).BlueprintCreate
+		reviewRequired := forcedReason != "" || loadReviewConfig(ctx, tx).BlueprintCreate
 		revisionStatus := "approved"
 		reviewStatus = "approved"
 		if reviewRequired {
@@ -508,7 +525,7 @@ func (worker *BlueprintWorker) normalizeBlueprint(ctx context.Context, jobID int
 			EntityType: "blueprint", EntityID: blueprintID,
 			AggregateType: "blueprint", AggregateKey: publicID, Snapshot: snapshot, Reason: "New blueprint",
 			ActorID: createdBy, Status: revisionStatus, Source: "blueprint_upload",
-			Metadata: map[string]any{"blueprintId": publicID, "title": title, "operation": "create"},
+			Metadata: map[string]any{"blueprintId": publicID, "title": title, "operation": "create", "forcedReviewReason": forcedReason},
 		})
 		if createErr != nil {
 			return createErr
@@ -518,6 +535,9 @@ func (worker *BlueprintWorker) normalizeBlueprint(ctx context.Context, jobID int
 		} else {
 			publishedRevisionID = nil
 		}
+	}
+	if normalizedArtifact.cfg.revision != input.cfg.revision || (generatedCoverArtifact != nil && generatedCoverArtifact.cfg.revision != input.cfg.revision) {
+		return errOSSDeletionCredentialsUnavailable
 	}
 	if err = activateBlueprintArtifactTx(ctx, tx, normalizedArtifact); err != nil {
 		return err
@@ -580,36 +600,38 @@ func replaceBlueprintMaterialsTx(ctx context.Context, tx pgx.Tx, blueprintID int
 }
 
 func (worker *BlueprintWorker) convertBlueprint(ctx context.Context, jobID int64, attempt int, runToken string, blueprintID, createdBy int64, targetFormat string) error {
-	var publicID, title, normalizedKey string
+	var publicID, title, sourceFormat string
 	err := pgx.BeginFunc(ctx, worker.db, func(tx pgx.Tx) error {
 		if err := authorizeBlueprintJobTx(ctx, tx, blueprintID, createdBy, "convert"); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `select public_id,title,normalized_object_key from blueprints where id=$1`, blueprintID).Scan(&publicID, &title, &normalizedKey)
+		return tx.QueryRow(ctx, `select public_id,title,source_format from blueprints where id=$1`, blueprintID).Scan(&publicID, &title, &sourceFormat)
 	})
 	if err != nil {
 		return err
 	}
-	if normalizedKey == "" {
-		return errors.New("blueprint has not been normalized")
-	}
-	raw, _, err := worker.readOSSObject(ctx, normalizedKey, maxBlueprintNormalizedBytes)
+	input, err := worker.readBlueprintInput(ctx, blueprintID, false)
 	if err != nil {
 		return err
 	}
-	var document blueprintDocument
-	if err = json.Unmarshal(raw, &document); err != nil {
-		return err
+	// Reuse the verified normalized representation for a JSON export. Decoding
+	// generic entity numbers as float64 here would lose long NBT values.
+	encoded, contentType := input.data, "application/json"
+	extension := strings.TrimPrefix(strings.ToLower(targetFormat), ".")
+	if extension != "json" {
+		var document blueprintDocument
+		if err = json.Unmarshal(input.data, &document); err != nil {
+			return fmt.Errorf("%w: %w", errBlueprintInput, err)
+		}
+		encoded, contentType, err = encodeBlueprint(document, extension)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errBlueprintInput, err)
+		}
 	}
 	if err = worker.updateBlueprintJobProgress(ctx, jobID, runToken, 40); err != nil {
 		return err
 	}
-	encoded, contentType, err := encodeBlueprint(document, targetFormat)
-	if err != nil {
-		return err
-	}
-	extension := strings.TrimPrefix(strings.ToLower(targetFormat), ".")
-	filename := strings.TrimSuffix(title, "."+document.SourceFormat) + "." + extension
+	filename := strings.TrimSuffix(title, "."+sourceFormat) + "." + extension
 	artifact, err := worker.writePendingBlueprintArtifact(ctx, jobID, attempt, runToken, blueprintArtifactConversion,
 		ossBlueprintReleaseCategory(publicID, extension), extension, filename, contentType, encoded, createdBy, "blueprint_conversion")
 	if err != nil {
@@ -626,6 +648,12 @@ func (worker *BlueprintWorker) convertBlueprint(ctx context.Context, jobID int64
 	}
 	if err = authorizeBlueprintJobTx(ctx, tx, blueprintID, createdBy, "convert"); err != nil {
 		return err
+	}
+	if err = worker.recheckBlueprintInput(ctx, tx, blueprintID, input, false); err != nil {
+		return err
+	}
+	if artifact.cfg.revision != input.cfg.revision {
+		return errOSSDeletionCredentialsUnavailable
 	}
 	if _, err = tx.Exec(ctx, `insert into blueprint_variants(blueprint_id,format,file_id,object_key,original,recommended,status,original_name,content_type,size_bytes,sha256,created_by)
 		values($1,$2,$3,$4,false,false,'ready',$5,$6,$7,$8,$9)`, blueprintID, extension, artifact.fileID, artifact.objectKey, filename, contentType, len(encoded), hex.EncodeToString(digest[:]), createdBy); err != nil {
@@ -731,28 +759,93 @@ func (worker *BlueprintWorker) recoverStaleBlueprintJobs(ctx context.Context) (i
 	return recovered, len(exhausted), nil
 }
 
-func (worker *BlueprintWorker) readOSSObject(ctx context.Context, objectKey string, maximum int64) ([]byte, string, error) {
+type blueprintInput struct {
+	id, size       int64
+	key, sha, scan string
+	cfg            ossConfigPayload
+	data           []byte
+}
+
+const liveBlueprintOriginalSQL = `original.id=b.original_file_id and original.object_key=b.original_object_key
+ and original.status='active' and original.scan_status in ('clean','trusted_generated') and original.stored_sha256=original.sha256 and length(original.stored_sha256)=64 `
+
+const liveBlueprintSourceSQL = ` join oss_files original on ` + liveBlueprintOriginalSQL
+
+const trustedBlueprintFileSQL = `file.status='active' and file.scan_status in ('clean','trusted_generated') and length(file.stored_sha256)=64 and file.size_bytes>0`
+
+func resolveBlueprintInput(ctx context.Context, q revisionQuery, id int64, cfg ossConfigPayload, source, lock bool) (blueprintInput, error) {
+	input := blueprintInput{cfg: cfg}
+	sql := `select file.id,file.object_key,file.size_bytes,file.stored_sha256,file.scan_status from blueprints b `
+	if source {
+		sql += `join oss_files file on file.id=b.original_file_id and file.object_key=b.original_object_key
+ where b.status='processing' and file.uploader_id=b.owner_id and file.status='active'
+ and file.scan_status in ('pending','clean','trusted_generated') and file.stored_sha256=file.sha256 and ` + ossCommittedSourceHashProofSQL
+	} else {
+		sql += liveBlueprintSourceSQL + ` join oss_files file on file.id=b.normalized_file_id and file.object_key=b.normalized_object_key
+ where b.status in ('ready','partial') and file.source='blueprint_normalized' and ` + trustedBlueprintFileSQL
+	}
+	sql += ` and b.id=$1 and file.bucket=$2 and file.region=$3 and ` + userFileStorageEndpoint + `=$4`
+	if lock {
+		sql += " for update of file"
+		if !source {
+			sql += " for share of original"
+		}
+	}
+	err := q.QueryRow(ctx, sql, id, cfg.Bucket, cfg.Region, cfg.Endpoint).Scan(&input.id, &input.key, &input.size, &input.sha, &input.scan)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errBlueprintJobWithdrawn
+	}
+	return input, err
+}
+
+func (worker *BlueprintWorker) readBlueprintInput(ctx context.Context, id int64, source bool) (blueprintInput, error) {
 	client, cfg, err := (&Server{db: worker.db, cfg: worker.cfg}).ossClient(ctx)
 	if err != nil {
-		return nil, "", err
+		return blueprintInput{}, err
 	}
-	result, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
+	input, err := resolveBlueprintInput(ctx, worker.db, id, cfg, source, false)
 	if err != nil {
-		return nil, "", err
+		return input, err
+	}
+	limit := int64(maxBlueprintNormalizedBytes)
+	if source {
+		limit = maxBlueprintSourceBytes
+	}
+	if input.size <= 0 || input.size > limit {
+		return input, fmt.Errorf("%w: size exceeds %d bytes", errBlueprintInput, limit)
+	}
+	result, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(input.key)})
+	if err != nil {
+		return input, err
 	}
 	defer result.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(result.Body, maximum+1))
+	input.data, err = io.ReadAll(io.LimitReader(result.Body, input.size+1))
+	recordOSSRead(ctx, input.size, int64(len(input.data)), err != nil || int64(len(input.data)) != input.size)
 	if err != nil {
-		return nil, "", err
+		return input, err
 	}
-	if int64(len(raw)) > maximum {
-		return nil, "", errors.New("blueprint exceeds processing size limit")
+	if int64(len(input.data)) != input.size {
+		return input, io.ErrUnexpectedEOF
 	}
-	contentType := "application/octet-stream"
-	if result.ContentType != nil {
-		contentType = *result.ContentType
+	if sha256Hex(input.data) != input.sha {
+		return input, fmt.Errorf("%w: %w", errBlueprintInput, errOSSByteMismatch)
 	}
-	return raw, contentType, nil
+	return input, nil
+}
+
+func (worker *BlueprintWorker) recheckBlueprintInput(ctx context.Context, tx pgx.Tx, id int64, input blueprintInput, source bool) error {
+	s := &Server{db: worker.db, cfg: worker.cfg}
+	if err := s.lockOSSSettingsRevision(ctx, tx, input.cfg); err != nil {
+		return err
+	}
+	current, err := resolveBlueprintInput(ctx, tx, id, input.cfg, source, true)
+	if err != nil {
+		return err
+	}
+	if current.id != input.id || current.key != input.key || current.size != input.size || current.sha != input.sha || current.scan != input.scan {
+		return errBlueprintJobWithdrawn
+	}
+	return nil
 }
 
 func (worker *BlueprintWorker) notifyAuthorizedBlueprintFailureTx(ctx context.Context, tx pgx.Tx, blueprintID, actorID int64, operation, message string) error {

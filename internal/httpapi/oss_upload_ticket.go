@@ -30,12 +30,12 @@ func (s *Server) issueOSSUploadTicket(w http.ResponseWriter, r *http.Request, cl
 	req.Category, req.Source, req.ContentType = category, source, contentType
 	response := map[string]any{"bucket": cfg.Bucket, "objectKey": objectKey, "category": category, "source": source, "originalName": req.OriginalName, "contentType": contentType, "sizeBytes": req.SizeBytes, "sha256": req.SHA256, "uploadRequired": true, "expiresAt": expiresAt, "storageUrl": ossStoredObjectURL(cfg, objectKey)}
 	if requiresSynchronousCatalogImageValidation(source) {
-		response["maxInputBytes"] = maximumSynchronousRasterBytes
-		response["maxOutputBytes"] = maximumSynchronousRasterBytes
+		response["maxInputBytes"] = synchronousRasterLimit(source)
+		response["maxOutputBytes"] = synchronousRasterLimit(source)
 	}
 	if blueprintPublicID != "" {
 		response["blueprintId"] = blueprintPublicID
-		response["blueprint"] = map[string]any{"id": blueprintPublicID, "status": "uploading"}
+		response["blueprint"] = blueprintReceipt(blueprintPublicID, "uploading", "new")
 	}
 	uploadID := ""
 	if shouldUseOSSMultipart(req.SizeBytes) {
@@ -113,7 +113,7 @@ func (s *Server) persistOSSUploadTicket(r *http.Request, cfg ossConfigPayload, r
 		if createErr != nil {
 			return createErr
 		}
-		if _, err = tx.Exec(ctx, `update blueprints set original_object_key=$2 where id=$1`, id, objectKey); err != nil {
+		if _, err = tx.Exec(ctx, `update blueprints set original_object_key=$2,forced_review_reason=case when $3 then 'anti_abuse:upload.presign' else '' end where id=$1`, id, objectKey, antiAbuseModerationRequired(r)); err != nil {
 			return err
 		}
 	}
@@ -198,6 +198,9 @@ func (s *Server) commitOSSReuseTicket(r *http.Request, cfg ossConfigPayload, fil
 	var result map[string]any
 	if blueprint {
 		result, err = s.blueprintForExistingFileTx(ctx, tx, fileID, currentClaims(r).Subject)
+		if err == nil && result != nil && result["disposition"] == "new" && antiAbuseModerationRequired(r) {
+			_, err = tx.Exec(ctx, `update blueprints set forced_review_reason='anti_abuse:upload.reuse' where public_id=$1`, result["id"])
+		}
 		if err != nil {
 			return nil, err
 		}

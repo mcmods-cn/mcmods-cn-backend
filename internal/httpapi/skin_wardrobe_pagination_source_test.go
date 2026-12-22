@@ -7,7 +7,7 @@ import (
 )
 
 func TestSkinWardrobeHandlerUsesCursorPageEnvelope(t *testing.T) {
-	raw, err := os.ReadFile("skin_handlers.go")
+	raw, err := os.ReadFile("skin_wardrobe_handlers.go")
 	if err != nil {
 		t.Fatal(err)
 	}

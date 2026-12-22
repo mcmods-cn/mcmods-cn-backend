@@ -100,7 +100,7 @@ func TestBlueprintArtifactActivationCompletionAndFailureCompensationAreAtomicInt
 		(2001,71,1,'normalized',201,'bucket','oss.example','region','blueprints/job-71-attempt-1-normalized.json','pending')`); err != nil {
 		t.Fatal(err)
 	}
-	successArtifact := blueprintArtifact{id: 2000, fileID: 200, jobID: 70, attempt: 1, role: blueprintArtifactNormalized}
+	successArtifact := blueprintArtifact{id: 2000, fileID: 200, jobID: 70, attempt: 1, role: blueprintArtifactNormalized, verifiedSHA: strings.Repeat("a", 64), objectKey: "blueprints/job-70-attempt-1-normalized.json"}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestBlueprintArtifactActivationCompletionAndFailureCompensationAreAtomicInt
 		check(id<>201 or status<>'active') not valid`); err != nil {
 		t.Fatal(err)
 	}
-	failureArtifact := blueprintArtifact{id: 2001, fileID: 201, jobID: 71, attempt: 1, role: blueprintArtifactNormalized}
+	failureArtifact := blueprintArtifact{id: 2001, fileID: 201, jobID: 71, attempt: 1, role: blueprintArtifactNormalized, verifiedSHA: strings.Repeat("a", 64), objectKey: "blueprints/job-71-attempt-1-normalized.json"}
 	beforeFailure := accessFixtureBusinessRows(t, ctx, pool, "blueprints", "blueprint_jobs", "oss_files", "blueprint_job_artifacts", "oss_object_deletion_outbox", "nats_outbox")
 	tx, err = pool.Begin(ctx)
 	if err != nil {
@@ -538,13 +538,14 @@ func openBlueprintJobStateTestDB(t *testing.T) *pgxpool.Pool {
 		create unique index test_blueprint_jobs_active_operation on blueprint_jobs(blueprint_id,operation,target_format)
 			where status in ('queued','processing');
 		create temp table oss_files(
+ sha256 text not null default repeat('a',64),stored_sha256 text not null default '',scan_status text not null default 'trusted_generated',
 			id bigint primary key,object_key text not null unique,status text not null,bucket text not null default 'bucket',
 			endpoint text not null default 'public.example',region text not null default 'region',updated_at timestamptz not null default now());
 		create temp table blueprint_job_artifacts(
 			id bigint primary key,job_id bigint,blueprint_id bigint,attempt integer not null,role text not null,file_id bigint not null unique,
 			bucket text not null,endpoint text not null,region text not null,use_cname boolean not null default false,object_key text not null unique,
 			status text not null default 'pending',created_at timestamptz not null default now(),updated_at timestamptz not null default now(),
-			activated_at timestamptz,abandoned_at timestamptz,unique(job_id,attempt,role));
+			activated_at timestamptz,abandoned_at timestamptz,retire_at timestamptz,legal_hold boolean not null default false,unique(job_id,attempt,role));
 		create index test_blueprint_artifacts_pending on blueprint_job_artifacts(id,job_id,attempt) where status='pending';
 		create index test_blueprint_artifacts_active_orphan on blueprint_job_artifacts(id) where status='active' and blueprint_id is null;
 		create temp table nats_outbox(

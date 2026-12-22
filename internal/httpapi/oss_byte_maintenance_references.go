@@ -30,6 +30,10 @@ func inspectOSSByteMaintenanceReferences(ctx context.Context, tx pgx.Tx, fileID 
 	return results[0], err
 }
 
+// Use the same FK inventory for byte maintenance and generated-media retirement.
+// Only server-owned catalog identifiers are used by the callers.
+const ossFileReferenceColumnsSQL = `select distinct child.relname,a.attname from pg_constraint c join pg_class child on child.oid=c.conrelid join pg_namespace n on n.oid=child.relnamespace join pg_attribute parent on parent.attrelid=c.confrelid and parent.attname='id' join pg_attribute a on a.attrelid=child.oid and a.attnum=c.conkey[array_position(c.confkey,parent.attnum)] where c.contype='f' and c.confrelid='public.oss_files'::regclass and n.nspname='public' and not child.relispartition`
+
 // One bounded pass per relation for the entire batch. Unknown catalog shape,
 // oversized values and row budget exhaustion stop the whole batch.
 func inspectOSSReferenceBatch(ctx context.Context, tx pgx.Tx, ids []int64, keys []string, plan OSSByteMaintenancePlan, includeFKs bool) ([]ossMaintenanceReferences, error) {
@@ -49,7 +53,7 @@ func inspectOSSReferenceBatch(ctx context.Context, tx pgx.Tx, ids []int64, keys 
 		values[col[0]] = append(values[col[0]], pgx.Identifier{col[1]}.Sanitize()+"::text")
 	}
 	if includeFKs {
-		rows, err := tx.Query(ctx, `select distinct child.relname,a.attname from pg_constraint c join pg_class child on child.oid=c.conrelid join pg_namespace n on n.oid=child.relnamespace join pg_attribute parent on parent.attrelid=c.confrelid and parent.attname='id' join pg_attribute a on a.attrelid=child.oid and a.attnum=c.conkey[array_position(c.confkey,parent.attnum)] where c.contype='f' and c.confrelid='public.oss_files'::regclass and n.nspname='public' and not child.relispartition`)
+		rows, err := tx.Query(ctx, ossFileReferenceColumnsSQL)
 		if err != nil {
 			return results, err
 		}

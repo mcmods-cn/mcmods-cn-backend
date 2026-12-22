@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -32,16 +33,23 @@ const (
 var errBlueprintEntityDataWouldBeLost = errors.New("blueprint entity data cannot be represented without loss")
 var errBlueprintCoordinateConflict = errors.New("overlapping blueprint blocks have different states")
 
+type blueprintPaletteBlock struct {
+	Position [3]int `json:"position"`
+	Index    int    `json:"index"`
+}
+
 type blueprintDocument struct {
-	SchemaVersion string           `json:"schemaVersion"`
-	Name          string           `json:"name"`
-	SourceFormat  string           `json:"sourceFormat"`
-	DataVersion   int              `json:"dataVersion,omitempty"`
-	Size          [3]int           `json:"size"`
-	Blocks        []blueprintBlock `json:"blocks"`
-	BlockEntities []map[string]any `json:"blockEntities,omitempty"`
-	Entities      []map[string]any `json:"entities,omitempty"`
-	Warnings      []string         `json:"warnings,omitempty"`
+	Palettes      [][]blueprintBlockState `json:"palettes,omitempty"`
+	PaletteBlocks []blueprintPaletteBlock `json:"paletteBlocks,omitempty"`
+	SchemaVersion string                  `json:"schemaVersion"`
+	Name          string                  `json:"name"`
+	SourceFormat  string                  `json:"sourceFormat"`
+	DataVersion   int                     `json:"dataVersion,omitempty"`
+	Size          [3]int                  `json:"size"`
+	Blocks        []blueprintBlock        `json:"blocks"`
+	BlockEntities []map[string]any        `json:"blockEntities,omitempty"`
+	Entities      []map[string]any        `json:"entities,omitempty"`
+	Warnings      []string                `json:"warnings,omitempty"`
 }
 
 type blueprintBlock struct {
@@ -215,34 +223,72 @@ func checkedBlueprintVolume(size [3]int) (int, error) {
 }
 
 func decodeVanillaStructure(root map[string]any) (blueprintDocument, error) {
-	size := intTriplet(root["size"])
-	paletteValues := anySlice(root["palette"])
-	if len(paletteValues) == 0 {
-		palettes := anySlice(root["palettes"])
-		if len(palettes) > 0 {
-			paletteValues = anySlice(palettes[0])
-		}
+	size, err := exactTriplet(root["size"])
+	if err != nil {
+		return blueprintDocument{}, fmt.Errorf("structure size: %w", err)
 	}
-	palette := make([]blueprintBlockState, 0, len(paletteValues))
-	for _, raw := range paletteValues {
-		state, err := decodeNamedBlueprintBlockState(anyMap(raw))
-		if err != nil {
-			return blueprintDocument{}, err
-		}
-		palette = append(palette, state)
-	}
-	if len(palette) == 0 {
-		return blueprintDocument{}, errors.New("structure palette is empty")
-	}
-	if _, err := checkedBlueprintVolume(size); err != nil {
+	if _, err = checkedBlueprintVolume(size); err != nil {
 		return blueprintDocument{}, err
 	}
 	document := blueprintDocument{Size: size, DataVersion: intValue(root["DataVersion"])}
-	for _, raw := range anySlice(root["blocks"]) {
+	groups := anySlice(root["palettes"])
+	if _, exists := root["palettes"]; exists {
+		if len(groups) == 0 || root["palette"] != nil {
+			return blueprintDocument{}, errors.New("empty or ambiguous structure palettes")
+		}
+	} else {
+		groups = []any{root["palette"]}
+	}
+	var palette []blueprintBlockState
+	for i, group := range groups {
+		entries := anySlice(group)
+		if len(entries) == 0 || (i > 0 && len(entries) != len(palette)) {
+			return blueprintDocument{}, fmt.Errorf("structure palette %d has invalid length", i)
+		}
+		states := make([]blueprintBlockState, len(entries))
+		for j, raw := range entries {
+			states[j], err = decodeNamedBlueprintBlockState(anyMap(raw))
+			if err != nil {
+				return blueprintDocument{}, fmt.Errorf("palette %d state %d: %w", i, j, err)
+			}
+		}
+		if i == 0 {
+			palette = states
+		}
+		if len(groups) > 1 {
+			document.Palettes = append(document.Palettes, states)
+		}
+	}
+	if len(groups) > 1 {
+		document.Warnings = append(document.Warnings, "Multiple palettes: preview and material counts use palette 0. Use the original or JSON to retain all alternatives.")
+	}
+	for i, raw := range anySlice(root["blocks"]) {
 		block := anyMap(raw)
 		stateIndex, valid := spongePaletteIndex(block["state"])
 		if !valid || stateIndex < 0 || stateIndex >= len(palette) {
 			return blueprintDocument{}, errors.New("structure block references an invalid palette index")
+		}
+		pos, err := exactTriplet(block["pos"])
+		if err != nil {
+			return blueprintDocument{}, fmt.Errorf("structure block %d position: %w", i, err)
+		}
+		for axis, v := range pos {
+			if v < 0 || v >= size[axis] {
+				return blueprintDocument{}, fmt.Errorf("structure block %d outside dimensions", i)
+			}
+		}
+		if len(document.Palettes) > 1 {
+			if len(document.PaletteBlocks) >= maxBlueprintVolume {
+				return blueprintDocument{}, errors.New("palette placement limit exceeded")
+			}
+			document.PaletteBlocks = append(document.PaletteBlocks, blueprintPaletteBlock{pos, stateIndex})
+		}
+		if payload, ok := block["nbt"]; ok {
+			entity, valid := payload.(map[string]any)
+			if !valid {
+				return blueprintDocument{}, fmt.Errorf("structure block %d invalid NBT", i)
+			}
+			document.BlockEntities = append(document.BlockEntities, map[string]any{"position": pos, "nbt": entity})
 		}
 		state := palette[stateIndex]
 		if state.ID == "" || state.ID == "minecraft:air" || state.ID == "air" {
@@ -251,10 +297,7 @@ func decodeVanillaStructure(root map[string]any) (blueprintDocument, error) {
 		if len(document.Blocks) >= maxBlueprintNonAirBlockCount {
 			return blueprintDocument{}, errors.New("blueprint contains too many non-air blocks")
 		}
-		document.Blocks = append(document.Blocks, blueprintBlock{Position: intTriplet(block["pos"]), State: state})
-		if entity := anyMap(block["nbt"]); len(entity) > 0 {
-			document.BlockEntities = append(document.BlockEntities, entity)
-		}
+		document.Blocks = append(document.Blocks, blueprintBlock{Position: pos, State: state})
 	}
 	for _, raw := range anySlice(root["entities"]) {
 		if entity := anyMap(raw); len(entity) > 0 {
@@ -268,7 +311,10 @@ func decodeSpongeSchematic(root map[string]any) (blueprintDocument, error) {
 	if schematic := anyMap(root["Schematic"]); len(schematic) > 0 {
 		root = schematic
 	}
-	size := [3]int{intValue(root["Width"]), intValue(root["Height"]), intValue(root["Length"])}
+	size, err := exactTriplet([]any{root["Width"], root["Height"], root["Length"]})
+	if err != nil {
+		return blueprintDocument{}, fmt.Errorf("schematic size: %w", err)
+	}
 	blocksRoot := anyMap(root["Blocks"])
 	if err := rejectUnmappedBlueprintEntityData("Sponge schematic",
 		root["BlockEntities"], root["TileEntities"], root["Entities"],
@@ -320,7 +366,7 @@ func decodeSpongePalette(raw map[string]any) ([]blueprintBlockState, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("schematic palette is empty")
 	}
-	if len(raw) > maxBlueprintMaterialCount {
+	if len(raw) > maxBlueprintMaterialCount+1 || (len(raw) > maxBlueprintMaterialCount && raw["minecraft:air"] == nil && raw["air"] == nil) {
 		return nil, errors.New("schematic palette exceeds the processing limit")
 	}
 	// Allocate from the bounded number of entries, never from an attacker-
@@ -330,6 +376,12 @@ func decodeSpongePalette(raw map[string]any) ([]blueprintBlockState, error) {
 	occupied := make([]bool, len(raw))
 	for state, value := range raw {
 		parsedState := parseBlockState(state)
+		if err := validateBlueprintState(parsedState); err != nil {
+			return nil, err
+		}
+		if i := strings.IndexByte(state, '['); i >= 0 && (!strings.HasSuffix(state, "]") || strings.Count(state, ",")+1 != len(parsedState.Properties)) {
+			return nil, errors.New("malformed schematic properties")
+		}
 		if strings.TrimSpace(parsedState.ID) == "" {
 			return nil, errors.New("schematic palette contains an empty block state")
 		}
@@ -380,6 +432,7 @@ func decodeLitematic(root map[string]any) (blueprintDocument, error) {
 	min := [3]int{math.MaxInt, math.MaxInt, math.MaxInt}
 	max := [3]int{math.MinInt, math.MinInt, math.MinInt}
 	type regionData struct {
+		name   string
 		origin [3]int
 		size   [3]int
 		step   [3]int
@@ -389,31 +442,40 @@ func decodeLitematic(root map[string]any) (blueprintDocument, error) {
 	parsed := make([]regionData, 0, len(regions))
 	for _, name := range slices.Sorted(maps.Keys(regions)) {
 		region := anyMap(regions[name])
-		if err := rejectUnmappedBlueprintEntityData("Litematic region", region["TileEntities"], region["BlockEntities"], region["Entities"]); err != nil {
+		label := fmt.Sprintf("Litematic region %q", name)
+		if err := rejectUnmappedBlueprintEntityData(label, region["TileEntities"], region["BlockEntities"], region["Entities"]); err != nil {
 			return blueprintDocument{}, err
 		}
-		origin := coordinateTriplet(region["Position"])
-		rawSize := coordinateTriplet(region["Size"])
+		for _, field := range []string{"PendingBlockTicks", "PendingFluidTicks"} {
+			if err := rejectUnmappedBlueprintEntityData(label+" "+field, region[field]); err != nil {
+				return blueprintDocument{}, err
+			}
+		}
+		origin, err := exactTriplet(region["Position"])
+		if err != nil {
+			return blueprintDocument{}, fmt.Errorf("%s Position: %w", label, err)
+		}
+		rawSize, err := exactTriplet(region["Size"])
+		if err != nil {
+			return blueprintDocument{}, fmt.Errorf("%s Size: %w", label, err)
+		}
 		size := [3]int{absInt(rawSize[0]), absInt(rawSize[1]), absInt(rawSize[2])}
 		step := [3]int{signInt(rawSize[0]), signInt(rawSize[1]), signInt(rawSize[2])}
-		if size[0] == 0 || size[1] == 0 || size[2] == 0 {
-			continue
-		}
 		if _, err := checkedBlueprintVolume(size); err != nil {
-			return blueprintDocument{}, err
+			return blueprintDocument{}, fmt.Errorf("%s: %w", label, err)
 		}
 		states := make([]blueprintBlockState, 0)
 		for _, state := range anySlice(region["BlockStatePalette"]) {
 			parsedState, err := decodeNamedBlueprintBlockState(anyMap(state))
 			if err != nil {
-				return blueprintDocument{}, err
+				return blueprintDocument{}, fmt.Errorf("%s: %w", label, err)
 			}
 			states = append(states, parsedState)
 		}
 		if len(states) == 0 {
-			continue
+			return blueprintDocument{}, fmt.Errorf("%s missing block palette", label)
 		}
-		parsed = append(parsed, regionData{origin: origin, size: size, step: step, states: states, packed: longSlice(region["BlockStates"])})
+		parsed = append(parsed, regionData{name: name, origin: origin, size: size, step: step, states: states, packed: longSlice(region["BlockStates"])})
 		for axis := 0; axis < 3; axis++ {
 			end := origin[axis] + step[axis]*(size[axis]-1)
 			if minInt(origin[axis], end) < min[axis] {
@@ -438,12 +500,12 @@ func decodeLitematic(root map[string]any) (blueprintDocument, error) {
 			return blueprintDocument{}, err
 		}
 		if len(region.packed) < (total*bits+63)/64 {
-			return blueprintDocument{}, errors.New("litematic packed block data is truncated")
+			return blueprintDocument{}, fmt.Errorf("region %q: litematic packed block data is truncated", region.name)
 		}
 		for linear := 0; linear < total; linear++ {
 			paletteIndex := packedValue(region.packed, linear, bits)
 			if paletteIndex < 0 || paletteIndex >= len(region.states) {
-				return blueprintDocument{}, errors.New("litematic block references an unknown palette index")
+				return blueprintDocument{}, fmt.Errorf("region %q: litematic block references an unknown palette index", region.name)
 			}
 			state := region.states[paletteIndex]
 			if state.ID == "" || state.ID == "minecraft:air" || state.ID == "air" {
@@ -468,7 +530,10 @@ func decodeLegacySchematic(root map[string]any) (blueprintDocument, error) {
 	if err := rejectUnmappedBlueprintEntityData("legacy schematic", root["TileEntities"], root["BlockEntities"], root["Entities"]); err != nil {
 		return blueprintDocument{}, err
 	}
-	size := [3]int{intValue(root["Width"]), intValue(root["Height"]), intValue(root["Length"])}
+	size, err := exactTriplet([]any{root["Width"], root["Height"], root["Length"]})
+	if err != nil {
+		return blueprintDocument{}, fmt.Errorf("schematic size: %w", err)
+	}
 	blocks := byteSlice(root["Blocks"])
 	metadata := byteSlice(root["Data"])
 	if size[0] <= 0 || size[1] <= 0 || size[2] <= 0 || len(blocks) == 0 {
@@ -518,6 +583,9 @@ func encodeBlueprint(document blueprintDocument, format string) ([]byte, string,
 		return nil, "", err
 	}
 	format = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), ".")
+	if format != "json" && len(document.Palettes) > 1 {
+		return nil, "", fmt.Errorf("%w: multiple palettes require original or JSON", errBlueprintEntityDataWouldBeLost)
+	}
 	if format != "json" && (len(document.BlockEntities) > 0 || len(document.Entities) > 0) {
 		return nil, "", fmt.Errorf("%w: target format %q has no verified mapping for %d block entities and %d entities",
 			errBlueprintEntityDataWouldBeLost, format, len(document.BlockEntities), len(document.Entities))
@@ -558,22 +626,11 @@ func encodeLitematic(document blueprintDocument) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	palette := []blueprintBlockState{{ID: "minecraft:air"}}
-	lookup := map[string]int{"minecraft:air": 0}
+	palette, refs := buildPalette(document, true)
 	indices := make([]int, volume)
-	for _, block := range document.Blocks {
-		x, y, z := block.Position[0], block.Position[1], block.Position[2]
-		if x < 0 || y < 0 || z < 0 || x >= document.Size[0] || y >= document.Size[1] || z >= document.Size[2] {
-			continue
-		}
-		key := formatBlockState(block.State)
-		paletteIndex, exists := lookup[key]
-		if !exists {
-			paletteIndex = len(palette)
-			lookup[key] = paletteIndex
-			palette = append(palette, block.State)
-		}
-		indices[x+z*document.Size[0]+y*document.Size[0]*document.Size[2]] = paletteIndex
+	for i, b := range document.Blocks {
+		x, y, z := b.Position[0], b.Position[1], b.Position[2]
+		indices[x+z*document.Size[0]+y*document.Size[0]*document.Size[2]] = refs[i]
 	}
 	paletteNBT := make([]map[string]any, 0, len(palette))
 	for _, state := range palette {
@@ -644,7 +701,7 @@ func packLitematicValues(values []int, bits int) []int64 {
 }
 
 func encodeVanillaStructure(document blueprintDocument) ([]byte, string, error) {
-	palette, indices := buildPalette(document)
+	palette, indices := buildPalette(document, false)
 	paletteNBT := make([]map[string]any, 0, len(palette))
 	for _, state := range palette {
 		entry := map[string]any{"Name": state.ID}
@@ -671,35 +728,26 @@ func encodeSpongeSchematic(document blueprintDocument) ([]byte, string, error) {
 	if document.Size[0] > math.MaxInt16 || document.Size[1] > math.MaxInt16 || document.Size[2] > math.MaxInt16 {
 		return nil, "", errors.New("schematic dimensions exceed the format limit")
 	}
-	palette := []blueprintBlockState{{ID: "minecraft:air"}}
-	indices := make([]int, len(document.Blocks))
-	lookup := map[string]int{"minecraft:air": 0}
-	for index, block := range document.Blocks {
-		key := formatBlockState(block.State)
-		paletteIndex, exists := lookup[key]
-		if !exists {
-			paletteIndex = len(palette)
-			lookup[key] = paletteIndex
-			palette = append(palette, block.State)
-		}
-		indices[index] = paletteIndex
+	volume, err := checkedBlueprintVolume(document.Size)
+	if err != nil {
+		return nil, "", err
 	}
+	palette, indices := buildPalette(document, true)
 	paletteNBT := make(map[string]any, len(palette))
 	for index, state := range palette {
 		paletteNBT[formatBlockState(state)] = int32(index)
 	}
-	data := make([]byte, document.Size[0]*document.Size[1]*document.Size[2])
-	encoded := make([]byte, 0, len(data))
-	indexByPosition := make(map[[3]int]int, len(document.Blocks))
-	for index, block := range document.Blocks {
-		indexByPosition[block.Position] = indices[index]
-	}
-	for y := 0; y < document.Size[1]; y++ {
-		for z := 0; z < document.Size[2]; z++ {
-			for x := 0; x < document.Size[0]; x++ {
-				encoded = appendVarInt(encoded, indexByPosition[[3]int{x, y, z}])
-			}
+	encoded := make([]byte, 0, volume)
+	dense := make([]uint16, volume)
+	for i, b := range document.Blocks {
+		if indices[i] > maxBlueprintMaterialCount {
+			return nil, "", errors.New("too many schematic materials")
 		}
+		x, y, z := b.Position[0], b.Position[1], b.Position[2]
+		dense[x+document.Size[0]*(z+y*document.Size[2])] = uint16(indices[i])
+	}
+	for _, index := range dense {
+		encoded = appendVarInt(encoded, int(index))
 	}
 	root := map[string]any{
 		"Version":     int32(3),
@@ -728,22 +776,19 @@ func encodeGzipNBT(root map[string]any, rootName string) ([]byte, string, error)
 }
 
 func blueprintMaterials(document blueprintDocument) ([]blueprintMaterial, error) {
-	counts := make(map[string]*blueprintMaterial)
-	for _, block := range document.Blocks {
-		state := formatBlockState(block.State)
-		material := counts[state]
-		if material == nil {
-			if len(counts) >= maxBlueprintMaterialCount {
-				return nil, errors.New("blueprint contains too many distinct materials")
-			}
-			material = &blueprintMaterial{State: state, BlockID: block.State.ID, Properties: block.State.Properties}
-			counts[state] = material
-		}
-		material.Count++
+	palette, indices := buildPalette(document, false)
+	if len(palette) > maxBlueprintMaterialCount {
+		return nil, errors.New("blueprint contains too many distinct materials")
 	}
-	result := make([]blueprintMaterial, 0, len(counts))
-	for _, material := range counts {
-		result = append(result, *material)
+	counts := make([]int64, len(palette))
+	for _, i := range indices {
+		counts[i]++
+	}
+	result := make([]blueprintMaterial, 0, len(palette))
+	for i, state := range palette {
+		if counts[i] > 0 {
+			result = append(result, blueprintMaterial{State: formatBlockState(state), BlockID: state.ID, Properties: state.Properties, Count: counts[i]})
+		}
 	}
 	sort.Slice(result, func(left, right int) bool {
 		if result[left].Count == result[right].Count {
@@ -754,12 +799,32 @@ func blueprintMaterials(document blueprintDocument) ([]blueprintMaterial, error)
 	return result, nil
 }
 
-func buildPalette(document blueprintDocument) ([]blueprintBlockState, []int) {
+func buildPalette(document blueprintDocument, includeAir bool) ([]blueprintBlockState, []int) {
 	palette := make([]blueprintBlockState, 0)
 	indices := make([]int, len(document.Blocks))
 	lookup := map[string]int{}
+	if includeAir {
+		lookup["minecraft:air"] = 0
+		palette = append(palette, blueprintBlockState{ID: "minecraft:air"})
+	}
+	// Palette-decoded blocks share immutable property maps. Cache the canonical
+	// key per map, including non-adjacent occurrences of the same state.
+	type stateRef struct {
+		id    string
+		props uintptr
+	}
+	keys := make(map[stateRef]string)
 	for index, block := range document.Blocks {
-		key := formatBlockState(block.State)
+		key := block.State.ID
+		if len(block.State.Properties) > 0 {
+			ref := stateRef{key, reflect.ValueOf(block.State.Properties).Pointer()}
+			var ok bool
+			key, ok = keys[ref]
+			if !ok {
+				key = formatBlockState(block.State)
+				keys[ref] = key
+			}
+		}
 		paletteIndex, exists := lookup[key]
 		if !exists {
 			paletteIndex = len(palette)
@@ -783,7 +848,39 @@ func decodeNamedBlueprintBlockState(value map[string]any) (blueprintBlockState, 
 	if !valid || strings.TrimSpace(text) == "" {
 		return blueprintBlockState{}, errors.New("blueprint palette requires a nonempty block name")
 	}
-	return blockStateFromMap(value), nil
+	for _, field := range []string{"Properties", "properties"} {
+		if raw, ok := value[field]; ok {
+			props, ok := raw.(map[string]any)
+			if !ok {
+				return blueprintBlockState{}, errors.New("invalid block properties")
+			}
+			for _, v := range props {
+				if _, ok := v.(string); !ok {
+					return blueprintBlockState{}, errors.New("block properties must be strings")
+				}
+			}
+		}
+	}
+	state := blockStateFromMap(value)
+	return state, validateBlueprintState(state)
+}
+
+func validateBlueprintState(s blueprintBlockState) error {
+	invalid := func(v string) bool { return v == "" || strings.ContainsAny(v, "[],= \t\n\r\x00") }
+	if invalid(s.ID) || len(s.ID) > 1024 || len(s.Properties) > 128 {
+		return errors.New("invalid blueprint block state")
+	}
+	size := len(s.ID)
+	for k, v := range s.Properties {
+		if invalid(k) || invalid(v) {
+			return errors.New("invalid blueprint block property")
+		}
+		size += len(k) + len(v) + 2
+	}
+	if size > 8192 {
+		return errors.New("blueprint block state exceeds 8192 bytes")
+	}
+	return nil
 }
 
 func blockStateFromMap(value map[string]any) blueprintBlockState {
@@ -953,45 +1050,36 @@ func longSlice(value any) []int64 {
 	}
 }
 
-func intTriplet(value any) [3]int {
-	values := intSlice(value)
-	result := [3]int{}
-	for index := 0; index < len(values) && index < 3; index++ {
-		result[index] = values[index]
-	}
-	return result
-}
-
-func coordinateTriplet(value any) [3]int {
-	if object := anyMap(value); len(object) > 0 {
-		return [3]int{intValue(object["x"]), intValue(object["y"]), intValue(object["z"])}
-	}
-	return intTriplet(value)
-}
-
-func intSlice(value any) []int {
-	switch typed := value.(type) {
+func exactTriplet(value any) ([3]int, error) {
+	var result [3]int
+	var values []any
+	switch v := value.(type) {
+	case map[string]any:
+		if len(v) == 3 {
+			values = []any{v["x"], v["y"], v["z"]}
+		}
 	case []int32:
-		result := make([]int, len(typed))
-		for index, entry := range typed {
-			result[index] = int(entry)
+		if len(v) == 3 {
+			values = []any{v[0], v[1], v[2]}
 		}
-		return result
 	case []int64:
-		result := make([]int, len(typed))
-		for index, entry := range typed {
-			result[index] = int(entry)
+		if len(v) == 3 {
+			values = []any{v[0], v[1], v[2]}
 		}
-		return result
 	case []any:
-		result := make([]int, len(typed))
-		for index, entry := range typed {
-			result[index] = intValue(entry)
-		}
-		return result
-	default:
-		return nil
+		values = v
 	}
+	if len(values) != 3 {
+		return result, errors.New("expected exactly three integers")
+	}
+	for axis, x := range values {
+		n, ok := spongePaletteIndex(x)
+		if !ok || n < math.MinInt32 || n > math.MaxInt32 {
+			return result, fmt.Errorf("axis %d requires a 32-bit integer", axis)
+		}
+		result[axis] = n
+	}
+	return result, nil
 }
 
 func intValue(value any) int {

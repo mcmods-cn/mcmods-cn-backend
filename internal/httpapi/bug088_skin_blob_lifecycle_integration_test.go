@@ -28,6 +28,10 @@ func TestSharedMinecraftTextureBlobOwnershipReferenceGCAndFreshKeyIntegration(t 
 
 	var puts atomic.Int64
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodGet {
+			response.Write(bug088SanitizedTexture(t).Data)
+			return
+		}
 		if request.Method != http.MethodPut {
 			t.Fatalf("unexpected provider method %s", request.Method)
 		}
@@ -65,14 +69,14 @@ func TestSharedMinecraftTextureBlobOwnershipReferenceGCAndFreshKeyIntegration(t 
 	t.Cleanup(func() {
 		pool.Exec(context.Background(), `delete from oss_object_deletion_outbox where id=$1`, blobStage.ExpiryID)
 	})
-	blob, pendingUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, blobStage, texture)
+	blob, pendingUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, blobStage, texture, storageConfig)
 	if err != nil || pendingUpload == nil {
 		t.Fatalf("first shared blob = %+v pending=%+v err=%v", blob, pendingUpload, err)
 	}
 	var uploaderIsNull bool
 	var source, storedEndpoint string
 	var sourceBytes, storedBytes int64
-	if err = tx.QueryRow(ctx, `select uploader_id is null,source,source_size_bytes,size_bytes,endpoint
+	if err = tx.QueryRow(ctx, `select uploader_id is null,source,source_size_bytes,size_bytes,api_endpoint
 		from oss_files where id=$1`, blob.OSSFileID).Scan(&uploaderIsNull, &source, &sourceBytes, &storedBytes, &storedEndpoint); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +93,7 @@ func TestSharedMinecraftTextureBlobOwnershipReferenceGCAndFreshKeyIntegration(t 
 		}
 	}
 
-	reused, reusedUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, nil, texture)
+	reused, reusedUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, nil, texture, storageConfig)
 	if err != nil || reusedUpload != nil || reused.OSSFileID != blob.OSSFileID || puts.Load() != 1 {
 		t.Fatalf("same-hash reuse = %+v pending=%+v puts=%d err=%v", reused, reusedUpload, puts.Load(), err)
 	}
@@ -118,7 +122,7 @@ func TestSharedMinecraftTextureBlobOwnershipReferenceGCAndFreshKeyIntegration(t 
 	t.Cleanup(func() {
 		pool.Exec(context.Background(), `delete from oss_object_deletion_outbox where id=$1`, rehydratedStage.ExpiryID)
 	})
-	rehydrated, rehydratedUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, rehydratedStage, texture)
+	rehydrated, rehydratedUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, rehydratedStage, texture, storageConfig)
 	if err != nil || rehydratedUpload == nil {
 		t.Fatalf("rehydrated blob = %+v pending=%+v err=%v", rehydrated, rehydratedUpload, err)
 	}
@@ -156,6 +160,10 @@ func TestMinecraftTextureRollbackQueuesDurableCompensationIntegration(t *testing
 	}
 	var puts atomic.Int64
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodGet {
+			response.Write(bug088SanitizedTexture(t).Data)
+			return
+		}
 		if request.Method != http.MethodPut {
 			t.Fatalf("unexpected provider method %s", request.Method)
 		}
@@ -177,7 +185,7 @@ func TestMinecraftTextureRollbackQueuesDurableCompensationIntegration(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, pendingUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, staged, texture)
+	_, pendingUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, staged, texture, storageConfig)
 	if err != nil || pendingUpload == nil {
 		tx.Rollback(ctx)
 		t.Fatalf("rollback candidate pending=%+v err=%v", pendingUpload, err)
@@ -417,5 +425,64 @@ func assertBUG088BlobLifecycle(t *testing.T, ctx context.Context, queryer minecr
 	if activeReferences != wantReferences || currentFileID != fileID || fileStatus != wantFileStatus || deletionJobs != wantCurrentFileDeletionJobs {
 		t.Fatalf("blob lifecycle = refs:%d file:%d status:%q jobs:%d, want %d/%d/%q/%d",
 			activeReferences, currentFileID, fileStatus, deletionJobs, wantReferences, fileID, wantFileStatus, wantCurrentFileDeletionJobs)
+	}
+}
+
+func TestWave05TextureLocationProofAndCleanup(t *testing.T) {
+	pool := openEconomySecurityTestDB(t)
+	ctx := t.Context()
+	if err := database.Initialize(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	texture := bug088SanitizedTexture(t)
+	var corrupt atomic.Bool
+	var recorded atomic.Bool
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" {
+			var found bool
+			err := pool.QueryRow(ctx, `select exists(select from oss_object_deletion_outbox where object_key=$1 and status='pending' and reason='texture-candidate')`, strings.TrimPrefix(r.URL.Path, "/one/")).Scan(&found)
+			recorded.Store(err == nil && found)
+			w.Header().Set("ETag", `"put"`)
+			return
+		}
+		if corrupt.Load() {
+			w.Write(make([]byte, len(texture.Data)))
+			return
+		}
+		w.Write(texture.Data)
+	}))
+	defer provider.Close()
+	cfg := ossConfigPayload{Enabled: true, Region: "cn-test", Endpoint: provider.URL, Bucket: "one", AccessKeyID: "key", AccessKeySecret: "secret", UseCName: true, Prefix: "mcmods"}
+	corrupt.Store(true)
+	stage, err := stageMinecraftTexture(ctx, pool, newOSSClient(cfg, cfg.Endpoint, true), cfg, texture)
+	if err == nil || stage == nil || stage.Verified || !recorded.Load() {
+		t.Fatalf("unproven upload %v recorded=%v", err, recorded.Load())
+	}
+	defer pool.Exec(context.Background(), "delete from oss_object_deletion_outbox where id=$1", stage.ExpiryID)
+	corrupt.Store(false)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	for _, bucket := range []string{"one", "two"} {
+		cfg.Bucket = bucket
+		p, err := stageMinecraftTexture(ctx, pool, newOSSClient(cfg, cfg.Endpoint, true), cfg, texture)
+		if err != nil || p == nil {
+			t.Fatalf("stage %v %v", bucket, err)
+		}
+		defer func(id int64) {
+			t.Cleanup(func() { pool.Exec(context.Background(), "delete from oss_object_deletion_outbox where id=$1", id) })
+		}(p.ExpiryID)
+		if _, _, err = persistSanitizedMinecraftTextureTx(ctx, tx, p, texture, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bucket := range []string{"two", "one"} {
+		cfg.Bucket = bucket
+		var n int
+		if err = tx.QueryRow(ctx, `select count(*)`+textureLocationSQL, texture.Hash, bucket, cfg.Endpoint, cfg.Region).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("receipt %s %d %v", bucket, n, err)
+		}
 	}
 }

@@ -100,7 +100,7 @@ const userShowcaseProjectsQuery = `with qualified_access as materialized (
 		on access.project_type='minecraft_server' and server.id=access.project_id
 	where server.review_status='approved'
 	union all
-	select access.project_id,access.project_type,blueprint.title,blueprint.description_markdown,blueprint.cover_object_key,blueprint.updated_at,
+	select access.project_id,access.project_type,blueprint.title,blueprint.description_markdown,coalesce((select public_id from oss_files where id=blueprint.cover_file_id),''),blueprint.updated_at,
 		access.is_developer,access.is_editor
 	from qualified_access access join blueprints blueprint
 		on access.project_type='blueprint' and blueprint.id=access.project_id
@@ -225,7 +225,7 @@ func (s *Server) showcasePage(ctx context.Context, uid int64, section string, cu
 		query = `select upload.entity_type,route.public_id,upload.name,left(upload.summary,4096),upload.icon_url,route.canonical_path,upload.updated_at
  from (
 			select blueprint.id,'blueprint'::text entity_type,blueprint.title name,
-				blueprint.description_markdown summary,blueprint.cover_object_key icon_url,blueprint.updated_at
+				blueprint.description_markdown summary,coalesce((select public_id from oss_files where id=blueprint.cover_file_id),'') icon_url,blueprint.updated_at
 			from blueprints blueprint
 			where blueprint.owner_id=$1 and blueprint.status in ('ready','partial')
 			  and blueprint.review_status in ('not_required','approved')
@@ -292,7 +292,7 @@ func (s *Server) resolveShowcaseImages(ctx context.Context, items []userShowcase
 		switch {
 		case item.IconURL == "":
 		case item.EntityType == "blueprint":
-			urls[i] = blueprintCoverPath(item.PublicID, item.UpdatedAt)
+			urls[i] = blueprintCoverPath(item.PublicID, item.IconURL)
 		case item.EntityType == "skin":
 			urls[i] = skinTexturePath(item.IconURL)
 		default:

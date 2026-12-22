@@ -90,7 +90,7 @@ func TestFavoriteHandlersBoundMillionRowsAndAvoidCollectionFanoutIntegration(t *
 		icon_url text not null default '',slug text not null,review_status text not null,
 		submitted_by bigint not null,updated_at timestamptz not null);
 	create temporary table blueprints(
-		id bigint primary key,public_id text not null,title text not null,cover_object_key text not null default '',
+		id bigint primary key,public_id text not null,title text not null,cover_object_key text not null default '',cover_file_id bigint,
 		status text not null,review_status text not null,owner_id bigint not null,updated_at timestamptz not null);
 	create temporary table system_settings(key text primary key,value jsonb not null)`); err != nil {
 		t.Fatal(err)

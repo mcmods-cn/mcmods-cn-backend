@@ -18,5 +18,6 @@ func coreSchemaStatements() []string {
 	statements = append(statements, mediaSchemaStatements()...)
 	statements = append(statements, storageLifecycleStatements()...)
 	statements = append(statements, identitySchemaStatements()...)
+	statements = append(statements, mediaPublicationStatements()...)
 	return append(statements, notificationIncarnationStatements()...)
 }

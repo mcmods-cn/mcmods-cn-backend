@@ -38,9 +38,19 @@ func (s *Server) writeGeneratedOSSObject(ctx context.Context, objectKey, origina
 	if err != nil {
 		return 0, err
 	}
+	receipt, err := s.storeGeneratedObject(ctx, client, cfg, objectKey, originalName, contentType, data, uploaderID, source, nil)
+	return receipt.id, err
+}
+
+type generatedOSSReceipt struct {
+	id       int64
+	publicID string
+}
+
+func (s *Server) storeGeneratedObject(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey, originalName, contentType string, data []byte, uploaderID int64, source string, register func(pgx.Tx, generatedOSSReceipt) error) (generatedOSSReceipt, error) {
 	expiry, err := scheduleOSSUploadExpiry(ctx, s.db, cfg, objectKey, "generated-candidate", nil)
 	if err != nil {
-		return 0, err
+		return generatedOSSReceipt{}, err
 	}
 	digest := sha256.Sum256(data)
 	sha := hex.EncodeToString(digest[:])
@@ -49,36 +59,42 @@ func (s *Server) writeGeneratedOSSObject(ctx context.Context, objectKey, origina
 		ContentLength: aliyunoss.Ptr(int64(len(data))), Body: bytes.NewReader(data), Metadata: map[string]string{"sha256": sha},
 	})
 	if err != nil {
-		return 0, err
+		return generatedOSSReceipt{}, err
 	}
 	// A successful PUT or caller-supplied metadata is not proof of the
 	// stored bytes. Leave the precommitted cleanup intent on any failure.
 	if err = verifyOSSUploadedSourceBytes(ctx, client, cfg, objectKey, int64(len(data)), sha); err != nil {
-		return 0, fmt.Errorf("verify generated OSS bytes: %w", err)
+		if errors.Is(err, errOSSByteMismatch) {
+			return generatedOSSReceipt{}, fmt.Errorf("generated OSS length or hash mismatch: %w", err)
+		}
+		return generatedOSSReceipt{}, fmt.Errorf("verify generated OSS bytes: %w", err)
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return 0, err
+		return generatedOSSReceipt{}, err
 	}
 	defer tx.Rollback(ctx)
 	if err = adoptOSSCandidate(ctx, tx, expiry, objectKey); err != nil {
-		return 0, err
+		return generatedOSSReceipt{}, err
 	}
-	var fileID int64
+	var receipt generatedOSSReceipt
 	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
 		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$10,$11,'active','trusted_generated',$12,$13)
-		returning id`,
-		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, uploaderID, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&fileID)
+		returning id,public_id`,
+		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, uploaderID, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&receipt.id, &receipt.publicID)
+	if err == nil && register != nil {
+		err = register(tx, receipt)
+	}
 	if err == nil {
-		return fileID, tx.Commit(ctx)
+		return receipt, tx.Commit(ctx)
 	}
 	_ = tx.Rollback(ctx)
 	registrationErr := fmt.Errorf("record generated OSS object: %w", err)
 	cleanupErr := s.deleteOSSObjectIfUnregistered(ctx, cfg, objectKey, "generated-object-registration-failed")
 	if cleanupErr != nil {
-		return 0, errors.Join(registrationErr, fmt.Errorf("queue generated OSS cleanup: %w", cleanupErr))
+		return generatedOSSReceipt{}, errors.Join(registrationErr, fmt.Errorf("queue generated OSS cleanup: %w", cleanupErr))
 	}
-	return 0, registrationErr
+	return generatedOSSReceipt{}, registrationErr
 }
 
 // resolveOSSObjectAccess is the single policy boundary for URLs that read an

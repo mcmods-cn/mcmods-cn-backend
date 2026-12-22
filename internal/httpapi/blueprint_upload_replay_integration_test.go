@@ -82,6 +82,32 @@ func TestBlueprintFileReceiptsKeepTheCurrentOriginalAndCoverIntegration(t *testi
 			t.Errorf("current cover=%q want=%q err=%v", current, want, err)
 		}
 	}
+	assertCover(aID)
+	// Selecting an existing file explicitly is now a reviewed metadata edit.
+	selectCover := func(previous, next string) {
+		t.Helper()
+		tx, err := f.db.Begin(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(f.ctx)
+		var id int64
+		var key string
+		if err = tx.QueryRow(f.ctx, `select b.id,f.object_key from blueprints b,oss_files f where b.public_id=$1 and f.public_id=$2 for update of b`, blueprint, next).Scan(&id, &key); err != nil {
+			t.Fatal(err)
+		}
+		created, e := createContentRevisionTx(f.ctx, tx, createContentRevisionParams{EntityType: "blueprint", EntityID: id, AggregateType: "blueprint", AggregateKey: blueprint, ActorID: owner, Snapshot: []byte(`{"title":"Receipt"}`), Status: "approved", Source: "blueprint_upload", Reason: "Explicit cover selection"})
+		if e != nil {
+			t.Fatal(e)
+		}
+		if err = applyBlueprintContentSnapshotTx(f.ctx, tx, id, created.RevisionID, owner, blueprintContentSnapshot{PublicID: blueprint, Title: "Receipt", CoverFileID: next, ExpectedCoverID: &previous, CoverKey: key}); err != nil {
+			t.Fatal(err)
+		}
+		if err = tx.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selectCover(aID, bID)
 	assertCover(bID)
 	if old := settle(a, 200); old["blueprintId"] != nil || old["id"] != aID {
 		t.Errorf("stale cover receipt advertised a current association: %#v", old)
@@ -93,6 +119,8 @@ func TestBlueprintFileReceiptsKeepTheCurrentOriginalAndCoverIntegration(t *testi
 	if selected := reuse(a); selected["uploadRequired"] != false || selected["blueprintId"] != blueprint {
 		t.Fatalf("new cover selection failed: %#v", selected)
 	}
+	assertCover(bID)
+	selectCover(bID, aID)
 	assertCover(aID)
 	if current := settle(a, 200); current["blueprintId"] != blueprint {
 		t.Errorf("current cover omitted its blueprint: %#v", current)

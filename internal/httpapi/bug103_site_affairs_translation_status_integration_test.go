@@ -108,7 +108,7 @@ func TestSiteAffairsTranslationDraftsDoNotChangeOtherLocalesPublicationIntegrati
 	if draftChinese.Code != http.StatusOK {
 		t.Fatalf("save Chinese changelog draft status = %d body=%s", draftChinese.Code, draftChinese.Body.String())
 	}
-	assertBUG103PublicChangelog(t, ctx, server, changelogPublicID, "zh-CN", http.StatusOK, "fr-FR", "French published")
+	assertBUG103PublicChangelog(t, ctx, server, changelogPublicID, "zh-CN", http.StatusOK, "zh-CN", "简中更新")
 	assertBUG103ChangelogStatuses(t, ctx, pool, changelogID, "published", map[string]string{"zh-CN": "draft", "fr-FR": "published"})
 	adminDetail, err := loadAdminSiteChangelogDetail(ctx, pool, changelogPublicID)
 	if err != nil {
@@ -130,6 +130,11 @@ func TestSiteAffairsTranslationDraftsDoNotChangeOtherLocalesPublicationIntegrati
 	if err = json.Unmarshal(draftOnly.Body.Bytes(), &created); err != nil || created.Data.ID == "" {
 		t.Fatalf("decode draft-only changelog: id=%q err=%v body=%s", created.Data.ID, err, draftOnly.Body.String())
 	}
+	assertBUG103ChangelogStatuses(t, ctx, pool, changelogID, "published", map[string]string{"fr-FR": "published"})
+	var parent string
+	if err = pool.QueryRow(ctx, "select status from site_changelogs where public_id=$1", created.Data.ID).Scan(&parent); err != nil || parent != "draft" {
+		t.Fatalf("draft status: %s %v", parent, err)
+	}
 	assertBUG103PublicChangelog(t, ctx, server, created.Data.ID, "es-ES", http.StatusNotFound, "", "")
 
 	list := httptest.NewRecorder()
@@ -143,7 +148,7 @@ func TestSiteAffairsTranslationDraftsDoNotChangeOtherLocalesPublicationIntegrati
 	if err = json.Unmarshal(list.Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Data.Items) != 1 || page.Data.Items[0].ID != changelogPublicID || page.Data.Items[0].Locale != "fr-FR" {
+	if len(page.Data.Items) != 1 || page.Data.Items[0].ID != changelogPublicID || page.Data.Items[0].Locale != "zh-CN" {
 		t.Fatalf("public page leaked draft or lost published fallback: %+v", page.Data.Items)
 	}
 

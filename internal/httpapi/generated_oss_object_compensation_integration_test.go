@@ -77,7 +77,7 @@ func TestGeneratedOSSObjectRegistrationFailureQueuesDurableCompensationIntegrati
 	if _, err = pool.Exec(ctx, `
 		create temp table system_settings(key text primary key,value jsonb not null);
 		create temp table oss_files(
-			id bigserial primary key,bucket text not null,endpoint text not null,region text not null,object_key text not null unique,
+			id bigserial primary key,public_id text default gen_random_uuid()::text,api_endpoint text,use_cname boolean,bucket text not null,endpoint text not null,region text not null,object_key text not null unique,
 			category text not null,source text not null,original_name text not null,source_original_name text not null,
 			content_type text not null,size_bytes bigint not null,source_size_bytes bigint not null,sha256 text not null,stored_sha256 text not null,
 			uploader_id bigint,status text not null,scan_status text not null,updated_at timestamptz not null default now()

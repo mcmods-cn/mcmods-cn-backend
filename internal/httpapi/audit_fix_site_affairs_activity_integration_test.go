@@ -41,11 +41,17 @@ func TestAuditFixCMP003SiteChangelogActivitySharesTranslationTransaction(t *test
 	}
 	body := saveSiteChangelogRequest{ChangeDate: "2026-10-24", Locale: "en-US", Title: "Synthetic atomic changelog", BodyMarkdown: "Synthetic reviewed release notes", Publish: true}
 	created := decodeTEST022Data[struct {
-		ID string `json:"id"`
+		ID        string    `json:"id"`
+		Revision  int64     `json:"revision"`
+		UpdatedAt time.Time `json:"updatedAt"`
 	}](t, recover(http.MethodPost, "/api/v1/admin/site-affairs/changelogs", body, 201, activity.ActionCreate))
 	detail := decodeTEST022Data[struct {
 		UpdatedAt time.Time `json:"updatedAt"`
 	}](t, f.require(t, f.reviewer, http.MethodGet, "/api/v1/admin/site-affairs/changelogs/"+created.ID, nil, 200))
+	if created.Revision != 1 || !created.UpdatedAt.Equal(detail.UpdatedAt) {
+		t.Fatalf("creation receipt: %+v", created)
+	}
+	body.BaseRevision = &created.Revision
 	body.BaseUpdatedAt = &detail.UpdatedAt
 	body.Title = "Updated synthetic atomic changelog"
 	recover(http.MethodPut, "/api/v1/admin/site-affairs/changelogs/"+created.ID, body, 200, activity.ActionEdit)

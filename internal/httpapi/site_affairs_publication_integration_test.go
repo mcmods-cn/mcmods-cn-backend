@@ -73,6 +73,19 @@ func TestAboutDraftDoesNotUnpublishOtherLocalesIntegration(t *testing.T) {
 	}
 	w = httptest.NewRecorder()
 	s.publicAboutPage(w, httptest.NewRequest(http.MethodGet, "/site-affairs/about", nil))
+	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte("Synthetic zh-CN")) {
+		t.Fatalf("draft displaced published version: %s", w.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodPut, "/admin/about/zh-CN", bytes.NewBufferString(`{"baseRevision":2,"withdraw":true}`))
+	req.SetPathValue("locale", "zh-CN")
+	req = req.WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: userID}))
+	w = httptest.NewRecorder()
+	s.adminAboutPage(w, req)
+	if w.Code != 200 {
+		t.Fatalf("withdraw: %s", w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	s.publicAboutPage(w, httptest.NewRequest(http.MethodGet, "/site-affairs/about", nil))
 	if w.Code != 404 {
 		t.Fatalf("all translations are drafts but page returned %d", w.Code)
 	}

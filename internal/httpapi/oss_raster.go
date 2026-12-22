@@ -3,7 +3,6 @@ package httpapi
 import (
 	"bytes"
 	"context"
-
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -26,7 +25,7 @@ import (
 func requiresSynchronousCatalogImageValidation(source string) bool {
 	source = strings.ToLower(strings.TrimSpace(source))
 	switch source {
-	case "avatar", "profile_background", "profile-background", "community_cover":
+	case "minecraft_skin", "minecraft-skin", "minecraft_cape", "minecraft-cape", "avatar", "profile_background", "profile-background", "community_cover":
 		return true
 	}
 	for _, prefix := range []string{"mod_gallery:", "mod_icon:", "modpack_gallery:", "modpack_icon:", "simple_project_gallery:", "simple_project_icon:"} {
@@ -42,10 +41,31 @@ func requiresSynchronousCatalogImageValidation(source string) bool {
 		strings.HasPrefix(source, "creator_avatar:")
 }
 
+func webTextureKind(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "minecraft_skin", "minecraft-skin":
+		return "skin"
+	case "minecraft_cape", "minecraft-cape":
+		return "cape"
+	}
+	return ""
+}
+
+func synchronousRasterLimit(source string) int64 {
+	if webTextureKind(source) != "" {
+		return maxMinecraftTextureUploadBytes
+	}
+	return maximumSynchronousRasterBytes
+}
+
 const maximumSynchronousRasterBytes = int64(16 << 20)
 
 func readOSSUploadedRaster(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string, expectedSize int64, expectedSHA256 string) ([]byte, error) {
-	if expectedSize <= 0 || expectedSize > maximumSynchronousRasterBytes {
+	return readBoundedOSSRaster(ctx, client, cfg, objectKey, expectedSize, expectedSHA256, maximumSynchronousRasterBytes)
+}
+
+func readBoundedOSSRaster(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string, expectedSize int64, expectedSHA256 string, limit int64) ([]byte, error) {
+	if expectedSize <= 0 || expectedSize > limit {
 		return nil, errors.New("resource image exceeds the upload limit")
 	}
 	var observed int64
@@ -58,12 +78,12 @@ func readOSSUploadedRaster(ctx context.Context, client *aliyunoss.Client, cfg os
 		return nil, fmt.Errorf("read uploaded image: %w", err)
 	}
 	defer result.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(result.Body, maximumSynchronousRasterBytes+1))
+	data, err := io.ReadAll(io.LimitReader(result.Body, expectedSize+1))
 	observed = int64(len(data))
 	if err != nil {
 		return nil, fmt.Errorf("read uploaded image body: %w", err)
 	}
-	if int64(len(data)) != expectedSize || int64(len(data)) > maximumSynchronousRasterBytes {
+	if int64(len(data)) != expectedSize {
 		return nil, errors.New("uploaded image size mismatch")
 	}
 	if expectedSHA256 != "" {
@@ -427,6 +447,34 @@ func skipGIFDataSubBlocks(data []byte, offset int) (int, error) {
 	}
 }
 
+func decodeBoundedStaticRaster(data []byte, contentType string, edge int) (image.Image, error) {
+	declared := normalizeRasterContentType(contentType)
+	if (declared != "image/png" && declared != "image/webp") || normalizeRasterContentType(http.DetectContentType(data)) != declared {
+		return nil, errors.New("static image type mismatch")
+	}
+	decodeConfig, decode := png.DecodeConfig, png.Decode
+	if declared == "image/webp" {
+		decodeConfig, decode = xwebp.DecodeConfig, xwebp.Decode
+	} else if err := validateStaticPNG(data); err != nil {
+		return nil, err
+	}
+	cfg, err := decodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxValidatedRasterPixels || (edge > 0 && max(cfg.Width, cfg.Height) > edge) {
+		return nil, errors.New("invalid or oversized static image")
+	}
+	if declared == "image/webp" {
+		width, height, ok := webPDimensions(data)
+		if !ok || width != cfg.Width || height != cfg.Height {
+			return nil, errors.New("invalid WebP dimensions")
+		}
+	}
+	decoded, err := decode(bytes.NewReader(data))
+	if err != nil || decoded.Bounds().Dx() != cfg.Width || decoded.Bounds().Dy() != cfg.Height {
+		return nil, errors.New("invalid or truncated static image")
+	}
+	return decoded, nil
+}
+
 func validateRasterImageBytes(data []byte, declaredContentType string) (string, error) {
 	if len(data) == 0 {
 		return "", errors.New("empty raster image")
@@ -439,17 +487,10 @@ func validateRasterImageBytes(data []byte, declaredContentType string) (string, 
 	if detected != declared {
 		return "", fmt.Errorf("resource image type mismatch: declared %s, detected %s", declared, detected)
 	}
-	if declared == "image/webp" {
-		width, height, ok := webPDimensions(data)
-		if !ok || int64(width)*int64(height) > maxValidatedRasterPixels {
-			return "", errors.New("invalid or oversized WebP image")
-		}
-		config, err := xwebp.DecodeConfig(bytes.NewReader(data))
-		if err != nil || config.Width != width || config.Height != height {
-			return "", errors.New("invalid WebP image bitstream")
-		}
-		if _, err = xwebp.Decode(bytes.NewReader(data)); err != nil {
-			return "", errors.New("invalid or truncated WebP image")
+	if declared == "image/webp" || declared == "image/png" {
+		_, err := decodeBoundedStaticRaster(data, declared, 0)
+		if err != nil {
+			return "", err
 		}
 		return declared, nil
 	}
@@ -461,11 +502,6 @@ func validateRasterImageBytes(data []byte, declaredContentType string) (string, 
 		return "", errors.New("resource image dimensions are too large")
 	}
 	switch declared {
-	case "image/png":
-		if err = validateStaticPNG(data); err != nil {
-			return "", err
-		}
-		_, err = png.Decode(bytes.NewReader(data))
 	case "image/jpeg":
 		reader := bytes.NewReader(data)
 		_, err = jpeg.Decode(reader)

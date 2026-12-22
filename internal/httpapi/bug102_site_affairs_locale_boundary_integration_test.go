@@ -173,6 +173,11 @@ func invokeBUG102Changelog(t *testing.T, ctx context.Context, server *Server, cl
 	}
 	if len(baseUpdatedAt) > 0 {
 		payload["baseUpdatedAt"] = baseUpdatedAt[0]
+		var rev int64
+		if err := server.db.QueryRow(ctx, `select coalesce((select revision from site_changelog_translations t join site_changelogs c on c.id=t.changelog_id where c.public_id=$1 and t.locale=$2),0)`, publicID, locale).Scan(&rev); err != nil {
+			t.Fatal(err)
+		}
+		payload["baseRevision"] = rev
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
