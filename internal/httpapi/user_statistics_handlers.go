@@ -88,10 +88,6 @@ type userStatisticsResponse struct {
 	ExperienceSources   map[string]int64                `json:"experienceSources,omitempty"`
 }
 
-type userStatisticsDateQuerier interface {
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}
-
 type userStatisticsTotalsQuerier interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
@@ -185,6 +181,19 @@ func (s *Server) writeUserStatistics(w http.ResponseWriter, r *http.Request, use
 	writeJSON(w, http.StatusOK, response)
 }
 
+const positiveReactions = ` from comment_reactions r join comments c on c.id=r.comment_id
+ where r.reaction in ('thumbs_up','heart') and c.status='published' and c.author_id<>r.user_id `
+const receivedLikesSQL = `(select count(*)` + positiveReactions + `and c.author_id=$1)`
+const activeFollowersSQL = `(select count(*) from user_follows f join users u on u.id=f.follower_id where f.followed_id=$1 and u.status='active')`
+const activeFollowingSQL = `(select count(*) from user_follows f join users u on u.id=f.followed_id where f.follower_id=$1 and u.status='active')`
+
+func favoriteCountSQL(private bool) string {
+	base := `(select count(*) from favorite_collection_items item join favorite_collections collection on collection.id=item.collection_id `
+	if private {
+		return base + ` where collection.user_id=$1)`
+	}
+	return base + favoriteTargetJoinsSQL + ` where collection.user_id=$1 and collection.is_public and route.id is not null and ` + favoriteTargetVisibilitySQL("0", "false") + `)`
+}
 func (s *Server) loadUserPublicStatistics(r *http.Request, userID int64, full bool, response *userStatisticsResponse) error {
 	visibility := ""
 	if !full {
@@ -215,42 +224,28 @@ func (s *Server) loadUserPublicStatistics(r *http.Request, userID int64, full bo
 		count(*) filter(where comment.status in ('hidden','deleted','spam')),
 		max(comment.created_at) filter(where comment.status='published'),
 		(select count(*) from community_posts post join comments answer on answer.id=post.accepted_comment_id where answer.author_id=$1),
-		(select count(*) from comment_reactions where user_id=$1),
-		(select count(*) from comment_reactions reaction join comments received on received.id=reaction.comment_id where received.author_id=$1 and reaction.user_id<>$1),
-		(select count(*) from favorite_collection_items item join favorite_collections collection on collection.id=item.collection_id where collection.user_id=$1),
-		(select count(*) from user_follows where followed_id=$1),
-		(select count(*) from user_follows where follower_id=$1)
-		from comments comment where comment.author_id=$1`, userID).Scan(
+		(select count(*)`+positiveReactions+`and r.user_id=$1),`+receivedLikesSQL+`,`+favoriteCountSQL(full)+`,`+activeFollowersSQL+`,`+activeFollowingSQL+`
+ from comments comment where comment.author_id=$1`, userID).Scan(
 		&response.Community.Comments, &response.Community.Replies, &response.Community.HiddenOrDeletedComments,
 		&response.Community.LastCommentAt, &response.Community.AcceptedAnswers, &response.Community.LikesGiven,
 		&response.Community.LikesReceived, &response.Community.Favorites, &response.Community.Followers, &response.Community.Following)
 }
 
 func (s *Server) loadUserPrivateStatistics(r *http.Request, userID int64, statisticsRange userStatisticsRange, now time.Time, response *userStatisticsResponse) error {
-	cumulative, err := s.queryUserActivityStatistics(r, userID, nil)
+	result, err := s.queryUserActivityStatistics(r, userID, statisticsRange.StartDate, now)
 	if err != nil {
 		return err
 	}
-	response.Cumulative = &cumulative
-	response.SelectedRange = &cumulative
-	if statisticsRange.StartDate != nil {
-		selected, err := s.queryUserActivityStatistics(r, userID, statisticsRange.StartDate)
-		if err != nil {
-			return err
-		}
-		response.SelectedRange = &selected
+	response.Cumulative = &result.all
+	response.SelectedRange = &result.selected
+	if statisticsRange.StartDate == nil {
+		response.SelectedRange = response.Cumulative
 	}
-	response.TotalActiveDays = cumulative.ActiveDays
-	today := now.UTC().Truncate(24 * time.Hour)
-	if err = s.db.QueryRow(r.Context(), `select count(*) filter(where stat_date>=$2::date-6),count(*)
-		from user_statistics_daily where user_id=$1 and stat_date between $2::date-29 and $2::date and action_count>0`,
-		userID, today).Scan(&response.Recent7ActiveDays, &response.Recent30ActiveDays); err != nil {
-		return err
-	}
-	response.CurrentActiveStreak, response.LongestActiveStreak, err = loadUserActiveStreaks(r.Context(), s.db, userID, now)
-	if err != nil {
-		return err
-	}
+	response.TotalActiveDays = result.all.ActiveDays
+	response.Recent7ActiveDays = result.recent7
+	response.Recent30ActiveDays = result.recent30
+	response.CurrentActiveStreak = result.current
+	response.LongestActiveStreak = result.longest
 	editReviews := &userEditReviewStatistics{}
 	err = s.db.QueryRow(r.Context(), `select count(*),count(*) filter(where status='approved'),count(*) filter(where status='pending'),
 		count(*) filter(where status='rejected'),count(*) filter(where status in ('conflicted','withdrawn')),
@@ -282,85 +277,56 @@ func (s *Server) loadUserPrivateStatistics(r *http.Request, userID int64, statis
 	return rows.Err()
 }
 
-func (s *Server) queryUserActivityStatistics(r *http.Request, userID int64, startDate *time.Time) (userStatisticsActivity, error) {
-	result := userStatisticsActivity{ActionCounts: map[string]int64{}}
-	err := s.db.QueryRow(r.Context(), `select coalesce(sum(action_count),0),coalesce(sum(view_count),0),coalesce(sum(edit_count),0),
-		coalesce(sum(create_count),0),coalesce(sum(delete_count),0),coalesce(sum(markdown_added_bytes),0),
-		coalesce(sum(markdown_deleted_bytes),0),count(*) filter(where action_count>0),
-		min(first_activity_at),max(last_activity_at)
-		from user_statistics_daily daily
-		where user_id=$1 and ($2::date is null or stat_date>=$2::date)`, userID, startDate).Scan(
-		&result.ActionCount, &result.ViewCount, &result.EditCount, &result.CreateCount, &result.DeleteCount,
-		&result.MarkdownAddedBytes, &result.MarkdownDeletedBytes, &result.ActiveDays,
-		&result.FirstActivityAt, &result.LastActivityAt)
+type activitySummary struct {
+	all, selected     userStatisticsActivity
+	recent7, recent30 int64
+	current, longest  int
+}
+
+func (a *userStatisticsActivity) activityTargets() []any {
+	return []any{&a.ActionCount, &a.ViewCount, &a.EditCount, &a.CreateCount, &a.DeleteCount, &a.MarkdownAddedBytes, &a.MarkdownDeletedBytes, &a.ActiveDays, &a.FirstActivityAt, &a.LastActivityAt}
+}
+func (s *Server) queryUserActivityStatistics(r *http.Request, userID int64, start *time.Time, now time.Time) (activitySummary, error) {
+	result, err := readActivitySummary(r.Context(), s.db, userID, start, now)
 	if err != nil {
 		return result, err
 	}
-	rows, err := s.db.Query(r.Context(), `select action.key,sum(action.value::bigint)
-		from user_statistics_daily daily cross join lateral jsonb_each_text(daily.action_counts) action
-		where user_id=$1 and ($2::date is null or stat_date>=$2::date) group by action.key order by action.key`, userID, startDate)
+	result.all.LastEditAt, result.all.LastCommentAt, err = loadUserLatestActivityTimes(r.Context(), s.db, userID)
+	return result, err
+}
+func readActivitySummary(ctx context.Context, q userStatisticsTotalsQuerier, userID int64, start *time.Time, now time.Time) (activitySummary, error) {
+	var result activitySummary
+	targets := append(result.all.activityTargets(), result.selected.activityTargets()...)
+	targets = append(targets, &result.recent7, &result.recent30, &result.current, &result.longest, &result.all.ActionCounts, &result.selected.ActionCounts)
+	err := q.QueryRow(ctx, `with days as materialized (
+ select *,($2::date is null or stat_date>=$2) selected from user_statistics_daily where user_id=$1
+ ), stretches as (
+ select max(stat_date) last_day,count(*) n from (
+ select stat_date,stat_date-(row_number() over(order by stat_date))::int island from days where action_count>0) d group by island
+ ), actions as (
+ select key,sum(value::bigint) n,sum(value::bigint) filter(where selected) part
+ from days cross join lateral jsonb_each_text(action_counts) group by key
+ )
+ select coalesce(sum(action_count),0),coalesce(sum(view_count),0),coalesce(sum(edit_count),0),
+ coalesce(sum(create_count),0),coalesce(sum(delete_count),0),coalesce(sum(markdown_added_bytes),0),
+ coalesce(sum(markdown_deleted_bytes),0),count(*) filter(where action_count>0),min(first_activity_at),max(last_activity_at),
+ coalesce(sum(action_count) filter(where selected),0),coalesce(sum(view_count) filter(where selected),0),coalesce(sum(edit_count) filter(where selected),0),
+ coalesce(sum(create_count) filter(where selected),0),coalesce(sum(delete_count) filter(where selected),0),coalesce(sum(markdown_added_bytes) filter(where selected),0),
+ coalesce(sum(markdown_deleted_bytes) filter(where selected),0),count(*) filter(where selected and action_count>0),min(first_activity_at) filter(where selected),max(last_activity_at) filter(where selected),
+ count(*) filter(where action_count>0 and stat_date between $3::date-6 and $3),count(*) filter(where action_count>0 and stat_date between $3::date-29 and $3),
+ coalesce((select n from stretches where last_day between $3::date-1 and $3 order by last_day desc limit 1),0),
+ coalesce((select max(n) from stretches),0),
+ coalesce((select jsonb_object_agg(key,n) from actions),'{}'),coalesce((select jsonb_object_agg(key,part) from actions where part is not null),'{}')
+ from days`, userID, start, now.UTC().Truncate(24*time.Hour)).Scan(targets...)
 	if err != nil {
 		return result, err
 	}
-	for rows.Next() {
-		var key string
-		var value int64
-		if err = rows.Scan(&key, &value); err != nil {
-			rows.Close()
-			return result, err
-		}
-		result.ActionCounts[key] = value
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return result, err
-	}
-	rows.Close()
-	result.MarkdownChangedBytes = result.MarkdownAddedBytes + result.MarkdownDeletedBytes
-	result.MarkdownNetBytes = result.MarkdownAddedBytes - result.MarkdownDeletedBytes
-	if startDate == nil {
-		result.LastEditAt, result.LastCommentAt, err = loadUserLatestActivityTimes(r.Context(), s.db, userID)
-		if err != nil {
-			return result, err
-		}
+	for _, a := range []*userStatisticsActivity{&result.all, &result.selected} {
+		a.MarkdownChangedBytes = a.MarkdownAddedBytes + a.MarkdownDeletedBytes
+		a.MarkdownNetBytes = a.MarkdownAddedBytes - a.MarkdownDeletedBytes
 	}
 	return result, nil
 }
-
-func loadUserActiveStreaks(ctx context.Context, query userStatisticsDateQuerier, userID int64, now time.Time) (int, int, error) {
-	rows, err := query.Query(ctx, `select stat_date from user_statistics_daily where user_id=$1 and action_count>0 order by stat_date`, userID)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer rows.Close()
-	var previous time.Time
-	run, longest := 0, 0
-	for rows.Next() {
-		var day time.Time
-		if err = rows.Scan(&day); err != nil {
-			return 0, 0, err
-		}
-		day = day.UTC().Truncate(24 * time.Hour)
-		if day.Equal(previous) {
-			continue
-		}
-		if day.Sub(previous) != 24*time.Hour {
-			run = 0
-		}
-		run++
-		longest = max(longest, run)
-		previous = day
-	}
-	if err = rows.Err(); err != nil {
-		return 0, 0, err
-	}
-	today := now.UTC().Truncate(24 * time.Hour)
-	if previous.Equal(today) || previous.Equal(today.AddDate(0, 0, -1)) {
-		return run, longest, nil
-	}
-	return 0, longest, nil
-}
-
 func loadUserLatestActivityTimes(ctx context.Context, query userStatisticsTotalsQuerier, userID int64) (*time.Time, *time.Time, error) {
 	var lastEditAt, lastCommentAt *time.Time
 	err := query.QueryRow(ctx, `select last_edit_at,last_comment_at from user_statistics_totals where user_id=$1`, userID).

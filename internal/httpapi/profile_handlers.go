@@ -60,19 +60,20 @@ func (s *Server) userOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) userProfile(w http.ResponseWriter, r *http.Request) {
-	identity, ok := s.pathUserIdentity(w, r)
+	identity, ok := s.visibleProfileIdentity(w, r)
 	if !ok {
 		return
 	}
 	userID := identity.InternalID
 	var username, status, avatarURL, signature, profileBackgroundURL string
+	var preference *bool
 	var showOnlineStatus bool
 	var createdAt time.Time
 	err := s.db.QueryRow(
 		r.Context(),
-		`select username,status,created_at,avatar_url,signature,profile_background_url,show_online_status
+		`select username,status,created_at,avatar_url,signature,profile_background_url,show_online_status,message_receive_preference
 		 from users where id=$1`, userID,
-	).Scan(&username, &status, &createdAt, &avatarURL, &signature, &profileBackgroundURL, &showOnlineStatus)
+	).Scan(&username, &status, &createdAt, &avatarURL, &signature, &profileBackgroundURL, &showOnlineStatus, &preference)
 	if err == pgx.ErrNoRows || status == "deleted" {
 		writeError(w, http.StatusNotFound, "用户不存在")
 		return
@@ -100,21 +101,16 @@ func (s *Server) userProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		canFollow = canFollow && permissionRulesAllow(permissions, "user.follow.receive")
-		canMessage = canMessage && permissionRulesAllow(permissions, "user.message.receive")
+		canMessage = canMessage && receivesMessages(permissionRulesAllow(permissions, "user.message.receive"), preference)
 	}
 	ossCfg := s.ossConfigFromSettings(r.Context())
-	avatarURL, err = s.resolveStoredOSSObjectAccessURLWithConfig(r.Context(), ossCfg, avatarURL)
+	images, err := s.resolveStoredOSSImageURLsWithConfig(r.Context(), ossCfg, []string{avatarURL, profileBackgroundURL})
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "生成用户头像访问链接失败")
+		writeError(w, 502, "生成资料图片访问链接失败")
 		return
 	}
-	profileBackgroundURL, err = s.resolveStoredOSSObjectAccessURLWithConfig(r.Context(), ossCfg, profileBackgroundURL)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "生成用户主页背景访问链接失败")
-		return
-	}
-
-	onlineActive := s.cache.UsersOnline(r.Context(), []int64{userID}, time.Now(), s.cache.Config().PresenceTTL)[userID]
+	avatarURL, profileBackgroundURL = images[0], images[1]
+	onlineActive := showOnlineStatus && s.cache.UsersOnline(r.Context(), []int64{userID}, time.Now(), s.cache.Config().PresenceTTL)[userID]
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": identity.PublicID, "username": username, "status": status,
 		"createdAt": createdAt, "followers": links.Followers, "following": links.Following,
@@ -252,7 +248,9 @@ func (s *Server) followUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err = enqueueRequestActivityTx(r, tx); err != nil {
+	if tag.RowsAffected() == 0 {
+		skipRequestActivity(r)
+	} else if err = enqueueRequestActivityTx(r, tx); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to persist user activity")
 		return
 	}
@@ -276,12 +274,18 @@ func (s *Server) unfollowUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	_, err = tx.Exec(r.Context(), `delete from user_follows where follower_id = $1 and followed_id = $2`, claims.Subject, targetID)
+	if err = lockUserRelationshipPairTx(r.Context(), tx, claims.Subject, targetID); err != nil {
+		writeError(w, 503, "取消关注失败")
+		return
+	}
+	tag, err := tx.Exec(r.Context(), `delete from user_follows where follower_id = $1 and followed_id = $2`, claims.Subject, targetID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "取消关注失败")
 		return
 	}
-	if err = enqueueRequestActivityTx(r, tx); err != nil {
+	if tag.RowsAffected() == 0 {
+		skipRequestActivity(r)
+	} else if err = enqueueRequestActivityTx(r, tx); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to persist user preference activity")
 		return
 	}

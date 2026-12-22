@@ -184,7 +184,7 @@ func (s *Server) catalogPublicTarget(ctx context.Context, entityType string, int
 			join catalog_import_revisions revision on revision.id=snapshot.revision_id and revision.is_active
 			join mods mod on mod.id=revision.mod_id and mod.review_status='approved'
 			join mod_content_versions version on version.id=revision.target_version_id and version.mod_id=mod.id and version.status='active'
-			where resource.entity_id=$1 and revision.status in ('ready','partial') order by revision.activated_at desc nulls last limit 1`, internalID).
+			where resource.entity_id=$1 and revision.status in ('ready','partial') order by revision.activated_at desc nulls last,revision.created_at desc,revision.id desc limit 1`, internalID).
 			Scan(&versionID, &siteID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil

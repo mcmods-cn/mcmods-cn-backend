@@ -182,7 +182,7 @@ func TestOCT02OAuthSettingsReadFailurePreservesStoredSecretsIntegration(t *testi
 			} else if faultName == "wrong-encryption-key" {
 				server.cfg.SettingsEncryptionKey = "different-synthetic-oauth-settings-key-32"
 			}
-			response := oct02OAuthUpdate(ctx, server, `{"providers":{"github":{"clientId":"updated-github"}}}`)
+			response := oct02OAuthUpdate(ctx, server, `{"providers":{"github":{"clientId":"updated-github","enabled":false,"redirectUri":""}}}`)
 			after := oct02OAuthStored(t, ctx, server)
 			if before != after {
 				t.Errorf("failed OAuth config read replaced the durable encrypted settings")
@@ -201,7 +201,7 @@ func TestOCT02OAuthSettingsReadFailurePreservesStoredSecretsIntegration(t *testi
 
 func TestOCT02OAuthSettingsMissingAndOmittedSecretsIntegration(t *testing.T) {
 	ctx, server, _ := oct02OAuthFixture(t)
-	response := oct02OAuthUpdate(ctx, server, `{"providers":{"github":{"clientId":"first-github"}}}`)
+	response := oct02OAuthUpdate(ctx, server, `{"providers":{"github":{"clientId":"first-github","enabled":false,"redirectUri":""}}}`)
 	if response.Code != http.StatusOK {
 		t.Fatalf("missing-row initial save status=%d", response.Code)
 	}
@@ -321,7 +321,7 @@ func TestOCT02OAuthSettingsWriteFailureRollsBackAndRetriesIntegration(t *testing
 	if _, err = server.db.Exec(ctx, `alter table system_settings add constraint reject_oauth_update_for_test check(updated_by<>17)`); err != nil {
 		t.Fatal(err)
 	}
-	payload := `{"providers":{"github":{"clientId":"retry-github"}}}`
+	payload := `{"providers":{"github":{"clientId":"retry-github","enabled":false,"redirectUri":""}}}`
 	response := oct02OAuthUpdate(ctx, server, payload)
 	if response.Code != http.StatusInternalServerError {
 		t.Fatalf("rejected config write status=%d; want500", response.Code)

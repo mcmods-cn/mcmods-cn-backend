@@ -40,7 +40,9 @@ func TestUnresolvedReferenceProjectionPagesStayBoundedAtOneMillionRowsIntegratio
 
 	fixtureStarted := time.Now()
 	if _, err = pool.Exec(ctx, `
-		create temporary table unresolved_reference_catalog (
+		create temporary table runtime_versions(name text primary key,version bigint);
+insert into runtime_versions values('unresolved_catalog',1);
+create temporary table unresolved_reference_catalog (
 			origin smallint not null,source_row_id bigint not null,source_type text not null,source_id bigint not null,
 			field_path text not null,reference_type text not null,raw_identifier text not null,status text not null,
 			resolved_type text not null,resolved_id text not null,source_label text not null,source_public_id text not null,
@@ -139,7 +141,7 @@ func TestUnresolvedReferenceProjectionPagesStayBoundedAtOneMillionRowsIntegratio
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counter.queries.Load()-before != 2 || len(searchPage.Items) != 50 || !searchPage.HasMore {
+	if counter.queries.Load()-before != 1 || len(searchPage.Items) != 50 || !searchPage.HasMore {
 		t.Fatalf("bounded search queries=%d items=%d hasMore=%t",
 			counter.queries.Load()-before, len(searchPage.Items), searchPage.HasMore)
 	}
@@ -182,7 +184,9 @@ func TestUnresolvedReferenceCursorPageStaysRecoverableAfterConcurrentDeletionInt
 	}
 	defer pool.Close()
 	if _, err = pool.Exec(ctx, `
-		create temporary table unresolved_reference_catalog (
+		create temporary table runtime_versions(name text primary key,version bigint);
+insert into runtime_versions values('unresolved_catalog',1);
+create temporary table unresolved_reference_catalog (
 			origin smallint not null,source_row_id bigint not null,source_type text not null,source_id bigint not null,
 			field_path text not null,reference_type text not null,raw_identifier text not null,status text not null,
 			resolved_type text not null,resolved_id text not null,source_label text not null,source_public_id text not null,

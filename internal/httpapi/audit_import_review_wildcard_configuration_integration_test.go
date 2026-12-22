@@ -47,7 +47,7 @@ func TestAuditGR004RealConfiguredWildcardScopePreservesDenyAndSelfHTTPPostgresIn
 		t.Fatal(err)
 	}
 	f.require(t, f.reviewer, http.MethodPost, "/api/v1/admin/permissions", map[string]any{"code": "project.review.*", "module": "project", "name": "Configured scoped project reviews", "description": "Task-owned effective wildcard regression"}, 200)
-	f.require(t, f.reviewer, http.MethodPut, "/api/v1/admin/users/"+reviewerPublic+"/permissions", map[string]any{"permissions": []map[string]any{{"code": "project.review.*", "allow": true, "source": "manual"}, {"code": "project.review." + f.otherModCode, "allow": false, "source": "manual"}}}, 200)
+	f.require(t, f.reviewer, http.MethodPut, "/api/v1/admin/users/"+reviewerPublic+"/permissions", map[string]any{"version": testGrantVersion(t, f.ctx, f.db, reviewerPublic), "permissions": []map[string]any{{"code": "project.review.*", "allow": true, "source": "manual"}, {"code": "project.review." + f.otherModCode, "allow": false, "source": "manual"}}}, 200)
 	allowed := f.require(t, reviewer, http.MethodGet, "/api/v1/export-revisions/"+first, nil, 200)
 	var detail struct {
 		Data struct {
@@ -75,7 +75,7 @@ func TestAuditGR004RealConfiguredWildcardScopePreservesDenyAndSelfHTTPPostgresIn
 	if err := f.db.QueryRow(f.ctx, `select public_id from users where id=$1`, f.userIDs[f.editor]).Scan(&authorPublic); err != nil {
 		t.Fatal(err)
 	}
-	f.require(t, f.reviewer, http.MethodPut, "/api/v1/admin/users/"+authorPublic+"/permissions", map[string]any{"permissions": []map[string]any{{"code": "project.edit." + f.modCode, "allow": true, "source": "manual"}, {"code": "project.review.*", "allow": true, "source": "manual"}, {"code": "project.review." + f.otherModCode, "allow": false, "source": "manual"}}}, 200)
+	f.require(t, f.reviewer, http.MethodPut, "/api/v1/admin/users/"+authorPublic+"/permissions", map[string]any{"version": testGrantVersion(t, f.ctx, f.db, authorPublic), "permissions": []map[string]any{{"code": "project.edit." + f.modCode, "allow": true, "source": "manual"}, {"code": "project.review.*", "allow": true, "source": "manual"}, {"code": "project.review." + f.otherModCode, "allow": false, "source": "manual"}}}, 200)
 	raw = f.require(t, f.editor, http.MethodGet, "/api/v1/admin/mod-content-reviews?category=catalog_import&limit=100", nil, 200)
 	page = auditGR004QueueEnvelope{}
 	if err := json.Unmarshal(raw, &page); err != nil {

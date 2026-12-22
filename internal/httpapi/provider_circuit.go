@@ -36,6 +36,10 @@ type providerCircuit struct {
 }
 
 func (b *providerBreakers) begin(origin string) (func(bool, bool), error) {
+	return b.beginRequest(origin, false)
+}
+
+func (b *providerBreakers) beginRequest(origin string, download bool) (func(bool, bool), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
@@ -76,7 +80,7 @@ func (b *providerBreakers) begin(origin string) (func(bool, bool), error) {
 		}
 		ended := b.now()
 		c.lastUsed = ended
-		if failed || ended.Sub(now) >= providerSlow {
+		if failed || (!download && ended.Sub(now) >= providerSlow) {
 			c.failures++
 			if c.failures >= providerFailures {
 				c.openUntil = ended.Add(providerCooldown)
@@ -91,13 +95,25 @@ func (b *providerBreakers) begin(origin string) (func(bool, bool), error) {
 
 type providerResponseBody struct {
 	io.ReadCloser
-	readFailed atomic.Bool
-	once       sync.Once
-	finish     func(bool)
+	readFailed          atomic.Bool
+	download            bool
+	bytes, networkNanos atomic.Int64
+	once                sync.Once
+	finish              func(bool)
 }
 
 func (b *providerResponseBody) Read(p []byte) (int, error) {
+	started := time.Now()
 	n, err := b.ReadCloser.Read(p)
+	if b.download {
+		elapsed := time.Since(started)
+		b.bytes.Add(int64(n))
+		b.networkNanos.Add(elapsed.Nanoseconds())
+		if elapsed >= providerSlow {
+			providerStalls.Add(1)
+			b.readFailed.Store(true)
+		}
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		b.readFailed.Store(true)
 	}
@@ -105,17 +121,37 @@ func (b *providerResponseBody) Read(p []byte) (int, error) {
 }
 func (b *providerResponseBody) Close() error {
 	err := b.ReadCloser.Close()
-	b.once.Do(func() { b.finish(err != nil || b.readFailed.Load()) })
+	b.once.Do(func() {
+		// Only time blocked on remote reads contributes to the throughput limit.
+		network := time.Duration(b.networkNanos.Load())
+		tooSlow := network >= providerSlow && float64(b.bytes.Load())/network.Seconds() < 32*1024
+		b.finish(err != nil || b.readFailed.Load() || tooSlow)
+	})
 	return err
 }
 
 func doProviderRequest(client *http.Client, req *http.Request) (*http.Response, error) {
-	finish, err := providerCircuits.begin(strings.ToLower(req.URL.Scheme + "://" + req.URL.Host))
+	return requestProvider(client, req, false)
+}
+
+var providerStalls, providerDownloadMillis, providerHeaderMillis atomic.Uint64
+
+func requestProvider(client *http.Client, req *http.Request, download bool) (*http.Response, error) {
+	origin := strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)
+	if download {
+		origin = "download:" + origin
+	}
+	finish, err := providerCircuits.beginRequest(origin, download)
 	if err != nil {
 		return nil, err
 	}
 	canceled := func() bool { return errors.Is(req.Context().Err(), context.Canceled) }
+	started := time.Now()
 	response, err := client.Do(req)
+	headers := time.Since(started)
+	if download {
+		providerHeaderMillis.Add(uint64(headers.Milliseconds()))
+	}
 	if err != nil {
 		// Client.Do returns both a response and an error when CheckRedirect
 		// rejects a hop. This is a local policy decision, independent of
@@ -124,7 +160,11 @@ func doProviderRequest(client *http.Client, req *http.Request) (*http.Response, 
 		return response, err
 	}
 	// Include stalled response bodies, not just the time to receive headers.
-	response.Body = &providerResponseBody{ReadCloser: response.Body, finish: func(failed bool) {
+	response.Body = &providerResponseBody{ReadCloser: response.Body, download: download, finish: func(failed bool) {
+		if download {
+			providerDownloadMillis.Add(uint64(time.Since(started).Milliseconds()))
+			failed = failed || headers >= providerSlow
+		}
 		finish(failed || response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500, canceled())
 	}}
 	return response, nil

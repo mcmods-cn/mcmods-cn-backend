@@ -52,9 +52,7 @@ func (s *Server) loadCachedPublicSetting(ctx context.Context, key string) ([]byt
 	return nil, pgx.ErrNoRows
 }
 
-func (s *Server) invalidateSettingsCache(ctx context.Context) {
-	s.cache.Delete(ctx, "versions:settings")
-}
+func (s *Server) invalidateSettingsCache(context.Context) { s.cache.ForgetSettingsVersion() }
 
 // Existing installations can omit a setting or individual fields. A stored
 // value of the wrong type or a database error cannot supply an editable form.

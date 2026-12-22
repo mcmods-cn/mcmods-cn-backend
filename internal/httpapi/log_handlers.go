@@ -110,10 +110,7 @@ func (r *responseRecorder) Unwrap() http.ResponseWriter {
 
 func (s *Server) logAccess(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/") {
-			next.ServeHTTP(w, r)
-			return
-		}
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		r = r.WithContext(diagnostic.RequestTrace(r.Context(), r.Header.Get("traceparent"), r.Header.Get("X-Request-ID")))
 		tr := diagnostic.From(r.Context())
 		w.Header().Set("X-Request-ID", tr.Request)
@@ -133,7 +130,32 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 				finish(status)
 			}()
 		}
-		next.ServeHTTP(recorder, r)
+		abort := false
+		func() {
+			defer func() {
+				if failure := recover(); failure != nil {
+					requestPanics.Add(1)
+					slog.Error("request aborted", "request_id", tr.Request, "committed", recorder.status != 0)
+					if recorder.status != 0 || failure == http.ErrAbortHandler {
+						recorder.status = http.StatusInternalServerError
+						abort = true
+						return
+					}
+					for _, key := range []string{"Content-Length", "Content-Encoding", "Content-Disposition", "Location", "ETag", "Set-Cookie"} {
+						w.Header().Del(key)
+					}
+					w.Header().Set("Cache-Control", "private, no-store")
+					writeAPIError(recorder, 500, "internal_error", "internal server error", 0, nil)
+				}
+			}()
+			next.ServeHTTP(recorder, r)
+		}()
+		if abort {
+			defer func() { panic(http.ErrAbortHandler) }()
+		}
+		if !isAPI {
+			return
+		}
 		// Bot classification can attach a child context to a cloned request.
 		// Resolve the pattern without dispatching again or storing a raw path.
 		if r.Pattern == "" && s.mux != nil {

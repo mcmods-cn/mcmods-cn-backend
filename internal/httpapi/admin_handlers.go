@@ -26,6 +26,8 @@ type adminCreateUserRequest struct {
 }
 
 type roleRequest struct {
+	Version           int64                        `json:"version"`
+	ConfirmClear      bool                         `json:"confirmClear"`
 	Code              string                       `json:"code"`
 	Name              string                       `json:"name"`
 	Description       string                       `json:"description"`
@@ -54,7 +56,9 @@ type userPermissionEntry struct {
 }
 
 type updateUserPermissionsRequest struct {
-	Permissions []userPermissionEntry `json:"permissions"`
+	Version      int64                 `json:"version"`
+	ConfirmClear bool                  `json:"confirmClear"`
+	Permissions  []userPermissionEntry `json:"permissions"`
 }
 
 var roleCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-zA-Z0-9_*:\[\]<>-]+)*$`)
@@ -213,6 +217,10 @@ func (s *Server) updateRole(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
+	if req.Version <= 0 || req.PermissionEntries == nil || len(req.PermissionEntries) == 0 && !req.ConfirmClear || len(req.Permissions) > 0 {
+		writeAPIError(w, 400, "ROLE_BASE_REQUIRED", "请提交版本及完整权限，清空需确认", 0, nil)
+		return
+	}
 	req.Code = code
 	normalizeRoleRequest(&req)
 	if err := validateRoleRequest(req, false); err != nil {
@@ -232,48 +240,71 @@ func (s *Server) updateRole(w http.ResponseWriter, r *http.Request) {
 
 	translationsJSON, err := localizedTextsJSON(req.Translations)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "权限组翻译格式不正确")
+		writeError(w, 400, "权限组翻译格式不正确")
 		return
 	}
-	tag, err := tx.Exec(
-		r.Context(),
-		`update roles
+	var version int64
+	var metadataChanged bool
+	err = tx.QueryRow(r.Context(), `select edit_revision,(name,description,weight,parents,translations) is distinct from ($2,$3,$4,$5,$6) from roles where code=$1 for update`, code, req.Name, req.Description, req.Weight, req.Parents, translationsJSON).Scan(&version, &metadataChanged)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, 404, "权限组不存在")
+		} else {
+			writeError(w, 503, "读取权限组失败")
+		}
+		return
+	}
+	if version != req.Version {
+		current, readErr := readRole(r.Context(), tx, code)
+		if readErr != nil {
+			writeError(w, 503, "读取权限组失败")
+			return
+		}
+		writeAPIError(w, 409, "ROLE_CONFLICT", "权限组已变化", 0, current)
+		return
+	}
+	if metadataChanged {
+		_, err = tx.Exec(
+			r.Context(),
+			`update roles
 		 set name = $2,
 		     description = $3,
 		     weight = $4,
 		     parents = $5,
 		     translations = $6
 		 where code = $1`,
-		req.Code,
-		req.Name,
-		req.Description,
-		req.Weight,
-		req.Parents,
-		translationsJSON,
-	)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "更新权限组失败")
-		return
-	}
-	if tag.RowsAffected() == 0 {
-		writeError(w, http.StatusNotFound, "权限组不存在")
-		return
-	}
-	if err = validateRoleGraphTx(r.Context(), tx); err != nil {
-		writeRoleMutationError(w, err)
-		return
+			req.Code,
+			req.Name,
+			req.Description,
+			req.Weight,
+			req.Parents,
+			translationsJSON,
+		)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "更新权限组失败")
+			return
+		}
+		if err = validateRoleGraphTx(r.Context(), tx); err != nil {
+			writeRoleMutationError(w, err)
+			return
+		}
 	}
 	if err := replaceRolePermissionsTx(r.Context(), tx, req.Code, req.PermissionEntries); err != nil {
 		writeRoleMutationError(w, err)
 		return
 	}
-	if err := s.auditPermissionChangeTx(r.Context(), tx, currentClaims(r).Subject, nil, "update_role", req); err != nil {
-		writeError(w, http.StatusInternalServerError, "记录权限变更审计失败")
-		return
-	}
 	role, err := readRole(r.Context(), tx, req.Code)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取权限组失败")
+		return
+	}
+	if role.Version == version {
+		skipRequestActivity(r)
+		writeJSON(w, 200, role)
+		return
+	}
+	if err := s.auditPermissionChangeTx(r.Context(), tx, currentClaims(r).Subject, nil, "update_role", req); err != nil {
+		writeError(w, http.StatusInternalServerError, "记录权限变更审计失败")
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
@@ -312,13 +343,21 @@ func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取权限组失败")
 		return
 	}
-	blockers, err := roleDeletionBlockersTx(r.Context(), tx, roleID, code)
+	counts := map[string]map[string]int64{}
+	blockers, err := roleDeletionBlockersTx(r.Context(), tx, roleID, code, counts)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "检查权限组依赖失败")
 		return
 	}
 	if len(blockers) != 0 {
-		writeError(w, http.StatusConflict, "权限组仍被引用: "+strings.Join(blockers, ", "))
+		writeAPIError(w, 409, "ROLE_IN_USE", "权限组仍被引用: "+strings.Join(blockers, ", "), 0, map[string]any{"blockers": blockers, "bindingsBySource": counts})
+		return
+	}
+	var archived json.RawMessage
+	err = tx.QueryRow(r.Context(), `with expired as (delete from user_role_bindings where role_id=$1 and expires_at<=statement_timestamp() returning user_id,source,source_key,expires_at)
+ select coalesce(jsonb_agg(to_jsonb(expired)),'[]') from expired`, roleID).Scan(&archived)
+	if err != nil {
+		writeError(w, 503, "归档过期授权失败")
 		return
 	}
 	tag, err := tx.Exec(r.Context(), `delete from roles where id=$1`, roleID)
@@ -330,7 +369,7 @@ func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "权限组不存在")
 		return
 	}
-	if err := s.auditPermissionChangeTx(r.Context(), tx, currentClaims(r).Subject, nil, "delete_role", map[string]string{"code": code}); err != nil {
+	if err := s.auditPermissionChangeTx(r.Context(), tx, currentClaims(r).Subject, nil, "delete_role", map[string]any{"code": code, "bindingsBySource": counts, "expiredBindings": archived}); err != nil {
 		writeError(w, http.StatusInternalServerError, "记录权限变更审计失败")
 		return
 	}
@@ -432,7 +471,11 @@ func (s *Server) createAdminUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	passwordHash, err := security.HashPassword(req.Password)
+	passwordHash, acquired, err := hashCredential(r.Context(), req.Password)
+	if !acquired {
+		writeCredentialBusy(w)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "密码处理失败")
 		return
@@ -538,12 +581,24 @@ func (s *Server) userPermissionDetails(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := identity.InternalID
-	roles, effectivePermissionRules, err := s.resolveUserRootPermissions(r.Context(), userID)
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		writeError(w, 503, "读取权限失败")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	v, err := readPermissionVersions(r.Context(), tx, userID)
+	if err != nil {
+		writeError(w, 503, "读取版本失败")
+		return
+	}
+	snapshot, err := loadPermissionSet(r.Context(), tx, []int64{userID})
+	roles, effectivePermissionRules := snapshot[userID].Roles, snapshot[userID].Permissions
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve user permissions")
 		return
 	}
-	roleRows, err := s.db.Query(
+	roleRows, err := tx.Query(
 		r.Context(),
 		`select role.code,binding.expires_at,binding.source,binding.source_key
 		 from user_role_bindings binding join roles role on role.id=binding.role_id
@@ -568,7 +623,7 @@ func (s *Server) userPermissionDetails(w http.ResponseWriter, r *http.Request) {
 		entry := userPermissionEntry{Code: "group." + code, Allow: true, Source: source,
 			SourceKey: sourceKey, Editable: source == authorizationSourceManual}
 		if expiresAt != nil {
-			entry.ExpiresAt = expiresAt.Format(time.RFC3339)
+			entry.ExpiresAt = expiresAt.UTC().Format(time.RFC3339Nano)
 		}
 		roleBindings = append(roleBindings, entry)
 		if entry.Editable {
@@ -582,7 +637,7 @@ func (s *Server) userPermissionDetails(w http.ResponseWriter, r *http.Request) {
 	}
 	roleRows.Close()
 
-	rows, err := s.db.Query(
+	rows, err := tx.Query(
 		r.Context(),
 		`select p.code,up.allow,up.expires_at,up.source,up.source_key
 		 from user_permissions up
@@ -606,7 +661,7 @@ func (s *Server) userPermissionDetails(w http.ResponseWriter, r *http.Request) {
 		}
 		entry.Editable = entry.Source == authorizationSourceManual
 		if expiresAt != nil {
-			entry.ExpiresAt = expiresAt.Format(time.RFC3339)
+			entry.ExpiresAt = expiresAt.UTC().Format(time.RFC3339Nano)
 		}
 		direct = append(direct, entry)
 	}
@@ -617,9 +672,9 @@ func (s *Server) userPermissionDetails(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"roles":                    roles,
-		"groupPermissions":         groupPermissions,
-		"roleBindings":             roleBindings,
+		"roles":            roles,
+		"groupPermissions": groupPermissions,
+		"version":          v.User, "roleBindings": roleBindings,
 		"directPermissions":        direct,
 		"effectivePermissionRules": effectivePermissionRules,
 	})
@@ -636,6 +691,10 @@ func (s *Server) updateUserPermissions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
+	if req.Version <= 0 || req.Permissions == nil || len(req.Permissions) == 0 && !req.ConfirmClear {
+		writeAPIError(w, 400, "GRANTS_BASE_REQUIRED", "请提交版本及完整权限，清空需确认", 0, nil)
+		return
+	}
 	manualRoles, manualPermissions, normalizeErr := normalizeManualAuthorizationEntries(req.Permissions)
 	if normalizeErr != nil {
 		writeError(w, http.StatusBadRequest, normalizeErr.Error())
@@ -649,6 +708,27 @@ func (s *Server) updateUserPermissions(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 
 	if !lockAccountMutationUsers(w, r, tx, userID) {
+		return
+	}
+	claims, ok := requireCurrentWritePermission(w, r, tx, "permission.write")
+	if !ok {
+		return
+	}
+	versions, err := readPermissionVersions(r.Context(), tx, userID)
+	if err != nil {
+		writeError(w, 503, "读取授权失败")
+		return
+	}
+	if versions.User != req.Version {
+		var current json.RawMessage
+		err = tx.QueryRow(r.Context(), `select coalesce(jsonb_agg(jsonb_build_object('code',code,'allow',allow,'expiresAt',expires_at) order by code),'[]') from (
+ select 'group.'||r.code code,true allow,b.expires_at from user_role_bindings b join roles r on r.id=b.role_id where b.user_id=$1 and b.source='manual'
+ union all select p.code,b.allow,b.expires_at from user_permissions b join permissions p on p.id=b.permission_id where b.user_id=$1 and b.source='manual') x`, userID).Scan(&current)
+		if err != nil {
+			writeError(w, 503, "读取授权失败")
+			return
+		}
+		writeAPIError(w, 409, "GRANTS_CONFLICT", "授权已变化", 0, map[string]any{"version": versions.User, "permissions": current})
 		return
 	}
 	for _, role := range manualRoles {
@@ -669,12 +749,18 @@ func (s *Server) updateUserPermissions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "保存权限节点失败")
 		return
 	}
-	claims, ok := requireCurrentWritePermission(w, r, tx, "permission.write")
-	if !ok {
-		return
-	}
 	if err = replaceManualUserAuthorizationTx(r.Context(), tx, userID, manualRoles, manualPermissions); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存用户权限失败")
+		return
+	}
+	after, err := readPermissionVersions(r.Context(), tx, userID)
+	if err != nil {
+		writeError(w, 503, "读取授权失败")
+		return
+	}
+	if after.User == versions.User {
+		skipRequestActivity(r)
+		writeJSON(w, 200, map[string]any{"ok": true, "version": after.User})
 		return
 	}
 	if err := s.auditPermissionChangeTx(r.Context(), tx, claims.Subject, &userID, "update_user_permissions", map[string]any{
@@ -697,43 +783,46 @@ func (s *Server) updateUserPermissions(w http.ResponseWriter, r *http.Request) {
 		s.refreshPermissionVersion(r.Context(), userID), s.refreshRBACVersion(r.Context())) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": after.User})
 }
 
 func (s *Server) roles(ctx context.Context) ([]domain.Role, error) {
-	rows, err := s.db.Query(ctx, `select code, name, description, translations, weight, parents from roles order by weight desc, id`)
+	// The revision and all of its entries must come from the same statement.
+	rows, err := s.db.Query(ctx, `select r.edit_revision,r.code,r.name,r.description,r.translations,r.weight,r.parents,
+ p.code,rp.allow,rp.expires_at from roles r
+ left join role_permissions rp on rp.role_id=r.id left join permissions p on p.id=rp.permission_id
+ order by r.weight desc,r.id,p.code`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	roles := make([]domain.Role, 0)
+	roles := []domain.Role{}
 	for rows.Next() {
 		var role domain.Role
 		var translations []byte
-		if err := rows.Scan(&role.Code, &role.Name, &role.Description, &translations, &role.Weight, &role.Parents); err != nil {
+		var code *string
+		var allow *bool
+		var expiry *time.Time
+		if err := rows.Scan(&role.Version, &role.Code, &role.Name, &role.Description, &translations, &role.Weight, &role.Parents, &code, &allow, &expiry); err != nil {
 			return nil, err
 		}
-		role.Translations = parseLocalizedTexts(translations)
-		roles = append(roles, role)
+		if len(roles) == 0 || roles[len(roles)-1].Code != role.Code {
+			role.Translations = parseLocalizedTexts(translations)
+			role.PermissionEntries = []domain.RolePermissionEntry{}
+			role.Permissions = []string{}
+			roles = append(roles, role)
+		}
+		if code != nil && allow != nil {
+			current := &roles[len(roles)-1]
+			entry := domain.RolePermissionEntry{Code: *code, Allow: *allow}
+			if expiry != nil {
+				entry.ExpiresAt = expiry.UTC().Format(time.RFC3339Nano)
+			}
+			current.PermissionEntries = append(current.PermissionEntries, entry)
+			current.Permissions = append(current.Permissions, *code)
+		}
 	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	roleCodes := make([]string, len(roles))
-	for index := range roles {
-		roleCodes[index] = roles[index].Code
-	}
-	entriesByRole, err := readRolePermissionEntries(ctx, s.db, roleCodes)
-	if err != nil {
-		return nil, err
-	}
-	for index := range roles {
-		roles[index].PermissionEntries = entriesByRole[roles[index].Code]
-		roles[index].Permissions = rolePermissionCodes(roles[index].PermissionEntries)
-	}
-	return roles, nil
+	return roles, rows.Err()
 }
 
 func readRole(ctx context.Context, db permissionQuery, code string) (domain.Role, error) {
@@ -741,9 +830,9 @@ func readRole(ctx context.Context, db permissionQuery, code string) (domain.Role
 	var translations []byte
 	err := db.QueryRow(
 		ctx,
-		`select code, name, description, translations, weight, parents from roles where code = $1`,
+		`select edit_revision,code, name, description, translations, weight, parents from roles where code = $1`,
 		code,
-	).Scan(&role.Code, &role.Name, &role.Description, &translations, &role.Weight, &role.Parents)
+	).Scan(&role.Version, &role.Code, &role.Name, &role.Description, &translations, &role.Weight, &role.Parents)
 	if err != nil {
 		return role, err
 	}
@@ -762,28 +851,48 @@ func replaceRolePermissionsTx(ctx context.Context, tx pgx.Tx, roleCode string, p
 	if err := tx.QueryRow(ctx, `select id from roles where code = $1`, roleCode).Scan(&roleID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `delete from role_permissions where role_id = $1`, roleID); err != nil {
-		return err
-	}
-	seen := make(map[string]struct{}, len(permissionEntries))
-	for _, entry := range permissionEntries {
-		permissionCode := normalizeCode(entry.Code)
-		if permissionCode == "" {
-			continue
+	codes := make([]string, len(permissionEntries))
+	allows := make([]bool, len(permissionEntries))
+	expiry := make([]*time.Time, len(permissionEntries))
+	seen := map[string]bool{}
+	for i, entry := range permissionEntries {
+		c := normalizeCode(entry.Code)
+		if !permissionCodePattern.MatchString(c) || seen[c] {
+			return &requestError{message: "权限节点无效或重复"}
 		}
-		if _, exists := seen[permissionCode]; exists {
-			continue
-		}
-		seen[permissionCode] = struct{}{}
-		if err := addRolePermissionTx(ctx, tx, roleID, entry); err != nil {
+		seen[c] = true
+		e, err := parseOptionalTime(entry.ExpiresAt)
+		if err != nil {
 			return err
 		}
+		codes[i], allows[i], expiry[i] = c, entry.Allow, e
 	}
-	return nil
+	if err := ensurePermissionNodes(ctx, tx, assignedPermissionDescription, codes); err != nil {
+		return err
+	}
+	// Avoid even a statement trigger when no entry changed.
+	var different bool
+	err := tx.QueryRow(ctx, `select exists(select from (select p.code,r.allow,r.expires_at from role_permissions r join permissions p on p.id=r.permission_id where r.role_id=$1) a
+ full join unnest($2::text[],$3::boolean[],$4::timestamptz[]) b(code,allow,expires_at) using(code)
+ where (a.allow,a.expires_at) is distinct from (b.allow,b.expires_at))`, roleID, codes, allows, expiry).Scan(&different)
+	if err != nil || !different {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `delete from role_permissions r using permissions p where r.role_id=$1 and r.permission_id=p.id and not(p.code=any($2))`, roleID, codes); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `insert into role_permissions(role_id,permission_id,allow,expires_at)
+ select $1,p.id,x.allow,x.expiry from unnest($2::text[],$3::boolean[],$4::timestamptz[]) x(code,allow,expiry) join permissions p on p.code=x.code
+ on conflict(role_id,permission_id) do update set allow=excluded.allow,expires_at=excluded.expires_at,updated_at=now()
+ where (role_permissions.allow,role_permissions.expires_at) is distinct from (excluded.allow,excluded.expires_at)`, roleID, codes, allows, expiry)
+	return err
 }
 
 func (s *Server) permissions(ctx context.Context) ([]domain.Permission, error) {
-	rows, err := s.db.Query(ctx, `select code, module, name, description, translations from permissions order by module, code`)
+	return readPermissions(ctx, s.db)
+}
+func readPermissions(ctx context.Context, db permissionQuery) ([]domain.Permission, error) {
+	rows, err := db.Query(ctx, `select code, module, name, description, translations from permissions order by module, code`)
 	if err != nil {
 		return nil, err
 	}
@@ -832,7 +941,7 @@ func readRolePermissionEntries(ctx context.Context, db rowsQuery, roleCodes []st
 			return nil, err
 		}
 		if expiresAt != nil {
-			entry.ExpiresAt = expiresAt.Format(time.RFC3339)
+			entry.ExpiresAt = expiresAt.UTC().Format(time.RFC3339Nano)
 		}
 		entriesByRole[roleCode] = append(entriesByRole[roleCode], entry)
 	}
@@ -1158,7 +1267,7 @@ func validateRoleRequest(req roleRequest, creating bool) error {
 	}
 	for _, permission := range req.PermissionEntries {
 		if permission.Code == "" {
-			continue
+			return &requestError{message: "权限代码不能为空"}
 		}
 		if !permissionCodePattern.MatchString(permission.Code) {
 			return &requestError{message: "权限节点格式不正确: " + permission.Code}

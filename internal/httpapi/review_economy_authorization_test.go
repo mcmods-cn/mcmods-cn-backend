@@ -40,15 +40,13 @@ func TestReviewEconomyIdempotencyKey(t *testing.T) {
 func TestReviewEmailCodeLimitedBeforeAccountRead(t *testing.T) {
 	s := &Server{cache: querycache.New(config.RedisConfig{})}
 	defer s.cache.Close()
-	for i := 0; i < 2; i++ {
-		if !s.emailCodeRateLimit(context.Background(), "limited@example.invalid", "register", "", "").Allowed {
-			t.Fatal("first two requests should consume capacity")
-		}
+	if !s.emailCodeRateLimit(context.Background(), "limited@example.invalid", "register", "", "").Allowed {
+		t.Fatal("first challenge rejected")
 	}
 	req := httptest.NewRequest("POST", "/", strings.NewReader(`{"email":"limited@example.invalid","purpose":"register"}`))
 	w := httptest.NewRecorder()
 	s.requestEmailCode(w, req)
-	if w.Code != 429 || w.Header().Get("Retry-After") != "600" {
+	if w.Code != 429 || w.Header().Get("Retry-After") != "30" {
 		t.Fatalf("rate limited HTTP %d %s", w.Code, w.Body)
 	}
 }
@@ -154,15 +152,15 @@ func TestReviewLoginAndOAuthCollisions(t *testing.T) {
 		}
 	}
 	profile := oauthProviderProfile{Provider: "github", Username: strings.Repeat("a", 80), ProviderUserID: "9182736"}
-	occupied := normalizeOAuthUsername(profile.Provider, profile.Username+"_"+profile.ProviderUserID)
+	occupied := "github_" + strings.Repeat("a", 25)
 	if _, err := f.db.Exec(f.ctx, `update users set username=$1 where id=$2`, occupied, f.userIDs[f.reviewer]); err != nil {
 		t.Fatal(err)
 	}
-	user, err := s.findOrCreateOAuthUser(f.ctx, profile, clientLocation{})
-	if err != nil || user.ID == f.userIDs[f.reviewer] || user.Username == occupied || validateUsername(user.Username) != nil {
+	user, err := s.bindOAuth(f.ctx, profile, clientLocation{}, 0, 0, true)
+	if err != nil || user.ID == f.userIDs[f.reviewer] || user.Username == occupied || strings.Contains(user.Username, profile.ProviderUserID) || !strings.HasPrefix(user.Username, "player_") || validateUsername(user.Username) != nil {
 		t.Fatalf("OAuth created %+v, err=%v", user, err)
 	}
-	again, err := s.findOrCreateOAuthUser(f.ctx, profile, clientLocation{})
+	again, err := s.bindOAuth(f.ctx, profile, clientLocation{}, 0, 0, true)
 	if err != nil || again.ID != user.ID {
 		t.Fatalf("repeated OAuth account=%d err=%v", again.ID, err)
 	}

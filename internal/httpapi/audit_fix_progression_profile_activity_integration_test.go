@@ -69,7 +69,7 @@ func TestAuditFixCMP003ProgressionAndProfileActivitySharesBusinessTransaction(t 
 	unchanged := decodeTEST022Data[struct {
 		Changed *bool    `json:"changed"`
 		Roles   []string `json:"roles"`
-	}](t, f.require(t, f.reviewer, http.MethodPost, path+"upgrade", nil, http.StatusOK))
+	}](t, f.require(t, f.reviewer, http.MethodPost, path+"upgrade", map[string]string{"operationId": "audit_fixture_unused"}, http.StatusOK))
 	if unchanged.Changed == nil || *unchanged.Changed || unchanged.Roles == nil || len(unchanged.Roles) != 0 {
 		t.Fatalf("unused role track returned %#v", unchanged)
 	}
@@ -82,7 +82,7 @@ func TestAuditFixCMP003ProgressionAndProfileActivitySharesBusinessTransaction(t 
 		t.Fatal(err)
 	}
 	for _, direction := range []string{"upgrade", "downgrade"} {
-		recover(f.reviewer, http.MethodPost, path+direction, nil, 200, activity.ActionCreate, activity.ObjectUser, "failed to persist role track activity")
+		recover(f.reviewer, http.MethodPost, path+direction, map[string]string{"operationId": "audit_fixture_" + direction}, 200, activity.ActionCreate, activity.ObjectUser, "failed to persist role track activity")
 		var role string
 		if err := f.db.QueryRow(f.ctx, `select role.code from user_role_bindings binding join roles role on role.id=binding.role_id where binding.user_id=$1 and binding.source='manual' and role.code like 'audit_track_%'`, f.userIDs[f.editor]).Scan(&role); err != nil {
 			t.Fatal(err)
@@ -107,5 +107,6 @@ func TestAuditFixCMP003ProgressionAndProfileActivitySharesBusinessTransaction(t 
 	}
 	body["signature"] = "Second synthetic atomic signature"
 	recover(f.editor, http.MethodPut, "/api/v1/users/me/profile-settings", body, 200, activity.ActionEdit, activity.ObjectUser, "failed to persist profile activity")
-	recover(f.editor, http.MethodPut, "/api/v1/users/me/profile-settings", map[string]any{}, 200, activity.ActionEdit, activity.ObjectUser, "failed to persist profile activity")
+	recover(f.editor, http.MethodPut, "/api/v1/users/me/profile-settings", map[string]any{"showOnlineStatus": true}, 200, activity.ActionEdit, activity.ObjectUser, "failed to persist profile activity")
+	f.require(t, f.editor, http.MethodPut, "/api/v1/users/me/profile-settings", map[string]any{}, 200)
 }

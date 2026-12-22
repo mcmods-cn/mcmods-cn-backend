@@ -64,7 +64,14 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	claims := security.Claims{Subject: user, PublicSubject: userPublicID, PermissionRules: rules}
+	claims, err := security.NewClaims(userPublicID, "pool-economy-user", "pool@example.invalid", 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims.Subject, claims.PermissionRules = user, rules
+	if _, err = pool.Exec(ctx, `insert into auth_sessions(session_hash,user_id,auth_version,expires_at) values($1,$2,1,now()+interval '1 hour')`, security.SessionFingerprint(claims.SessionID), user); err != nil {
+		t.Fatal(err)
+	}
 	invoke := func(t *testing.T, handler http.HandlerFunc, body string) {
 		t.Helper()
 		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)

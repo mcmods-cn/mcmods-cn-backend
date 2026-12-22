@@ -12,6 +12,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+type userStatisticsDateQuerier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
 type userStatisticsDateQueryStub struct {
 	rows pgx.Rows
 	err  error
@@ -88,6 +92,9 @@ func TestUserStatisticsReadsDoNotSilentlyReturnPartialFacts(t *testing.T) {
 
 func TestUserStatisticsReadFailuresAreObservable(t *testing.T) {
 	wantErr := errors.New("statistics stream interrupted")
+	if result, e := readActivitySummary(t.Context(), userStatisticsTotalsQueryStub{row: userStatisticsTotalsRowStub{err: wantErr}}, 7, nil, time.Now()); !errors.Is(e, wantErr) || result.current != 0 || result.longest != 0 {
+		t.Fatal("aggregate error hidden", e)
+	}
 	day := time.Date(2026, 8, 23, 0, 0, 0, 0, time.UTC)
 	rows := &userStatisticsDateRowsStub{dates: []time.Time{day}, terminalErr: wantErr}
 	if current, longest, err := loadUserActiveStreaks(context.Background(), userStatisticsDateQueryStub{rows: rows}, 7, day); !errors.Is(err, wantErr) || current != 0 || longest != 0 || !rows.closed {
@@ -113,4 +120,40 @@ func TestUserStatisticsReadFailuresAreObservable(t *testing.T) {
 	if err != nil || gotEdit != nil || gotComment != nil {
 		t.Fatalf("missing totals=(%v,%v,%v), want explicit empty success", gotEdit, gotComment, err)
 	}
+}
+
+// Reference implementation for the SQL window function. The calendar
+// integration test compares both implementations across UTC day boundaries.
+func loadUserActiveStreaks(ctx context.Context, query userStatisticsDateQuerier, userID int64, now time.Time) (int, int, error) {
+	rows, err := query.Query(ctx, `select stat_date from user_statistics_daily where user_id=$1 and action_count>0 order by stat_date`, userID)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	var previous time.Time
+	run, longest := 0, 0
+	for rows.Next() {
+		var day time.Time
+		if err = rows.Scan(&day); err != nil {
+			return 0, 0, err
+		}
+		day = day.UTC().Truncate(24 * time.Hour)
+		if day.Equal(previous) {
+			continue
+		}
+		if day.Sub(previous) != 24*time.Hour {
+			run = 0
+		}
+		run++
+		longest = max(longest, run)
+		previous = day
+	}
+	if err = rows.Err(); err != nil {
+		return 0, 0, err
+	}
+	today := now.UTC().Truncate(24 * time.Hour)
+	if previous.Equal(today) || previous.Equal(today.AddDate(0, 0, -1)) {
+		return run, longest, nil
+	}
+	return 0, longest, nil
 }

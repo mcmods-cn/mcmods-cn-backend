@@ -18,9 +18,13 @@ type auditOSS001DraftToolProfile struct{ kind, creator, file, draft, reference, 
 
 func auditOSS001DraftToolSave(t *testing.T, f auditFixGRFixture, actor, key, kind string, payload map[string]any) string {
 	t.Helper()
+	var revision, sequence, generation int64
+	if err := f.db.QueryRow(f.ctx, `select coalesce(max(revision),0),coalesce(max(client_sequence),0)+1,coalesce(max(generation),1) from user_drafts where user_id=$1 and draft_key=$2 and submitted_at is null`, f.userIDs[actor], key).Scan(&revision, &sequence, &generation); err != nil {
+		t.Fatal(err)
+	}
 	result := decodeTEST022Data[struct {
 		ID string `json:"id"`
-	}](t, f.require(t, actor, http.MethodPost, "/api/v1/users/me/drafts", map[string]any{"draftKey": key, "projectKey": key, "kind": "creator", "title": "Owned avatar repair input", "editUrl": "/" + map[string]string{"author": "authors", "team": "teams"}[kind] + "/new", "payload": payload}, 200))
+	}](t, f.require(t, actor, http.MethodPost, "/api/v1/users/me/drafts", map[string]any{"baseRevision": revision, "clientSequence": sequence, "generation": generation, "draftKey": key, "projectKey": key, "kind": "creator", "title": "Owned avatar repair input", "editUrl": "/" + map[string]string{"author": "authors", "team": "teams"}[kind] + "/new", "payload": payload}, 200))
 	if result.ID == "" {
 		t.Fatal("actual private draft API did not return a public identity")
 	}

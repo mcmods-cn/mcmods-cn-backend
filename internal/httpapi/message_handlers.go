@@ -138,17 +138,13 @@ func (s *Server) startConversation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "不能与自己创建私聊")
 		return
 	}
-	if !s.userHasPermission(r.Context(), targetUserID, "user.message.receive") {
-		writeError(w, http.StatusForbidden, "对方没有接收私聊的权限")
-		return
-	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, 500, "创建私聊失败")
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, targetUserID) {
+	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, targetUserID) || !requireRecipientTx(w, r, tx, targetUserID) {
 		return
 	}
 	low, high := orderedUserIDs(claims.Subject, targetUserID)
@@ -244,10 +240,6 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 	if claims.Subject == low {
 		recipientID = high
 	}
-	if !s.userHasPermission(r.Context(), recipientID, "user.message.receive") {
-		writeError(w, http.StatusForbidden, "对方没有接收私聊的权限")
-		return
-	}
 	activeConversation, active := s.cache.ChatPresence(r.Context(), recipientID)
 	active = active && activeConversation == conversationID
 	var recipientShowsOnline bool
@@ -276,7 +268,7 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, recipientID) {
+	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, recipientID) || !requireRecipientTx(w, r, tx, recipientID) {
 		return
 	}
 	item, err := createDirectMessageTx(r.Context(), tx, conversationID, claims.Subject, recipientID, request.Body, active, emailEvent, r.Header.Get("X-Request-ID"))
@@ -352,4 +344,24 @@ func (s *Server) pathConversationID(w http.ResponseWriter, r *http.Request) (int
 		return 0, "", false
 	}
 	return internalID, publicID, true
+}
+
+func requireRecipientTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, uid int64) bool {
+	var preference *bool
+	err := tx.QueryRow(r.Context(), `select message_receive_preference from users where id=$1 and status='active' for share`, uid).Scan(&preference)
+	if err == nil {
+		permissions, e := resolveUsersRootPermissionsQuery(r.Context(), tx, []int64{uid})
+		if e != nil {
+			writeError(w, 503, "读取私聊授权失败")
+			return false
+		}
+		if receivesMessages(permissionRulesAllow(permissions[uid].Permissions, "user.message.receive"), preference) {
+			return true
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 503, "读取私聊设置失败")
+		return false
+	}
+	writeError(w, 403, "对方没有接收私聊的权限")
+	return false
 }

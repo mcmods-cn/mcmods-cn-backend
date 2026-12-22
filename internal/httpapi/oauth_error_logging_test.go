@@ -61,9 +61,16 @@ func TestOAuthCallbackDoesNotLogProviderCredentialsIntegration(t *testing.T) {
 	previousOutput := log.Writer()
 	log.SetOutput(&logged)
 	defer log.SetOutput(previousOutput)
-	request := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/wechat/callback?state=test-state&code="+url.QueryEscape(code), nil)
+	const state = "01234567890123456789012345678901"
+	if _, err = pool.Exec(ctx, `create temp table oauth_flows(flow_hash text primary key,provider text,client_id text,browser_hash text,next_path text,profile jsonb,expires_at timestamptz)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `insert into oauth_flows values($1,'wechat','synthetic-client',$2,'',null,now()+interval '1 min')`, proofDigest(state), proofDigest("test-state")); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/wechat/callback?state="+state+"&code="+url.QueryEscape(code), nil)
 	request.SetPathValue("provider", "wechat")
-	request.AddCookie(&http.Cookie{Name: oauthStateCookie("wechat"), Value: "test-state"})
+	request.AddCookie(&http.Cookie{Name: oauthStateCookie(state), Value: "test-state"})
 	response := httptest.NewRecorder()
 	server.oauthCallback(response, request.WithContext(ctx))
 	if response.Code != http.StatusBadGateway {

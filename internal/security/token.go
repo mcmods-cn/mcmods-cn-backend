@@ -22,6 +22,7 @@ type Claims struct {
 	ProjectACLVersion int64            `json:"-"`
 	Username          string           `json:"username"`
 	Email             string           `json:"email"`
+	RoleCodes         []string         `json:"-"`
 	PermissionRules   []PermissionRule `json:"-"`
 	IssuedAt          int64            `json:"iat"`
 	ExpiresAt         int64            `json:"exp"`

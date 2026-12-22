@@ -60,12 +60,15 @@ type userDraftQuotaUsage struct {
 }
 
 type upsertUserDraftRequest struct {
-	DraftKey   string          `json:"draftKey"`
-	ProjectKey string          `json:"projectKey"`
-	Kind       string          `json:"kind"`
-	Title      string          `json:"title"`
-	EditURL    string          `json:"editUrl"`
-	Payload    json.RawMessage `json:"payload"`
+	Generation     int64           `json:"generation"`
+	BaseRevision   int64           `json:"baseRevision"`
+	ClientSequence int64           `json:"clientSequence"`
+	DraftKey       string          `json:"draftKey"`
+	ProjectKey     string          `json:"projectKey"`
+	Kind           string          `json:"kind"`
+	Title          string          `json:"title"`
+	EditURL        string          `json:"editUrl"`
+	Payload        json.RawMessage `json:"payload"`
 }
 
 type completeUserDraftRequest struct {
@@ -78,21 +81,24 @@ type completeUserDraftRequest struct {
 }
 
 type userDraftSummary struct {
-	internalID   int64
-	ID           string     `json:"id"`
-	DraftKey     string     `json:"draftKey"`
-	ProjectKey   string     `json:"projectKey"`
-	ProjectTitle string     `json:"projectTitle"`
-	Kind         string     `json:"kind"`
-	Title        string     `json:"title"`
-	EditURL      string     `json:"editUrl"`
-	TargetURL    string     `json:"targetUrl"`
-	Status       string     `json:"status"`
-	StatusAt     time.Time  `json:"statusAt"`
-	SubmittedAt  *time.Time `json:"submittedAt,omitempty"`
-	ExpiresAt    time.Time  `json:"expiresAt"`
-	CreatedAt    time.Time  `json:"createdAt"`
-	UpdatedAt    time.Time  `json:"updatedAt"`
+	Generation     int64 `json:"generation"`
+	Revision       int64 `json:"revision"`
+	ClientSequence int64 `json:"clientSequence"`
+	internalID     int64
+	ID             string     `json:"id"`
+	DraftKey       string     `json:"draftKey"`
+	ProjectKey     string     `json:"projectKey"`
+	ProjectTitle   string     `json:"projectTitle"`
+	Kind           string     `json:"kind"`
+	Title          string     `json:"title"`
+	EditURL        string     `json:"editUrl"`
+	TargetURL      string     `json:"targetUrl"`
+	Status         string     `json:"status"`
+	StatusAt       time.Time  `json:"statusAt"`
+	SubmittedAt    *time.Time `json:"submittedAt,omitempty"`
+	ExpiresAt      time.Time  `json:"expiresAt"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
 }
 
 type userDraftDetail struct {
@@ -127,6 +133,7 @@ const userDraftSummaryColumns = `draft.id,draft.public_id,draft.draft_key,draft.
 	draft.kind,draft.title,draft.edit_url,draft.target_url,
 	case
 		when draft.submitted_at is null then 'draft'
+ when coalesce(request.status,draft.submitted_status) in ('withdrawn','conflicted') then coalesce(request.status,draft.submitted_status)
 		when request.status='approved' or (request.id is null and server.review_status='approved') or
 			(request.id is null and server.id is null and draft.submitted_status='approved') then 'approved'
 		when request.status='pending' or (request.id is null and server.review_status='pending') or
@@ -134,7 +141,7 @@ const userDraftSummaryColumns = `draft.id,draft.public_id,draft.draft_key,draft.
 		else 'rejected'
 	end,
 	coalesce(request.resolved_at,draft.submitted_at,draft.updated_at),draft.submitted_at,
-	draft.expires_at,draft.created_at,draft.updated_at`
+	draft.expires_at,draft.created_at,draft.updated_at,draft.generation,draft.revision,draft.client_sequence`
 
 const userDraftReviewTables = ` from user_drafts draft
 	left join change_requests request on request.id=draft.change_request_id
@@ -143,13 +150,13 @@ const userDraftReviewTables = ` from user_drafts draft
 func (item *userDraftSummary) scanDestinations() []any {
 	return []any{&item.internalID, &item.ID, &item.DraftKey, &item.ProjectKey, &item.ProjectTitle, &item.Kind, &item.Title,
 		&item.EditURL, &item.TargetURL, &item.Status, &item.StatusAt, &item.SubmittedAt,
-		&item.ExpiresAt, &item.CreatedAt, &item.UpdatedAt}
+		&item.ExpiresAt, &item.CreatedAt, &item.UpdatedAt, &item.Generation, &item.Revision, &item.ClientSequence}
 }
 
 func (s *Server) userDrafts(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		request, err := parseUserDraftListRequest(r.URL.Query())
 		if err != nil {
 			writeAPIError(w, http.StatusBadRequest, "DRAFT_LIST_INVALID", "invalid draft list category, limit, or cursor", 0, nil)
@@ -301,16 +308,19 @@ func (s *Server) upsertActiveUserDraft(r *http.Request, userID int64, request up
 	if err = enforceUserDraftQuota(r.Context(), tx, userID, request.DraftKey, request.Payload, false, defaultUserDraftQuotaPolicy); err != nil {
 		return userDraftSummary{}, err
 	}
+	if err = checkDraftVersion(r.Context(), tx, userID, &request); err != nil {
+		return userDraftSummary{}, err
+	}
 	var item userDraftSummary
-	row := tx.QueryRow(r.Context(), `insert into user_drafts(user_id,draft_key,project_key,kind,title,edit_url,payload,expires_at)
-		values($1,$2,$3,$4,$5,$6,$7::jsonb,now()+($8::bigint*interval '1 second'))
-		on conflict(user_id,draft_key) where submitted_at is null do update set project_key=excluded.project_key,
-			kind=excluded.kind,title=excluded.title,edit_url=excluded.edit_url,payload=excluded.payload,
-			expires_at=excluded.expires_at,updated_at=now()
-		returning id,public_id,draft_key,project_key,project_title,kind,title,edit_url,target_url,
-			'draft',updated_at,submitted_at,expires_at,created_at,updated_at`,
-		userID, request.DraftKey, request.ProjectKey, request.Kind, request.Title, request.EditURL, request.Payload, retentionSeconds)
-	if err := row.Scan(item.scanDestinations()...); err != nil {
+	row := tx.QueryRow(r.Context(), `insert into user_drafts(user_id,draft_key,project_key,kind,title,edit_url,payload,expires_at,generation,client_sequence)
+ values($1,$2,$3,$4,$5,$6,$7::jsonb,clock_timestamp()+($8::bigint*interval '1 second'),$9,$10)
+ on conflict(user_id,draft_key) where submitted_at is null do update set project_key=excluded.project_key,
+ kind=excluded.kind,title=excluded.title,edit_url=excluded.edit_url,payload=excluded.payload,
+ expires_at=excluded.expires_at,updated_at=clock_timestamp(),revision=user_drafts.revision+1,client_sequence=excluded.client_sequence
+ returning id,public_id,draft_key,project_key,project_title,kind,title,edit_url,target_url,
+ 'draft',updated_at,submitted_at,expires_at,created_at,updated_at,generation,revision,client_sequence`,
+		userID, request.DraftKey, request.ProjectKey, request.Kind, request.Title, request.EditURL, request.Payload, retentionSeconds, request.Generation, request.ClientSequence)
+	if err = row.Scan(item.scanDestinations()...); err != nil {
 		return userDraftSummary{}, err
 	}
 	if err = tx.Commit(r.Context()); err != nil {
@@ -391,22 +401,24 @@ func (s *Server) completeUserDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var draftID int64
-	if err = tx.QueryRow(r.Context(), `insert into user_drafts(user_id,draft_key,project_key,kind,title,edit_url,payload,expires_at)
-		values($1,$2,$3,$4,$5,$6,$7::jsonb,now()+($8::bigint*interval '1 second'))
-		on conflict(user_id,draft_key) where submitted_at is null do update set project_key=excluded.project_key,
-			kind=excluded.kind,title=excluded.title,edit_url=excluded.edit_url,payload=excluded.payload,
-			expires_at=excluded.expires_at,updated_at=now()
-		returning id`, claims.Subject, request.DraftKey, request.ProjectKey, request.Kind, request.Title,
-		request.EditURL, request.Payload, retentionSeconds).Scan(&draftID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save submitted draft")
+	if err = checkDraftVersion(r.Context(), tx, claims.Subject, &request.upsertUserDraftRequest); err != nil {
+		if !writeUserDraftQuotaError(w, err) {
+			writeError(w, 503, "failed to validate draft revision")
+		}
 		return
 	}
-	if _, err = tx.Exec(r.Context(), `update user_drafts set project_key=$2,project_title=$3,target_url=$4,
-		change_request_id=$5,review_target_type=$6,review_target_id=$7,submitted_status=$8,completion_key=$9,
-		submitted_at=now(),updated_at=now() where id=$1`, draftID, request.ProjectKey, request.ProjectTitle,
-		request.TargetURL, authority.ChangeRequestID, authority.ReviewTargetType, authority.ReviewTargetID, authority.Status, completionKey); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to complete draft")
+	_, err = tx.Exec(r.Context(), `with saved as (
+ update user_drafts set project_key=$3,kind=$4,title=$5,edit_url=$6,payload=$7::jsonb,expires_at=clock_timestamp()+($8::bigint*interval '1 second'),
+ project_title=$9,target_url=$10,change_request_id=$11,review_target_type=$12,review_target_id=$13,submitted_status=$14,completion_key=$15,
+ submitted_at=clock_timestamp(),updated_at=clock_timestamp(),revision=revision+1,client_sequence=$17
+ where user_id=$1 and draft_key=$2 and submitted_at is null returning id)
+ insert into user_drafts(user_id,draft_key,project_key,kind,title,edit_url,payload,expires_at,project_title,target_url,change_request_id,review_target_type,review_target_id,
+ submitted_status,completion_key,generation,client_sequence,submitted_at)
+ select $1,$2,$3,$4,$5,$6,$7::jsonb,clock_timestamp()+($8::bigint*interval '1 second'),$9,$10,$11,$12,$13,$14,$15,$16,$17,clock_timestamp()
+ where not exists(select from saved)`, claims.Subject, request.DraftKey, request.ProjectKey, request.Kind, request.Title, request.EditURL, request.Payload, retentionSeconds,
+		request.ProjectTitle, request.TargetURL, authority.ChangeRequestID, authority.ReviewTargetType, authority.ReviewTargetID, authority.Status, completionKey, request.Generation, request.ClientSequence)
+	if err != nil {
+		writeError(w, 500, "failed to complete draft")
 		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
@@ -449,7 +461,7 @@ func (s *Server) userDraftItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		var item userDraftDetail
 		row := s.db.QueryRow(r.Context(), "select "+userDraftSummaryColumns+",draft.payload"+userDraftReviewTables+`
 			where draft.public_id=$1 and draft.user_id=$2 and draft.expires_at>now()`, draftID, claims.Subject)
@@ -464,7 +476,20 @@ func (s *Server) userDraftItem(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, item)
 	case http.MethodDelete:
-		command, err := s.db.Exec(r.Context(), `delete from user_drafts where public_id=$1 and user_id=$2`, draftID, claims.Subject)
+		tx, err := s.db.Begin(r.Context())
+		if err != nil {
+			writeError(w, 503, "draft unavailable")
+			return
+		}
+		defer tx.Rollback(r.Context())
+		if err = lockUserDraftQuota(r.Context(), tx, claims.Subject); err != nil {
+			writeError(w, 503, "draft unavailable")
+			return
+		}
+		command, err := tx.Exec(r.Context(), `delete from user_drafts where public_id=$1 and user_id=$2`, draftID, claims.Subject)
+		if err == nil {
+			err = tx.Commit(r.Context())
+		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to delete draft")
 			return
@@ -496,8 +521,8 @@ func normalizeDraftAuthorityStatus(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "approved":
 		return "approved"
-	case "pending":
-		return "pending"
+	case "pending", "conflicted", "withdrawn":
+		return strings.ToLower(strings.TrimSpace(value))
 	default:
 		return "rejected"
 	}
@@ -539,13 +564,22 @@ func validDraftRequest(request upsertUserDraftRequest) bool {
 }
 
 func writeUserDraftQuotaError(w http.ResponseWriter, err error) bool {
+	var e *draftWriteError
+	var details any
+	if errors.As(err, &e) {
+		details = e.details
+	}
+	if errors.Is(err, errDraftChanged) {
+		writeAPIError(w, 409, "DRAFT_CONFLICT", "草稿已更新或已结束，请保留本地副本", 0, details)
+		return true
+	}
 	switch {
 	case errors.Is(err, errUserDraftPayloadTooLarge):
 		writeAPIError(w, http.StatusRequestEntityTooLarge, "DRAFT_PAYLOAD_TOO_LARGE", "draft payload exceeds its byte limit", 0, nil)
 	case errors.Is(err, errUserDraftCountQuota):
-		writeAPIError(w, http.StatusConflict, "DRAFT_COUNT_LIMIT", "draft count limit reached", 0, nil)
+		writeAPIError(w, http.StatusConflict, "DRAFT_COUNT_LIMIT", "draft count limit reached", 0, details)
 	case errors.Is(err, errUserDraftStorageQuota):
-		writeAPIError(w, http.StatusConflict, "DRAFT_STORAGE_LIMIT", "draft storage limit reached", 0, nil)
+		writeAPIError(w, http.StatusConflict, "DRAFT_STORAGE_LIMIT", "draft storage limit reached", 0, details)
 	default:
 		return false
 	}
@@ -580,7 +614,7 @@ func checkLockedUserDraftQuota(ctx context.Context, tx pgx.Tx, userID int64, dra
 	if len(payload) == 0 || len(payload) > maximumDraftPayloadBytes {
 		return errUserDraftPayloadTooLarge
 	}
-	if _, err := tx.Exec(ctx, `delete from user_drafts where user_id=$1 and expires_at<=now()`, userID); err != nil {
+	if _, err := tx.Exec(ctx, `delete from user_drafts where user_id=$1 and expires_at<=clock_timestamp()`, userID); err != nil {
 		return err
 	}
 	var usage userDraftQuotaUsage
@@ -588,8 +622,8 @@ func checkLockedUserDraftQuota(ctx context.Context, tx pgx.Tx, userID int64, dra
 	err := tx.QueryRow(ctx, `select
 		count(*) filter(where submitted_at is null),
 		count(distinct (change_request_id,review_target_id)) filter(where submitted_at is not null),
-		coalesce(sum(octet_length(payload::text)),0),
-		coalesce(max(octet_length(payload::text)) filter(where submitted_at is null and draft_key=$2),0),
+		coalesce(sum(payload_bytes),0),
+		coalesce(max(payload_bytes) filter(where submitted_at is null and draft_key=$2),0),
 		coalesce(bool_or(submitted_at is null and draft_key=$2),false),
 		octet_length($3::jsonb::text)
 		from user_drafts where user_id=$1`, userID, draftKey, payload).Scan(
@@ -600,7 +634,17 @@ func checkLockedUserDraftQuota(ctx context.Context, tx pgx.Tx, userID int64, dra
 	if incomingBytes > maximumDraftPayloadBytes {
 		return errUserDraftPayloadTooLarge
 	}
-	return evaluateUserDraftQuota(usage, incomingBytes, completing, policy)
+	if err = evaluateUserDraftQuota(usage, incomingBytes, completing, policy); err != nil {
+		category, used, limit, delta := "storage", usage.Bytes, policy.MaximumBytes, incomingBytes-usage.ExistingBytes
+		if errors.Is(err, errUserDraftCountQuota) {
+			category, used, limit, delta = "active", usage.Active, policy.MaximumActive, 1
+			if completing {
+				category, used, limit = "completed", usage.Completed, policy.MaximumCompleted
+			}
+		}
+		return &draftWriteError{err, map[string]any{"category": category, "used": used, "limit": limit, "excess": used + delta - limit, "active": usage.Active, "completed": usage.Completed}}
+	}
+	return nil
 }
 
 func evaluateUserDraftQuota(usage userDraftQuotaUsage, incomingBytes int64, completing bool, policy userDraftQuotaPolicy) error {
@@ -633,4 +677,40 @@ func validDraftEditURL(value string) bool {
 
 func containsControlCharacter(value string) bool {
 	return strings.IndexFunc(value, unicode.IsControl) >= 0
+}
+
+var errDraftChanged = errors.New("draft changed")
+
+type draftWriteError struct {
+	cause   error
+	details any
+}
+
+func (e *draftWriteError) Error() string { return e.cause.Error() }
+func (e *draftWriteError) Unwrap() error { return e.cause }
+
+// Caller holds the owner quota lock. A compact generation survives deletion
+// and retention cleanup so stale first saves cannot resurrect closed drafts.
+func checkDraftVersion(ctx context.Context, tx pgx.Tx, uid int64, req *upsertUserDraftRequest) error {
+	if _, err := tx.Exec(ctx, `insert into draft_generations(user_id,draft_key) values($1,$2) on conflict do nothing`, uid, req.DraftKey); err != nil {
+		return err
+	}
+	var gen, rev, seq int64
+	var id string
+	err := tx.QueryRow(ctx, `select g.generation,coalesce(d.revision,0),coalesce(d.client_sequence,0),coalesce(d.public_id,'')
+ from draft_generations g left join user_drafts d on d.user_id=g.user_id and d.draft_key=g.draft_key and d.submitted_at is null
+ where g.user_id=$1 and g.draft_key=$2 for update of g`, uid, req.DraftKey).Scan(&gen, &rev, &seq, &id)
+	if err != nil {
+		return err
+	}
+	if req.Generation == 0 {
+		req.Generation = 1
+	}
+	if req.ClientSequence == 0 && rev == 0 {
+		req.ClientSequence = 1
+	}
+	if req.Generation != gen || req.BaseRevision != rev || req.ClientSequence <= seq {
+		return &draftWriteError{errDraftChanged, map[string]any{"generation": gen, "revision": rev, "clientSequence": seq, "id": id, "recoveryPayload": req.Payload}}
+	}
+	return nil
 }

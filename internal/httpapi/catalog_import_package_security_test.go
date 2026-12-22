@@ -48,7 +48,7 @@ func TestCatalogImportCreationDoesNotOverwritePackagesByDeclaredHash(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(deletionSource), "catalogImportSourceHasActiveJob") {
+	if strings.Count(string(deletionSource), "+userFileLocks+") != 2 || strings.Count(string(deletionSource), "+userFileJobJoin+") != 2 || !strings.Contains(userFileJobJoin, "p.archive_file_id=file.id") || !strings.Contains(userFileJobJoin, "job.status in ('queued','validating','confirmation_required','importing')") || !strings.Contains(userFileLocks, "when jobs.job_id is not null then 'catalog_import'") {
 		t.Fatal("user file deletion does not protect active catalog import sources")
 	}
 }

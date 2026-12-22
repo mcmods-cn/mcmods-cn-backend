@@ -4,8 +4,14 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 )
+
+var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
+
+const minimumGzipBytes = 256
 
 type compressedResponseWriter struct {
 	http.ResponseWriter
@@ -18,7 +24,7 @@ type compressedResponseWriter struct {
 func (s *Server) compression(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		appendVaryHeader(w.Header(), "Accept-Encoding")
-		if r.Method == http.MethodHead || r.Header.Get("Range") != "" || !acceptsGzip(r.Header.Get("Accept-Encoding")) ||
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" || !acceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ",")) ||
 			strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
 			next.ServeHTTP(w, r)
 			return
@@ -26,7 +32,11 @@ func (s *Server) compression(next http.Handler) http.Handler {
 		writer := &compressedResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(writer, r)
 		if writer.gzipWriter != nil {
-			_ = writer.gzipWriter.Close()
+			if err := writer.gzipWriter.Close(); err != nil {
+				responseWriteFailures.Add(1)
+			}
+			writer.gzipWriter.Reset(io.Discard)
+			gzipWriters.Put(writer.gzipWriter)
 		}
 	})
 }
@@ -82,13 +92,17 @@ func (w *compressedResponseWriter) decide() {
 		return
 	}
 	w.decided = true
+	if n, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil && n < minimumGzipBytes {
+		return
+	}
 	if w.statusCode < 200 || w.statusCode == http.StatusNoContent || w.statusCode == http.StatusNotModified ||
 		w.Header().Get("Content-Encoding") != "" || !compressibleContentType(w.Header().Get("Content-Type")) {
 		return
 	}
 	w.Header().Set("Content-Encoding", "gzip")
 	w.Header().Del("Content-Length")
-	w.gzipWriter = gzip.NewWriter(w.ResponseWriter)
+	w.gzipWriter = gzipWriters.Get().(*gzip.Writer)
+	w.gzipWriter.Reset(w.ResponseWriter)
 	w.compressed = true
 }
 
@@ -141,6 +155,9 @@ func acceptsEncodingQuality(parameters []string) (bool, bool) {
 
 func compressibleContentType(value string) bool {
 	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(value, ";", 2)[0]))
+	if mediaType == "text/event-stream" {
+		return false
+	}
 	return strings.HasPrefix(mediaType, "text/") ||
 		mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") ||
 		mediaType == "application/javascript" || mediaType == "application/xml" ||

@@ -58,7 +58,14 @@ func TestSharedMinecraftTextureBlobOwnershipReferenceGCAndFreshKeyIntegration(t 
 		}
 	}
 
-	blob, pendingUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, storageClient, storageConfig, texture)
+	blobStage, err := stageMinecraftTexture(ctx, pool, storageClient, storageConfig, texture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from oss_object_deletion_outbox where id=$1`, blobStage.ExpiryID)
+	})
+	blob, pendingUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, blobStage, texture)
 	if err != nil || pendingUpload == nil {
 		t.Fatalf("first shared blob = %+v pending=%+v err=%v", blob, pendingUpload, err)
 	}
@@ -82,7 +89,7 @@ func TestSharedMinecraftTextureBlobOwnershipReferenceGCAndFreshKeyIntegration(t 
 		}
 	}
 
-	reused, reusedUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, storageClient, storageConfig, texture)
+	reused, reusedUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, nil, texture)
 	if err != nil || reusedUpload != nil || reused.OSSFileID != blob.OSSFileID || puts.Load() != 1 {
 		t.Fatalf("same-hash reuse = %+v pending=%+v puts=%d err=%v", reused, reusedUpload, puts.Load(), err)
 	}
@@ -104,7 +111,14 @@ func TestSharedMinecraftTextureBlobOwnershipReferenceGCAndFreshKeyIntegration(t 
 	}
 	assertBUG088BlobLifecycle(t, ctx, tx, blob.Hash, blob.OSSFileID, 0, "deleted", 1)
 
-	rehydrated, rehydratedUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, storageClient, storageConfig, texture)
+	rehydratedStage, err := stageMinecraftTexture(ctx, pool, storageClient, storageConfig, texture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from oss_object_deletion_outbox where id=$1`, rehydratedStage.ExpiryID)
+	})
+	rehydrated, rehydratedUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, rehydratedStage, texture)
 	if err != nil || rehydratedUpload == nil {
 		t.Fatalf("rehydrated blob = %+v pending=%+v err=%v", rehydrated, rehydratedUpload, err)
 	}
@@ -158,8 +172,12 @@ func TestMinecraftTextureRollbackQueuesDurableCompensationIntegration(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, pendingUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx,
-		newOSSClient(storageConfig, storageConfig.Endpoint, true), storageConfig, bug088SanitizedTexture(t))
+	texture := bug088SanitizedTexture(t)
+	staged, err := stageMinecraftTexture(ctx, pool, newOSSClient(storageConfig, storageConfig.Endpoint, true), storageConfig, texture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pendingUpload, err := persistSanitizedMinecraftTextureTx(ctx, tx, staged, texture)
 	if err != nil || pendingUpload == nil {
 		tx.Rollback(ctx)
 		t.Fatalf("rollback candidate pending=%+v err=%v", pendingUpload, err)

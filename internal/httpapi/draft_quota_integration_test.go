@@ -19,7 +19,7 @@ func TestDraftQuotaCountsAndReclaimsAtomically(t *testing.T) {
 	defer tx.Rollback(ctx)
 	if _, err = tx.Exec(ctx, `create temp table user_drafts(
 		id bigserial primary key,user_id bigint not null,draft_key text not null,
-		payload jsonb not null check(jsonb_typeof(payload)='object') check(octet_length(payload::text)<=524288),
+		payload_bytes integer generated always as (octet_length(payload::text)) stored,payload jsonb not null check(jsonb_typeof(payload)='object') check(octet_length(payload::text)<=524288),
 		change_request_id bigint,review_target_id bigint,submitted_at timestamptz,expires_at timestamptz not null) on commit drop`); err != nil {
 		t.Fatal(err)
 	}

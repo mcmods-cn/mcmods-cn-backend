@@ -6,9 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgconn"
 	"io"
+	"log"
+	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/security"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -34,20 +39,22 @@ type userProfileSettingsRequest struct {
 }
 
 type userProfileSettingsResponse struct {
-	PublicID             string             `json:"publicId"`
-	Username             string             `json:"username"`
-	Signature            string             `json:"signature"`
-	SignatureMaxBytes    int                `json:"signatureMaxBytes"`
-	AvatarURL            string             `json:"avatarUrl"`
-	ProfileBackgroundURL string             `json:"profileBackgroundUrl"`
-	Timezone             string             `json:"timezone"`
-	MessageReceive       bool               `json:"messageReceive"`
-	ShowOnlineStatus     bool               `json:"showOnlineStatus"`
-	OnlineStatus         publicOnlineStatus `json:"onlineStatus"`
-	PublicCardStatSlots  []string           `json:"publicCardStatSlots"`
-	CardStatisticOptions []string           `json:"cardStatisticOptions"`
-	CanUpdateAvatar      bool               `json:"canUpdateAvatar"`
-	CanUseAnimatedAvatar bool               `json:"canUseAnimatedAvatar"`
+	PublicID                 string             `json:"publicId"`
+	Username                 string             `json:"username"`
+	Signature                string             `json:"signature"`
+	SignatureMaxBytes        int                `json:"signatureMaxBytes"`
+	AvatarURL                string             `json:"avatarUrl"`
+	ProfileBackgroundURL     string             `json:"profileBackgroundUrl"`
+	Timezone                 string             `json:"timezone"`
+	MessageReceivePreference *bool              `json:"messageReceivePreference"`
+	CanChangeMessageReceive  bool               `json:"canChangeMessageReceive"`
+	MessageReceive           bool               `json:"messageReceive"`
+	ShowOnlineStatus         bool               `json:"showOnlineStatus"`
+	OnlineStatus             publicOnlineStatus `json:"onlineStatus"`
+	PublicCardStatSlots      []string           `json:"publicCardStatSlots"`
+	CardStatisticOptions     []string           `json:"cardStatisticOptions"`
+	CanUpdateAvatar          bool               `json:"canUpdateAvatar"`
+	CanUseAnimatedAvatar     bool               `json:"canUseAnimatedAvatar"`
 }
 
 func (s *Server) adminProfileConfig(w http.ResponseWriter, r *http.Request) {
@@ -124,47 +131,11 @@ func (s *Server) updateUserProfileSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	claims := currentClaims(r)
-	if request.Username != nil {
-		value := strings.TrimSpace(*request.Username)
-		if err := validateUsername(value); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		request.Username = &value
-	}
-	if request.Signature != nil {
-		config, err := s.profileConfigFromSettings(r.Context())
-		if err != nil {
-			writeAPIError(w, http.StatusServiceUnavailable, "PROFILE_SETTINGS_UNAVAILABLE", "profile settings are temporarily unavailable", 0, nil)
-			return
-		}
-		value := strings.TrimSpace(*request.Signature)
-		if len([]byte(value)) > config.SignatureMaxBytes {
-			writeError(w, http.StatusBadRequest, "签名超过最大字节数限制")
-			return
-		}
-		request.Signature = &value
-	}
-	if request.Timezone != nil {
-		value, normalizeErr := normalizeTimezone(*request.Timezone)
-		if normalizeErr != nil {
-			writeError(w, http.StatusBadRequest, normalizeErr.Error())
-			return
-		}
-		request.Timezone = &value
-	}
-	if request.PublicCardStatSlots != nil {
-		values, normalizeErr := normalizePublicCardSlots(*request.PublicCardStatSlots)
-		if normalizeErr != nil {
-			writeError(w, http.StatusBadRequest, normalizeErr.Error())
-			return
-		}
-		request.PublicCardStatSlots = &values
-	}
-	if (request.ClearAvatar || request.AvatarFileID != nil) && !claimsAllow(claims, "user.avatar.update") {
-		writeError(w, http.StatusForbidden, "没有更换头像权限")
+	if !s.validateProfileChange(w, r, &request, claims) {
 		return
 	}
+	var animated bool
+	var avatarDigest string
 	var checkedAvatar trustedRasterOSSFile
 	if request.AvatarFileID != nil {
 		var err error
@@ -183,7 +154,7 @@ func (s *Server) updateUserProfileSettings(w http.ResponseWriter, r *http.Reques
 		}
 		// Remote animation detection happens before the user row/transaction is
 		// locked. The binding is checked again inside the transaction below.
-		animated, err := s.isAnimatedAvatarObject(r.Context(), checkedAvatar.ObjectKey, checkedAvatar.OriginalName, checkedAvatar.ContentType)
+		animated, avatarDigest, err = s.avatarAnimation(r.Context(), checkedAvatar)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "无法验证头像文件是否为动态图")
 			return
@@ -194,211 +165,284 @@ func (s *Server) updateUserProfileSettings(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	tx, err := s.db.Begin(r.Context())
+	ctx := r.Context()
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "保存用户设置失败")
+		writeError(w, 503, "保存用户设置失败")
 		return
 	}
-	defer tx.Rollback(r.Context())
+	defer tx.Rollback(ctx)
+	var old profileValues
 	var baseRevisionID *int64
-	var currentTimezone string
-	if err = tx.QueryRow(r.Context(), `select profile_revision_id,timezone from users where id=$1 for update`, claims.Subject).Scan(&baseRevisionID, &currentTimezone); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to lock user profile")
+	err = tx.QueryRow(ctx, `select profile_revision_id,username,signature,timezone,avatar_file_id,avatar_url,
+ (select public_id from oss_files where id=users.avatar_file_id),message_receive_preference,show_online_status,public_card_stat_slots
+ from users where id=$1 for update`, claims.Subject).Scan(&baseRevisionID, &old.Username, &old.Signature, &old.Timezone, &old.Avatar, &old.AvatarURL, &old.AvatarPublic, &old.Preference, &old.Show, &old.Slots)
+	if err != nil {
+		writeError(w, 503, "failed to lock user profile")
 		return
 	}
-	timezoneChanged := request.Timezone != nil && *request.Timezone != currentTimezone
-	if request.Username != nil {
-		if _, err := tx.Exec(r.Context(), `update users set username=$2,updated_at=now() where id=$1`, claims.Subject, *request.Username); err != nil {
-			writeError(w, http.StatusConflict, "用户名已被占用")
+	actor, ok := requireCurrentWriteActor(w, r, tx)
+	if !ok {
+		return
+	}
+	next := old.apply(request)
+	allowed := claimsAllow(actor, "user.message.receive")
+	if request.MessageReceive != nil && *request.MessageReceive && !allowed {
+		writeAPIError(w, 403, "MESSAGE_RECEIVE_DENIED", "当前权限不允许开启私聊", 0, nil)
+		return
+	}
+	if request.ClearAvatar || request.AvatarFileID != nil {
+		if !claimsAllow(actor, "user.avatar.update") || animated && !claimsAllow(actor, "user.avatar.animated") {
+			writeError(w, 403, "没有更换该头像的权限")
 			return
 		}
+		if request.AvatarFileID != nil {
+			file, e := resolveTrustedRasterOSSFilePublicID(ctx, tx, *request.AvatarFileID, ossRasterBindingScope{UploaderID: claims.Subject})
+			if e != nil && !errors.Is(e, pgx.ErrNoRows) && !errors.Is(e, errOSSFileNotBindable) {
+				writeError(w, 503, "failed to load avatar")
+				return
+			}
+			if e != nil || file != checkedAvatar {
+				writeError(w, 409, "头像文件状态已变化，请重新提交")
+				return
+			}
+			cfg, e := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)
+			if e != nil {
+				writeAPIError(w, 503, OSSFailureState(e), "file operations temporarily unavailable", 15, nil)
+				return
+			}
+			if avatarDigest != "" {
+				var valid bool
+				if err = tx.QueryRow(ctx, `select coalesce(nullif(stored_sha256,''),sha256)=$2 from oss_files where id=$1`, file.ID, avatarDigest).Scan(&valid); err != nil || !valid {
+					writeError(w, 409, "头像文件状态已变化")
+					return
+				}
+			}
+			next.Avatar = &file.ID
+			next.AvatarPublic = &file.PublicID
+			next.AvatarURL = ossStoredObjectURL(cfg, file.ObjectKey)
+		}
+	}
+	if reflect.DeepEqual(next, old) {
+		skipRequestActivity(r)
+		tx.Rollback(ctx)
+		s.writeProfileReceipt(w, r, claims.Subject, false)
+		return
+	}
+	messageReceive := receivesMessages(allowed, next.Preference)
+	snapshot, marshalErr := json.Marshal(map[string]any{
+		"userId": claims.PublicSubject, "username": next.Username, "signature": next.Signature, "avatarUrl": next.AvatarURL,
+		"avatarFileId": next.AvatarPublic, "timezone": next.Timezone, "messageReceive": messageReceive, "messageReceivePreference": next.Preference,
+		"showOnlineStatus": next.Show, "publicCardStatSlots": next.Slots,
+	})
+	if marshalErr != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encode user profile revision")
+		return
+	}
+	created, createErr := createContentRevisionTx(r.Context(), tx, createContentRevisionParams{
+		EntityType: "user", EntityID: claims.Subject,
+		AggregateType: "user_profile", AggregateKey: claims.PublicSubject,
+		BaseRevision: baseRevisionID, Snapshot: snapshot, Reason: "Update user profile settings",
+		ActorID: claims.Subject, Source: "user", Status: "approved",
+		Metadata: map[string]any{"userId": claims.Subject}, Request: r,
+	})
+	if createErr != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create user profile revision")
+		return
 	}
 
-	if request.Signature != nil {
-		if _, err := tx.Exec(r.Context(), `update users set signature = $2, updated_at = now() where id = $1`, claims.Subject, *request.Signature); err != nil {
-			writeError(w, http.StatusInternalServerError, "保存用户签名失败")
-			return
-		}
+	if !saveProfileValues(w, r, tx, claims.Subject, old, next, created.RevisionID) {
+		return
 	}
-	if timezoneChanged {
-		if _, err := tx.Exec(r.Context(), `update users set timezone=$2,updated_at=now() where id=$1`, claims.Subject, *request.Timezone); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save user timezone")
-			return
-		}
-		if _, err := tx.Exec(r.Context(), `insert into user_timezone_changes(user_id,old_timezone,new_timezone) values($1,$2,$3)`, claims.Subject, currentTimezone, *request.Timezone); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record user timezone change")
-			return
-		}
-	}
-	if request.MessageReceive != nil {
-		if err := ensurePermissionNodes(r.Context(), tx, assignedPermissionDescription, []string{"user.message.receive"}); err != nil {
-			writeError(w, http.StatusInternalServerError, "保存私聊权限失败")
-			return
-		}
-		if _, err := tx.Exec(
-			r.Context(),
-			`insert into user_permissions (user_id,permission_id,allow,source,source_key,updated_at)
-			 select $1,id,$3,$4,'profile_settings',now() from permissions where code=$2
-			 on conflict (user_id,permission_id,source,source_key) do update
-			 set allow = excluded.allow, expires_at = null, updated_at = now()`,
-			claims.Subject,
-			"user.message.receive",
-			*request.MessageReceive,
-			directPermissionSourcePreference,
-		); err != nil {
-			writeError(w, http.StatusInternalServerError, "保存私聊权限失败")
-			return
-		}
-	}
-	if request.ShowOnlineStatus != nil {
-		if _, err := tx.Exec(r.Context(), `update users set show_online_status=$2,updated_at=now() where id=$1`, claims.Subject, *request.ShowOnlineStatus); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save online status privacy")
-			return
-		}
-	}
-	if request.PublicCardStatSlots != nil {
-		if _, err := tx.Exec(r.Context(), `update users set public_card_stat_slots=$2,updated_at=now() where id=$1`, claims.Subject, *request.PublicCardStatSlots); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save public card statistics")
-			return
-		}
-	}
-	if request.ClearAvatar {
-		if _, err := tx.Exec(r.Context(), `update users set avatar_file_id = null, avatar_url = '', updated_at = now() where id = $1`, claims.Subject); err != nil {
-			writeError(w, http.StatusInternalServerError, "清除头像失败")
-			return
-		}
-	}
-	if request.AvatarFileID != nil {
-		file, resolveErr := resolveTrustedRasterOSSFilePublicID(r.Context(), tx, *request.AvatarFileID, ossRasterBindingScope{UploaderID: claims.Subject})
-		if resolveErr != nil {
-			if errors.Is(resolveErr, pgx.ErrNoRows) || errors.Is(resolveErr, errOSSFileNotBindable) {
-				writeError(w, http.StatusBadRequest, "avatar file does not exist")
-			} else {
-				writeError(w, http.StatusServiceUnavailable, "failed to load avatar file")
-			}
-			return
-		}
-		if file != checkedAvatar {
-			writeError(w, http.StatusConflict, "头像文件状态已变化，请重新提交")
-			return
-		}
-		cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
-		if configErr != nil {
-			w.Header().Set("Retry-After", "15")
-			writeAPIError(w, 503, OSSFailureState(configErr), "file operations temporarily unavailable", 0, nil)
-			return
-		}
-		avatarURL := ossStoredObjectURL(cfg, file.ObjectKey)
-		if _, err := tx.Exec(
-			r.Context(),
-			`update users set avatar_file_id = $2, avatar_url = $3, updated_at = now() where id = $1`,
-			claims.Subject,
-			file.ID,
-			avatarURL,
-		); err != nil {
-			writeError(w, http.StatusInternalServerError, "保存头像失败")
-			return
-		}
-	}
-	if request.Username != nil || request.Signature != nil || timezoneChanged || request.MessageReceive != nil || request.ShowOnlineStatus != nil || request.PublicCardStatSlots != nil || request.ClearAvatar || request.AvatarFileID != nil {
-		var username, signature, avatarURL, timezone string
-		var showOnlineStatus bool
-		var publicCardStatSlots []string
-		var avatarFileID *string
-		if err = tx.QueryRow(r.Context(), `select username,signature,avatar_url,(select public_id from oss_files where id=users.avatar_file_id),timezone,show_online_status,public_card_stat_slots from users where id=$1`, claims.Subject).Scan(&username, &signature, &avatarURL, &avatarFileID, &timezone, &showOnlineStatus, &publicCardStatSlots); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to read updated user profile")
-			return
-		}
-		var messageReceive bool
-		if err = tx.QueryRow(r.Context(), `select coalesce((select bool_and(user_permission.allow) from user_permissions user_permission
-			join permissions permission on permission.id=user_permission.permission_id
-			where user_permission.user_id=$1 and permission.code='user.message.receive' and (user_permission.expires_at is null or user_permission.expires_at>now())),false)`, claims.Subject).Scan(&messageReceive); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to read updated message preference")
-			return
-		}
-		snapshot, marshalErr := json.Marshal(map[string]any{
-			"userId": claims.PublicSubject, "username": username, "signature": signature, "avatarUrl": avatarURL,
-			"avatarFileId": avatarFileID, "timezone": timezone, "messageReceive": messageReceive,
-			"showOnlineStatus": showOnlineStatus, "publicCardStatSlots": publicCardStatSlots,
-		})
-		if marshalErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to encode user profile revision")
-			return
-		}
-		created, createErr := createContentRevisionTx(r.Context(), tx, createContentRevisionParams{
-			EntityType: "user", EntityID: claims.Subject,
-			AggregateType: "user_profile", AggregateKey: claims.PublicSubject,
-			BaseRevision: baseRevisionID, Snapshot: snapshot, Reason: "Update user profile settings",
-			ActorID: claims.Subject, Source: "user", Status: "approved",
-			Metadata: map[string]any{"userId": claims.Subject}, Request: r,
-		})
-		if createErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to create user profile revision")
-			return
-		}
-		if _, err = tx.Exec(r.Context(), `update users set profile_revision_id=$2 where id=$1`, claims.Subject, created.RevisionID); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to publish user profile revision")
-			return
-		}
-		if err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic profile approval", r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record user profile revision")
-			return
-		}
+	if err = appendReviewResolutionTx(ctx, tx, created.ChangeRequestID, "approved", claims.Subject, "automatic profile approval", r); err != nil {
+		writeError(w, 500, "failed to record user profile revision")
+		return
 	}
 	if err = enqueueRequestActivityTx(r, tx); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist profile activity")
+		writeError(w, 500, "failed to persist profile activity")
 		return
 	}
-	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "保存用户设置失败")
+	if err = tx.Commit(ctx); err != nil {
+		writeError(w, 503, "保存用户设置失败")
 		return
 	}
-	if request.MessageReceive != nil {
-		if !s.requireSecurityVersionRefresh(w, r, "update_message_receive_permission", claims.Subject,
-			s.refreshPermissionVersion(r.Context(), claims.Subject)) {
-			return
+	s.cache.Delete(ctx, publicUserCardCacheKey(claims.Subject, baseRevisionID))
+	s.writeProfileReceipt(w, r, claims.Subject, true)
+}
+func (s *Server) validateProfileChange(w http.ResponseWriter, r *http.Request, request *userProfileSettingsRequest, claims security.Claims) bool {
+	if request.ClearAvatar && request.AvatarFileID != nil {
+		writeAPIError(w, 400, "AVATAR_CONFLICT", "不能同时清除和设置头像", 0, nil)
+		return false
+	}
+	if request.Username != nil {
+		value := strings.TrimSpace(*request.Username)
+		if err := validateUsername(value); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return false
+		}
+		request.Username = &value
+	}
+	if request.Signature != nil {
+		config, err := s.profileConfigFromSettings(r.Context())
+		if err != nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "PROFILE_SETTINGS_UNAVAILABLE", "profile settings are temporarily unavailable", 0, nil)
+			return false
+		}
+		value := strings.TrimSpace(*request.Signature)
+		if len([]byte(value)) > config.SignatureMaxBytes {
+			writeError(w, http.StatusBadRequest, "签名超过最大字节数限制")
+			return false
+		}
+		request.Signature = &value
+	}
+	if request.Timezone != nil {
+		value, normalizeErr := normalizeTimezone(*request.Timezone)
+		if normalizeErr != nil {
+			writeError(w, http.StatusBadRequest, normalizeErr.Error())
+			return false
+		}
+		request.Timezone = &value
+	}
+	if request.PublicCardStatSlots != nil {
+		values, normalizeErr := normalizePublicCardSlots(*request.PublicCardStatSlots)
+		if normalizeErr != nil {
+			writeError(w, http.StatusBadRequest, normalizeErr.Error())
+			return false
+		}
+		request.PublicCardStatSlots = &values
+	}
+	if (request.ClearAvatar || request.AvatarFileID != nil) && !claimsAllow(claims, "user.avatar.update") {
+		writeError(w, http.StatusForbidden, "没有更换头像权限")
+		return false
+	}
+	return true
+}
+
+type profileValues struct {
+	Username, Signature, Timezone, AvatarURL string
+	Avatar                                   *int64
+	AvatarPublic                             *string
+	Preference                               *bool
+	Show                                     bool
+	Slots                                    []string
+}
+
+func (v profileValues) apply(req userProfileSettingsRequest) profileValues {
+	if req.Username != nil {
+		v.Username = *req.Username
+	}
+	if req.Signature != nil {
+		v.Signature = *req.Signature
+	}
+	if req.Timezone != nil {
+		v.Timezone = *req.Timezone
+	}
+	if req.MessageReceive != nil {
+		v.Preference = req.MessageReceive
+	}
+	if req.ShowOnlineStatus != nil {
+		v.Show = *req.ShowOnlineStatus
+	}
+	if req.PublicCardStatSlots != nil {
+		v.Slots = *req.PublicCardStatSlots
+	}
+	if req.ClearAvatar {
+		v.Avatar = nil
+		v.AvatarPublic = nil
+		v.AvatarURL = ""
+	}
+	return v
+}
+func saveProfileValues(w http.ResponseWriter, r *http.Request, tx pgx.Tx, uid int64, old, v profileValues, revision int64) bool {
+	_, err := tx.Exec(r.Context(), `update users set username=$2,signature=$3,timezone=$4,avatar_file_id=$5,avatar_url=$6,
+ message_receive_preference=$7,show_online_status=$8,public_card_stat_slots=$9,profile_revision_id=$10,updated_at=now() where id=$1`,
+		uid, v.Username, v.Signature, v.Timezone, v.Avatar, v.AvatarURL, v.Preference, v.Show, v.Slots, revision)
+	if err != nil {
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "23505" && (pe.ConstraintName == "uq_users_username_ci" || pe.ConstraintName == "users_username_key") {
+			writeError(w, 409, "用户名已被占用")
+			return false
+		}
+		log.Print(database.RedactedError("update user profile", err))
+		writeError(w, 503, "保存用户设置失败")
+		return false
+	}
+	if v.Timezone != old.Timezone {
+		if _, err = tx.Exec(r.Context(), `insert into user_timezone_changes(user_id,old_timezone,new_timezone) values($1,$2,$3)`, uid, old.Timezone, v.Timezone); err != nil {
+			writeError(w, 500, "failed to record user timezone change")
+			return false
 		}
 	}
-	s.cache.Delete(r.Context(), publicUserCardCacheKey(claims.Subject, baseRevisionID))
-	settings, err := s.loadUserProfileSettings(r.Context(), claims.Subject)
+	return true
+}
+func receivesMessages(allowed bool, preference *bool) bool {
+	return allowed && (preference == nil || *preference)
+}
+func (s *Server) writeProfileReceipt(w http.ResponseWriter, r *http.Request, uid int64, changed bool) {
+	settings, err := s.loadUserProfileSettings(r.Context(), uid)
 	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "PROFILE_SETTINGS_REFRESH_FAILED", "用户设置已保存，请重新加载用户设置", 0,
-			map[string]any{"committed": true})
+		writeAPIError(w, 503, "PROFILE_SETTINGS_REFRESH_FAILED", "请重新加载用户设置", 0, map[string]any{"committed": changed})
 		return
 	}
-	writeJSON(w, http.StatusOK, settings)
+	writeJSON(w, 200, settings)
+}
+func (s *Server) avatarAnimation(ctx context.Context, file trustedRasterOSSFile) (bool, string, error) {
+	if isAnimatedAvatar(file.OriginalName, file.ContentType) {
+		return true, "", nil
+	}
+	if !strings.EqualFold(filepath.Ext(file.OriginalName), ".png") && !strings.HasPrefix(strings.ToLower(file.ContentType), "image/png") {
+		return false, "", nil
+	}
+	var digest string
+	var cached *bool
+	err := s.db.QueryRow(ctx, `select coalesce(nullif(stored_sha256,''),sha256),case when png_checked_digest=coalesce(nullif(stored_sha256,''),sha256) then png_animated end from oss_files where id=$1 and object_key=$2 and status='active'`, file.ID, file.ObjectKey).Scan(&digest, &cached)
+	if err != nil {
+		return false, "", err
+	}
+	if digest == "" {
+		return false, "", errOSSFileNotBindable
+	}
+	if cached != nil {
+		return *cached, digest, nil
+	}
+	value, err := s.isAnimatedAvatarObject(ctx, file.ObjectKey, file.OriginalName, file.ContentType)
+	if err != nil {
+		return value, digest, err
+	}
+	tag, err := s.db.Exec(ctx, `update oss_files set png_checked_digest=$2,png_animated=$3 where id=$1 and coalesce(nullif(stored_sha256,''),sha256)=$2 and status='active'`, file.ID, digest, value)
+	if err == nil && tag.RowsAffected() != 1 {
+		err = errOSSFileNotBindable
+	}
+	return value, digest, err
 }
 
 func (s *Server) loadUserProfileSettings(ctx context.Context, userID int64) (userProfileSettingsResponse, error) {
 	var response userProfileSettingsResponse
 	if err := s.db.QueryRow(ctx, `select public_id,username,signature,avatar_url,profile_background_url,timezone,show_online_status,
-		public_card_stat_slots from users where id=$1`, userID).
-		Scan(&response.PublicID, &response.Username, &response.Signature, &response.AvatarURL, &response.ProfileBackgroundURL, &response.Timezone, &response.ShowOnlineStatus, &response.PublicCardStatSlots); err != nil {
+		public_card_stat_slots,message_receive_preference from users where id=$1`, userID).
+		Scan(&response.PublicID, &response.Username, &response.Signature, &response.AvatarURL, &response.ProfileBackgroundURL, &response.Timezone, &response.ShowOnlineStatus, &response.PublicCardStatSlots, &response.MessageReceivePreference); err != nil {
 		return response, err
 	}
 	ossCfg := s.ossConfigFromSettings(ctx)
-	var err error
-	response.AvatarURL, err = s.resolveStoredOSSObjectAccessURLWithConfig(ctx, ossCfg, response.AvatarURL)
+	images, err := s.resolveStoredOSSImageURLsWithConfig(ctx, ossCfg, []string{response.AvatarURL, response.ProfileBackgroundURL})
 	if err != nil {
 		return response, err
 	}
-	response.ProfileBackgroundURL, err = s.resolveStoredOSSObjectAccessURLWithConfig(ctx, ossCfg, response.ProfileBackgroundURL)
-	if err != nil {
-		return response, err
-	}
+	response.AvatarURL, response.ProfileBackgroundURL = images[0], images[1]
 	config, err := s.profileConfigFromSettings(ctx)
 	if err != nil {
 		return response, err
 	}
 	response.SignatureMaxBytes = config.SignatureMaxBytes
-	onlineActive := s.cache.UsersOnline(ctx, []int64{userID}, time.Now(), s.cache.Config().PresenceTTL)[userID]
+	onlineActive := response.ShowOnlineStatus && s.cache.UsersOnline(ctx, []int64{userID}, time.Now(), s.cache.Config().PresenceTTL)[userID]
 	response.OnlineStatus = mapPublicOnlineVisibility(response.ShowOnlineStatus, onlineActive)
 	response.CardStatisticOptions = append([]string(nil), publicCardStatisticOptionKeys...)
 	_, permissions, err := s.resolveUserRootPermissions(ctx, userID)
 	if err != nil {
 		return response, err
 	}
-	response.MessageReceive = permissionRulesAllow(permissions, "user.message.receive")
+	response.CanChangeMessageReceive = permissionRulesAllow(permissions, "user.message.receive")
+	response.MessageReceive = receivesMessages(response.CanChangeMessageReceive, response.MessageReceivePreference)
 	response.CanUpdateAvatar = permissionRulesAllow(permissions, "user.avatar.update")
 	response.CanUseAnimatedAvatar = permissionRulesAllow(permissions, "user.avatar.animated")
 	return response, nil
@@ -465,7 +509,7 @@ func (s *Server) isAnimatedAvatarObject(ctx context.Context, objectKey string, n
 		return false, err
 	}
 	defer result.Body.Close()
-	return readAPNGAnimationControl(result.Body)
+	return readAPNGAnimationControl(io.LimitReader(result.Body, 1<<20))
 }
 
 func readAPNGAnimationControl(reader io.Reader) (bool, error) {

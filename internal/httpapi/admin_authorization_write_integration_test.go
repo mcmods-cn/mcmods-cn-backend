@@ -121,6 +121,9 @@ func TestAdminAuthorizationWritesAreTransactionalAndImmediatelyEffectiveIntegrat
 	expiresAt := time.Now().UTC().Add(90 * time.Minute).Truncate(time.Second)
 	body := fmt.Sprintf(`{"permissions":[{"code":"group.authorization_manual","allow":true,"expiresAt":%q,"source":"manual"},{"code":"test.manual_allow","allow":true,"expiresAt":%q,"source":"manual"}]}`,
 		expiresAt.Format(time.RFC3339), expiresAt.Format(time.RFC3339))
+	base := testGrantVersion(t, ctx, pool, targetPublicID)
+	withBase := func(version int64, body string) string { return fmt.Sprintf(`{"version":%d,`, version) + body[1:] }
+	body = withBase(base, body)
 	counter.queries.Store(0)
 	response := invokeAdminAuthorizationRoute(ctx, server, operatorClaims, http.MethodPut,
 		"/api/v1/admin/users/"+targetPublicID+"/permissions", body)
@@ -173,7 +176,7 @@ func TestAdminAuthorizationWritesAreTransactionalAndImmediatelyEffectiveIntegrat
 
 	rejected := invokeAdminAuthorizationRoute(ctx, server, operatorClaims, http.MethodPut,
 		"/api/v1/admin/users/"+targetPublicID+"/permissions",
-		`{"permissions":[{"code":"group.authorization_manual","allow":false}]}`)
+		withBase(testGrantVersion(t, ctx, pool, targetPublicID), `{"permissions":[{"code":"group.authorization_manual","allow":false}]}`))
 	if rejected.Code != http.StatusBadRequest {
 		t.Fatalf("group allow=false status=%d body=%s", rejected.Code, rejected.Body.String())
 	}
@@ -184,7 +187,7 @@ func TestAdminAuthorizationWritesAreTransactionalAndImmediatelyEffectiveIntegrat
 	}
 	failedAudit := invokeAdminAuthorizationRoute(ctx, server, operatorClaims, http.MethodPut,
 		"/api/v1/admin/users/"+targetPublicID+"/permissions",
-		`{"permissions":[{"code":"test.rollback","allow":true,"source":"manual"}]}`)
+		withBase(testGrantVersion(t, ctx, pool, targetPublicID), `{"permissions":[{"code":"test.rollback","allow":true,"source":"manual"}]}`))
 	if failedAudit.Code != http.StatusInternalServerError {
 		t.Fatalf("audit failure status=%d body=%s", failedAudit.Code, failedAudit.Body.String())
 	}
@@ -218,8 +221,12 @@ func TestAdminAuthorizationWritesAreTransactionalAndImmediatelyEffectiveIntegrat
 			t.Fatalf("role create status=%d body=%s", created.Code, created.Body.String())
 		}
 	}
+	var roleVersion int64
+	if err := pool.QueryRow(ctx, `select edit_revision from roles where code='authorization_parent'`).Scan(&roleVersion); err != nil {
+		t.Fatal(err)
+	}
 	cycle := invokeAdminAuthorizationRoute(ctx, server, operatorClaims, http.MethodPut, "/api/v1/admin/roles/authorization_parent",
-		`{"name":"Parent","parents":["authorization_child"],"permissionEntries":[]}`)
+		withBase(roleVersion, `{"confirmClear":true,"name":"Parent","parents":["authorization_child"],"permissionEntries":[]}`))
 	if cycle.Code != http.StatusBadRequest {
 		t.Fatalf("role cycle status=%d body=%s", cycle.Code, cycle.Body.String())
 	}
@@ -266,14 +273,25 @@ func TestAdminAuthorizationWritesAreTransactionalAndImmediatelyEffectiveIntegrat
 		go func(index int) {
 			defer wait.Done()
 			responses[index] = invokeAdminAuthorizationRoute(ctx, server, operatorClaims, http.MethodPut,
-				"/api/v1/admin/users/"+targetPublicID+"/permissions", concurrentBodies[index])
+				"/api/v1/admin/users/"+targetPublicID+"/permissions", withBase(afterPermissionVersion, concurrentBodies[index]))
 		}(index)
 	}
 	wait.Wait()
-	for index, concurrentResponse := range responses {
-		if concurrentResponse.Code != http.StatusOK {
-			t.Fatalf("concurrent write %d status=%d body=%s", index, concurrentResponse.Code, concurrentResponse.Body.String())
-		}
+	winner := 0
+	if responses[1].Code == 200 {
+		winner = 1
+	}
+	if responses[winner].Code != 200 || responses[1-winner].Code != 409 || !strings.Contains(responses[1-winner].Body.String(), "GRANTS_CONFLICT") {
+		t.Fatalf("concurrent writes %d %s / %d %s", responses[0].Code, responses[0].Body, responses[1].Code, responses[1].Body)
+	}
+	current := testGrantVersion(t, ctx, pool, targetPublicID)
+	same := invokeAdminAuthorizationRoute(ctx, server, operatorClaims, http.MethodPut, "/api/v1/admin/users/"+targetPublicID+"/permissions", withBase(current, concurrentBodies[winner]))
+	if same.Code != 200 || testGrantVersion(t, ctx, pool, targetPublicID) != current {
+		t.Fatalf("no-op changed grants: %d %s", same.Code, same.Body)
+	}
+	retry := invokeAdminAuthorizationRoute(ctx, server, operatorClaims, http.MethodPut, "/api/v1/admin/users/"+targetPublicID+"/permissions", withBase(current, concurrentBodies[1-winner]))
+	if retry.Code != 200 {
+		t.Fatalf("fresh retry: %d %s", retry.Code, retry.Body)
 	}
 	var concurrentA, concurrentB int
 	if err = pool.QueryRow(ctx, `select
@@ -290,7 +308,7 @@ func TestAdminAuthorizationWritesAreTransactionalAndImmediatelyEffectiveIntegrat
 	redisServer.Close()
 	cacheFailure := invokeAdminAuthorizationRoute(ctx, server, operatorClaims, http.MethodPut,
 		"/api/v1/admin/users/"+targetPublicID+"/permissions",
-		`{"permissions":[{"code":"test.cache_failure","allow":true,"source":"manual"}]}`)
+		withBase(testGrantVersion(t, ctx, pool, targetPublicID), `{"permissions":[{"code":"test.cache_failure","allow":true,"source":"manual"}]}`))
 	if cacheFailure.Code != http.StatusServiceUnavailable ||
 		!strings.Contains(cacheFailure.Body.String(), `"code":"SECURITY_VERSION_REFRESH_FAILED"`) ||
 		!strings.Contains(cacheFailure.Body.String(), `"committed":true`) {
@@ -332,4 +350,17 @@ func invokeAdminAuthorizationRoute(
 	response := httptest.NewRecorder()
 	server.ServeHTTP(response, request)
 	return response
+}
+
+func testGrantVersion(t *testing.T, ctx context.Context, db databaseQuery, id string) int64 {
+	t.Helper()
+	var version int64
+	if err := db.QueryRow(ctx, `select permission_version from users where public_id=$1`, id).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	return version
+}
+func testGrantClear(t *testing.T, ctx context.Context, db databaseQuery, id string) string {
+	t.Helper()
+	return fmt.Sprintf(`{"version":%d,"confirmClear":true,"permissions":[]}`, testGrantVersion(t, ctx, db, id))
 }

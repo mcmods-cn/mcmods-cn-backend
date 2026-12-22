@@ -39,18 +39,11 @@ func TestShowcaseQueriesReleaseSingleConnectionBeforeResolvingImagesIntegration(
 		}
 	}()
 	server := &Server{db: pool}
-	for _, test := range []struct {
-		name string
-		load func(context.Context, int64) ([]userShowcaseItem, error)
-	}{
-		{"claimed authors", server.loadUserClaimedAuthors},
-		{"projects", server.loadUserShowcaseProjects},
-		{"uploads", server.loadUserShowcaseUploads},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+	for _, section := range []string{"claimedAuthors", "developerProjects", "editorProjects", "uploads", "posts"} {
+		t.Run(section, func(t *testing.T) {
 			queryCtx, queryCancel := context.WithTimeout(ctx, 2*time.Second)
 			defer queryCancel()
-			if _, err := test.load(queryCtx, 123456); err != nil {
+			if _, err := server.showcasePage(queryCtx, 123456, section, userPageCursor{}, 20); err != nil {
 				t.Fatalf("single-connection showcase failed: %v", err)
 			}
 			if err := queryCtx.Err(); err != nil {

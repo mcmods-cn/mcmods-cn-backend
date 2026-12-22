@@ -36,13 +36,11 @@ const (
 	yggdrasilUserAgentMax    = 512
 	yggdrasilIssuesPerMinute = 60
 	yggdrasilLoginPermission = "skin.launcher.login"
-	yggdrasilPasswordWorkers = 8
 )
 
 var (
 	yggdrasilUnsignedUUIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	yggdrasilTextureHashPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	yggdrasilPasswordSlots       = make(chan struct{}, yggdrasilPasswordWorkers)
 )
 
 type yggdrasilService struct {
@@ -146,10 +144,10 @@ func validateYggdrasilEndpoint(raw, label string, production bool) error {
 }
 
 func validateYggdrasilLimits(tokenTTL, joinTTL time.Duration, maxTokens int, textureMaxBytes int64) error {
-	if tokenTTL < time.Minute || tokenTTL > 30*24*time.Hour {
-		return errors.New("yggdrasil token TTL must be between 1 minute and 30 days")
+	if tokenTTL%time.Hour != 0 || tokenTTL < time.Hour || tokenTTL > 30*24*time.Hour {
+		return errors.New("yggdrasil token TTL must be between 1 hour and 30 days")
 	}
-	if joinTTL < 5*time.Second || joinTTL > 5*time.Minute {
+	if joinTTL%time.Second != 0 || joinTTL < 5*time.Second || joinTTL > 5*time.Minute {
 		return errors.New("yggdrasil join TTL must be between 5 seconds and 5 minutes")
 	}
 	if maxTokens < 1 || maxTokens > 100 {
@@ -162,29 +160,8 @@ func validateYggdrasilLimits(tokenTTL, joinTTL time.Duration, maxTokens int, tex
 }
 
 func parseYggdrasilTrustedProxies(values []string) ([]*net.IPNet, error) {
-	result := make([]*net.IPNet, 0, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		if ip := net.ParseIP(value); ip != nil {
-			bits := 128
-			if ip.To4() != nil {
-				bits = 32
-			}
-			result = append(result, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
-			continue
-		}
-		_, network, err := net.ParseCIDR(value)
-		if err != nil {
-			return nil, fmt.Errorf("invalid Yggdrasil trusted proxy CIDR %q", value)
-		}
-		result = append(result, network)
-	}
-	return result, nil
+	return config.TrustedNetworks(values)
 }
-
 func yggdrasilServiceFromPrivateKey(key *rsa.PrivateKey) *yggdrasilService {
 	if key == nil {
 		return &yggdrasilService{disabledReason: errors.New("nil Yggdrasil private key")}
@@ -407,55 +384,19 @@ func yggdrasilBearerToken(r *http.Request) string {
 	return token
 }
 
-func (s *Server) yggdrasilUserAllowed(ctx context.Context, userID int64) bool {
-	return userID > 0 && s.userHasPermission(ctx, userID, yggdrasilLoginPermission)
+func (s *Server) yggdrasilUserAllowed(ctx context.Context, userID int64) (bool, error) {
+	_, rules, err := s.resolveUserRootPermissions(ctx, userID)
+	return userID > 0 && launcherRulesAllow(rules), err
 }
 
 func (s *Server) yggdrasilClientLocation(r *http.Request) clientLocation {
 	peer := normalizeIPAddress(remoteIP(r.RemoteAddr))
-	parsedPeer := net.ParseIP(peer)
+
 	_, service := s.yggdrasilRequestSettings(r.Context())
-	if service == nil || parsedPeer == nil || !service.isTrustedProxy(parsedPeer) {
+	if service == nil || !networkContainsIP(service.trustedProxies, peer) {
 		return clientLocation{IP: peer}
 	}
 	return requestClientLocationFromProxy(r, peer, service.trustedProxies)
-}
-
-func (service *yggdrasilService) isTrustedProxy(ip net.IP) bool {
-	if service == nil || ip == nil {
-		return false
-	}
-	for _, network := range service.trustedProxies {
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
-}
-
-func verifyYggdrasilPassword(ctx context.Context, password, encoded string) (bool, bool) {
-	select {
-	case yggdrasilPasswordSlots <- struct{}{}:
-		defer func() { <-yggdrasilPasswordSlots }()
-	case <-ctx.Done():
-		return false, false
-	default:
-		return false, false
-	}
-	return security.VerifyPassword(password, encoded), true
-}
-
-func hashYggdrasilPassword(ctx context.Context, password string) (string, bool, error) {
-	select {
-	case yggdrasilPasswordSlots <- struct{}{}:
-		defer func() { <-yggdrasilPasswordSlots }()
-	case <-ctx.Done():
-		return "", false, ctx.Err()
-	default:
-		return "", false, nil
-	}
-	hash, err := security.HashPassword(password)
-	return hash, true, err
 }
 
 func boundedYggdrasilUserAgent(r *http.Request) string {

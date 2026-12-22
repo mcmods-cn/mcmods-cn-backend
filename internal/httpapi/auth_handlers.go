@@ -34,6 +34,7 @@ var reservedUsernames = map[string]struct{}{
 }
 
 type registerRequest struct {
+	RegistrationToken        string `json:"registrationToken"`
 	Username                 string `json:"username"`
 	Email                    string `json:"email"`
 	Code                     string `json:"code"`
@@ -76,7 +77,7 @@ type authenticatedUserResponse struct {
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
@@ -93,7 +94,13 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 	req.PreferredContentLanguage = normalizeContentLocale(defaultString(strings.TrimSpace(req.PreferredContentLanguage), "zh-CN"))
 	req.SecondaryContentLanguage = normalizeContentLocale(defaultString(strings.TrimSpace(req.SecondaryContentLanguage), "en-US"))
-	req.PreferredUILanguage = normalizeContentLocale(defaultString(strings.TrimSpace(req.PreferredUILanguage), "en-US"))
+	req.PreferredUILanguage = normalizeContentLocale(defaultString(strings.TrimSpace(req.PreferredUILanguage), "zh-CN"))
+	switch req.PreferredUILanguage {
+	case "zh-CN", "zh-TW", "en-US", "ja-JP", "fr-FR", "de-DE", "es-ES", "ru-RU":
+	default:
+		writeAPIError(w, 400, "INVALID_UI_LANGUAGE", "界面语言无效", 0, map[string]string{"field": "preferredUILanguage"})
+		return
+	}
 	if !validContentLocaleTag(req.PreferredContentLanguage) || !isEditableContentLocale(req.SecondaryContentLanguage) {
 		writeError(w, http.StatusBadRequest, "content language preference is invalid")
 		return
@@ -106,12 +113,12 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "邮箱格式不正确")
 		return
 	}
-	if !verificationCodePattern.MatchString(req.Code) {
+	if (req.RegistrationToken == "" && !verificationCodePattern.MatchString(req.Code)) || (req.RegistrationToken != "" && (req.Code != "" || len(req.RegistrationToken) != 32)) {
 		writeError(w, http.StatusBadRequest, "邮箱验证码格式不正确")
 		return
 	}
 	if !security.ValidPasswordLength(req.Password) {
-		writeError(w, http.StatusBadRequest, "密码长度需要在 8 到 1024 字节之间")
+		writeAPIError(w, 400, "INVALID_PASSWORD_LENGTH", "密码长度需要在 8 到 1024 字节之间", 0, map[string]any{"minBytes": security.MinPasswordBytes, "maxBytes": security.MaxPasswordBytes})
 		return
 	}
 	if len(req.Country) > 64 {
@@ -122,15 +129,25 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	location := s.requestClientLocation(r)
 	limit := s.registrationRateLimit(r.Context(), location.IP, r.Header.Get("X-Client-ID"))
 	if !limit.Allowed {
-		writeRateLimitError(w, limit, "auth_rate_limited", "too many registration requests; please try again later")
+		writeRateLimitError(w, limit, "auth_rate_limited", "注册过于频繁，请稍后重试")
 		return
 	}
-	codeID, err := verifiedEmailCodeID(r.Context(), s.db, req.Email, "register", req.Code)
+	var codeID int64
+	var err error
+	if req.RegistrationToken != "" {
+		err = s.db.QueryRow(r.Context(), `select id from email_verification_codes where email=$1 and purpose='handoff' and code_hash=$2 and delivery='delivered' and consumed_at is null and expires_at>clock_timestamp()`, req.Email, proofDigest(req.RegistrationToken)).Scan(&codeID)
+	} else {
+		codeID, err = verifiedEmailCodeID(r.Context(), s.db, req.Email, "register", req.Code)
+	}
 	if err != nil {
 		writeEmailCodeError(w, err)
 		return
 	}
-	passwordHash, err := security.HashPassword(req.Password)
+	passwordHash, acquired, err := hashCredential(r.Context(), req.Password)
+	if !acquired {
+		writeCredentialBusy(w)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "密码处理失败")
 		return
@@ -170,7 +187,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	).Scan(&user.ID, &user.PublicID, &user.Username, &user.Email, &user.EmailVerified, &user.Status, &user.CreatedAt, &user.LastLoginAt, &user.authVersion)
 	if err != nil {
 		if isUniqueViolation(err) {
-			writeError(w, http.StatusConflict, "用户名或邮箱已被占用")
+			writeAPIError(w, 409, "REGISTRATION_CONFLICT", "用户名或邮箱已被占用", 0, nil)
 		} else {
 			writeError(w, http.StatusInternalServerError, "注册失败")
 		}
@@ -193,7 +210,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 	grants := resolved[user.ID]
 	authenticatedUser := authenticatedResponse(user.User, versions, grants.Roles, grants.Permissions)
-	session, err := s.issueToken(r.Context(), tx, user)
+	session, err := s.issueToken(r.Context(), tx, user, loginEvidence{req.Email, location, r.UserAgent(), "register"})
 	if err != nil {
 		writeSessionIssueError(w, err)
 		return
@@ -207,23 +224,23 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
 	account := strings.TrimSpace(req.Account)
-	if account == "" || len(account) > 320 || len(req.Password) > security.MaxPasswordBytes {
-		writeError(w, http.StatusBadRequest, "账号或密码格式不正确")
+	if account == "" || strings.ContainsRune(account, 0) || len(account) > 320 || len(req.Password) > security.MaxPasswordBytes {
+		writeAPIError(w, 400, "INVALID_LOGIN_INPUT", "账号或密码格式不正确", 0, nil)
 		return
 	}
 	location := s.requestClientLocation(r)
 	limit := s.authAttemptRateLimit(r.Context(), account, location.IP, r.Header.Get("X-Client-ID"))
 	if !limit.Allowed {
-		writeRateLimitError(w, limit, "auth_rate_limited", "too many login attempts; please try again later")
+		writeRateLimitError(w, limit, "auth_rate_limited", "登录尝试过于频繁，请稍后重试")
 		return
 	}
 	if req.AccountType != "" && req.AccountType != "username" && req.AccountType != "email" && req.AccountType != "publicId" {
-		writeError(w, http.StatusBadRequest, "账号标识类型不正确")
+		writeAPIError(w, 400, "INVALID_ACCOUNT_TYPE", "账号标识类型不正确", 0, nil)
 		return
 	}
 	user, passwordHash, err := s.findUserForLogin(r.Context(), account, req.AccountType)
@@ -232,39 +249,45 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		passwordHash = loginDummyPasswordHash
 	} else if err != nil {
 		log.Print(database.RedactedError("login account lookup", err))
-		writeError(w, http.StatusInternalServerError, "登录服务暂时不可用")
+		writeAPIError(w, 503, "AUTH_UNAVAILABLE", "登录服务暂时不可用", 1, nil)
 		return
 	}
-	passwordMatches := security.VerifyPassword(req.Password, passwordHash)
-	if !userFound || !passwordMatches {
+	localCredential := userFound && strings.HasPrefix(passwordHash, "argon2id$")
+	if !localCredential {
+		passwordHash = loginDummyPasswordHash
+	}
+	passwordMatches, acquired := verifyCredential(r.Context(), req.Password, passwordHash)
+	if !acquired {
+		writeCredentialBusy(w)
+		return
+	}
+	if !localCredential || !passwordMatches {
 		s.recordLogin(r.Context(), nil, account, location, r.UserAgent(), false, "invalid_credentials")
-		writeError(w, http.StatusUnauthorized, "账号或密码不正确")
+		writeAPIError(w, 401, "INVALID_CREDENTIALS", "账号或密码不正确", 0, map[string]any{"accountTypes": []string{"username", "email", "publicId"}})
 		return
 	}
 	if user.Status != "active" {
 		s.recordLogin(r.Context(), &user.ID, account, location, r.UserAgent(), false, "disabled")
-		writeError(w, http.StatusForbidden, "账号已被禁用")
+		writeAPIError(w, 403, "ACCOUNT_DISABLED", "账号已被禁用", 0, nil)
 		return
 	}
 
 	authenticatedUser, err := s.authenticatedUser(r.Context(), user.User)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to resolve user permissions")
+		writeAPIError(w, 503, "AUTH_UNAVAILABLE", "暂时无法读取账号权限", 1, nil)
 		return
 	}
-	session, err := s.issueToken(r.Context(), s.db, user)
+	session, err := s.issueToken(r.Context(), s.db, user, loginEvidence{account, location, r.UserAgent(), "password"})
 	if err != nil {
 		writeSessionIssueError(w, err)
 		return
 	}
-	_, _ = s.db.Exec(r.Context(), `update users set last_login_at = now(), updated_at = now() where id = $1`, user.ID)
-	s.recordLogin(r.Context(), &user.ID, account, location, r.UserAgent(), true, "")
 	s.writeLoginResult(w, r, http.StatusOK, session, authenticatedUser)
 }
 
 func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 	var req emailCodeRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
@@ -273,8 +296,11 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 	if req.Purpose == "" {
 		req.Purpose = "login"
 	}
-	if req.Purpose != "login" && req.Purpose != "register" {
-		writeError(w, http.StatusBadRequest, "unsupported verification-code purpose")
+	if r.URL.Path == "/api/v1/auth/password/forgot" {
+		req.Purpose = "reset"
+	}
+	if req.Purpose != "login" && req.Purpose != "register" && req.Purpose != "reset" {
+		writeAPIError(w, 400, "INVALID_CODE_PURPOSE", "不支持该验证码用途", 0, nil)
 		return
 	}
 	if !validEmailAddress(req.Email) {
@@ -284,27 +310,19 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 	location := s.requestClientLocation(r)
 	limit := s.emailCodeRateLimit(r.Context(), req.Email, req.Purpose, location.IP, r.Header.Get("X-Client-ID"))
 	if !limit.Allowed {
-		writeRateLimitError(w, limit, "auth_rate_limited", "too many verification-code requests; please try again later")
+		writeRateLimitError(w, limit, "auth_rate_limited", "发码过于频繁，请稍后重试")
 		return
 	}
-	if req.Purpose == "register" {
-		var exists bool
-		if err := s.db.QueryRow(r.Context(), `select exists(select 1 from users where lower(email)=lower($1))`, req.Email).Scan(&exists); err != nil {
-			writeError(w, http.StatusInternalServerError, "邮箱检查失败")
-			return
-		}
-		if exists {
-			writeError(w, http.StatusConflict, "该邮箱已被注册")
-			return
-		}
-	}
-
 	code, err := randomCode()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "验证码生成失败")
 		return
 	}
-	codeHash, err := security.HashCode(code)
+	codeHash, acquired, err := hashCredential(r.Context(), code)
+	if !acquired {
+		writeCredentialBusy(w)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "验证码处理失败")
 		return
@@ -324,41 +342,47 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 
 	subject := "Mcmods-cn 登录验证码"
 	if req.Purpose == "register" {
-		subject = "Mcmods-cn 注册验证码"
+		subject = "Mcmods-cn 注册验证码（如已注册，请使用登录入口）"
+	} else if req.Purpose == "reset" {
+		subject = "Mcmods-cn 重设密码验证码"
 	}
 	body := fmt.Sprintf("你的验证码是：%s\n\n验证码 10 分钟内有效。如果不是你本人操作，请忽略这封邮件。", code)
 	active, err := s.activeMailer(r.Context())
 	if err == nil {
 		err = active.Send(req.Email, subject, body)
 	}
-	if err != nil {
-		_, _ = s.db.Exec(r.Context(), `update email_verification_codes set consumed_at=now() where id=$1`, codeID)
-		writeError(w, http.StatusServiceUnavailable, "验证码已生成，但邮件服务尚未配置或发送失败")
+	remaining, settleErr := s.settleVerification(r.Context(), codeID, err == nil)
+	if err != nil || settleErr != nil || remaining < 1 {
+		deliveryFailures.Add(1)
+		if settleErr != nil {
+			log.Print(database.RedactedError("settle email verification", settleErr))
+		}
+		writeAPIError(w, 503, "EMAIL_DELIVERY_FAILED", "验证码投递未完成", 30, nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "expiresInSeconds": 600})
+	writeJSON(w, 200, map[string]any{"sent": true, "expiresInSeconds": remaining, "resendAfterSeconds": 30})
 }
 
 func (s *Server) emailLogin(w http.ResponseWriter, r *http.Request) {
 	var req emailLoginRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
 	req.Email = normalizeEmail(req.Email)
 	req.Code = strings.TrimSpace(req.Code)
 	location := s.requestClientLocation(r)
+	limit := s.authAttemptRateLimit(r.Context(), req.Email, location.IP, r.Header.Get("X-Client-ID"))
+	if !limit.Allowed {
+		writeRateLimitError(w, limit, "auth_rate_limited", "登录尝试过于频繁，请稍后重试")
+		return
+	}
 	if !validEmailAddress(req.Email) || !verificationCodePattern.MatchString(req.Code) {
-		s.recordLogin(r.Context(), nil, req.Email, location, r.UserAgent(), false, "invalid_email_code_format")
-		writeError(w, http.StatusUnauthorized, "验证码不正确或已过期")
+		s.recordLogin(r.Context(), nil, "invalid:"+authRateDigest(req.Email), location, r.UserAgent(), false, "invalid_email_code_format")
+		writeAPIError(w, 401, "INVALID_EMAIL_CODE", "验证码不正确或已过期", 0, nil)
 		return
 	}
 
-	limit := s.authAttemptRateLimit(r.Context(), req.Email, location.IP, r.Header.Get("X-Client-ID"))
-	if !limit.Allowed {
-		writeRateLimitError(w, limit, "auth_rate_limited", "too many login attempts; please try again later")
-		return
-	}
 	codeID, err := verifiedEmailCodeID(r.Context(), s.db, req.Email, "login", req.Code)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errInvalidEmailVerificationCode) {
@@ -369,31 +393,36 @@ func (s *Server) emailLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := s.findUserByEmail(r.Context(), req.Email)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusServiceUnavailable, "登录服务暂时不可用")
+		writeAPIError(w, 503, "AUTH_UNAVAILABLE", "登录服务暂时不可用", 1, nil)
 		return
 	}
-	if errors.Is(err, pgx.ErrNoRows) || user.Status != "active" {
-		if claimErr := claimVerifiedEmailCode(r.Context(), s.db, codeID); claimErr != nil {
-			writeEmailCodeError(w, claimErr)
+	if errors.Is(err, pgx.ErrNoRows) {
+		token, err := s.registrationHandoff(r.Context(), codeID, req.Email)
+		if err != nil {
+			writeEmailCodeError(w, err)
 			return
 		}
-		if errors.Is(err, pgx.ErrNoRows) {
-			s.recordLogin(r.Context(), nil, req.Email, location, r.UserAgent(), false, "email_not_registered")
-			writeError(w, http.StatusNotFound, "该邮箱尚未注册")
-		} else {
-			s.recordLogin(r.Context(), &user.ID, req.Email, location, r.UserAgent(), false, "disabled")
-			writeError(w, http.StatusForbidden, "账号已被禁用")
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeAPIError(w, 404, "REGISTRATION_REQUIRED", "请确认注册", 0, map[string]any{"registrationToken": token, "expiresInSeconds": 300})
+		return
+	}
+	if user.Status != "active" {
+		if err = claimVerifiedEmailCode(r.Context(), s.db, codeID); err != nil {
+			writeEmailCodeError(w, err)
+			return
 		}
+		s.recordLogin(r.Context(), &user.ID, req.Email, location, r.UserAgent(), false, "disabled")
+		writeAPIError(w, 403, "ACCOUNT_DISABLED", "账号已被禁用", 0, nil)
 		return
 	}
 	authenticatedUser, err := s.authenticatedUser(r.Context(), user.User)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "failed to resolve user permissions")
+		writeAPIError(w, 503, "AUTH_UNAVAILABLE", "暂时无法读取账号权限", 1, nil)
 		return
 	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "登录服务暂时不可用")
+		writeAPIError(w, 503, "AUTH_UNAVAILABLE", "登录服务暂时不可用", 1, nil)
 		return
 	}
 	defer tx.Rollback(r.Context())
@@ -401,38 +430,42 @@ func (s *Server) emailLogin(w http.ResponseWriter, r *http.Request) {
 		writeEmailCodeError(w, err)
 		return
 	}
-	session, err := s.issueToken(r.Context(), tx, user)
+	session, err := s.issueToken(r.Context(), tx, user, loginEvidence{req.Email, location, r.UserAgent(), "email_code"})
 	if err != nil {
 		writeSessionIssueError(w, err)
 		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "登录服务暂时不可用")
+		writeAPIError(w, 503, "AUTH_UNAVAILABLE", "登录服务暂时不可用", 1, nil)
 		return
 	}
-	_, _ = s.db.Exec(r.Context(), `update users set last_login_at = now(), updated_at = now() where id = $1`, user.ID)
-	s.recordLogin(r.Context(), &user.ID, req.Email, location, r.UserAgent(), true, "email_code")
 	s.writeLoginResult(w, r, http.StatusOK, session, authenticatedUser)
 }
 
 func writeEmailCodeError(w http.ResponseWriter, err error) {
-	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errInvalidEmailVerificationCode) {
-		writeError(w, http.StatusUnauthorized, "验证码不正确或已过期")
+	if errors.Is(err, errCredentialBusy) {
+		writeCredentialBusy(w)
 		return
 	}
-	writeError(w, http.StatusServiceUnavailable, "邮箱验证服务暂时不可用")
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errInvalidEmailVerificationCode) {
+		writeAPIError(w, 401, "INVALID_EMAIL_CODE", "验证码不正确或已过期", 0, nil)
+		return
+	}
+	writeAPIError(w, 503, "AUTH_UNAVAILABLE", "邮箱验证服务暂时不可用", 1, nil)
 }
 
 func verifiedEmailCodeID(ctx context.Context, db databaseQuery, email, purpose, code string) (int64, error) {
 	var codeID int64
 	var codeHash string
-	err := db.QueryRow(ctx, `select id, code_hash from email_verification_codes
-		where email=$1 and purpose=$2 and consumed_at is null and expires_at>clock_timestamp()
-		order by id desc limit 1`, email, purpose).Scan(&codeID, &codeHash)
+	err := db.QueryRow(ctx, `select id,code_hash from (select * from email_verification_codes
+ where email=$1 and purpose=$2 and delivery='delivered' order by id desc limit 1) latest
+ where consumed_at is null and expires_at>clock_timestamp()`, normalizeEmail(email), purpose).Scan(&codeID, &codeHash)
 	if err != nil {
 		return 0, err
 	}
-	if !security.VerifyCode(code, codeHash) {
+	if ok, acquired := verifyCredential(ctx, code, codeHash); !acquired {
+		return 0, errCredentialBusy
+	} else if !ok {
 		return 0, errInvalidEmailVerificationCode
 	}
 	return codeID, nil
@@ -442,7 +475,8 @@ func claimVerifiedEmailCode(ctx context.Context, db databaseQuery, id int64) err
 	// Check wall time after acquiring the row, even if another claimant held it past expiry.
 	var claimed int64
 	return db.QueryRow(ctx, `with candidate as materialized (
-			select id,expires_at from email_verification_codes where id=$1 and consumed_at is null for update
+			select id,expires_at from email_verification_codes where id=$1 and consumed_at is null and delivery='delivered'
+ and not exists(select from email_verification_codes newer where newer.email=email_verification_codes.email and newer.purpose=email_verification_codes.purpose and newer.delivery='delivered' and newer.id>$1) for update
 		) update email_verification_codes e set consumed_at=clock_timestamp() from candidate c
 		where e.id=c.id and c.expires_at>clock_timestamp() returning e.id`, id).Scan(&claimed)
 }
@@ -458,11 +492,8 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "用户不存在")
 		return
 	}
-	authenticatedUser, err := s.authenticatedUser(r.Context(), user)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to resolve user permissions")
-		return
-	}
+	user.AvatarURL = s.loginAvatar(r.Context(), user.AvatarURL)
+	authenticatedUser := authenticatedResponse(user, permissionVersions{claims.PermissionVersion, claims.RBACVersion, claims.ProjectACLVersion}, claims.RoleCodes, claims.PermissionRules)
 	setPermissionVersionHeaders(w, authenticatedUser.PermissionVersion, authenticatedUser.RBACVersion, authenticatedUser.ProjectACLVersion)
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, struct {
@@ -507,7 +538,7 @@ func (s *Server) logoutIfCurrent(w http.ResponseWriter, r *http.Request) {
 	var condition struct {
 		SessionMarker string `json:"sessionMarker"`
 	}
-	if r.Body == nil || decodeJSON(r, &condition) != nil || strings.TrimSpace(condition.SessionMarker) == "" {
+	if r.Body == nil || decodeAuthJSON(r, &condition) != nil || strings.TrimSpace(condition.SessionMarker) == "" {
 		writeError(w, http.StatusBadRequest, "a session marker is required")
 		return
 	}
@@ -541,26 +572,31 @@ func (s *Server) finishLogout(w http.ResponseWriter, r *http.Request, expireCook
 		writeError(w, http.StatusServiceUnavailable, "logout is temporarily unavailable")
 		return
 	}
-	if !s.requireSecurityVersionRefresh(w, r, "logout", claims.Subject,
-		s.revokeSessionCache(r.Context(), claims)) {
-		return
-	}
-	s.cache.RemoveUserPresence(r.Context(), claims.Subject, hex.EncodeToString(security.SessionFingerprint(claims.SessionID)), time.Now(), s.cache.Config().PresenceTTL)
 	if expireCookie {
 		s.clearAuthSessionCookie(w, r)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+	defer cancel()
+	s.cache.RemoveUserPresence(ctx, claims.Subject, hex.EncodeToString(security.SessionFingerprint(claims.SessionID)), time.Now(), s.cache.Config().PresenceTTL)
+	refreshErr := s.revokeSessionCache(ctx, claims)
+	if refreshErr != nil {
+		refreshErr = s.revokeSessionCache(ctx, claims)
+	}
+	if !s.requireSecurityVersionRefresh(w, r, "logout", claims.Subject, refreshErr) {
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func writeSessionIssueError(w http.ResponseWriter, err error) {
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusUnauthorized, "账号状态已变化，请重新登录")
+		writeAPIError(w, 401, "AUTH_ACCOUNT_CHANGED", "账号状态已变化，请重新登录", 0, nil)
 		return
 	}
-	writeError(w, http.StatusServiceUnavailable, "生成登录凭证失败")
+	writeAPIError(w, 503, "AUTH_UNAVAILABLE", "生成登录凭证失败", 1, nil)
 }
 
-func (s *Server) issueToken(ctx context.Context, db databaseQuery, user loginAccount) (issuedAuthSession, error) {
+func (s *Server) issueToken(ctx context.Context, db databaseQuery, user loginAccount, audit ...loginEvidence) (issuedAuthSession, error) {
 	claims, err := security.NewClaims(user.PublicID, user.Username, user.Email, user.authVersion, s.cfg.JWTTTL)
 	if err != nil {
 		return issuedAuthSession{}, err
@@ -569,14 +605,26 @@ func (s *Server) issueToken(ctx context.Context, db databaseQuery, user loginAcc
 	if err != nil {
 		return issuedAuthSession{}, err
 	}
-	// Bind the session to the account revision that supplied the credential proof.
+	var evidence loginEvidence
+	if len(audit) > 0 {
+		evidence = audit[0]
+	}
 	var inserted bool
-	err = db.QueryRow(ctx, `with current_account as materialized (
-			select id,auth_version from users where id=$2 and auth_version=$3 and status='active' for share
-		) insert into auth_sessions(session_hash,user_id,auth_version,expires_at)
-		select $1,id,auth_version,$4 from current_account returning true`,
-		security.SessionFingerprint(claims.SessionID), user.ID, user.authVersion, time.Unix(claims.ExpiresAt, 0)).Scan(&inserted)
+	err = db.QueryRow(ctx, `with current_account as (
+ update users set last_login_at=clock_timestamp(),updated_at=clock_timestamp() where id=$2 and auth_version=$3 and status='active' returning id,auth_version
+ ), session as (
+ insert into auth_sessions(session_hash,user_id,auth_version,expires_at)
+ select $1,id,auth_version,$4 from current_account returning user_id
+ ) insert into user_login_logs(user_id,account,ip,country_code,city,user_agent,success,reason)
+ select user_id,$5,$6,$7,$8,$9,true,$10 from session returning true`,
+		security.SessionFingerprint(claims.SessionID), user.ID, user.authVersion, time.Unix(claims.ExpiresAt, 0),
+		truncateValidUTF8(strings.ReplaceAll(evidence.account, "\x00", ""), 320), evidence.location.IP, evidence.location.CountryCode, evidence.location.City, boundedUserAgent(evidence.agent), evidence.reason).Scan(&inserted)
 	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			loginUpdateFailures.Add(1)
+			loginAuditFailures.Add(1)
+			log.Print(database.RedactedError("atomic login", err))
+		}
 		return issuedAuthSession{}, err
 	}
 	return issuedAuthSession{token: token, marker: browserSessionMarker(claims.SessionID)}, nil
@@ -640,14 +688,11 @@ func (s *Server) authenticatedUser(ctx context.Context, user domain.User) (authe
 	if err != nil {
 		return authenticatedUserResponse{}, err
 	}
-	roleCodes, permissionRules, err := s.resolveUserRootPermissionsAtVersion(ctx, user.ID, versions)
+	roleCodes, permissionRules, err := s.currentPermissionSnapshot(ctx, user.ID, &versions)
 	if err != nil {
 		return authenticatedUserResponse{}, err
 	}
-	user.AvatarURL, err = s.resolveStoredOSSObjectAccessURL(ctx, user.AvatarURL)
-	if err != nil {
-		return authenticatedUserResponse{}, err
-	}
+	user.AvatarURL = s.loginAvatar(ctx, user.AvatarURL)
 	return authenticatedResponse(user, versions, roleCodes, permissionRules), nil
 }
 
@@ -660,19 +705,23 @@ func authenticatedResponse(user domain.User, versions permissionVersions, roleCo
 }
 
 func (s *Server) recordLogin(ctx context.Context, userID *int64, account string, location clientLocation, userAgent string, success bool, reason string) {
-	_, _ = s.db.Exec(
+	_, err := s.db.Exec(
 		ctx,
 		`insert into user_login_logs (user_id, account, ip, country_code, city, user_agent, success, reason)
 		 values ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		userID,
-		account,
+		truncateValidUTF8(strings.ReplaceAll(account, "\x00", ""), 320),
 		location.IP,
 		location.CountryCode,
 		location.City,
-		userAgent,
+		boundedUserAgent(userAgent),
 		success,
 		reason,
 	)
+	if err != nil {
+		loginAuditFailures.Add(1)
+		log.Print(database.RedactedError("login audit", err))
+	}
 }
 
 func validateUsername(username string) error {
@@ -716,11 +765,4 @@ func randomCode() (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("%06d", value.Int64()), nil
-}
-
-func ignoreNoRows(err error) error {
-	if err == pgx.ErrNoRows {
-		return nil
-	}
-	return err
 }

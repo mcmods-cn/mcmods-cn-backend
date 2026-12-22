@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 
 	"mcmods-cn-backend/internal/querycache"
@@ -25,19 +26,37 @@ type apiResponse struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
-	markBackendResponse(w)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(apiResponse{Data: data})
+	writeEnvelope(w, status, apiResponse{Data: data})
+}
+
+var responseEncodeFailures, responseWriteFailures, requestPanics, presenceSnapshotFailures atomic.Uint64
+
+func writeEnvelope(w http.ResponseWriter, status int, value apiResponse) {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		responseEncodeFailures.Add(1)
+		status = http.StatusInternalServerError
+		w.Header().Del("Retry-After")
+		w.Header().Set("Cache-Control", "private, no-store")
+		payload = []byte(`{"error":"failed to encode response","code":"internal_error"}`)
+	}
+	writeJSONBytes(w, status, append(payload, '\n'))
 }
 
 func writeJSONBytes(w http.ResponseWriter, status int, payload []byte) {
 	markBackendResponse(w)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if status != http.StatusNoContent && status != http.StatusNotModified {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	}
 	w.WriteHeader(status)
-	_, _ = w.Write(payload) // #nosec G705 -- callers pass json.Marshal output or bytes from the JSON-only query cache.
+	if status == http.StatusNoContent || status == http.StatusNotModified {
+		return
+	}
+	if n, err := w.Write(payload); err != nil || n != len(payload) {
+		responseWriteFailures.Add(1)
+	}
 }
 
 // writeBoundedCatalogJSON marshals before writing so an oversized catalog page
@@ -78,14 +97,10 @@ func writeAPIError(w http.ResponseWriter, status int, code, message string, retr
 	if code == "" {
 		code = fmt.Sprintf("HTTP_%d", status)
 	}
-	markBackendResponse(w)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if retryAfter > 0 {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
 	}
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(apiResponse{Error: message, Code: code, RetryAfter: retryAfter, Details: details})
+	writeEnvelope(w, status, apiResponse{Error: message, Code: code, RetryAfter: retryAfter, Details: details})
 }
 
 func markBackendResponse(w http.ResponseWriter) {

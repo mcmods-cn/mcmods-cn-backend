@@ -90,13 +90,14 @@ func (s *Server) resolveSessionSubject(ctx context.Context, claims security.Clai
 }
 
 func (s *Server) revokeSessionCache(ctx context.Context, claims security.Claims) error {
+	var publishErr error
 	if s.cache != nil && s.cache.Enabled() {
 		remaining := time.Until(time.Unix(claims.ExpiresAt, 0))
 		if remaining > 0 && !s.cache.SetShared(ctx, sessionRevokedCacheKey(claims.SessionID), []byte("1"), remaining) {
-			return errors.New("publish shared session revocation failed")
+			publishErr = errors.New("publish shared session revocation failed")
 		}
 	}
-	return s.cache.DeleteShared(ctx, sessionCacheKey(claims.SessionID), sessionNegativeCacheKey(claims.SessionID))
+	return errors.Join(publishErr, s.cache.DeleteShared(ctx, sessionCacheKey(claims.SessionID), sessionNegativeCacheKey(claims.SessionID)))
 }
 
 // Transactional review callers also lock the current user and session. Realtime
@@ -147,6 +148,9 @@ func (s *Server) refreshPermissionVersion(ctx context.Context, userID int64) err
 }
 
 func (s *Server) refreshAuthVersion(ctx context.Context, userID int64) error {
+	if s.cache != nil && !s.cache.Enabled() {
+		return nil
+	}
 	var publicID string
 	if err := s.db.QueryRow(ctx, `select public_id from users where id=$1`, userID).Scan(&publicID); err != nil {
 		return err
@@ -166,12 +170,12 @@ func (s *Server) refreshSharedVersionPointer(ctx context.Context, key string, lo
 	if s == nil || s.cache == nil {
 		return errors.New("security version cache is unavailable")
 	}
+	if !s.cache.Enabled() {
+		return nil
+	}
 	version, loadErr := load()
 	if loadErr != nil {
 		return errors.Join(fmt.Errorf("load authoritative version for %s: %w", key, loadErr), s.cache.DeleteShared(ctx, key))
-	}
-	if !s.cache.Enabled() {
-		return nil
 	}
 	return s.cache.PublishSecurityVersion(ctx, key, version, 10*time.Second)
 }

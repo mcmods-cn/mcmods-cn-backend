@@ -30,6 +30,7 @@ const claimsContextKey contextKey = "claims"
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
 		token, err := authTokenFromRequest(r)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "authentication required")
@@ -62,6 +63,7 @@ func (s *Server) optionalAuth(next http.HandlerFunc) http.HandlerFunc {
 			next.ServeHTTP(w, r)
 			return
 		}
+		w.Header().Set("Cache-Control", "private, no-store")
 		token, err := authTokenFromRequest(r)
 		if err != nil {
 			s.continueOptionalAuthAsGuest(w, r, next)
@@ -103,11 +105,12 @@ func (s *Server) resolveClaimsSubject(ctx context.Context, claims *security.Clai
 	if err != nil {
 		return err
 	}
-	_, rules, err := s.resolveUserRootPermissionsAtVersion(ctx, userID, versions)
+	roles, rules, err := s.currentPermissionSnapshot(ctx, userID, &versions)
 	if err != nil {
 		return err
 	}
 	claims.Subject = userID
+	claims.RoleCodes = roles
 	claims.PermissionRules = rules
 	claims.PermissionVersion = versions.User
 	claims.RBACVersion = versions.RBAC
@@ -145,17 +148,22 @@ func requestHasAuthToken(r *http.Request) bool {
 }
 
 func (s *Server) requirePermission(permission string, next http.HandlerFunc) http.HandlerFunc {
-	// routes builds the catalogue before publishing this Server to callers.
+	return s.requireAllPermissions([]string{permission}, next)
+}
+
+func (s *Server) requireAllPermissions(permissions []string, next http.HandlerFunc) http.HandlerFunc {
 	if s.routePermissions != nil {
-		s.routePermissions = append(s.routePermissions, permission)
+		s.routePermissions = append(s.routePermissions, permissions...)
 	}
 	return s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		claims := currentClaims(r)
-		if !claimsAllow(claims, permission) {
-			writeError(w, http.StatusForbidden, "permission denied")
-			return
+		for _, permission := range permissions {
+			if !claimsAllow(claims, permission) {
+				writeError(w, http.StatusForbidden, "permission denied")
+				return
+			}
 		}
-		next.ServeHTTP(w, r)
+		next(w, r)
 	})
 }
 

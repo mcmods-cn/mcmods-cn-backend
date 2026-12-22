@@ -120,14 +120,14 @@ func TestAuditCMP004DefaultPolicyRejectRestoreRevocationAndHiddenTargetHTTPPostg
 		t.Fatal(err)
 	}
 	permissionsPath := "/api/v1/admin/users/" + reviewerPublic + "/permissions"
-	f.require(t, f.otherEditor, http.MethodPut, permissionsPath, updateUserPermissionsRequest{Permissions: []userPermissionEntry{{Code: "content.review", Allow: true}, {Code: "comment.moderate", Allow: false}}}, 200)
+	f.require(t, f.otherEditor, http.MethodPut, permissionsPath, updateUserPermissionsRequest{Version: testGrantVersion(t, f.ctx, f.db, reviewerPublic), ConfirmClear: true, Permissions: []userPermissionEntry{{Code: "content.review", Allow: true}, {Code: "comment.moderate", Allow: false}}}, 200)
 	before = auditCMP004CommentFacts(t, a, a.pendingID)
 	f.require(t, f.reviewer, http.MethodGet, "/api/v1/admin/comments/pending?status=hidden", nil, 403)
 	denied := f.require(t, f.reviewer, http.MethodPatch, reviewPath, map[string]string{"status": "restore"}, 403)
 	if !bytes.Contains(denied, []byte("comment moderator required")) || auditCMP004CommentFacts(t, a, a.pendingID) != before {
 		t.Fatal("revoked moderator restored a comment or was rejected for an unrelated reason")
 	}
-	f.require(t, f.otherEditor, http.MethodPut, permissionsPath, updateUserPermissionsRequest{Permissions: []userPermissionEntry{{Code: "content.review", Allow: true}, {Code: "comment.moderate", Allow: true}}}, 200)
+	f.require(t, f.otherEditor, http.MethodPut, permissionsPath, updateUserPermissionsRequest{Version: testGrantVersion(t, f.ctx, f.db, reviewerPublic), ConfirmClear: true, Permissions: []userPermissionEntry{{Code: "content.review", Allow: true}, {Code: "comment.moderate", Allow: true}}}, 200)
 	f.require(t, f.reviewer, http.MethodPatch, reviewPath, map[string]string{"status": "restore"}, 200)
 	before = auditCMP004CommentFacts(t, a, a.pendingID)
 	f.require(t, f.reviewer, http.MethodPatch, reviewPath, map[string]string{"status": "restore"}, 409)

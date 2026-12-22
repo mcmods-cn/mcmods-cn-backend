@@ -49,6 +49,17 @@ func TestUserStatisticsUseUTCActivityDaysIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	for _, offset := range []int{0, 1, 2} {
+		at := now.AddDate(0, 0, offset)
+		current, longest, e := loadUserActiveStreaks(ctx, localDB, userID, at)
+		if e != nil {
+			t.Fatal(e)
+		}
+		result, e := readActivitySummary(ctx, localDB, userID, nil, at)
+		if e != nil || current != result.current || longest != result.longest {
+			t.Fatalf("SQL streak differs at offset %d: %d/%d vs %d/%d: %v", offset, current, longest, result.current, result.longest, e)
+		}
+	}
 	server := NewServer(ctx, cfg, localDB, nil, nil, nil, nil)
 	t.Cleanup(func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)

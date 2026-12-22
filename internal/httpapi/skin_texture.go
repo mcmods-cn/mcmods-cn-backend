@@ -63,6 +63,8 @@ type minecraftTextureBlob struct {
 // A PUT can succeed at the provider even when its receipt is lost. Both web
 // and launcher uploads retain the unique key until the business transaction commits.
 type pendingTextureUpload struct {
+	ExpiryID  int64
+	Hash      string
 	Config    ossConfigPayload
 	ObjectKey string
 }
@@ -219,7 +221,53 @@ func (s *Server) loadMinecraftTextureUpload(ctx context.Context, file trustedRas
 	return texture, client, cfg, nil
 }
 
-func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, client *aliyunoss.Client, cfg ossConfigPayload, texture sanitizedMinecraftTexture) (minecraftTextureBlob, *pendingTextureUpload, error) {
+var textureUploads = make(chan struct{}, 4)
+
+// The durable deletion intent owns the unique key until commit. No account,
+// blob lock or pool connection is held during PutObject.
+func stageMinecraftTexture(ctx context.Context, db databaseQuery, client *aliyunoss.Client, cfg ossConfigPayload, texture sanitizedMinecraftTexture) (*pendingTextureUpload, error) {
+	computedHash, kind := texture.Hash, texture.Kind
+	var active bool
+	if err := db.QueryRow(ctx, `select exists(select from skin_texture_blobs b join oss_files f on f.id=b.oss_file_id where b.hash=$1 and f.status='active')`, computedHash).Scan(&active); err != nil || active {
+		return nil, err
+	}
+	select {
+	case textureUploads <- struct{}{}:
+		defer func() { <-textureUploads }()
+	default:
+		return nil, errors.New("texture upload capacity exhausted")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if client == nil {
+		return nil, fmt.Errorf("texture object storage client is unavailable")
+	}
+	textureCategory := ossSharedSkinTextureCategory()
+	lifecycleID, err := newMinecraftUUID()
+	if err != nil {
+		return nil, err
+	}
+	objectKey := path.Join(ossObjectPrefix(cfg.Prefix, textureCategory), computedHash+"-"+strings.ReplaceAll(lifecycleID, "-", "")+".png")
+	expiry, err := scheduleOSSUploadExpiry(ctx, db, cfg, objectKey, "texture-candidate", nil)
+	if err != nil {
+		return nil, err
+	}
+	pendingUpload := &pendingTextureUpload{ExpiryID: expiry, Hash: computedHash, Config: cfg, ObjectKey: objectKey}
+	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{
+		Bucket:        aliyunoss.Ptr(cfg.Bucket),
+		Key:           aliyunoss.Ptr(objectKey),
+		ContentType:   aliyunoss.Ptr("image/png"),
+		ContentLength: aliyunoss.Ptr(int64(len(texture.Data))),
+		Body:          bytes.NewReader(texture.Data),
+		Metadata:      map[string]string{"sha256": computedHash, "texture-kind": kind},
+	})
+	if err != nil {
+		return pendingUpload, fmt.Errorf("store sanitized texture: %w", err)
+	}
+
+	return pendingUpload, nil
+}
+func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingUpload *pendingTextureUpload, texture sanitizedMinecraftTexture) (minecraftTextureBlob, *pendingTextureUpload, error) {
 	var result minecraftTextureBlob
 	kind, err := normalizeMinecraftTextureKind(texture.Kind)
 	if err != nil {
@@ -261,28 +309,14 @@ func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, client *
 			return result, nil, fmt.Errorf("texture blob file has invalid status %q", fileStatus)
 		}
 	}
-	if client == nil {
-		return result, nil, fmt.Errorf("texture object storage client is unavailable")
+	if pendingUpload == nil || pendingUpload.Hash != computedHash {
+		return result, nil, errors.New("texture must be staged again")
+	}
+	objectKey, cfg := pendingUpload.ObjectKey, pendingUpload.Config
+	if err = adoptOSSCandidate(ctx, tx, pendingUpload.ExpiryID, objectKey); err != nil {
+		return result, pendingUpload, err
 	}
 	textureCategory := ossSharedSkinTextureCategory()
-	lifecycleID, err := newMinecraftUUID()
-	if err != nil {
-		return result, nil, err
-	}
-	objectKey := path.Join(ossObjectPrefix(cfg.Prefix, textureCategory), computedHash+"-"+strings.ReplaceAll(lifecycleID, "-", "")+".png")
-	pendingUpload := &pendingTextureUpload{Config: cfg, ObjectKey: objectKey}
-	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{
-		Bucket:        aliyunoss.Ptr(cfg.Bucket),
-		Key:           aliyunoss.Ptr(objectKey),
-		ContentType:   aliyunoss.Ptr("image/png"),
-		ContentLength: aliyunoss.Ptr(int64(len(texture.Data))),
-		Body:          bytes.NewReader(texture.Data),
-		Metadata:      map[string]string{"sha256": computedHash, "texture-kind": kind},
-	})
-	if err != nil {
-		return result, pendingUpload, fmt.Errorf("store sanitized texture: %w", err)
-	}
-
 	var fileID int64
 	err = tx.QueryRow(ctx, `insert into oss_files(
 		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,

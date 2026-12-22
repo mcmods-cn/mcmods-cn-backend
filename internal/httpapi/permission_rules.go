@@ -3,6 +3,9 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +22,7 @@ type permissionQuery interface {
 }
 
 type permissionRole struct {
+	Name             string
 	Code             string
 	Weight           int
 	Parents          []string
@@ -48,20 +52,21 @@ func (s *Server) resolveUserRootPermissions(ctx context.Context, userID int64) (
 	if err != nil {
 		return nil, nil, err
 	}
-	return s.resolveUserRootPermissionsAtVersion(ctx, userID, versions)
+	return s.currentPermissionSnapshot(ctx, userID, &versions)
 }
 
 func (s *Server) resolveUserRootPermissionsAtVersion(ctx context.Context, userID int64, versions permissionVersions) ([]string, []security.PermissionRule, error) {
 	if !s.cache.Config().RBACCacheEnabled {
-		return s.resolveUserRootPermissionsUncached(ctx, userID)
+		user, err := s.permissionSnapshot(ctx, userID, versions)
+		return user.Roles, user.Permissions, err
 	}
 	key := rbacCacheKey(versions.RBAC, versions.ProjectACL, userID, versions.User)
 	raw, err := s.cache.GetOrLoadCacheableTTL(ctx, key, s.cache.Config().RBACCacheTTL, func(loadCtx context.Context) ([]byte, bool, error) {
-		users, loadErr := s.resolveUsersRootPermissions(loadCtx, []int64{userID})
+		user, loadErr := s.permissionSnapshot(loadCtx, userID, versions)
 		if loadErr != nil {
 			return nil, false, loadErr
 		}
-		user := users[userID]
+
 		raw, err := json.Marshal(user)
 		return raw, !user.hasExpiringBindings, err
 	})
@@ -92,16 +97,92 @@ func (s *Server) resolveUsersRootPermissions(ctx context.Context, userIDs []int6
 	return resolveUsersRootPermissionsQuery(ctx, s.db, userIDs)
 }
 
+var errPermissionSnapshot = errors.New("permission generation changed during read")
+
+func (s *Server) permissionSnapshot(ctx context.Context, uid int64, want permissionVersions) (resolvedUserRootPermissions, error) {
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return resolvedUserRootPermissions{}, err
+	}
+	defer tx.Rollback(ctx)
+	got, err := readPermissionVersions(ctx, tx, uid)
+	if err != nil {
+		return resolvedUserRootPermissions{}, err
+	}
+	if got != want {
+		return resolvedUserRootPermissions{}, errPermissionSnapshot
+	}
+	users, err := loadPermissionSet(ctx, tx, []int64{uid})
+	return users[uid], err
+}
+func (s *Server) currentPermissionSnapshot(ctx context.Context, uid int64, v *permissionVersions) ([]string, []security.PermissionRule, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		roles, rules, err := s.resolveUserRootPermissionsAtVersion(ctx, uid, *v)
+		if !errors.Is(err, errPermissionSnapshot) {
+			return roles, rules, err
+		}
+		*v, err = readPermissionVersions(ctx, s.db, uid)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return nil, nil, errPermissionSnapshot
+}
 func resolveUsersRootPermissionsQuery(ctx context.Context, query permissionQuery, userIDs []int64) (map[int64]resolvedUserRootPermissions, error) {
+	if len(userIDs) == 0 {
+		return map[int64]resolvedUserRootPermissions{}, nil
+	}
+	if pool, ok := query.(*pgxpool.Pool); ok {
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback(ctx)
+		return loadPermissionSet(ctx, tx, userIDs)
+	}
+	// A writer must see its own changes. Guard read-committed statements
+	// with both global generations and every affected user's version.
+	version := func() (string, error) {
+		var v string
+		err := query.QueryRow(ctx, `select row(array(select row(id,permission_version)::text from users where id=any($1) order by id),
+ (select version from runtime_versions where name='rbac'),(select version from runtime_versions where name='project_acl'))::text`, userIDs).Scan(&v)
+		return v, err
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		before, err := version()
+		if err != nil {
+			return nil, err
+		}
+		result, err := loadPermissionSet(ctx, query, userIDs)
+		if err != nil {
+			return nil, err
+		}
+		after, err := version()
+		if err != nil {
+			return nil, err
+		}
+		if before == after {
+			return result, nil
+		}
+	}
+	return nil, errPermissionSnapshot
+}
+func loadPermissionSet(ctx context.Context, query permissionQuery, userIDs []int64) (map[int64]resolvedUserRootPermissions, error) {
+	return loadPermissionGraph(ctx, query, userIDs, nil)
+}
+
+// Comparisons add role roots to the same graph as the viewer's assignments.
+type permissionGraph struct {
+	roots     []string
+	roles     map[string]permissionRole
+	templates []permissionRole
+}
+
+func loadPermissionGraph(ctx context.Context, query permissionQuery, userIDs []int64, graph *permissionGraph) (map[int64]resolvedUserRootPermissions, error) {
 	result := make(map[int64]resolvedUserRootPermissions, len(userIDs))
 	if len(userIDs) == 0 {
 		return result, nil
 	}
-	rolesByCode, templates, err := loadPermissionRolesQuery(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-
 	roleRows, err := query.Query(
 		ctx,
 		`select b.user_id, r.code, bool_and(b.expires_at is not null)
@@ -135,9 +216,11 @@ func resolveUsersRootPermissionsQuery(ctx context.Context, query permissionQuery
 	}
 	roleRows.Close()
 
-	accessRows, err := query.Query(ctx, `select distinct user_id,access_level,project_public_id
-		from effective_project_access where user_id=any($1)
-		order by user_id,access_level,project_public_id`, userIDs)
+	accessSQL := `select distinct user_id,access_level,project_public_id from effective_project_access where user_id=any($1) order by 1,2,3`
+	if len(userIDs) <= 32 {
+		accessSQL = smallProjectAccessSQL
+	}
+	accessRows, err := query.Query(ctx, accessSQL, userIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +243,20 @@ func resolveUsersRootPermissionsQuery(ctx context.Context, query permissionQuery
 	}
 	accessRows.Close()
 
+	roots := []string{}
+	if graph != nil {
+		roots = append(roots, graph.roots...)
+	}
+	for _, codes := range assignedRoles {
+		roots = append(roots, codes...)
+	}
+	rolesByCode, templates, err := loadReachableRoles(ctx, query, roots)
+	if err != nil {
+		return nil, err
+	}
+	if graph != nil {
+		graph.roles, graph.templates = rolesByCode, templates
+	}
 	candidatesByUser := make(map[int64]map[string]permissionCandidate, len(userIDs))
 	for _, userID := range userIDs {
 		candidates := make(map[string]permissionCandidate)
@@ -196,7 +293,8 @@ func resolveUsersRootPermissionsQuery(ctx context.Context, query permissionQuery
 		`select up.user_id,p.code,up.allow,up.source,up.expires_at is not null
 		 from user_permissions up
 		 join permissions p on p.id = up.permission_id
-		 where up.user_id = any($1) and (up.expires_at is null or up.expires_at > statement_timestamp())
+		 where up.user_id = any($1) and not (p.code='user.message.receive' and up.source='user_preference' and up.allow)
+ and (up.expires_at is null or up.expires_at > statement_timestamp())
 		 order by up.user_id, p.code`,
 		userIDs,
 	)
@@ -290,34 +388,100 @@ func (s *Server) loadPermissionRoles(ctx context.Context) (map[string]permission
 }
 
 func loadPermissionRolesQuery(ctx context.Context, query permissionQuery) (map[string]permissionRole, []permissionRole, error) {
-	rows, err := query.Query(ctx, `select code, weight, parents from roles where status = 'active'`)
-	if err != nil {
-		return nil, nil, err
-	}
-	roles := make(map[string]permissionRole)
-	for rows.Next() {
-		var role permissionRole
-		if err := rows.Scan(&role.Code, &role.Weight, &role.Parents); err != nil {
-			rows.Close()
+	return loadReachableRoles(ctx, query, nil)
+}
+func loadReachableRoles(ctx context.Context, query permissionQuery, roots []string) (map[string]permissionRole, []permissionRole, error) {
+	roles := map[string]permissionRole{}
+	var templates []permissionRole
+	pending := roots
+	seen := map[string]bool{}
+	// Only load matching roots and parents. Templates are small and their
+	// variables can select concrete parents, so expand breadth first.
+	for first := true; first || len(pending) > 0; first = false {
+		if roots != nil && len(pending) == 0 {
+			break
+		}
+		rows, err := query.Query(ctx, `select code,weight,parents,coalesce(nullif(name,''),code) from roles where status='active' and
+ ($1::text[] is null or code=any($1) or ($2 and (strpos(code,'[')>0 or strpos(code,'<')>0)))`, pending, first)
+		if err != nil {
 			return nil, nil, err
 		}
-		role.Permissions = []domain.RolePermissionEntry{}
-		roles[role.Code] = role
-	}
-	if err := rows.Err(); err != nil {
+		for rows.Next() {
+			var role permissionRole
+			if err = rows.Scan(&role.Code, &role.Weight, &role.Parents, &role.Name); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			roles[role.Code] = role
+			if _, ok := templateRoleVariables(role.Code); ok && first {
+				templates = append(templates, role)
+			}
+		}
 		rows.Close()
-		return nil, nil, err
+		if err = rows.Err(); err != nil {
+			return nil, nil, err
+		}
+		if roots == nil {
+			break
+		}
+		next := []string{}
+		for _, code := range pending {
+			if seen[code] {
+				continue
+			}
+			seen[code] = true
+			for _, parent := range roles[code].Parents {
+				if !seen[parent] {
+					next = append(next, parent)
+				}
+			}
+			for _, tpl := range templates {
+				if vars, match := matchRoleTemplateCode(tpl.Code, code); match {
+					for _, p := range tpl.Parents {
+						parent := applyRoleVariables(p, vars)
+						if !seen[parent] {
+							next = append(next, parent)
+						}
+					}
+				}
+			}
+		}
+		pending = next
 	}
-	rows.Close()
-
+	// Template metadata is needed for matching. Load rules only for
+	// matching templates and actual ancestors.
+	if roots != nil {
+		for code := range roles {
+			if seen[code] {
+				continue
+			}
+			matched := false
+			for candidate := range seen {
+				if _, ok := matchRoleTemplateCode(code, candidate); ok {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				delete(roles, code)
+			}
+		}
+	}
+	codes := make([]string, 0, len(roles))
+	for code := range roles {
+		codes = append(codes, code)
+	}
+	if len(codes) == 0 {
+		return roles, nil, nil
+	}
 	permissionRows, err := query.Query(
 		ctx,
 		`select r.code, p.code, rp.allow, rp.expires_at is not null
 		 from role_permissions rp
 		 join roles r on r.id = rp.role_id
 		 join permissions p on p.id = rp.permission_id
-		 where r.status = 'active' and (rp.expires_at is null or rp.expires_at > statement_timestamp())
-		 order by r.code, p.code`,
+		 where r.code=any($1) and r.status = 'active' and (rp.expires_at is null or rp.expires_at > statement_timestamp())
+		 order by r.code, p.code`, codes,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -341,7 +505,7 @@ func loadPermissionRolesQuery(ctx context.Context, query permissionQuery) (map[s
 	}
 	permissionRows.Close()
 
-	templates := make([]permissionRole, 0)
+	templates = make([]permissionRole, 0)
 	for _, role := range roles {
 		if _, ok := templateRoleVariables(role.Code); ok {
 			templates = append(templates, role)
@@ -451,19 +615,37 @@ func permissionRulesNumericValue(entries []security.PermissionRule, permissionPr
 			return maxPermissionValue
 		}
 	}
-	best := int32(0)
+	// Every numeric leaf has the same matching ancestors. Resolve that
+	// candidate once, then compare each exact code against it.
+	wild := selectedPermissionRule(entries, prefix+"#")
+	leaves := make(map[string]security.PermissionRule)
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Code, prefix) || !permissionRulesAllow(entries, entry.Code) {
+		if !strings.HasPrefix(entry.Code, prefix) {
 			continue
 		}
-		valuePart := strings.TrimPrefix(entry.Code, prefix)
-		if valuePart == "-1" {
+		n, err := strconv.ParseInt(entry.Code[len(prefix):], 10, 32)
+		if err != nil || n <= 0 && entry.Code[len(prefix):] != "-1" {
+			continue
+		}
+		old, ok := leaves[entry.Code]
+		if !ok || entry.Priority > old.Priority || entry.Priority == old.Priority && !entry.Allow {
+			leaves[entry.Code] = entry
+		}
+	}
+	best := int32(0)
+	for code, leaf := range leaves {
+		allow := leaf.Allow
+		if wild != nil && wild.Priority > leaf.Priority {
+			allow = wild.Allow
+		}
+		if !allow {
+			continue
+		}
+		n, _ := strconv.ParseInt(code[len(prefix):], 10, 32)
+		if n == -1 {
 			return maxPermissionValue
 		}
-		value, err := strconv.ParseInt(valuePart, 10, 32)
-		if err == nil && int32(value) > best {
-			best = int32(value)
-		}
+		best = max(best, int32(n))
 	}
 	return best
 }
@@ -487,3 +669,23 @@ func permissionEntryMatches(grant string, required string) (bool, int) {
 	}
 	return false, -1
 }
+
+// Start with indexed user assignments. LATERAL prevents the published
+// route union being expanded for an empty candidate set.
+const smallProjectAccessSQL = `with authors as materialized (
+ select c.user_id,a.id from creator_claims c join creators a on a.id=c.creator_id
+ where c.user_id=any($1) and c.status='approved' and a.kind='author' and a.review_status='approved'
+), creators_for_user as materialized (
+ select * from authors union all
+ select a.user_id,t.id from authors a join creator_team_members m on m.member_creator_id=a.id and m.status='approved'
+ join creators t on t.id=m.team_id and t.kind='team' and t.review_status='approved'
+), candidates as materialized (
+ select user_id,'editor'::text level,target_route_id route_id,null::text kind,null::bigint object_id
+ from project_editor_assignments where user_id=any($1) and status='active'
+ union all
+ select a.user_id,'developer',null,b.subject_type,b.subject_id from creators_for_user a
+ join content_creator_bindings b on b.creator_id=a.id and b.status='approved' and b.permission_granting
+)
+select distinct c.user_id,c.level,r.public_id from candidates c
+join lateral (select public_id from published_project_routes where id=c.route_id
+ union all select public_id from published_project_routes where entity_type=c.kind and internal_id=c.object_id offset 0) r on true order by 1,2,3`

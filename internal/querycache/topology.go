@@ -153,6 +153,13 @@ func (c *Cache) releaseLoad() { <-c.loads }
 
 // SettingsVersion coalesces simultaneous authoritative reads without keeping
 // a stale version pointer on each replica after a peer's commit.
+// ForgetSettingsVersion stops new readers joining a pre-commit lookup.
+func (c *Cache) ForgetSettingsVersion() {
+	if c != nil {
+		c.group.Forget("\x00version:settings")
+	}
+}
+
 func (c *Cache) SettingsVersion(ctx context.Context, load func(context.Context) (int64, error)) (int64, error) {
 	v, err := coalesce(ctx, &c.group, "\x00version:settings", func(ctx context.Context) (any, error) {
 		if err := c.acquireLoad(ctx); err != nil {

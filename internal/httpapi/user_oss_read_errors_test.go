@@ -25,9 +25,11 @@ func (query *userOSSQuotaQueryStub) QueryRow(_ context.Context, _ string, _ ...a
 }
 
 type userOSSQuotaRowStub struct {
-	sourceUsed int64
-	storedUsed int64
-	err        error
+	totalSource, totalStored int64
+	totalErr                 error
+	sourceUsed               int64
+	storedUsed               int64
+	err                      error
 }
 
 func (row userOSSQuotaRowStub) Scan(destinations ...any) error {
@@ -36,6 +38,11 @@ func (row userOSSQuotaRowStub) Scan(destinations ...any) error {
 	}
 	*destinations[0].(*int64) = row.sourceUsed
 	*destinations[1].(*int64) = row.storedUsed
+	if row.totalErr != nil {
+		return row.totalErr
+	}
+	*destinations[2].(*int64) = row.totalSource
+	*destinations[3].(*int64) = row.totalStored
 	return nil
 }
 
@@ -47,17 +54,16 @@ func TestLoadUserOSSFileQuotaUsageFailsClosed(t *testing.T) {
 		t.Fatalf("daily failure = (err=%v, calls=%d), want (%v, 1)", err, dailyFailure.calls, wantErr)
 	}
 
-	totalFailure := &userOSSQuotaQueryStub{rows: []userOSSQuotaRowStub{{sourceUsed: 10, storedUsed: 6}, {err: wantErr}}}
-	if _, err := loadUserOSSFileQuotaUsage(context.Background(), totalFailure, 7); !errors.Is(err, wantErr) || totalFailure.calls != 2 {
-		t.Fatalf("total failure = (err=%v, calls=%d), want (%v, 2)", err, totalFailure.calls, wantErr)
+	totalFailure := &userOSSQuotaQueryStub{rows: []userOSSQuotaRowStub{{sourceUsed: 10, storedUsed: 6, totalErr: wantErr}}}
+	if _, err := loadUserOSSFileQuotaUsage(context.Background(), totalFailure, 7); !errors.Is(err, wantErr) || totalFailure.calls != 1 {
+		t.Fatalf("total failure = (err=%v, calls=%d), want (%v, 1)", err, totalFailure.calls, wantErr)
 	}
 
 	success := &userOSSQuotaQueryStub{rows: []userOSSQuotaRowStub{
-		{sourceUsed: 10, storedUsed: 6},
-		{sourceUsed: 20, storedUsed: 12},
+		{sourceUsed: 10, storedUsed: 6, totalSource: 20, totalStored: 12},
 	}}
 	usage, err := loadUserOSSFileQuotaUsage(context.Background(), success, 7)
-	if err != nil || usage.DailySourceUsed != 10 || usage.DailyStoredUsed != 6 || usage.TotalSourceUsed != 20 || usage.TotalStoredUsed != 12 {
+	if err != nil || success.calls != 1 || usage.DailySourceUsed != 10 || usage.DailyStoredUsed != 6 || usage.TotalSourceUsed != 20 || usage.TotalStoredUsed != 12 {
 		t.Fatalf("success = (%+v, %v), want daily 10/6 and total 20/12", usage, err)
 	}
 }

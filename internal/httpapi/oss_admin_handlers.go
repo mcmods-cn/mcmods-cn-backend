@@ -768,7 +768,7 @@ func (s *Server) presignOSSFileWithRequest(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "missing OSS ObjectKey")
 		return false
 	}
-	payload, err := s.prepareOSSFileDownload(r.Context(), req)
+	payload, err := s.prepareOSSFileDownloadWithConfig(r.Context(), cfg, req, s.originalNameForOSSObject(r.Context(), req.ObjectKey))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "failed to generate OSS download URL")
 		return false

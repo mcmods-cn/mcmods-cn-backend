@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
-	"mcmods-cn-backend/internal/security"
 )
 
 type yggdrasilAuthenticateRequest struct {
@@ -58,10 +56,7 @@ type yggdrasilRefreshResponse struct {
 	User            *yggdrasilUser    `json:"user,omitempty"`
 }
 
-var yggdrasilDummyPasswordHash = func() string {
-	hash, _ := security.HashPassword("mcmods-yggdrasil-invalid-account-placeholder")
-	return hash
-}()
+const yggdrasilDummyPasswordHash = loginDummyPasswordHash
 
 var errYggdrasilCredentialChanged = errors.New("yggdrasil launcher credential changed")
 
@@ -100,50 +95,15 @@ func (s *Server) yggdrasilAuthenticate(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilError(w, http.StatusBadRequest, "IllegalArgumentException", "Invalid request payload.", "")
 		return
 	}
+	if len(request.ClientToken) > 512 {
+		writeYggdrasilInvalidCredentials(w)
+		return
+	}
+	account, location, userAgent, ok := s.launcherCredentials(w, r, request.Username, request.Password, true)
+	if !ok {
+		return
+	}
 	request.Username = strings.TrimSpace(request.Username)
-	location := s.yggdrasilClientLocation(r)
-	userAgent := boundedYggdrasilUserAgent(r)
-	if request.Username == "" || len(request.Username) > yggdrasilIdentifierMax || request.Password == "" || len(request.Password) > yggdrasilPasswordMax || len(request.ClientToken) > 512 {
-		writeYggdrasilInvalidCredentials(w)
-		return
-	}
-
-	account, lookupErr := s.findYggdrasilAccount(r.Context(), request.Username)
-	if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
-		writeYggdrasilInternalError(w)
-		return
-	}
-	var loginUserID *int64
-	if lookupErr == nil {
-		loginUserID = &account.UserID
-	}
-	limited, err := s.yggdrasilLoginRateLimited(r.Context(), loginUserID, location.IP)
-	if err != nil {
-		writeYggdrasilInternalError(w)
-		return
-	}
-	if limited {
-		writeYggdrasilInvalidCredentials(w)
-		return
-	}
-	passwordHash := account.LauncherPassword
-	if lookupErr != nil {
-		passwordHash = yggdrasilDummyPasswordHash
-	}
-	passwordValid, passwordChecked := verifyYggdrasilPassword(r.Context(), request.Password, passwordHash)
-	if !passwordChecked {
-		writeYggdrasilInternalError(w)
-		return
-	}
-	permissionValid := lookupErr == nil && s.yggdrasilUserAllowed(r.Context(), account.UserID)
-	if lookupErr != nil || !passwordValid || !permissionValid {
-		if err = s.recordYggdrasilLogin(r.Context(), loginUserID, request.Username, location, userAgent, false, "yggdrasil_invalid_credentials"); err != nil {
-			writeYggdrasilInternalError(w)
-			return
-		}
-		writeYggdrasilInvalidCredentials(w)
-		return
-	}
 	profiles, err := s.yggdrasilProfilesForUser(r.Context(), account.UserID)
 	if err != nil {
 		writeYggdrasilInternalError(w)
@@ -158,6 +118,10 @@ func (s *Server) yggdrasilAuthenticate(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		if selected == nil || !strings.EqualFold(selected.Name, request.Username) {
+			writeYggdrasilInvalidCredentials(w)
+			return
+		}
 	} else if len(profiles) == 1 {
 		selected = &profiles[0]
 	}
@@ -171,7 +135,10 @@ func (s *Server) yggdrasilAuthenticate(w http.ResponseWriter, r *http.Request) {
 	}
 	accessToken, selected, err := s.issueYggdrasilToken(r.Context(), account.UserID, selected, account.LauncherPassword, clientToken, location.IP, userAgent)
 	if err != nil {
-		if errors.Is(err, errYggdrasilCredentialChanged) {
+		if errors.Is(err, errLauncherQuota) {
+			w.Header().Set("Retry-After", "60")
+		}
+		if errors.Is(err, errYggdrasilCredentialChanged) || errors.Is(err, pgx.ErrNoRows) {
 			writeYggdrasilInvalidCredentials(w)
 			return
 		}
@@ -195,7 +162,7 @@ func (s *Server) yggdrasilAuthenticate(w http.ResponseWriter, r *http.Request) {
 		user := account.publicUser()
 		response.User = &user
 	}
-	if err = s.recordYggdrasilLogin(r.Context(), &account.UserID, request.Username, location, userAgent, true, "yggdrasil_authenticate"); err != nil {
+	if err := s.recordYggdrasilLogin(r.Context(), &account.UserID, request.Username, location, userAgent, true, "yggdrasil_authenticate"); err != nil {
 		log.Printf("record successful Yggdrasil authentication: %v", err)
 	}
 	writeYggdrasilJSON(w, http.StatusOK, response)
@@ -213,7 +180,7 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 	var userID int64
 	var preflightProfileID sql.NullInt64
 	err := s.db.QueryRow(r.Context(), `select user_id,player_profile_id from yggdrasil_tokens
-		where access_token_hash=$1 and status in ('active','stale') and expires_at>now()`, oldHash).
+		where access_token_hash=$1 and status in ('active','stale') and expires_at>clock_timestamp()`, oldHash).
 		Scan(&userID, &preflightProfileID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeYggdrasilInvalidToken(w)
@@ -223,7 +190,10 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilInternalError(w)
 		return
 	}
-	if !s.yggdrasilUserAllowed(r.Context(), userID) {
+	if allowed, e := s.yggdrasilUserAllowed(r.Context(), userID); e != nil {
+		writeYggdrasilInternalError(w)
+		return
+	} else if !allowed {
 		writeYggdrasilInvalidToken(w)
 		return
 	}
@@ -241,8 +211,15 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 	var accountUUID, preferredLanguage string
 	err = tx.QueryRow(r.Context(), `select a.account_uuid::text,u.preferred_ui_language
 		from yggdrasil_accounts a join users u on u.id=a.user_id and u.status='active'
-		where a.user_id=$1 and a.enabled=true for update of a`, userID).Scan(&accountUUID, &preferredLanguage)
+		where a.user_id=$1 and a.enabled=true for update of u,a`, userID).Scan(&accountUUID, &preferredLanguage)
 	if err != nil {
+		writeLauncherLookupError(w, err)
+		return
+	}
+	if allowed, e := launcherAllowedTx(r.Context(), tx, userID); e != nil {
+		writeYggdrasilInternalError(w)
+		return
+	} else if !allowed {
 		writeYggdrasilInvalidToken(w)
 		return
 	}
@@ -252,7 +229,8 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rateLimited {
-		writeYggdrasilInvalidToken(w)
+		w.Header().Set("Retry-After", "60")
+		writeYggdrasilInternalError(w)
 		return
 	}
 
@@ -269,7 +247,7 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 			where user_id=$1 and uuid=$2 and status='active' for update`, userID, databaseUUID).
 			Scan(&selectedRecord.InternalID, &selectedRecord.UUID, &selectedRecord.Name)
 		if err != nil {
-			writeYggdrasilInvalidToken(w)
+			writeLauncherLookupError(w, err)
 			return
 		}
 		selectedProfileID = sql.NullInt64{Int64: selectedRecord.InternalID, Valid: true}
@@ -281,7 +259,7 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 			where id=$1 and user_id=$2 and status='active' for update`, selectedProfileID.Int64, userID).
 			Scan(&selectedRecord.InternalID, &selectedRecord.UUID, &selectedRecord.Name)
 		if err != nil {
-			writeYggdrasilInvalidToken(w)
+			writeLauncherLookupError(w, err)
 			return
 		}
 		public := selectedRecord.publicProfile()
@@ -298,7 +276,11 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 		 where t.access_token_hash=$1 and t.user_id=$2
 		 for update of t`, oldHash, userID,
 	).Scan(&oldID, &boundProfileID, &storedClientToken, &status, &expiresAt)
-	if err != nil || (status != "active" && status != "stale") || !expiresAt.After(time.Now()) || (request.ClientToken != "" && request.ClientToken != storedClientToken) {
+	if err != nil {
+		writeLauncherLookupError(w, err)
+		return
+	}
+	if (status != "active" && status != "stale") || !expiresAt.After(time.Now()) || (request.ClientToken != "" && request.ClientToken != storedClientToken) {
 		writeYggdrasilInvalidToken(w)
 		return
 	}
@@ -321,9 +303,9 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 	err = tx.QueryRow(r.Context(),
 		`insert into yggdrasil_tokens
 		 (access_token_hash,user_id,player_profile_id,client_token,status,issued_at,expires_at,ip,user_agent)
-		 values ($1,$2,$3,$4,'active',now(),$5,$6,$7)
+		 values ($1,$2,$3,$4,'active',clock_timestamp(),clock_timestamp()+$5::bigint*interval '1 second',$6,$7)
 		 returning id`,
-		tokenHash, userID, selectedProfileIDValue, storedClientToken, time.Now().Add(ttl), s.yggdrasilClientLocation(r).IP, boundedYggdrasilUserAgent(r),
+		tokenHash, userID, selectedProfileIDValue, storedClientToken, int64(ttl/time.Second), s.yggdrasilClientLocation(r).IP, boundedYggdrasilUserAgent(r),
 	).Scan(&newID)
 	if err != nil {
 		writeYggdrasilInternalError(w)
@@ -332,7 +314,11 @@ func (s *Server) yggdrasilRefresh(w http.ResponseWriter, r *http.Request) {
 	command, err := tx.Exec(r.Context(),
 		`update yggdrasil_tokens set status='revoked',revoked_at=now(),replaced_by_id=$2,last_used_at=now()
 		 where id=$1 and status in ('active','stale')`, oldID, newID)
-	if err != nil || command.RowsAffected() != 1 {
+	if err != nil {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	if command.RowsAffected() != 1 {
 		writeYggdrasilInvalidToken(w)
 		return
 	}
@@ -368,7 +354,7 @@ func (s *Server) yggdrasilValidate(w http.ResponseWriter, r *http.Request) {
 	query := `select t.id,t.user_id from yggdrasil_tokens t
 	          join yggdrasil_accounts a on a.user_id=t.user_id and a.enabled=true
 	          join users u on u.id=t.user_id and u.status='active'
-	          where t.access_token_hash=$1 and t.status='active' and t.expires_at>now()`
+	          where t.access_token_hash=$1 and t.status='active' and t.expires_at>clock_timestamp()`
 	arguments := []any{hashYggdrasilToken(request.AccessToken)}
 	if request.ClientToken != "" {
 		query += ` and t.client_token=$2`
@@ -384,14 +370,21 @@ func (s *Server) yggdrasilValidate(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilInternalError(w)
 		return
 	}
-	if !s.yggdrasilUserAllowed(r.Context(), userID) {
+	if allowed, e := s.yggdrasilUserAllowed(r.Context(), userID); e != nil {
+		writeYggdrasilInternalError(w)
+		return
+	} else if !allowed {
 		writeYggdrasilInvalidToken(w)
 		return
 	}
 	command, err := s.db.Exec(r.Context(),
 		`update yggdrasil_tokens set last_used_at=now()
-		 where id=$1 and status='active' and expires_at>now()`, tokenID)
-	if err != nil || command.RowsAffected() != 1 {
+		 where id=$1 and status='active' and expires_at>clock_timestamp()`, tokenID)
+	if err != nil {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	if command.RowsAffected() != 1 {
 		writeYggdrasilInvalidToken(w)
 		return
 	}
@@ -437,57 +430,22 @@ func (s *Server) yggdrasilSignout(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilInvalidCredentials(w)
 		return
 	}
-	request.Username = strings.TrimSpace(request.Username)
-	location := s.yggdrasilClientLocation(r)
-	userAgent := boundedYggdrasilUserAgent(r)
-	if request.Username == "" || len(request.Username) > yggdrasilIdentifierMax || request.Password == "" || len(request.Password) > yggdrasilPasswordMax {
-		writeYggdrasilInvalidCredentials(w)
-		return
-	}
-	account, lookupErr := s.findYggdrasilAccount(r.Context(), request.Username)
-	if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
-		writeYggdrasilInternalError(w)
-		return
-	}
-	var loginUserID *int64
-	if lookupErr == nil {
-		loginUserID = &account.UserID
-	}
-	limited, err := s.yggdrasilLoginRateLimited(r.Context(), loginUserID, location.IP)
-	if err != nil {
-		writeYggdrasilInternalError(w)
-		return
-	}
-	if limited {
-		writeYggdrasilInvalidCredentials(w)
-		return
-	}
-	passwordHash := account.LauncherPassword
-	if lookupErr != nil {
-		passwordHash = yggdrasilDummyPasswordHash
-	}
-	passwordValid, passwordChecked := verifyYggdrasilPassword(r.Context(), request.Password, passwordHash)
-	if !passwordChecked {
-		writeYggdrasilInternalError(w)
-		return
-	}
-	if lookupErr != nil || !passwordValid {
-		if err = s.recordYggdrasilLogin(r.Context(), loginUserID, request.Username, location, userAgent, false, "yggdrasil_signout_invalid_credentials"); err != nil {
-			writeYggdrasilInternalError(w)
-			return
-		}
-		writeYggdrasilInvalidCredentials(w)
+	account, location, userAgent, ok := s.launcherCredentials(w, r, request.Username, request.Password, false)
+	if !ok {
 		return
 	}
 	if err := s.revokeYggdrasilTokensForUser(r.Context(), account.UserID, account.LauncherPassword); err != nil {
-		if errors.Is(err, errYggdrasilCredentialChanged) {
+		if errors.Is(err, errLauncherQuota) {
+			w.Header().Set("Retry-After", "60")
+		}
+		if errors.Is(err, errYggdrasilCredentialChanged) || errors.Is(err, pgx.ErrNoRows) {
 			writeYggdrasilInvalidCredentials(w)
 			return
 		}
 		writeYggdrasilInternalError(w)
 		return
 	}
-	if err = s.recordYggdrasilLogin(r.Context(), &account.UserID, request.Username, location, userAgent, true, "yggdrasil_signout"); err != nil {
+	if err := s.recordYggdrasilLogin(r.Context(), &account.UserID, request.Username, location, userAgent, true, "yggdrasil_signout"); err != nil {
 		log.Printf("record successful Yggdrasil signout: %v", err)
 	}
 	writeYggdrasilNoContent(w)
@@ -496,14 +454,14 @@ func (s *Server) yggdrasilSignout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) findYggdrasilAccount(ctx context.Context, identifier string) (yggdrasilAccountRecord, error) {
 	var account yggdrasilAccountRecord
 	err := s.db.QueryRow(ctx,
-		`select a.user_id,a.account_uuid::text,a.launcher_password_hash,u.preferred_ui_language,p.id
-		 from yggdrasil_accounts a
-		 join users u on u.id=a.user_id and u.status='active'
-		 left join player_profiles p on p.user_id=a.user_id and p.status='active' and lower(p.name)=lower($1)
-		 where a.enabled=true
-		   and (lower(u.email)=lower($1) or p.id is not null)
-		 order by (p.id is not null) desc
-		 limit 1`, identifier,
+		`select * from (
+ select a.user_id,a.account_uuid::text,a.launcher_password_hash,u.preferred_ui_language,p.id
+ from player_profiles p join users u on u.id=p.user_id join yggdrasil_accounts a on a.user_id=u.id
+ where a.enabled and u.status='active' and p.status='active' and lower(p.name)=lower($1)
+ union all
+ select a.user_id,a.account_uuid::text,a.launcher_password_hash,u.preferred_ui_language,null::bigint
+ from users u join yggdrasil_accounts a on a.user_id=u.id
+ where a.enabled and u.status='active' and lower(u.email)=lower($1)) candidates order by id nulls last limit 1`, identifier,
 	).Scan(&account.UserID, &account.AccountUUID, &account.LauncherPassword, &account.PreferredLanguage, &account.RequestedProfileID)
 	return account, err
 }
@@ -540,25 +498,28 @@ func (s *Server) issueYggdrasilToken(ctx context.Context, userID int64, profile 
 	if err != nil {
 		return "", nil, err
 	}
-	if !s.yggdrasilUserAllowed(ctx, userID) {
-		return "", nil, errors.New("yggdrasil launcher permission denied")
-	}
+
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return "", nil, err
 	}
 	defer tx.Rollback(ctx)
 	var currentPasswordHash string
-	if err := tx.QueryRow(ctx, `select launcher_password_hash from yggdrasil_accounts where user_id=$1 and enabled=true for update`, userID).Scan(&currentPasswordHash); err != nil {
+	if err := tx.QueryRow(ctx, `select a.launcher_password_hash from users u join yggdrasil_accounts a on a.user_id=u.id where u.id=$1 and u.status='active' and a.enabled for update of u,a`, userID).Scan(&currentPasswordHash); err != nil {
 		return "", nil, err
 	}
 	if subtle.ConstantTimeCompare([]byte(currentPasswordHash), []byte(verifiedPasswordHash)) != 1 {
 		return "", nil, errYggdrasilCredentialChanged
 	}
+	if allowed, e := launcherAllowedTx(ctx, tx, userID); e != nil {
+		return "", nil, e
+	} else if !allowed {
+		return "", nil, errYggdrasilCredentialChanged
+	}
 	if limited, err := yggdrasilIssueRateLimitedTx(ctx, tx, userID); err != nil {
 		return "", nil, err
 	} else if limited {
-		return "", nil, errors.New("yggdrasil token issuance rate exceeded")
+		return "", nil, errLauncherQuota
 	}
 	var profileID any
 	var selected *yggdrasilProfileRecord
@@ -569,14 +530,17 @@ func (s *Server) issueYggdrasilToken(ctx context.Context, userID int64, profile 
 			Scan(&current.InternalID, &current.UUID, &current.Name); err != nil {
 			return "", nil, err
 		}
+		if current.Name != profile.Name {
+			return "", nil, errYggdrasilCredentialChanged
+		}
 		profileID = current.InternalID
 		selected = &current
 	}
 	_, err = tx.Exec(ctx,
 		`insert into yggdrasil_tokens
 		 (access_token_hash,user_id,player_profile_id,client_token,status,issued_at,expires_at,ip,user_agent)
-		 values ($1,$2,$3,$4,'active',now(),$5,$6,$7)`,
-		tokenHash, userID, profileID, clientToken, time.Now().Add(s.yggdrasilTokenTTL(ctx)), ip, userAgent)
+		 values ($1,$2,$3,$4,'active',clock_timestamp(),clock_timestamp()+$5::bigint*interval '1 second',$6,$7)`,
+		tokenHash, userID, profileID, clientToken, int64(s.yggdrasilTokenTTL(ctx)/time.Second), ip, userAgent)
 	if err != nil {
 		return "", nil, err
 	}
@@ -602,8 +566,8 @@ func (s *Server) revokeExcessYggdrasilTokensTx(ctx context.Context, tx pgx.Tx, u
 		`update yggdrasil_tokens set status='revoked',revoked_at=coalesce(revoked_at,now())
 		 where id in (
 		   select id from yggdrasil_tokens
-		   where user_id=$1 and status in ('active','stale') and expires_at>now()
-		   order by issued_at desc,id desc offset $2
+		   where user_id=$1 and status in ('active','stale') and expires_at>clock_timestamp()
+		   order by id desc offset $2
 		 )`, userID, maximum)
 	return err
 }
@@ -612,7 +576,7 @@ func yggdrasilIssueRateLimitedTx(ctx context.Context, tx pgx.Tx, userID int64) (
 	var recent int
 	err := tx.QueryRow(ctx,
 		`select count(*) from yggdrasil_tokens
-		 where user_id=$1 and issued_at>now()-interval '1 minute'`, userID).Scan(&recent)
+		 where user_id=$1 and issued_at>clock_timestamp()-interval '1 minute'`, userID).Scan(&recent)
 	return recent >= yggdrasilIssuesPerMinute, err
 }
 
@@ -629,7 +593,7 @@ func (s *Server) pruneYggdrasilTokenHistoryTx(ctx context.Context, tx pgx.Tx, us
 		`delete from yggdrasil_tokens where id in (
 		   select id from yggdrasil_tokens
 		   where user_id=$1 and (status='revoked' or expires_at<=now())
-		   order by issued_at desc,id desc offset $2
+		   order by id desc offset $2
 		 )`, userID, limit)
 	return err
 }
@@ -650,7 +614,7 @@ func (s *Server) revokeYggdrasilTokensForUser(ctx context.Context, userID int64,
 	defer tx.Rollback(ctx)
 	var currentPasswordHash string
 	if err = tx.QueryRow(ctx,
-		`select launcher_password_hash from yggdrasil_accounts where user_id=$1 and enabled=true for update`, userID,
+		`select a.launcher_password_hash from users u join yggdrasil_accounts a on a.user_id=u.id where u.id=$1 and u.status='active' and a.enabled for update of u,a`, userID,
 	).Scan(&currentPasswordHash); err != nil {
 		return err
 	}
@@ -672,16 +636,6 @@ func (s *Server) revokeYggdrasilTokensForUser(ctx context.Context, userID int64,
 	return tx.Commit(ctx)
 }
 
-func (s *Server) yggdrasilLoginRateLimited(ctx context.Context, userID *int64, ip string) (bool, error) {
-	var failures int
-	err := s.db.QueryRow(ctx,
-		`select count(*) from user_login_logs
-		 where created_at>now()-interval '15 minutes' and success=false
-		   and reason like 'yggdrasil_%'
-		   and (($1::bigint is not null and user_id=$1) or ($1::bigint is null and $2<>'' and ip=$2))`, userID, ip).Scan(&failures)
-	return failures >= 10, err
-}
-
 func (s *Server) recordYggdrasilLogin(ctx context.Context, userID *int64, account string, location clientLocation, userAgent string, success bool, reason string) error {
 	_, err := s.db.Exec(ctx,
 		`insert into user_login_logs (user_id,account,ip,country_code,city,user_agent,success,reason)
@@ -698,6 +652,16 @@ func writeYggdrasilInvalidToken(w http.ResponseWriter) {
 	writeYggdrasilError(w, http.StatusForbidden, "ForbiddenOperationException", "Invalid token.", "")
 }
 
+func writeLauncherLookupError(w http.ResponseWriter, err error) {
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeYggdrasilInvalidToken(w)
+	} else {
+		writeYggdrasilInternalError(w)
+	}
+}
 func writeYggdrasilInternalError(w http.ResponseWriter) {
+	if w.Header().Get("Retry-After") == "" {
+		w.Header().Set("Retry-After", "1")
+	}
 	writeYggdrasilError(w, http.StatusServiceUnavailable, "ServiceUnavailableException", "Authentication service is unavailable.", "")
 }

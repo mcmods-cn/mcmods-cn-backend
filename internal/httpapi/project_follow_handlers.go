@@ -79,6 +79,13 @@ func followProjectTargetVisibilitySQL(route, viewerParameter, moderatorParameter
 }
 
 func followProjectTargetPublicVisibilitySQL(route string) string {
+	return publicProjectVisibility(route, true)
+}
+func publicProjectVisibility(route string, allowUnlisted bool) string {
+	visibility := "visibility='public'"
+	if allowUnlisted {
+		visibility = "visibility in ('public','unlisted')"
+	}
 	return `case
 		when ` + route + `.entity_type='mod' then exists(select 1 from mods where id=` + route + `.internal_id and review_status='approved')
 		when ` + route + `.entity_type='modpack' then exists(select 1 from modpacks where id=` + route + `.internal_id and review_status='approved')
@@ -86,7 +93,7 @@ func followProjectTargetPublicVisibilitySQL(route string) string {
 		when ` + route + `.entity_type='minecraft_server' then exists(select 1 from minecraft_servers where id=` + route + `.internal_id and review_status='approved')
 		when ` + route + `.entity_type='community_post' then exists(select 1 from community_posts where id=` + route + `.internal_id and status='active' and review_status='approved')
 		when ` + route + `.entity_type='blueprint' then exists(select 1 from blueprints where id=` + route + `.internal_id and status in ('ready','partial') and review_status in ('approved','not_required'))
-		when ` + route + `.entity_type='skin' then exists(select 1 from skin_assets where id=` + route + `.internal_id and status='active' and visibility in ('public','unlisted') and review_status='approved')
+		when ` + route + `.entity_type='skin' then exists(select 1 from skin_assets where id=` + route + `.internal_id and status='active' and ` + visibility + ` and review_status='approved')
 		else false end`
 }
 

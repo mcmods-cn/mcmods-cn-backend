@@ -43,8 +43,24 @@ func TestAuditFixCMP003UnfollowAndNotificationPreferencesShareActivityTransactio
 			t.Fatalf("preference activity=%d prior=%d", count, prior)
 		}
 	}
-	for range 2 {
-		recover(http.MethodDelete, "/api/v1/users/"+target+"/follow", nil, activity.ActionDelete)
+	follow := "/api/v1/users/" + target + "/follow"
+	recover(http.MethodDelete, follow, nil, activity.ActionDelete)
+	// Losing create permission cannot prevent removal. Repeat an actual
+	// transition under fault injection, then verify the idempotent no-op.
+	if _, err := f.db.Exec(f.ctx, `insert into user_follows(follower_id,followed_id) values($1,$2)`, f.userIDs[f.editor], f.userIDs[f.otherEditor]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(f.ctx, `update user_permissions set allow=false where user_id=$1 and permission_id=(select id from permissions where code='user.follow.create')`, f.userIDs[f.editor]); err != nil {
+		t.Fatal(err)
+	}
+	f.require(t, f.editor, http.MethodPost, follow, nil, 403)
+	recover(http.MethodDelete, follow, nil, activity.ActionDelete)
+	prior := auditFixActivityIntentCount(t, f, f.editor, activity.ActionDelete, activity.ObjectUser)
+	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], true)
+	f.require(t, f.editor, http.MethodDelete, follow, nil, 200)
+	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], false)
+	if auditFixActivityIntentCount(t, f, f.editor, activity.ActionDelete, activity.ObjectUser) != prior {
+		t.Fatal("repeated unfollow emitted activity")
 	}
 	var follows int
 	if err := f.db.QueryRow(f.ctx, `select count(*) from user_follows where follower_id=$1`, f.userIDs[f.editor]).Scan(&follows); err != nil || follows != 0 {

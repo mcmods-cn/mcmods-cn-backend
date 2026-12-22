@@ -137,7 +137,7 @@ func TestStickerRoutesKeepReadManageAndUploadPermissionsSeparate(t *testing.T) {
 		`HandleFunc("GET /api/v1/stickers", s.publicStickerCatalog)`,
 		`HandleFunc("GET /api/v1/admin/stickers", s.requirePermission("sticker.manage", s.adminStickerCatalog))`,
 		`HandleFunc("POST /api/v1/admin/sticker-packs", s.requirePermission("sticker.manage", s.createStickerPack))`,
-		`requirePermission("sticker.manage", s.requirePermission("sticker.upload", s.createSticker))`,
+		`requireAllPermissions([]string{"sticker.manage", "sticker.upload"}, s.createSticker)`,
 	} {
 		if !strings.Contains(routes, required) {
 			t.Fatalf("sticker route is missing permission boundary %q", required)

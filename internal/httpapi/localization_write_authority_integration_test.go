@@ -35,6 +35,12 @@ func TestLocalizationEditChecksCurrentOwnerVisibilityAndGrantIntegration(t *test
 	f.require(t, f.denied, http.MethodPut, generic, form, http.StatusNotFound)
 	f.require(t, f.denied, http.MethodPut, owned, form, http.StatusForbidden)
 	f.require(t, f.editor, http.MethodPut, owned, form, http.StatusOK)
+	before := f.require(t, f.editor, http.MethodGet, owned, nil, 200)
+	f.require(t, f.editor, http.MethodHead, owned, map[string]string{"locale": "en-US", "name": "Forbidden mutation"}, 200)
+	if after := f.require(t, f.editor, http.MethodGet, owned, nil, 200); string(after) != string(before) || strings.Contains(string(after), "Forbidden mutation") {
+		t.Fatal("HEAD wrote localized content")
+	}
+	f.require(t, f.editor, http.MethodPost, owned, form, 405)
 
 	if _, err := f.db.Exec(f.ctx, `update skin_assets set visibility='public' where id=$1`, assetID); err != nil {
 		t.Fatal(err)

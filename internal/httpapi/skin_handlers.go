@@ -222,7 +222,14 @@ func (s *Server) skinService(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to load skin library limit")
 			return
 		}
-		launcherEnabled = launcherEnabled && s.yggdrasilUserAllowed(r.Context(), claims.Subject)
+		if launcherEnabled {
+			allowed, e := s.yggdrasilUserAllowed(r.Context(), claims.Subject)
+			if e != nil {
+				writeError(w, 503, "launcher permissions unavailable")
+				return
+			}
+			launcherEnabled = allowed
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled":              serviceEnabled,
@@ -350,12 +357,6 @@ func (s *Server) createSkin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	releaseTextureWorker, acquired := acquireMinecraftTextureProcessing(r.Context())
-	if !acquired {
-		writeError(w, http.StatusTooManyRequests, "texture processing service is busy")
-		return
-	}
-	defer releaseTextureWorker()
 	if !checkWebSkinCreationCapacity(w, r, s.db, claims.Subject, skinAssetLimit(claims.PermissionRules)) {
 		return
 	}
@@ -364,10 +365,22 @@ func (s *Server) createSkin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "texture file is invalid or unavailable")
 		return
 	}
+	release, acquired := acquireMinecraftTextureProcessing(r.Context())
+	if !acquired {
+		writeError(w, 429, "texture processing service is busy")
+		return
+	}
 	texture, storageClient, storageConfig, err := s.loadMinecraftTextureUpload(r.Context(), file, request.Kind)
+	release()
 	if err != nil {
 		log.Printf("import web skin texture for user %d: %v", claims.Subject, err)
 		writeError(w, http.StatusBadRequest, "texture file is invalid or unavailable")
+		return
+	}
+	pendingTextureUpload, err := stageMinecraftTexture(r.Context(), s.db, storageClient, storageConfig, texture)
+	defer func() { s.compensateUncommittedMinecraftTextureUpload(pendingTextureUpload) }()
+	if err != nil {
+		writeError(w, 503, "texture storage is unavailable")
 		return
 	}
 	tx, err := s.db.Begin(r.Context())
@@ -375,8 +388,6 @@ func (s *Server) createSkin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to create skin asset")
 		return
 	}
-	var pendingTextureUpload *pendingTextureUpload
-	defer func() { s.compensateUncommittedMinecraftTextureUpload(pendingTextureUpload) }()
 	defer tx.Rollback(r.Context())
 	if !lockSkinAccount(w, r, tx, claims.Subject) {
 		return
@@ -403,7 +414,7 @@ func (s *Server) createSkin(w http.ResponseWriter, r *http.Request) {
 	if antiAbuseModerationRequired(r) {
 		reviewRequired = true
 	}
-	blob, pendingTextureUpload, err := persistSanitizedMinecraftTextureTx(r.Context(), tx, storageClient, storageConfig, texture)
+	blob, adopted, err := persistSanitizedMinecraftTextureTx(r.Context(), tx, pendingTextureUpload, texture)
 	if err != nil {
 		log.Printf("persist web skin texture for user %d: %v", claims.Subject, err)
 		writeError(w, http.StatusServiceUnavailable, "texture storage is unavailable")
@@ -434,7 +445,9 @@ func (s *Server) createSkin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to create skin asset")
 		return
 	}
-	pendingTextureUpload = nil
+	if adopted != nil {
+		pendingTextureUpload = nil
+	}
 	writeJSON(w, http.StatusCreated, skinAssetJSON(record, claims))
 }
 

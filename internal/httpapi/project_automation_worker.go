@@ -1178,7 +1178,7 @@ func downloadProviderFileWithClientFactory(ctx context.Context, file providerPro
 		return nil, err
 	}
 	request.Header.Set("User-Agent", cfg.UserAgent)
-	response, err := doProviderRequest(client, request)
+	response, err := requestProvider(client, request, true)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -307,6 +308,15 @@ func (db DBConfig) EffectiveName() (string, error) {
 func (cfg Config) Validate() error {
 	var problems []error
 	problems = append(problems, cfg.validateRuntime())
+	if _, err := TrustedNetworks(cfg.TrustedProxyCIDRs); err != nil {
+		problems = append(problems, fmt.Errorf("TRUSTED_PROXY_CIDRS: %w", err))
+	}
+	if _, err := TrustedNetworks(cfg.Yggdrasil.TrustedProxyCIDRs); err != nil {
+		problems = append(problems, fmt.Errorf("YGGDRASIL_TRUSTED_PROXY_CIDRS: %w", err))
+	}
+	if cfg.Yggdrasil.Enabled && (cfg.Yggdrasil.TokenTTL < time.Hour || cfg.Yggdrasil.TokenTTL > 720*time.Hour || cfg.Yggdrasil.TokenTTL%time.Hour != 0 || cfg.Yggdrasil.JoinTTL < 5*time.Second || cfg.Yggdrasil.JoinTTL > 300*time.Second || cfg.Yggdrasil.JoinTTL%time.Second != 0) {
+		problems = append(problems, errors.New("invalid Yggdrasil TTL"))
+	}
 	environment := strings.ToLower(strings.TrimSpace(cfg.Env))
 	switch environment {
 	case "development", "test", "staging", "production":
@@ -641,9 +651,9 @@ func loadYggdrasil() YggdrasilConfig {
 		TextureBaseURL:    getenv("YGGDRASIL_TEXTURE_BASE_URL", "http://127.0.0.1:8080/api/yggdrasil/textures/"),
 		ServerName:        getenv("YGGDRASIL_SERVER_NAME", "Mcmods-cn"),
 		TrustedProxyCIDRs: splitCommaSeparated(os.Getenv("YGGDRASIL_TRUSTED_PROXY_CIDRS")),
-		TokenTTL:          time.Duration(getenvInt("YGGDRASIL_TOKEN_TTL_HOURS", 360)) * time.Hour,
+		TokenTTL:          boundedDuration("YGGDRASIL_TOKEN_TTL_HOURS", 360, 720, time.Hour),
 		MaxTokens:         getenvInt("YGGDRASIL_MAX_TOKENS", 10),
-		JoinTTL:           time.Duration(getenvInt("YGGDRASIL_JOIN_TTL_SECONDS", 30)) * time.Second,
+		JoinTTL:           boundedDuration("YGGDRASIL_JOIN_TTL_SECONDS", 30, 300, time.Second),
 		TextureMaxBytes:   int64(getenvInt("YGGDRASIL_TEXTURE_MAX_BYTES", 2*1024*1024)),
 	}
 }
@@ -805,4 +815,26 @@ func boundedDuration(key string, fallback, limit int, unit time.Duration) time.D
 		return 0
 	}
 	return time.Duration(n) * unit
+}
+
+// TrustedNetworks accepts CIDRs or single hosts and rejects a partially
+// valid trust list. An empty list is the explicit direct connection mode.
+func TrustedNetworks(values []string) ([]*net.IPNet, error) {
+	result := make([]*net.IPNet, 0, len(values))
+	for i, raw := range values {
+		value := strings.TrimSpace(raw)
+		if ip := net.ParseIP(value); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+			}
+			result = append(result, &net.IPNet{IP: ip, Mask: net.CIDRMask(8*len(ip), 8*len(ip))})
+			continue
+		}
+		_, network, err := net.ParseCIDR(value)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy at position %d: %q", i+1, value)
+		}
+		result = append(result, network)
+	}
+	return result, nil
 }

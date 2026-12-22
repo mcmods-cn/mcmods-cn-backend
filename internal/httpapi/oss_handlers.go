@@ -899,7 +899,7 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 	}
 	storedSHA256 := req.SHA256
 	if converted {
-		storedSHA256, err = hashOSSObjectBytes(r.Context(), client, cfg, req.ObjectKey, size)
+		storedSHA256, err = hashOSSObjectBytes(r.Context(), client, cfg, req.ObjectKey, size, &byteBinding.pngAnimated)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "cannot verify converted object bytes")
 			return
@@ -977,9 +977,9 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 
 	err = registrationTx.QueryRow(
 		r.Context(),
-		`insert into oss_files (bucket, endpoint, region, object_key, category, source, original_name, source_original_name, content_type, size_bytes, source_size_bytes, sha256, uploader_id, status, scan_status, source_hash_verified, stored_sha256)
-		 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active', $14, true, $15)
-		 on conflict (object_key) do update set source_hash_verified=true,stored_sha256=excluded.stored_sha256
+		`insert into oss_files (bucket, endpoint, region, object_key, category, source, original_name, source_original_name, content_type, size_bytes, source_size_bytes, sha256, uploader_id, status, scan_status, source_hash_verified, stored_sha256,png_animated,png_checked_digest)
+		 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active', $14, true, $15,$16,case when $16::boolean is not null then $15 end)
+		 on conflict (object_key) do update set source_hash_verified=true,stored_sha256=excluded.stored_sha256,png_animated=excluded.png_animated,png_checked_digest=excluded.png_checked_digest
         where oss_files.uploader_id=excluded.uploader_id and oss_files.status='active'
         and oss_files.bucket=excluded.bucket and oss_files.endpoint=excluded.endpoint
         and oss_files.sha256=excluded.sha256 and oss_files.source_size_bytes=excluded.source_size_bytes
@@ -999,7 +999,7 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 		req.SHA256,
 		currentClaims(r).Subject,
 		scanStatus,
-		storedSHA256,
+		storedSHA256, byteBinding.pngAnimated,
 	).Scan(&fileID, &filePublicID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		_ = registrationTx.Rollback(r.Context())
@@ -1295,11 +1295,11 @@ func imageProcessErrorMessage(err error) string {
 // Stream rather than buffer ordinary files (up to the existing upload limit).
 // The SHA column denotes original source bytes, even when image conversion
 // stores different bytes. Metadata supplied during presigning is never proof.
-func verifyOSSUploadedSourceBytes(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string, expectedSize int64, expectedHash string) error {
+func verifyOSSUploadedSourceBytes(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string, expectedSize int64, expectedHash string, animation ...**bool) error {
 	if normalizeSHA256(expectedHash) == "" {
 		return errors.New("invalid source hash")
 	}
-	actual, err := hashOSSObjectBytes(ctx, client, cfg, objectKey, expectedSize)
+	actual, err := hashOSSObjectBytes(ctx, client, cfg, objectKey, expectedSize, animation...)
 	if err != nil {
 		return err
 	}
@@ -1309,7 +1309,7 @@ func verifyOSSUploadedSourceBytes(ctx context.Context, client *aliyunoss.Client,
 	return nil
 }
 
-func hashOSSObjectBytes(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string, expectedSize int64) (string, error) {
+func hashOSSObjectBytes(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string, expectedSize int64, animation ...**bool) (string, error) {
 	if expectedSize <= 0 || expectedSize > maxOSSUploadBytes {
 		return "", errors.New("invalid byte size")
 	}
@@ -1319,7 +1319,18 @@ func hashOSSObjectBytes(ctx context.Context, client *aliyunoss.Client, cfg ossCo
 	}
 	defer result.Body.Close()
 	digest := sha256.New()
-	size, err := io.Copy(digest, io.LimitReader(result.Body, expectedSize+1))
+	source := &io.LimitedReader{R: result.Body, N: expectedSize + 1}
+	// Examine only bytes passing through the stored-object digest. Do not
+	// issue another GET or trust upload metadata for the animation flag.
+	if len(animation) > 0 {
+		*animation[0] = nil
+		animated, probeErr := readAPNGAnimationControl(io.LimitReader(io.TeeReader(source, digest), 1<<20))
+		if probeErr == nil {
+			*animation[0] = &animated
+		}
+	}
+	_, err = io.Copy(digest, source)
+	size := expectedSize + 1 - source.N
 	if err != nil {
 		return "", err
 	}

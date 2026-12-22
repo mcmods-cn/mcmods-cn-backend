@@ -222,7 +222,10 @@ func (s *Server) launcherCredential(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut:
-		if !s.yggdrasilUserAllowed(r.Context(), userID) {
+		if allowed, e := s.yggdrasilUserAllowed(r.Context(), userID); e != nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "AUTH_UNAVAILABLE", "暂时无法读取账号权限", 1, nil)
+			return
+		} else if !allowed {
 			writeError(w, http.StatusForbidden, "launcher login permission is required")
 			return
 		}
@@ -234,9 +237,9 @@ func (s *Server) launcherCredential(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "launcher password must be between 12 and 256 bytes")
 			return
 		}
-		hash, acquired, err := hashYggdrasilPassword(r.Context(), request.Password)
+		hash, acquired, err := hashCredential(r.Context(), request.Password)
 		if !acquired {
-			writeError(w, http.StatusTooManyRequests, "launcher password service is busy")
+			writeCredentialBusy(w)
 			return
 		}
 		if err != nil {

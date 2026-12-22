@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -269,10 +271,9 @@ func buildUnresolvedReferencePageQuery(request unresolvedReferencePageRequest) (
 	return query.String(), args
 }
 
-func buildUnresolvedReferenceSearchBudgetQuery(request unresolvedReferencePageRequest) (string, []any) {
+func buildUnresolvedReferenceSearchBudgetQuery(request unresolvedReferencePageRequest, args ...any) (string, []any) {
 	var query strings.Builder
 	query.WriteString("select count(*) from (select 1 from unresolved_reference_catalog")
-	args := make([]any, 0, 4)
 	appendUnresolvedReferencePageFilters(&query, &args, request, false)
 	query.WriteString(" limit $")
 	args = append(args, unresolvedReferenceSearchResultBudget+1)
@@ -281,18 +282,55 @@ func buildUnresolvedReferenceSearchBudgetQuery(request unresolvedReferencePageRe
 	return query.String(), args
 }
 
-func (s *Server) queryUnresolvedReferencePage(ctx context.Context, request unresolvedReferencePageRequest) (unresolvedReferencePage, error) {
-	if request.Query != "" {
-		budgetSQL, budgetArgs := buildUnresolvedReferenceSearchBudgetQuery(request)
-		var matches int
-		if err := s.db.QueryRow(ctx, budgetSQL, budgetArgs...).Scan(&matches); err != nil {
-			return unresolvedReferencePage{}, err
-		}
-		if matches > unresolvedReferenceSearchResultBudget {
-			return unresolvedReferencePage{}, errUnresolvedReferenceSearchTooBroad
+type referenceBudgetCache struct {
+	sync.Mutex
+	entries map[string]referenceBudget
+}
+type referenceBudget struct {
+	version  int64
+	expires  time.Time
+	tooBroad bool
+}
+
+func (c *referenceBudgetCache) remember(key string, entry referenceBudget) {
+	c.Lock()
+	defer c.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]referenceBudget)
+	}
+	if len(c.entries) >= 256 {
+		for k := range c.entries {
+			delete(c.entries, k)
+			break
 		}
 	}
+	c.entries[key] = entry
+}
+
+// CASE skips the bounded prefix probe only when PostgreSQL sees the same
+// generation as the server. The lateral page shares that statement snapshot.
+func (s *Server) queryUnresolvedReferencePage(ctx context.Context, request unresolvedReferencePageRequest) (unresolvedReferencePage, error) {
 	pageSQL, pageArgs := buildUnresolvedReferencePageQuery(request)
+	var key string
+	var cached referenceBudget
+	if request.Query != "" {
+		key = unresolvedReferencePageScope(request.Query, request.ReferenceType, request.Status, 0)
+		s.referenceBudgets.Lock()
+		cached = s.referenceBudgets.entries[key]
+		s.referenceBudgets.Unlock()
+		if !time.Now().Before(cached.expires) {
+			cached = referenceBudget{}
+		}
+		probe, args := buildUnresolvedReferenceSearchBudgetQuery(request, pageArgs...)
+		pageArgs = args
+		pageArgs = append(pageArgs, cached.version, cached.tooBroad)
+		pageSQL = fmt.Sprintf(`with budget as materialized (
+ select version,case when version=$%d then $%d::boolean else (%s)>%d end too_broad
+ from runtime_versions where name='unresolved_catalog')
+ select b.version,b.too_broad,p.* from budget b left join lateral
+ (select * from (%s) page where not b.too_broad) p on true
+ order by p.created_at desc,p.origin desc,p.source_row_id desc`, len(pageArgs)-1, len(pageArgs), probe, unresolvedReferenceSearchResultBudget, pageSQL)
+	}
 	rows, err := s.db.Query(ctx, pageSQL, pageArgs...)
 	if err != nil {
 		return unresolvedReferencePage{}, err
@@ -305,12 +343,36 @@ func (s *Server) queryUnresolvedReferencePage(ctx context.Context, request unres
 		CreatedAt   time.Time
 	}
 	positions := make([]position, 0, request.Limit+1)
+	checked := key == ""
 	for rows.Next() {
 		var item unresolvedReferenceListItem
 		var itemPosition position
-		if err = rows.Scan(&itemPosition.Origin, &itemPosition.SourceRowID, &item.SourceType, &item.SourceID,
+		dest := []any{&itemPosition.Origin, &itemPosition.SourceRowID, &item.SourceType, &item.SourceID,
 			&item.FieldPath, &item.ReferenceType, &item.RawIdentifier, &item.Status, &item.ResolvedType,
-			&item.ResolvedID, &item.SourceLabel, &item.SourcePublicID, &itemPosition.CreatedAt, &item.ResolvedAt); err != nil {
+			&item.ResolvedID, &item.SourceLabel, &item.SourcePublicID, &itemPosition.CreatedAt, &item.ResolvedAt}
+		if key != "" {
+			if !checked {
+				var version int64
+				var broad bool
+				fields := make([]any, len(dest)+2)
+				fields[0], fields[1] = &version, &broad
+				if err = rows.Scan(fields...); err != nil {
+					return unresolvedReferencePage{}, err
+				}
+				if version != cached.version {
+					s.referenceBudgets.remember(key, referenceBudget{version, time.Now().Add(30 * time.Second), broad})
+				}
+				if broad {
+					return unresolvedReferencePage{}, errUnresolvedReferenceSearchTooBroad
+				}
+				checked = true
+				if rows.RawValues()[2] == nil {
+					continue
+				}
+			}
+			dest = append([]any{nil, nil}, dest...)
+		}
+		if err = rows.Scan(dest...); err != nil {
 			return unresolvedReferencePage{}, err
 		}
 		prefix := "general"
@@ -324,6 +386,9 @@ func (s *Server) queryUnresolvedReferencePage(ctx context.Context, request unres
 	}
 	if err = rows.Err(); err != nil {
 		return unresolvedReferencePage{}, err
+	}
+	if !checked {
+		return unresolvedReferencePage{}, errors.New("missing unresolved reference generation")
 	}
 	hasMore := len(items) > request.Limit
 	if hasMore {

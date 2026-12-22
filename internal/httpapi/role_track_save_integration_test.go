@@ -159,8 +159,8 @@ func TestRoleTrackOperatorsCanAdjustEachOtherAndTheirOwnAccountIntegration(t *te
 	if _, err := barrier.Exec(f.ctx, "select id from users where id=least($1::bigint,$2::bigint) for no key update", first, second); err != nil {
 		t.Fatal(err)
 	}
-	a := auditCompletionAsyncJSON(f, f.reviewer, http.MethodPost, path(secondID, "upgrade"), nil)
-	b := auditCompletionAsyncJSON(f, f.editor, http.MethodPost, path(firstID, "upgrade"), nil)
+	a := auditCompletionAsyncJSON(f, f.reviewer, http.MethodPost, path(secondID, "upgrade"), map[string]string{"operationId": "cross_actor_first"})
+	b := auditCompletionAsyncJSON(f, f.editor, http.MethodPost, path(firstID, "upgrade"), map[string]string{"operationId": "cross_actor_second"})
 	auditCompletionAwaitLocks(t, f, 2)
 	if err := barrier.Commit(f.ctx); err != nil {
 		t.Fatal(err)
@@ -177,7 +177,7 @@ func TestRoleTrackOperatorsCanAdjustEachOtherAndTheirOwnAccountIntegration(t *te
 		 ((operator_id=$1 and target_user_id=$2) or (operator_id=$2 and target_user_id=$1)))`, first, second).Scan(&granted, &audited); err != nil || granted != 2 || audited != 2 {
 		t.Fatalf("cross-account adjustments grants=%d audits=%d error=%v", granted, audited, err)
 	}
-	raw := f.require(t, f.reviewer, http.MethodPost, path(firstID, "downgrade"), nil, http.StatusOK)
+	raw := f.require(t, f.reviewer, http.MethodPost, path(firstID, "downgrade"), map[string]string{"operationId": "cross_actor_downgrade"}, http.StatusOK)
 	reply := decodeTEST022Data[struct {
 		Changed bool     `json:"changed"`
 		Roles   []string `json:"roles"`

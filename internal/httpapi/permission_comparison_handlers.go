@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"sort"
@@ -38,12 +37,18 @@ type permissionComparisonSubject struct {
 }
 
 type permissionComparisonRow struct {
-	Code         string                   `json:"code"`
-	Name         string                   `json:"name"`
-	Description  string                   `json:"description"`
-	Translations domain.LocalizedTexts    `json:"translations"`
-	Left         *security.PermissionRule `json:"left,omitempty"`
-	Right        *security.PermissionRule `json:"right,omitempty"`
+	LeftAllowed    bool                     `json:"leftAllowed"`
+	RightAllowed   bool                     `json:"rightAllowed"`
+	LeftEffective  *security.PermissionRule `json:"leftEffective,omitempty"`
+	RightEffective *security.PermissionRule `json:"rightEffective,omitempty"`
+	LeftValue      *int32                   `json:"leftValue,omitempty"`
+	RightValue     *int32                   `json:"rightValue,omitempty"`
+	Code           string                   `json:"code"`
+	Name           string                   `json:"name"`
+	Description    string                   `json:"description"`
+	Translations   domain.LocalizedTexts    `json:"translations"`
+	Left           *security.PermissionRule `json:"left,omitempty"`
+	Right          *security.PermissionRule `json:"right,omitempty"`
 }
 
 func (s *Server) permissionComparisonOptions(w http.ResponseWriter, r *http.Request) {
@@ -80,20 +85,110 @@ func (s *Server) comparePermissions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	left, err := s.resolvePermissionComparisonSubject(r.Context(), currentClaims(r).Subject, request.Left)
+	ctx := r.Context()
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		writePermissionComparisonError(w, err)
 		return
 	}
-	right, err := s.resolvePermissionComparisonSubject(r.Context(), currentClaims(r).Subject, request.Right)
+	defer tx.Rollback(ctx)
+	roots := []string{}
+	includeUser := false
+	for _, sel := range []permissionComparisonSelection{request.Left, request.Right} {
+		if strings.EqualFold(strings.TrimSpace(sel.Kind), "me") {
+			includeUser = true
+		}
+		if strings.EqualFold(strings.TrimSpace(sel.Kind), "role") {
+			roots = append(roots, strings.TrimSpace(sel.Code))
+		}
+	}
+	graph := permissionGraph{roots: roots}
+	uid := currentClaims(r).Subject
+	var resolved map[int64]resolvedUserRootPermissions
+	if includeUser {
+		resolved, err = loadPermissionGraph(ctx, tx, []int64{uid}, &graph)
+	} else {
+		graph.roles, graph.templates, err = loadReachableRoles(ctx, tx, roots)
+	}
+	roles, templates := graph.roles, graph.templates
 	if err != nil {
 		writePermissionComparisonError(w, err)
 		return
+	}
+	resolve := func(selection permissionComparisonSelection) (permissionComparisonSubject, error) {
+		code := strings.TrimSpace(selection.Code)
+		switch strings.ToLower(strings.TrimSpace(selection.Kind)) {
+		case "me":
+			var name string
+			e := tx.QueryRow(ctx, `select username from users where id=$1`, uid).Scan(&name)
+			return permissionComparisonSubject{Kind: "me", Code: "me", Name: name, Groups: resolved[uid].Roles, Permissions: resolved[uid].Permissions}, e
+		case "role":
+			if role, ok := roles[code]; ok {
+				candidates := map[string]permissionCandidate{}
+				applyPermissionRoles(candidates, []string{code}, roles, templates)
+				return permissionComparisonSubject{Kind: "role", Code: code, Name: role.Name, Groups: []string{code}, Permissions: permissionRulesFromCandidates(candidates)}, nil
+			}
+		}
+		return permissionComparisonSubject{}, &requestError{message: "请选择有效权限组"}
+	}
+	left, err := resolve(request.Left)
+	if err != nil {
+		writePermissionComparisonError(w, err)
+		return
+	}
+	right := left
+	if request.Right != request.Left {
+		right, err = resolve(request.Right)
+		if err != nil {
+			writePermissionComparisonError(w, err)
+			return
+		}
 	}
 	rows := mergePermissionComparisonRows(left.Permissions, right.Permissions)
-	if err := s.attachPermissionComparisonMetadata(r.Context(), rows); err != nil {
-		writeError(w, http.StatusInternalServerError, "读取权限说明失败")
+	catalog, err := readPermissions(ctx, tx)
+	if err != nil {
+		writePermissionComparisonError(w, err)
 		return
+	}
+	// Wildcards can decide concrete catalog nodes absent on both sides.
+	explicit := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		explicit[row.Code] = true
+	}
+	for _, p := range catalog {
+		if !explicit[p.Code] && !strings.ContainsAny(p.Code, "*<[") {
+			rows = append(rows, permissionComparisonRow{Code: p.Code})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Code < rows[j].Code })
+	decoratePermissionComparisonRows(rows, catalog)
+	numeric := map[string]bool{}
+	for _, p := range catalog {
+		if prefix, ok := strings.CutSuffix(p.Code, ".<num>"); ok {
+			numeric[prefix] = true
+		}
+	}
+	values := map[string][2]int32{}
+	for i := range rows {
+		row := &rows[i]
+		row.LeftEffective = selectedPermissionRule(left.Permissions, row.Code)
+		row.RightEffective = selectedPermissionRule(right.Permissions, row.Code)
+		row.LeftAllowed = row.LeftEffective != nil && row.LeftEffective.Allow
+		row.RightAllowed = row.RightEffective != nil && row.RightEffective.Allow
+		prefix, _, _ := strings.Cut(row.Code, ".<num>")
+		if dot := strings.LastIndexByte(prefix, '.'); !numeric[prefix] && dot > 0 {
+			prefix = prefix[:dot]
+		}
+		if numeric[prefix] {
+			pair, seen := values[prefix]
+			if !seen {
+				pair = [2]int32{permissionRulesNumericValue(left.Permissions, prefix), permissionRulesNumericValue(right.Permissions, prefix)}
+				values[prefix] = pair
+			}
+			l, r := pair[0], pair[1]
+			row.LeftValue = &l
+			row.RightValue = &r
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"left": left, "right": right, "rows": rows})
 }
@@ -105,18 +200,6 @@ func writePermissionComparisonError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeError(w, http.StatusServiceUnavailable, "读取权限组失败")
-}
-
-func (s *Server) attachPermissionComparisonMetadata(ctx context.Context, rows []permissionComparisonRow) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	catalog, err := s.permissions(ctx)
-	if err != nil {
-		return err
-	}
-	decoratePermissionComparisonRows(rows, catalog)
-	return nil
 }
 
 func decoratePermissionComparisonRows(rows []permissionComparisonRow, catalog []domain.Permission) {
@@ -209,48 +292,4 @@ func mergePermissionComparisonRows(left []security.PermissionRule, right []secur
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Code < rows[j].Code })
 	return rows
-}
-
-func (s *Server) resolvePermissionComparisonSubject(ctx context.Context, userID int64, selection permissionComparisonSelection) (permissionComparisonSubject, error) {
-	selection.Kind = strings.ToLower(strings.TrimSpace(selection.Kind))
-	selection.Code = strings.TrimSpace(selection.Code)
-	if selection.Kind == "me" {
-		groups, permissions, err := s.resolveUserRootPermissions(ctx, userID)
-		if err != nil {
-			return permissionComparisonSubject{}, err
-		}
-		var name string
-		if err := s.db.QueryRow(ctx, `select username from users where id = $1`, userID).Scan(&name); err != nil {
-			return permissionComparisonSubject{}, err
-		}
-		return permissionComparisonSubject{Kind: "me", Code: "me", Name: name, Groups: groups, Permissions: permissions}, nil
-	}
-	if selection.Kind != "role" || selection.Code == "" {
-		return permissionComparisonSubject{}, &requestError{message: "请选择要对比的权限组"}
-	}
-	permissions, err := s.resolveRoleRootPermissions(ctx, selection.Code)
-	if err != nil {
-		return permissionComparisonSubject{}, err
-	}
-	var name string
-	if err := s.db.QueryRow(ctx, `select coalesce(nullif(name, ''), code) from roles where code = $1 and status = 'active'`, selection.Code).Scan(&name); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return permissionComparisonSubject{}, &requestError{message: "权限组不存在: " + selection.Code}
-		}
-		return permissionComparisonSubject{}, err
-	}
-	return permissionComparisonSubject{Kind: "role", Code: selection.Code, Name: name, Groups: []string{selection.Code}, Permissions: permissions}, nil
-}
-
-func (s *Server) resolveRoleRootPermissions(ctx context.Context, roleCode string) ([]security.PermissionRule, error) {
-	rolesByCode, templates, err := s.loadPermissionRoles(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if _, _, ok := resolvePermissionRole(roleCode, rolesByCode, templates); !ok {
-		return nil, &requestError{message: "权限组不存在: " + roleCode}
-	}
-	candidates := make(map[string]permissionCandidate)
-	applyPermissionRoles(candidates, []string{roleCode}, rolesByCode, templates)
-	return permissionRulesFromCandidates(candidates), nil
 }

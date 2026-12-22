@@ -17,6 +17,7 @@ type User struct {
 }
 
 type Role struct {
+	Version           int64                 `json:"version"`
 	Code              string                `json:"code"`
 	Name              string                `json:"name"`
 	Description       string                `json:"description"`

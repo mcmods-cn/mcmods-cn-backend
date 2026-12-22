@@ -45,6 +45,7 @@ type test037Store struct {
 	failAfterPut         atomic.Bool
 	headSizeOverride     atomic.Int64
 	objectReads          atomic.Int64
+	putBarrier           atomic.Pointer[func()]
 }
 
 type test037Fixture struct {
@@ -95,6 +96,11 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 			r.Method == http.MethodDelete && q.Get("uploadId") != "" && f.store.failAbort.Load() {
 			providerError(503, "ServiceUnavailable")
 			return
+		}
+		if r.Method == http.MethodPut {
+			if barrier := f.store.putBarrier.Swap(nil); barrier != nil {
+				(*barrier)()
+			}
 		}
 		f.store.mu.Lock()
 		defer f.store.mu.Unlock()
