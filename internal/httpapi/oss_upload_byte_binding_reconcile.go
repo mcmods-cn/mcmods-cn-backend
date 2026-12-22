@@ -13,19 +13,63 @@ import (
 const ossByteBindingCleanupRetry = time.Minute
 const ossByteBindingDiscardedRecheck = time.Hour
 
+var errCandidateReferenced = errors.New("OSS candidate has a live reference")
+
+func absenceRecheck(previous int) time.Duration {
+	return min(30*24*time.Hour, ossByteBindingDiscardedRecheck<<min(max(previous, 0), 10))
+}
+
+func candidateHoldReason(err error) string {
+	if errors.Is(err, errCandidateReferenced) {
+		return "live_reference"
+	}
+	if errors.Is(err, errInvalidCandidateKey) {
+		return "invalid_attempt_key"
+	}
+	return ""
+}
+
+func holdCandidate(ctx context.Context, tx pgx.Tx, id, reason string) (bool, error) {
+	_, err := tx.Exec(ctx, `insert into app_logs(category,level,action,target,payload)
+ select 'security','warn','oss_candidate_held',id::text,jsonb_build_object('reason',$2::text) from oss_upload_byte_bindings where id=$1::uuid and reconcile_hold<>$2`, id, reason)
+	if err != nil {
+		return false, err
+	}
+	_, err = tx.Exec(ctx, `update oss_upload_byte_bindings set reconcile_hold=$2,lease_expires_at=clock_timestamp()+interval '1 day',updated_at=clock_timestamp() where id=$1::uuid`, id, reason)
+	if err != nil {
+		return false, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, fmt.Errorf("candidate cleanup held: %s", reason)
+}
+
 // Provider cancellation is not proof that a remote copy cannot finish late.
 // Keep discarded receipts in a bounded, indexed reconciliation schedule. A
 // currently absent private candidate can be queued again if it appears later.
-func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context) (bool, error) {
+func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context, preferFresh ...bool) (bool, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
 	b := &ossUploadByteBinding{}
-	err = tx.QueryRow(ctx, `select id::text,run_token,sealed_source_key,stored_object_key,bucket,endpoint,region,use_cname
- from oss_upload_byte_bindings where status in ('cleanup_pending','discarded') and file_id is null and lease_expires_at<=statement_timestamp()
- order by lease_expires_at,id for update skip locked limit 1`).Scan(&b.ID, &b.Token, &b.SourceKey, &b.StoredKey, &b.cfg.Bucket, &b.cfg.Endpoint, &b.cfg.Region, &b.cfg.UseCName)
+	var checks int
+	var priorHold string
+	selection := "status in ('cleanup_pending','discarded')"
+	if len(preferFresh) > 0 && preferFresh[0] {
+		selection = "status='cleanup_pending'"
+	}
+	err = tx.QueryRow(ctx, `select id::text,run_token,sealed_source_key,stored_object_key,bucket,endpoint,region,use_cname,absent_checks,reconcile_hold
+ from oss_upload_byte_bindings where `+selection+` and file_id is null and lease_expires_at<=statement_timestamp()
+ order by lease_expires_at,id for update skip locked limit 1`).Scan(&b.ID, &b.Token, &b.SourceKey, &b.StoredKey, &b.cfg.Bucket, &b.cfg.Endpoint, &b.cfg.Region, &b.cfg.UseCName, &checks, &priorHold)
+	if errors.Is(err, pgx.ErrNoRows) && len(preferFresh) > 0 && preferFresh[0] {
+		if err = tx.Rollback(ctx); err != nil {
+			return false, err
+		}
+		return s.reconcileOSSByteBindingCleanup(ctx)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -38,11 +82,22 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context) (bool, erro
 	}
 	for _, key := range keys {
 		if !ownedOSSByteBindingCandidate(b, key) {
-			return false, errors.New("reconciliation target is outside the recorded attempt")
+			return holdCandidate(ctx, tx, b.ID, "invalid_attempt_key")
 		}
 	}
 	if err := guardOrphanCandidates(ctx, tx, b, keys); err != nil {
+		if errors.Is(err, errCandidateReferenced) {
+			return holdCandidate(ctx, tx, b.ID, "live_reference")
+		}
 		return false, err
+	}
+	if priorHold != "" {
+		if err = queueOSSByteBindingCleanupTx(ctx, tx, b); err != nil {
+			return false, err
+		}
+		if _, err = tx.Exec(ctx, `update oss_upload_byte_bindings set reconcile_hold='',absent_checks=0 where id=$1::uuid`, b.ID); err != nil {
+			return false, err
+		}
 	}
 	var completed bool
 	if err = tx.QueryRow(ctx, `select count(*)=$4 and coalesce(bool_and(status='completed'),false) from oss_object_deletion_outbox where bucket=$1 and endpoint=$2 and object_key=any($3::text[])`, b.cfg.Bucket, b.cfg.Endpoint, keys, len(keys)).Scan(&completed); err != nil {
@@ -68,7 +123,7 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context) (bool, erro
 	defer cancel()
 	cfg, cfgErr := s.ossConfigFromSettingsStrictWithQueryer(inspectCtx, s.db)
 	var present bool
-	if cfgErr == nil && (!cfg.Enabled || cfg.AccessKeyID == "" || cfg.AccessKeySecret == "") {
+	if cfgErr == nil && (!fileMatchesConfig(cfg, b.cfg.Bucket, b.cfg.Endpoint, b.cfg.Region) || cfg.UseCName != b.cfg.UseCName || cfg.AccessKeyID == "" || cfg.AccessKeySecret == "") {
 		cfgErr = errOSSDeletionCredentialsUnavailable
 	}
 	if cfgErr == nil {
@@ -112,7 +167,7 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context) (bool, erro
 	if !live {
 		return true, errOSSByteBindingLeaseLost
 	}
-	next := ossByteBindingDiscardedRecheck
+	next := absenceRecheck(checks)
 	nextStatus := "discarded"
 	if cfgErr != nil || present {
 		next = ossByteBindingCleanupRetry
@@ -123,7 +178,7 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context) (bool, erro
 			return true, err
 		}
 	}
-	if _, err = finish.Exec(ctx, `update oss_upload_byte_bindings set status=$2,lease_expires_at=clock_timestamp()+make_interval(secs=>$3),updated_at=clock_timestamp() where id=$1::uuid`, b.ID, nextStatus, int(next/time.Second)); err != nil {
+	if _, err = finish.Exec(ctx, `update oss_upload_byte_bindings set status=$2,reconcile_hold='',absent_checks=case when $2='discarded' then least(11,absent_checks+1) else 0 end,lease_expires_at=clock_timestamp()+make_interval(secs=>$3),updated_at=clock_timestamp() where id=$1::uuid`, b.ID, nextStatus, int(next/time.Second)); err != nil {
 		return true, err
 	}
 	if err = finish.Commit(ctx); err != nil {
@@ -146,7 +201,7 @@ func guardOrphanCandidates(ctx context.Context, tx pgx.Tx, b *ossUploadByteBindi
 		return err
 	}
 	if used {
-		return errors.New("OSS candidate has a live reference")
+		return errCandidateReferenced
 	}
 	return nil
 }

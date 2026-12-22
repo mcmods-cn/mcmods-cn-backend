@@ -1056,8 +1056,8 @@ func (worker *ProjectAutomationWorker) registerDownloadedProjectMirror(ctx conte
 	}
 	var ossFileID int64
 	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-        content_type,size_bytes,source_size_bytes,sha256,status,scan_status) values($1,$2,$3,$4,$5,'project_auto_update',$6,$6,
-        'application/octet-stream',$7,$7,$8,'active','pending') returning id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), file.FileName, size, digest).Scan(&ossFileID)
+        content_type,size_bytes,source_size_bytes,sha256,status,scan_status,api_endpoint,use_cname) values($1,$2,$3,$4,$5,'project_auto_update',$6,$6,
+        'application/octet-stream',$7,$7,$8,'active','pending',$9,$10) returning id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), file.FileName, size, digest, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&ossFileID)
 	if err != nil {
 		return err
 	}

@@ -191,16 +191,10 @@ func (s *Server) communityPosts(w http.ResponseWriter, r *http.Request) {
 	items := make([]communityPostResponse, 0, len(pageRows))
 	internalIDs := make([]int64, 0, len(pageRows))
 	ossCfg := s.ossConfigFromSettings(r.Context())
+	signCover := s.pageImageSigner(r.Context(), ossCfg)
 	for index := range pageRows {
 		row := &pageRows[index]
-		if row.CoverKey != "" {
-			access, accessErr := s.resolveOSSObjectAccessWithConfig(r.Context(), ossCfg, row.CoverKey, ossObjectAccessOptions{})
-			if accessErr != nil {
-				writeError(w, http.StatusBadGateway, "failed to generate community post cover URL")
-				return
-			}
-			row.Item.CoverURL = access.URL
-		}
+		row.Item.CoverURL = signCover(row.CoverKey)
 		row.Item.CanEdit = canEditCommunityPost(claims, row.AuthorInternalID)
 		row.Item.CanResolve = row.Item.Kind == "discussion" && row.Item.ResolutionStatus == "open" &&
 			row.Item.ReviewStatus == "approved" && page.ViewerID == row.AuthorInternalID

@@ -20,12 +20,14 @@ func (s *Server) restoreGalleryReceipt(ctx context.Context, cfg ossConfigPayload
 		return err
 	}
 	defer tx.Rollback(ctx)
+	original := cfg
 	var b ossUploadByteBinding
-	var category, sourceSHA, storedSHA string
+	var category, sourceSHA, storedSHA, fileData string
+	var bindingData []byte
 	var sourceSize, storedSize int64
 	err = tx.QueryRow(ctx, `select b.id::text,b.upload_object_key,b.sealed_source_key,b.stored_object_key,b.logical_category,
 		b.source_verified_sha256,b.stored_verified_sha256,b.source_verified_size_bytes,b.stored_verified_size_bytes,
-		b.bucket,b.endpoint,b.region,b.use_cname
+		b.bucket,b.endpoint,b.region,b.use_cname,to_jsonb(f)::text,to_jsonb(b)-array['repair_token','repair_until']::text[]
 		from oss_upload_byte_bindings b join oss_files f on f.id=b.file_id
 		where f.id=$1 and f.object_key=$2 and f.category=$3 and f.status='active'
 		and b.status='committed' and b.bucket=f.bucket and b.file_endpoint=f.endpoint
@@ -33,7 +35,7 @@ func (s *Server) restoreGalleryReceipt(ctx context.Context, cfg ossConfigPayload
 		and b.stored_verified_sha256=f.stored_sha256 and b.source_verified_size_bytes=f.source_size_bytes
 		and b.stored_verified_size_bytes=f.size_bytes for update of b,f`, fileID, movedKey, movedCategory).Scan(
 		&b.ID, &b.UploadKey, &b.SourceKey, &b.StoredKey, &category, &sourceSHA, &storedSHA, &sourceSize, &storedSize,
-		&cfg.Bucket, &cfg.Endpoint, &cfg.Region, &cfg.UseCName)
+		&cfg.Bucket, &cfg.Endpoint, &cfg.Region, &cfg.UseCName, &fileData, &bindingData)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var moved bool
 		if err = tx.QueryRow(ctx, `select exists(select 1 from oss_files where id=$1 and object_key=$2 and status='active')`, fileID, movedKey).Scan(&moved); err != nil {
@@ -51,9 +53,40 @@ func (s *Server) restoreGalleryReceipt(ctx context.Context, cfg ossConfigPayload
 		return errors.New("invalid sealed gallery receipt")
 	}
 	// A prior worker may already have started deleting the old sealed key.
-	// Its lease row is held through the provider side effect.
-	if _, err = tx.Exec(ctx, `select id from oss_object_deletion_outbox where bucket=$1 and endpoint=$2 and object_key=$3 and reason='mod-gallery-rehome' for update`, cfg.Bucket, cfg.Endpoint, b.StoredKey); err != nil {
+	// Never start a restoration during a remote deletion or after an
+	// unacknowledged failure. The repair lease excludes future deletion.
+	var blocked bool
+	err = tx.QueryRow(ctx, `select remote_started_at is not null and status<>'completed' from oss_object_deletion_outbox
+	where bucket=$1 and endpoint=$2 and object_key=$3 and reason='mod-gallery-rehome' for update`, cfg.Bucket, cfg.Endpoint, b.StoredKey).Scan(&blocked)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
+	}
+	if blocked {
+		return errOSSDeleteReferenced
+	}
+	if !fileMatchesConfig(original, cfg.Bucket, cfg.Endpoint, cfg.Region) || original.UseCName != cfg.UseCName {
+		return errOSSDeletionCredentialsUnavailable
+	}
+	token := newExportID()
+	tag, err := tx.Exec(ctx, `update oss_upload_byte_bindings set repair_token=$2,repair_until=clock_timestamp()+interval '45 minutes' where id=$1::uuid and (repair_until is null or repair_until<=clock_timestamp())`, b.ID, token)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errOSSDeleteReferenced
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, _ = s.db.Exec(release, `update oss_upload_byte_bindings set repair_token='',repair_until=null where id=$1::uuid and repair_token=$2`, b.ID, token)
+	}()
+	if job, ok := ctx.Value(rehomeClaimKey{}).(ossRehomeJob); ok {
+		if err = checkRehomeGeneration(ctx, s.db, job.ModID); err != nil {
+			return err
+		}
 	}
 	client := newOSSClient(cfg, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint))
 	if err = restoreVerifiedGalleryBytes(ctx, client, cfg, movedKey, b.StoredKey, storedSize, storedSHA); err != nil {
@@ -65,6 +98,28 @@ func (s *Server) restoreGalleryReceipt(ctx context.Context, cfg ossConfigPayload
 		}
 	} else if sourceSize != storedSize || sourceSHA != storedSHA {
 		return errors.New("single gallery object has conflicting source and stored receipts")
+	}
+	tx, err = s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if job, ok := ctx.Value(rehomeClaimKey{}).(ossRehomeJob); ok {
+		if err = checkRehomeGeneration(ctx, tx, job.ModID); err != nil {
+			return err
+		}
+	}
+	if err = s.lockOSSSettingsRevision(ctx, tx, original); err != nil {
+		return err
+	}
+	var live bool
+	if err = tx.QueryRow(ctx, `select true from oss_upload_byte_bindings b join oss_files f on f.id=b.file_id where b.id=$1::uuid and b.repair_token=$2 and b.repair_until>clock_timestamp() and to_jsonb(f)=$3::jsonb and to_jsonb(b)-array['repair_token','repair_until']::text[]=$4::jsonb for update of b,f`, b.ID, token, fileData, bindingData).Scan(&live); err != nil {
+		return err
+	}
+	// Only this verified reconstruction can re-open a retired sealed key.
+	if _, err = tx.Exec(ctx, `update oss_object_deletion_outbox set remote_started_at=null
+	where bucket=$1 and endpoint=$2 and object_key=$3 and reason='mod-gallery-rehome' and status='completed'`, cfg.Bucket, cfg.Endpoint, b.StoredKey); err != nil {
+		return err
 	}
 	if _, err = tx.Exec(ctx, `update oss_files set object_key=$2,category=$3,updated_at=now() where id=$1`, fileID, b.StoredKey, category); err != nil {
 		return err
@@ -124,7 +179,7 @@ func (worker *OSSDeletionWorker) restoreDeletedGalleryReceipt(ctx context.Contex
 	var leaseID int64
 	err = tx.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 and status='processing'
 		and locked_by=$2 and oss_file_id=$3 and object_key=$4 and bucket=$5 and endpoint=$6
-		and raw_upload_binding_id is not distinct from $7::uuid for update`,
+		and coalesce(raw_upload_binding_id,legacy_source_binding_id) is not distinct from $7::uuid for update`,
 		job.ID, job.LockToken, *job.FileID, job.ObjectKey, job.Bucket, job.Endpoint, job.RawUploadBindingID).Scan(&leaseID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errOSSDeletionLeaseLost
@@ -132,6 +187,7 @@ func (worker *OSSDeletionWorker) restoreDeletedGalleryReceipt(ctx context.Contex
 	if err != nil {
 		return err
 	}
+	original := cfg
 	var b ossUploadByteBinding
 	var moved, category, publicID, originalCategory, storedSHA string
 	var storedSize int64
@@ -163,6 +219,16 @@ func (worker *OSSDeletionWorker) restoreDeletedGalleryReceipt(ctx context.Contex
 	if _, err = requireOSSRawDeletionLeaseTx(ctx, tx, job); err != nil {
 		return err
 	}
+	if !fileMatchesConfig(original, cfg.Bucket, cfg.Endpoint, cfg.Region) || original.UseCName != cfg.UseCName {
+		return errOSSDeletionCredentialsUnavailable
+	}
+	var snapshot string
+	if err = tx.QueryRow(ctx, `select jsonb_build_array(to_jsonb(f),to_jsonb(b))::text from oss_files f join oss_upload_byte_bindings b on b.file_id=f.id where b.id=$1::uuid`, b.ID).Scan(&snapshot); err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
 	client := newOSSClient(cfg, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint))
 	err = verifyOSSUploadedSourceBytes(ctx, client, cfg, moved, storedSize, storedSHA)
 	if isOSSRawObjectAbsent(err) {
@@ -173,6 +239,14 @@ func (worker *OSSDeletionWorker) restoreDeletedGalleryReceipt(ctx context.Contex
 		// Leave the existing tombstone untouched. Without matching provider
 		// bytes the raw worker will retain its typed terminal-proof HOLD.
 		return nil
+	}
+	tx, err = worker.server.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err = tx.QueryRow(ctx, `select q.id from oss_object_deletion_outbox q join oss_files f on f.id=q.oss_file_id join oss_upload_byte_bindings b on b.file_id=f.id where q.id=$1 and b.id=$2::uuid and jsonb_build_array(to_jsonb(f),to_jsonb(b))=$3::jsonb for update of q,b,f`, job.ID, b.ID, snapshot).Scan(&leaseID); err != nil {
+		return err
 	}
 	if _, err = requireOSSRawDeletionLeaseTx(ctx, tx, job); err != nil {
 		return err

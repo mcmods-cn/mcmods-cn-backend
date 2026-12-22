@@ -47,39 +47,53 @@ func (s *Server) writeCompletedReportEvidence(w http.ResponseWriter, r *http.Req
 // The winning registration transaction has been released before these lookups,
 // association recovery or URL preparation, including on a single-slot pool.
 func (s *Server) writeCompletedOSSByteBindingReplay(w http.ResponseWriter, r *http.Request, cfg ossConfigPayload, req ossCompleteUploadRequest, report bool, scope string) {
+	s.replayOSSReceipt(w, r, cfg, req, report, scope, false, true)
+}
+func (s *Server) replayOSSReceipt(w http.ResponseWriter, r *http.Request, cfg ossConfigPayload, req ossCompleteUploadRequest, report bool, scope string, reverified, required bool) bool {
 	fileID, file, found, err := s.findCompletedOSSUpload(r.Context(), currentClaims(r).Subject, req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "cannot load completed OSS upload")
-		return
+		return true
+	}
+	if !found && !required {
+		return false
 	}
 	if !found {
 		writeError(w, http.StatusConflict, "completed OSS upload is no longer available")
-		return
+		return true
 	}
 	if report {
 		s.writeCompletedReportEvidence(w, r, fileID, req)
-		return
+		return true
 	}
-	if scope == "user" {
+	if usesUserUploadQuota(scope) {
 		if err = s.releaseUserOSSUploadQuotaReservation(r.Context(), currentClaims(r).Subject, req.ObjectKey); err != nil {
 			writeError(w, http.StatusInternalServerError, "释放已完成上传额度预留失败")
-			return
+			return true
 		}
 	}
 	response, err := s.completedOSSUploadResponse(r.Context(), cfg, file)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "failed to generate OSS access URL")
-		return
+		return true
 	}
 	if err = s.attachCompletedOSSUploadAssociations(r.Context(), response, fileID, currentClaims(r).Subject, req.Source); err != nil {
 		writeBlueprintUploadAssociationError(w, err, "failed to restore completed upload associations")
-		return
+		return true
 	}
 	skipRequestActivity(r)
-	writeJSON(w, http.StatusOK, response)
+	code := http.StatusOK
+	if reverified {
+		code = http.StatusCreated
+	}
+	writeJSON(w, code, response)
+	return true
 }
 
 func writeOSSByteBindingMutationError(w http.ResponseWriter, err error, fallback string) {
+	if writeOSSLocationChange(w, err) {
+		return
+	}
 	if errors.Is(err, errOSSRawUploadRetired) {
 		writeError(w, http.StatusConflict, "原始上传已结束，请重新上传")
 		return

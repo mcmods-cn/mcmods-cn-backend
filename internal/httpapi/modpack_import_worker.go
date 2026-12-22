@@ -508,7 +508,7 @@ func readJSONFromArchive(archivePath string, candidateNames []string, target any
 	seen := make(map[string]bool, len(archive.File))
 	for _, file := range archive.File {
 		name, ok := portableArchiveEntryName(file.Name, 64)
-		key := strings.ToLower(name)
+		key := portableArchiveKey(name)
 		if !ok || seen[key] || (candidates[key] && !file.Mode().IsRegular()) {
 			return errors.New("unsafe or duplicate modpack archive entry")
 		}

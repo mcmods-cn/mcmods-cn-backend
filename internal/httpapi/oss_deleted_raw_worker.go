@@ -13,12 +13,14 @@ import (
 var errOSSRawDeletionDeferred = errors.New("original upload cleanup has a durable hold")
 
 type ossDeletedRawProof struct {
-	BindingID  string
-	FileID     int64
-	Owner      int64
-	SourceSHA  string
-	SourceSize int64
-	StoredKey  string
+	BindingID   string
+	FileID      int64
+	Owner       int64
+	SourceSHA   string
+	SourceSize  int64
+	StoredKey   string
+	RetainedKey string
+	Active      bool
 }
 
 // A hold is an eligibility state, not a failed provider operation. In
@@ -53,7 +55,7 @@ func lockOSSDeletedRawProof(ctx context.Context, tx pgx.Tx, job ossDeletionJob) 
 		return proof, errOSSDeletionTargetIncomplete
 	}
 	var live bool
-	if err := tx.QueryRow(ctx, `select true from oss_object_deletion_outbox where id=$1 and status='processing' and locked_by=$2 and raw_upload_binding_id=$3::uuid and oss_file_id=$4 and bucket=$5 and endpoint=$6 and object_key=$7 for update`, job.ID, job.LockToken, *job.RawUploadBindingID, *job.FileID, job.Bucket, job.Endpoint, job.ObjectKey).Scan(&live); err != nil {
+	if err := tx.QueryRow(ctx, `select true from oss_object_deletion_outbox where id=$1 and status='processing' and locked_by=$2 and coalesce(raw_upload_binding_id,legacy_source_binding_id)=$3::uuid and oss_file_id=$4 and bucket=$5 and endpoint=$6 and object_key=$7 for update`, job.ID, job.LockToken, *job.RawUploadBindingID, *job.FileID, job.Bucket, job.Endpoint, job.ObjectKey).Scan(&live); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return proof, errOSSDeletionLeaseLost
 		}
@@ -64,17 +66,25 @@ func lockOSSDeletedRawProof(ctx context.Context, tx pgx.Tx, job ossDeletionJob) 
 		return proof, err
 	}
 	var status string
-	var exact bool
-	err := tx.QueryRow(ctx, `select binding.id::text,binding.file_id,binding.owner_id,binding.source_verified_sha256,binding.source_verified_size_bytes,binding.stored_object_key,file.status,
- binding.status='committed' and binding.bucket=$3 and binding.endpoint=$4 and binding.upload_object_key=$5
+	var exact, missingOwner bool
+	err := tx.QueryRow(ctx, `select binding.id::text,binding.file_id,binding.owner_id,
+ case when role.stored then binding.stored_verified_sha256 else binding.source_verified_sha256 end,
+ case when role.stored then binding.stored_verified_size_bytes else binding.source_verified_size_bytes end,binding.stored_object_key,file.status,case when role.stored then binding.stored_object_key else binding.sealed_source_key end,
+ coalesce(file.status='active' and file.source_hash_verified and binding.created_at<=clock_timestamp()-interval '7 days'
+ and exists(select from oss_raw_retirements r where r.binding_id=binding.id and r.object_key=$5 and r.action_id is null),false),
+ coalesce(binding.status='committed' and binding.bucket=$3 and binding.endpoint=$4 and (binding.upload_object_key=$5 or role.legacy)
  and binding.file_endpoint<>'' and file.bucket=binding.bucket and file.endpoint=binding.file_endpoint
  and file.object_key=binding.stored_object_key and file.uploader_id=binding.owner_id
  and file.category=binding.logical_category and file.source=binding.source
  and file.sha256=binding.source_verified_sha256 and file.source_size_bytes=binding.source_verified_size_bytes
- and file.stored_sha256=binding.stored_verified_sha256 and file.size_bytes=binding.stored_verified_size_bytes
+ and file.stored_sha256=binding.stored_verified_sha256 and file.size_bytes=binding.stored_verified_size_bytes,false),file.uploader_id is null
  from oss_upload_byte_bindings binding join oss_files file on file.id=binding.file_id
+ cross join lateral(select binding.raw_role='stored' and binding.upload_object_key=$5 stored,
+ binding.raw_role='stored' and exists(select from oss_upload_maintenance_actions a where a.operation='promote' and a.state='promoted'
+ and a.binding_id=binding.id and a.file_id=binding.file_id and a.bucket=binding.bucket and a.endpoint=binding.endpoint
+ and a.target_key=binding.upload_object_key and a.source_key=$5 and a.source_key<>a.target_key) legacy) role
  where binding.id=$1::uuid and binding.file_id=$2 for update of binding,file`, *job.RawUploadBindingID, *job.FileID, job.Bucket, job.Endpoint, job.ObjectKey).
-		Scan(&proof.BindingID, &proof.FileID, &proof.Owner, &proof.SourceSHA, &proof.SourceSize, &proof.StoredKey, &status, &exact)
+		Scan(&proof.BindingID, &proof.FileID, &proof.Owner, &proof.SourceSHA, &proof.SourceSize, &proof.StoredKey, &status, &proof.RetainedKey, &proof.Active, &exact, &missingOwner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return proof, deferOSSRawDeletionTx(ctx, tx, job, "raw_receipt_unknown", nil)
 	}
@@ -84,7 +94,10 @@ func lockOSSDeletedRawProof(ctx context.Context, tx pgx.Tx, job ossDeletionJob) 
 	if _, err := requireOSSRawDeletionLeaseTx(ctx, tx, job); err != nil {
 		return proof, err
 	}
-	if status != "deleted" || !exact || proof.SourceSize <= 0 || proof.SourceSize > maxOSSUploadBytes || normalizeSHA256(proof.SourceSHA) != proof.SourceSHA || proof.SourceSHA == "" {
+	if missingOwner {
+		return proof, deferOSSRawDeletionTx(ctx, tx, job, "raw_owner_missing", nil)
+	}
+	if (status != "deleted" && !proof.Active) || !exact || proof.SourceSize <= 0 || proof.SourceSize > maxOSSUploadBytes || normalizeSHA256(proof.SourceSHA) != proof.SourceSHA || proof.SourceSHA == "" {
 		return proof, deferOSSRawDeletionTx(ctx, tx, job, "raw_terminal_proof_unknown", nil)
 	}
 	var expiry *time.Time
@@ -140,7 +153,7 @@ func (worker *OSSDeletionWorker) deleteOriginalUpload(ctx context.Context, job o
 	if job.Bucket == "" || job.Endpoint == "" || job.Region == "" {
 		return errOSSDeletionTargetIncomplete
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*ossReadBudget(maxOSSUploadBytes)+time.Minute)
 	defer cancel()
 	initial, err := worker.server.db.Begin(ctx)
 	if err != nil {
@@ -159,8 +172,29 @@ func (worker *OSSDeletionWorker) deleteOriginalUpload(ctx context.Context, job o
 	client := newOSSClient(cfg, cfg.Endpoint, job.UseCName || isCustomOSSEndpoint(cfg.Endpoint))
 	// Hash through the actual provider before the final critical section; do not
 	// retain a database connection during a potentially large streaming read.
-	readCtx, readCancel := context.WithTimeout(ctx, min(30*time.Second, remaining))
-	err = verifyOSSUploadedSourceBytes(readCtx, client, cfg, job.ObjectKey, proof.SourceSize, proof.SourceSHA)
+	budget := ossReadBudget(proof.SourceSize)
+	if proof.Active {
+		budget *= 2
+	}
+	readCtx, readCancel := context.WithTimeout(ctx, budget)
+	err = withOSSLeaseRenewal(readCtx, min(remaining/4, time.Minute), func(c context.Context) error {
+		tag, e := worker.server.db.Exec(c, `update oss_object_deletion_outbox set locked_at=clock_timestamp() where id=$1 and locked_by=$2 and status='processing' and locked_at+make_interval(secs=>$3)>clock_timestamp()`, job.ID, job.LockToken, int(ossDeletionLeaseTimeout/time.Second))
+		if e == nil && tag.RowsAffected() != 1 {
+			return errOSSDeletionLeaseLost
+		}
+		return e
+	}, func(c context.Context) error {
+		if proof.Active {
+			if !isOSSSealedObjectKey(proof.RetainedKey) {
+				return errOSSDeletionTargetIncomplete
+			}
+			if err := verifyOSSUploadedSourceBytes(c, client, cfg, proof.RetainedKey, proof.SourceSize, proof.SourceSHA); err != nil {
+				// Missing retained bytes can never prove absence of the raw key.
+				return fmt.Errorf("retained sealed bytes unavailable: %v", err)
+			}
+		}
+		return verifyOSSUploadedSourceBytes(c, client, cfg, job.ObjectKey, proof.SourceSize, proof.SourceSHA)
+	})
 	readCancel()
 	if err != nil && !isOSSRawObjectAbsent(err) {
 		return fmt.Errorf("verify terminal original input: %w", err)
@@ -241,12 +275,15 @@ func (worker *OSSDeletionWorker) completeOriginalUpload(ctx context.Context, job
 	if _, err = requireOSSRawDeletionLeaseTx(ctx, tx, job); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `update oss_object_deletion_outbox set status='completed',deleted_at=clock_timestamp(),dead_at=null,locked_at=null,locked_by='',last_error='',failure_class='',raw_hold_reason='',updated_at=clock_timestamp() where id=$1 and status='processing' and locked_by=$2 and locked_at+make_interval(secs=>$3)>clock_timestamp()`, job.ID, job.LockToken, int(ossDeletionLeaseTimeout/time.Second))
+	tag, err := tx.Exec(ctx, `update oss_object_deletion_outbox set status='completed',outcome='removed',deleted_at=clock_timestamp(),dead_at=null,locked_at=null,locked_by='',last_error='',failure_class='',raw_hold_reason='',updated_at=clock_timestamp() where id=$1 and status='processing' and locked_by=$2 and locked_at+make_interval(secs=>$3)>clock_timestamp()`, job.ID, job.LockToken, int(ossDeletionLeaseTimeout/time.Second))
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
 		return errOSSDeletionLeaseLost
+	}
+	if _, err = tx.Exec(ctx, `update oss_raw_retirements set removed_at=clock_timestamp() where binding_id=$1::uuid and object_key=$2`, job.RawUploadBindingID, job.ObjectKey); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -277,4 +314,37 @@ func ossDeletedRawMultipartAbsent(ctx context.Context, client *aliyunoss.Client,
 		keyMarker, uploadMarker = nextKey, nextUpload
 	}
 	return false, nil
+}
+
+func ossReadBudget(size int64) time.Duration {
+	return 30*time.Second + time.Duration((max(size, 0)+(2<<20)-1)/(2<<20))*time.Second
+}
+
+func withOSSLeaseRenewal(ctx context.Context, interval time.Duration, renew, work func(context.Context) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(max(interval, time.Millisecond))
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if err := renew(ctx); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		}
+	}()
+	err := work(ctx)
+	cancel(nil)
+	<-done
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return err
 }

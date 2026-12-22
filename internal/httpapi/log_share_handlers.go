@@ -257,7 +257,7 @@ func (b *logExpansionBudget) sanitizeLogZip(raw []byte) ([]logShareEntryWrite, m
 		if file.FileInfo().IsDir() {
 			continue
 		}
-		nameKey := strings.ToLower(clean)
+		nameKey := portableArchiveKey(clean)
 		if _, duplicate := seenNames[nameKey]; duplicate {
 			return nil, nil, errors.New("ZIP 包含重复文件名")
 		}

@@ -69,6 +69,9 @@ func (run *ossMaintenanceRun) observe(ctx context.Context, client *aliyunoss.Cli
 }
 
 func (run *ossMaintenanceRun) references(ctx context.Context, file ossMaintenanceFile, key string, includeFKs bool) (ossMaintenanceReferences, error) {
+	if run.preflight != nil {
+		return run.preflight[ossReferenceTarget{file.ID, key, includeFKs}], nil
+	}
 	tx, err := run.s.db.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return ossMaintenanceReferences{}, err
@@ -90,6 +93,9 @@ func (run *ossMaintenanceRun) claimAction(ctx context.Context, cfg ossConfigPayl
 		return "", err
 	}
 	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('oss-maintenance-action:'||($1::uuid)::text,0))`, e.ActionID); err != nil {
+		return "", err
+	}
 	keys := []string{targetKey}
 	if e.Operation == "promote" && sourceKey != targetKey {
 		keys = append(keys, sourceKey)
@@ -102,7 +108,7 @@ func (run *ossMaintenanceRun) claimAction(ctx context.Context, cfg ossConfigPayl
 	}
 	if e.Operation == "promote" {
 		var retired bool
-		if err = tx.QueryRow(ctx, `select exists(select 1 from public.oss_upload_maintenance_actions where operation='cleanup_raw' and bucket=$1 and endpoint=$2 and target_key=any($3::text[]))`, cfg.Bucket, cfg.Endpoint, keys).Scan(&retired); err != nil {
+		if err = tx.QueryRow(ctx, `select exists(select from public.oss_raw_retirements where object_key=any($3::text[])) or exists(select 1 from public.oss_upload_maintenance_actions where operation='cleanup_raw' and bucket=$1 and endpoint=$2 and target_key=any($3::text[]))`, cfg.Bucket, cfg.Endpoint, keys).Scan(&retired); err != nil {
 			return "", err
 		}
 		if retired {
@@ -111,12 +117,15 @@ func (run *ossMaintenanceRun) claimAction(ctx context.Context, cfg ossConfigPayl
 	}
 	planSHA := ossMaintenancePlanSHA(e, run.plan)
 	var oldSHA, state, oldSnapshot string
-	err = tx.QueryRow(ctx, `select plan_sha256,state,file_preimage::text from public.oss_upload_maintenance_actions where id=$1::uuid for update`, e.ActionID).Scan(&oldSHA, &state, &oldSnapshot)
+	var sameScope bool
+	err = tx.QueryRow(ctx, `select plan_sha256,state,file_preimage::text,
+	operation=$2 and file_id=$3 and bucket=$4 and endpoint=$5 and target_key=$6 and source_key=$7 and region=$8 and use_cname=$9
+	from public.oss_upload_maintenance_actions where id=$1::uuid for update`, e.ActionID, e.Operation, file.ID, cfg.Bucket, cfg.Endpoint, targetKey, sourceKey, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&oldSHA, &state, &oldSnapshot, &sameScope)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
 	if err == nil {
-		if oldSHA != planSHA || oldSnapshot != file.snapshot {
+		if !sameScope || oldSHA != planSHA || oldSnapshot != file.snapshot {
 			return "", errOSSMaintenanceConflict
 		}
 		if state == "completed" {

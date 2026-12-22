@@ -111,12 +111,27 @@ func TestOSSHealthClassificationsAndCapabilityGuardIntegration(t *testing.T) {
 	if err := w.Start(f.ctx); err == nil {
 		t.Fatal("strict initialization accepted incomplete OSS credentials")
 	}
-	s := &Server{cfg: cfg, handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })}
-	for path, want := range map[string]int{"/api/v1/users/me/oss/uploads/presign": 503, "/api/v1/admin/catalog-imports": 503, "/api/v1/admin/config/oss": 204, "/api/v1/comments": 204} {
+	// The dependency gate lives on concrete method/path registrations.
+	// Exercise those real routes, including auth admission for non-OSS traffic.
+	s := &Server{cfg: cfg, mux: http.NewServeMux(), db: f.db}
+	s.routes()
+	for _, probe := range []struct {
+		method, path string
+		blocked      bool
+	}{
+		{"POST", "/api/v1/users/me/oss/uploads/presign", true},
+		{"POST", "/api/v1/mods/sample/catalog-imports/uploads/presign", true},
+		{"GET", "/api/v1/admin/config/oss", false},
+		{"POST", "/api/v1/community/posts", false},
+	} {
 		rr := httptest.NewRecorder()
-		s.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
-		if rr.Code != want || want == 503 && (rr.Header().Get("Retry-After") != "15" || !strings.Contains(rr.Body.String(), "lifecycle_policy_error")) {
-			t.Fatalf("gate %s HTTP %d: %s", path, rr.Code, rr.Body.String())
+		s.mux.ServeHTTP(rr, httptest.NewRequest(probe.method, probe.path, nil))
+		if probe.blocked {
+			if rr.Code != 503 || rr.Header().Get("Retry-After") != "15" || !strings.Contains(rr.Body.String(), "lifecycle_policy_error") {
+				t.Fatalf("gate %s HTTP %d: %s", probe.path, rr.Code, rr.Body.String())
+			}
+		} else if rr.Code != 401 {
+			t.Fatalf("unrelated route failed before authentication %s HTTP %d", probe.path, rr.Code)
 		}
 	}
 	put(ossConfigPayload{Enabled: false})

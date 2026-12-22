@@ -27,7 +27,7 @@ func reserveLocationPrefix(ctx context.Context, tx pgx.Tx, old ossConfigPayload,
 		if err := tx.QueryRow(ctx, `select exists(select from oss_prefix_owners where location_id<>$2 and
  (starts_with(prefix||'/',$1||'/') or starts_with($1||'/',prefix||'/')))
  or exists(select from oss_files where starts_with(object_key,$1||'/') and
- (lower(bucket),rtrim(lower(endpoint),'/'))<>(lower($3::text),rtrim(lower($4::text),'/')))`, prefix, loc, next.Bucket, next.Endpoint).Scan(&conflict); err != nil {
+ (lower(bucket),rtrim(lower(coalesce(nullif(api_endpoint,''),endpoint)),'/'))<>(lower($3::text),rtrim(lower($4::text),'/')))`, prefix, loc, next.Bucket, next.Endpoint).Scan(&conflict); err != nil {
 			return err
 		}
 		if conflict {

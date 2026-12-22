@@ -16,6 +16,7 @@ func coreSchemaStatements() []string {
 	statements = append(statements, importProjectionsStatements()...)
 	statements = append(statements, searchProjectionsStatements()...)
 	statements = append(statements, mediaSchemaStatements()...)
+	statements = append(statements, storageLifecycleStatements()...)
 	statements = append(statements, identitySchemaStatements()...)
 	return append(statements, notificationIncarnationStatements()...)
 }

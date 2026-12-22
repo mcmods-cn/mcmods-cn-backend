@@ -129,6 +129,11 @@ func TestAuditGR001ResumeExtendsActualCapabilityAndRetiredKeyRejectsWithoutSideE
 		}
 	}
 	request.SizeBytes = maxOSSUploadBytes
+	auditOSSRequire(t, f, f.editor, http.MethodPost, base+"resume", request, http.StatusConflict)
+	if issued := auditRawRequireCapability(t, f, ticket, 600, 1); !initial.Equal(issued) {
+		t.Fatal("mismatched resume changed the grant")
+	}
+	request.SizeBytes = ticket.SizeBytes
 	resumed := decodeTEST022Data[test037Ticket](t, auditOSSRequire(t, f, f.editor, http.MethodPost, base+"resume", request, 200))
 	last := auditRawRequireCapability(t, f, resumed, 3600, 2)
 	if !last.After(initial) {

@@ -110,6 +110,11 @@ func TestStoredOSSImagesDoNotSignUnboundPrivateFilesIntegration(t *testing.T) {
 	assertAccess(ctx, image, false)
 	assertAccess(ctx, cfg.Endpoint+"/private/evidence.png", false)
 	ownerCtx := context.WithValue(ctx, claimsContextKey, security.Claims{Subject: 99280001})
+	// A display URL alone cannot identify the API location, even for the owner.
+	assertAccess(ownerCtx, image, false)
+	if _, err = pool.Exec(ctx, `update oss_files set api_endpoint=$1 where id=99280003`, cfg.Endpoint); err != nil {
+		t.Fatal(err)
+	}
 	assertAccess(ownerCtx, image, true)
 	t.Run("author and team avatars share a lookup", func(t *testing.T) {
 		const external = "https://images.example.invalid/team.png"
@@ -295,9 +300,9 @@ func TestStoredOSSImagesDoNotSignUnboundPrivateFilesIntegration(t *testing.T) {
 	if err != nil || !strings.Contains(strings.ToLower(access.URL), "x-oss-signature") {
 		t.Fatal("authorized private download signer changed")
 	}
-	if _, err = pool.Exec(ctx, `insert into oss_files(bucket,endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
-		select 'mcmods-test','https://oss.example.invalid','private/page-'||n||'.png','user/private','user','page.png',
-		'image/png',128,repeat('a',64),99280001,'active','clean' from generate_series(1,100) n`); err != nil {
+	if _, err = pool.Exec(ctx, `insert into oss_files(bucket,endpoint,api_endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
+		select 'mcmods-test','https://oss.example.invalid',$1,'private/page-'||n||'.png','user/private','user','page.png',
+		'image/png',128,repeat('a',64),99280001,'active','clean' from generate_series(1,100) n`, cfg.Endpoint); err != nil {
 		t.Fatal(err)
 	}
 	urls := make([]string, 100)

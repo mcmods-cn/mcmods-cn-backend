@@ -59,10 +59,14 @@ func ossMaintenanceReferenceColumns(ctx context.Context, q ossMaintenanceRowsQue
 		}
 		excluded = append(excluded, "oss_upload_capabilities")
 	}
+	// Exempt only the reviewed control columns. Later reference-bearing
+	// columns on these relations still participate in the inventory.
 	sort.Strings(excluded)
 	rows, err := q.Query(ctx, `select c.relname,a.attname,format_type(a.atttypid,a.atttypmod),coalesce(pg_get_expr(d.adbin,d.adrelid),''),c.oid::text
  from pg_class c join pg_namespace n on n.oid=c.relnamespace join pg_attribute a on a.attrelid=c.oid join pg_type typ on typ.oid=a.atttypid left join pg_attrdef d on d.adrelid=a.attrelid and d.adnum=a.attnum
  where n.nspname='public' and c.relkind in ('r','p','f') and not c.relispartition and not c.relname=any($1::text[]) and a.attnum>0 and not a.attisdropped
+ and not (c.relname='oss_upload_intents' and a.attname in ('object_key','bucket','endpoint','region','upload_id','scope','category','source','original_name','content_type','sha256','state'))
+ and not (c.relname='oss_raw_retirements' and a.attname='object_key')
  and (typ.oid in ('json'::regtype,'jsonb'::regtype) or typ.typcategory in ('S','A') or typ.typtype='d') order by c.relname,a.attnum limit 2049`, excluded)
 	if err != nil {
 		return nil, err

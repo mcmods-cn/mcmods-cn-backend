@@ -50,6 +50,17 @@ func (s *Server) ossConfigFromSettingsStrictWithQueryer(ctx context.Context, db 
 	}
 	if gate != nil && cfg.Enabled {
 		health := gate.Health()
+		if health.State == "ready" && health.Revision != cfg.revision {
+			// A snapshot may straddle a committed settings swap. Wait only for
+			// publication, then re-read both identities before issuing a capability.
+			gate.Switch.RLock()
+			gate.Switch.RUnlock()
+			cfg, err = readOSSConfig(ctx, db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+			if err != nil {
+				return cfg, err
+			}
+			health = gate.Health()
+		}
 		if health.State != "ready" || health.Revision != cfg.revision {
 			state := health.State
 			if state == "ready" || state == "unconfigured" || state == "disabled" {

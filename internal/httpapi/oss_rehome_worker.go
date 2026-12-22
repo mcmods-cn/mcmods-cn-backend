@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -34,15 +35,18 @@ type ossRehomeJob struct {
 }
 
 type OSSRehomeWorker struct {
-	server    *Server
-	workerID  string
-	processFn func(context.Context, int64) error
+	server         *Server
+	workerID       string
+	nextClaim      atomic.Uint32
+	providerWorker bool
+	processFn      func(context.Context, int64) error
 }
 
 func NewOSSRehomeWorker(cfg config.Config, db *pgxpool.Pool) *OSSRehomeWorker {
 	server := &Server{cfg: cfg, db: db}
 	worker := &OSSRehomeWorker{server: server, workerID: "oss-rehome-worker-" + newExportID()}
 	worker.processFn = server.rehomeModGalleryOSSObjects
+	worker.providerWorker = true
 	return worker
 }
 
@@ -68,7 +72,7 @@ func (worker *OSSRehomeWorker) run(ctx context.Context) {
 }
 
 func (worker *OSSRehomeWorker) drain(ctx context.Context) {
-	if worker.server.cfg.OSSGate.Blocked() {
+	if worker.server.cfg.OSSGate.Blocked() || worker.providerWorker && !worker.server.ossWorkReady(ctx) {
 		return
 	}
 	if _, err := worker.deadLetterExpiredBudget(ctx); err != nil {
@@ -92,6 +96,12 @@ func (worker *OSSRehomeWorker) drain(ctx context.Context) {
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, errOSSDeletionCredentialsUnavailable) || errors.Is(err, errOSSConfigurationUnavailable) {
+				if _, e := worker.server.db.Exec(ctx, liveOSSRehomeJobSQL+`update oss_rehome_jobs set status='queued',attempts=greatest(attempts-1,0),claimed_generation=null,lease_expires_at=null,locked_by='',next_attempt_at=now()+interval '5 minutes',failure_class='configuration',updated_at=now() where id in(select id from live_rehome_job)`, job.ID, job.LockToken); e != nil {
+					log.Printf("defer OSS rehome job %d: %v", job.ID, e)
+				}
 				return
 			}
 			state, persistErr := worker.recordFailure(ctx, job, err)
@@ -128,16 +138,27 @@ func enqueueOSSRehomeJobTx(ctx context.Context, tx pgx.Tx, modID int64) error {
 
 func (worker *OSSRehomeWorker) claim(ctx context.Context) (ossRehomeJob, error) {
 	job := ossRehomeJob{LockToken: worker.workerID + ":" + newExportID()}
-	err := worker.server.db.QueryRow(ctx, `update oss_rehome_jobs set status='processing',attempts=attempts+1,
-		locked_by=$2,lease_expires_at=now()+make_interval(secs => $1),claimed_generation=generation,
-		completed_at=null,dead_at=null,updated_at=now()
-		where id=(select id from oss_rehome_jobs where attempts<max_attempts and
-			((status='queued' and next_attempt_at<=now()) or (status='processing' and lease_expires_at<now()))
-			order by case when status='processing' then lease_expires_at else next_attempt_at end,id
-			for update skip locked limit 1)
-		returning id,mod_id,generation,attempts,max_attempts`, int(ossRehomeLeaseTimeout/time.Second), job.LockToken).
-		Scan(&job.ID, &job.ModID, &job.Generation, &job.Attempts, &job.MaxAttempts)
-	return job, err
+	first := int(worker.nextClaim.Add(1)-1) % len(rehomeClaimHeads)
+	for i := range rehomeClaimHeads {
+		err := worker.server.db.QueryRow(ctx, rehomeClaimSQL(rehomeClaimHeads[(first+i)%len(rehomeClaimHeads)]), int(ossRehomeLeaseTimeout/time.Second), job.LockToken).Scan(&job.ID, &job.ModID, &job.Generation, &job.Attempts, &job.MaxAttempts)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return job, err
+		}
+	}
+	return job, pgx.ErrNoRows
+}
+
+var rehomeClaimHeads = [...]string{
+	"status='queued' and next_attempt_at<=statement_timestamp() order by next_attempt_at,id",
+	"status='processing' and lease_expires_at<statement_timestamp() order by lease_expires_at,id",
+}
+
+func rehomeClaimSQL(head string) string {
+	return `update oss_rehome_jobs set status='processing',attempts=attempts+1,
+    locked_by=$2,lease_expires_at=now()+make_interval(secs => $1),claimed_generation=generation,
+    completed_at=null,dead_at=null,updated_at=now()
+    where id=(select id from oss_rehome_jobs where attempts<max_attempts and ` + head + ` for update skip locked limit 1)
+    returning id,mod_id,generation,attempts,max_attempts`
 }
 
 // First take the job lock, then test the wall clock. A settlement which

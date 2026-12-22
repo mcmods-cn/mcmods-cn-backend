@@ -243,7 +243,7 @@ func (s *Server) resumeModExportUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	if request.ObjectKey == "" ||
+	if isOSSSealedObjectKey(request.ObjectKey) || request.ObjectKey == "" ||
 		!isAllowedObjectKey(request.ObjectKey, ossObjectPrefix(cfg.Prefix, expectedObjectCategory)) ||
 		request.OriginalName == "" ||
 		strings.ToLower(filepath.Ext(request.OriginalName)) != ".zip" ||
@@ -256,14 +256,15 @@ func (s *Server) resumeModExportUpload(w http.ResponseWriter, r *http.Request) {
 	if request.ContentType == "" {
 		request.ContentType = "application/zip"
 	}
+	declaration := ossCompleteUploadRequest{ObjectKey: request.ObjectKey, OriginalName: request.OriginalName, ContentType: request.ContentType, SizeBytes: request.SizeBytes, SHA256: request.SHA256, MultipartUploadID: request.MultipartUploadID, Category: expectedCategory, Source: "mcmods_exporter", scope: ossModExportScopePrefix + identity.UniqueID}
 	expires := 60 * time.Minute
 	if request.MultipartUploadID == "" {
 		result, presignErr := client.Presign(
 			r.Context(),
 			&aliyunoss.PutObjectRequest{
-				Bucket:          aliyunoss.Ptr(cfg.Bucket),
-				Key:             aliyunoss.Ptr(request.ObjectKey),
-				ContentType:     aliyunoss.Ptr(request.ContentType),
+				Bucket:      aliyunoss.Ptr(cfg.Bucket),
+				Key:         aliyunoss.Ptr(request.ObjectKey),
+				ContentType: aliyunoss.Ptr(request.ContentType), ContentLength: aliyunoss.Ptr(request.SizeBytes),
 				ForbidOverwrite: aliyunoss.Ptr("true"),
 				Metadata:        map[string]string{"sha256": request.SHA256},
 			},
@@ -273,7 +274,7 @@ func (s *Server) resumeModExportUpload(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, "Failed to resume the OSS upload")
 			return
 		}
-		if err := s.recordResumedOSSUploadCapability(r, cfg, request.ObjectKey, ossUploadCapability{Kind: "put", ExpiresAt: result.Expiration}); err != nil {
+		if err := s.recordResumedOSSUploadCapability(r, cfg, declaration, ossUploadCapability{Kind: "put", ExpiresAt: result.Expiration}); err != nil {
 			writeOSSByteBindingMutationError(w, err, "cannot record resumed OSS write capability")
 			return
 		}
@@ -295,7 +296,7 @@ func (s *Server) resumeModExportUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "Failed to resume the OSS multipart upload")
 		return
 	}
-	if err := s.recordResumedOSSUploadCapability(r, cfg, request.ObjectKey, ossUploadCapability{Kind: "multipart", UploadID: request.MultipartUploadID, ExpiresAt: multipart.ExpiresAt}); err != nil {
+	if err := s.recordResumedOSSUploadCapability(r, cfg, declaration, ossUploadCapability{Kind: "multipart", UploadID: request.MultipartUploadID, ExpiresAt: multipart.LatestExpiry}); err != nil {
 		writeOSSByteBindingMutationError(w, err, "cannot record resumed OSS multipart capability")
 		return
 	}

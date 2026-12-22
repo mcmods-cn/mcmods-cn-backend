@@ -174,7 +174,11 @@ func validateMRPackFile(file *mrpackFile) error {
 }
 
 func normalizeMRPackFilePath(value string) (string, error) {
-	value = norm.NFC.String(strings.TrimSpace(strings.ReplaceAll(value, "\\", "/")))
+	clean, ok := portableArchiveEntryName(value, 1)
+	if !ok || strings.HasSuffix(value, "/") {
+		return "", errors.New("nonportable mrpack path")
+	}
+	value = clean
 	if !strings.HasPrefix(value, "mods/") || path.Clean(value) != value || strings.Contains(value, "../") {
 		return "", errors.New("file path must be a clean relative mods/ path")
 	}

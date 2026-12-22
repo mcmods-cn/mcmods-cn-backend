@@ -26,7 +26,7 @@ func TestAuditCMP005ReceiptSeparatesProviderAndDisplayEndpointAndRejectsLocation
 	if err = f.db.QueryRow(f.ctx, `select binding.endpoint,binding.file_endpoint,file.endpoint from oss_upload_byte_bindings binding join oss_files file on file.id=binding.file_id where binding.upload_object_key=$1 and binding.status='committed'`, ticket.ObjectKey).Scan(&providerEndpoint, &displayEndpoint, &fileEndpoint); err != nil || providerEndpoint != cfg.Endpoint || displayEndpoint != cfg.PublicEndpoint || fileEndpoint != cfg.PublicEndpoint {
 		t.Fatalf("provider/display endpoint contracts conflated: %v", err)
 	}
-	if got := f.get(t, file["accessUrl"].(string), 200); string(got) != string(raw) {
+	if got := f.get(t, inspectPendingReceipt(t, f, file), 200); string(got) != string(raw) {
 		t.Fatal("distinct display endpoint broke the normal private provider read")
 	}
 	reused := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "same-location.zip", "application/zip", "test037-location", raw)

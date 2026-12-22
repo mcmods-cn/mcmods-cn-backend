@@ -38,12 +38,17 @@ func (s *Server) findCompletedOSSUpload(ctx context.Context, uploaderID int64, r
           where binding.file_id=file.id and binding.upload_object_key=any($5::text[])
           and ` + ossByteBindingCurrentFileProofSQL + `))
 		  and ($6::bigint <= 0 or coalesce(nullif(source_size_bytes,0),size_bytes)=$6)`
+	args := []any{uploaderID, req.Category, req.Source, req.SHA256, objectKeys, req.SizeBytes}
+	if c := req.location; c != nil {
+		query += ` and bucket=$7 and region=$8 and ` + userFileStorageEndpoint + `=$9`
+		args = append(args, c.Bucket, c.Region, c.Endpoint)
+	}
 	if _, ok := blueprintCoverPublicID(req.Source); ok {
 		query += ` and scan_status in ('clean','trusted_generated')
-		  and lower(split_part(content_type,';',1)) in ('image/png','image/jpeg','image/jpg','image/gif','image/webp')`
+		  and ` + trustedRasterFileSQL + ``
 	}
-	query += ` order by created_at asc limit 1`
-	err := s.db.QueryRow(ctx, query, uploaderID, req.Category, req.Source, req.SHA256, objectKeys, req.SizeBytes).
+	query += ` order by created_at asc,id asc limit 1`
+	err := s.db.QueryRow(ctx, query, args...).
 		Scan(&internalID, &publicID, &bucket, &endpoint, &region, &objectKey, &category, &source, &originalName, &sourceOriginalName,
 			&storedContentType, &size, &sourceSize, &sha, &status, &scanStatus, &createdAt, &updatedAt, &storedSHA)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -71,6 +76,7 @@ const ossCommittedSourceHashProofSQL = `exists(select 1 from oss_upload_byte_bin
           where binding.file_id=file.id and ` + ossByteBindingCurrentFileProofSQL + `)`
 
 type ossFileHashLookup struct {
+	Location      *ossConfigPayload
 	UploaderID    *int64
 	Category      string
 	Source        string
@@ -96,6 +102,10 @@ func (s *Server) findExistingOSSFileByHashExact(ctx context.Context, sha256 stri
 		  and scan_status = any($3::text[])
           and ` + ossCommittedSourceHashProofSQL
 	args := []any{sha256, sizeBytes, lookup.ScanStatuses}
+	if c := lookup.Location; c != nil {
+		query += ` and bucket=$4 and region=$5 and ` + userFileStorageEndpoint + `=$6`
+		args = append(args, c.Bucket, c.Region, c.Endpoint)
+	}
 	if lookup.UploaderID != nil {
 		args = append(args, *lookup.UploaderID)
 		query += fmt.Sprintf(` and uploader_id = $%d`, len(args))
@@ -118,9 +128,9 @@ func (s *Server) findExistingOSSFileByHashExact(ctx context.Context, sha256 stri
 		query += ` and scan_status in ('clean','trusted_generated')`
 	}
 	if lookup.RequireRaster {
-		query += ` and lower(split_part(content_type,';',1)) in ('image/png','image/jpeg','image/jpg','image/gif','image/webp')`
+		query += ` and ` + trustedRasterFileSQL + ``
 	}
-	query += ` order by created_at asc limit 1`
+	query += ` order by created_at asc,id asc limit 1`
 	err := s.db.QueryRow(ctx, query, args...).Scan(&id, &bucket, &endpoint, &region, &objectKey, &category, &source, &originalName, &sourceOriginalName, &contentType, &size, &sourceSize, &sha, &status, &scanStatus, &createdAt, &updatedAt, &storedSHA)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil

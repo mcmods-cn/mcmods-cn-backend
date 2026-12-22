@@ -517,29 +517,28 @@ func modContentDefinitionValue(definition map[string]any, paths [][]string) (any
 	return nil, false
 }
 
-func resolveModContentImageFileID(ctx context.Context, query modContentImageQuerier, filePublicID *string, actorID, resourceID, versionID int64, trustedSnapshot bool, variant string) (*int64, error) {
+func resolveModContentImageFileID(ctx context.Context, query modContentImageQuerier, filePublicID *string, actorID, resourceID, versionID int64, trustedSnapshot bool, kind, variant string) (*int64, error) {
 	if filePublicID == nil || strings.TrimSpace(*filePublicID) == "" {
 		return nil, nil
 	}
 	var fileID int64
-	err := query.QueryRow(ctx, `select file.id
-		from oss_files file
-		where file.public_id=$1 and file.status='active'
-		  and file.scan_status in ('clean','trusted_generated')
-		  and ($2 or (
-		    lower(split_part(file.content_type,';',1))='image/png'
-		    and file.uploader_id=$3
-		    and lower(file.source) like 'mod_resource:%:'||$6
-		  ) or exists(
-			select 1 from mod_resource_version_details detail
-			where detail.resource_id=$4 and detail.version_id=$5
-			  and (
-			    ($6='icon_32' and detail.icon_small_file_id=file.id)
-			    or ($6='icon_128' and detail.icon_file_id=file.id)
-			    or ($6='render' and detail.render_file_id=file.id)
-			  )
-		  ))`,
-		*filePublicID, trustedSnapshot, actorID, resourceID, versionID, variant).Scan(&fileID)
+	var source, site string
+	var retained, owned bool
+	if variant != modIconSmall && variant != modIconLarge && variant != modRender {
+		return nil, errCatalogEditorReference
+	}
+	err := query.QueryRow(ctx, `select file.id,file.source,m.slug,coalesce(file.uploader_id=$2,false),
+        exists(select from mod_resource_version_details detail where detail.resource_id=$3 and detail.version_id=$4
+            and case $5::text when 'icon_32' then detail.icon_small_file_id when 'icon_128' then detail.icon_file_id when 'render' then detail.render_file_id end=file.id)
+        from oss_files file join mod_content_versions v on v.id=$4 join mods m on m.id=v.mod_id
+        where file.public_id=$1 and file.status='active' and file.scan_status in ('clean','trusted_generated') and lower(trim(split_part(file.content_type,';',1)))='image/png' for share of file`,
+		*filePublicID, actorID, resourceID, versionID, variant).Scan(&fileID, &source, &site, &owned, &retained)
+	if err == nil && !retained {
+		parsed, ok := parseModResourceUploadSource(source)
+		if !ok || parsed.site != site || !strings.EqualFold(parsed.kind, kind) || parsed.variant != variant || (!owned && !trustedSnapshot) {
+			return nil, errCatalogEditorReference
+		}
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errCatalogEditorReference
 	}

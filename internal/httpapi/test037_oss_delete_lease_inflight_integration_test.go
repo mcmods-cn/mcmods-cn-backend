@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -73,7 +74,7 @@ func TestTEST037ProviderDeleteKeepsLeaseLockedUntilSideEffectCompletesIntegratio
 		t.Fatal(err)
 	}
 	// An already expired owner cannot start I/O. Claim a fresh lease and
-	// let it expire while the real provider call holds the row lock.
+	// verify timeout and key exclusion while the provider is blocked.
 	if err = first.deleteObject(f.ctx, job); !errors.Is(err, errOSSDeletionLeaseLost) {
 		t.Fatalf("expired owner reached deletion: %v", err)
 	}
@@ -100,15 +101,14 @@ func TestTEST037ProviderDeleteKeepsLeaseLockedUntilSideEffectCompletesIntegratio
 	case <-f.ctx.Done():
 		t.Fatal("actual DELETE never reached provider within original fixture budget")
 	}
-	for {
-		var expired bool
-		if err = f.db.QueryRow(f.ctx, `select locked_at<clock_timestamp()-make_interval(secs=>$2) from oss_object_deletion_outbox where id=$1`, job.ID, duration).Scan(&expired); err != nil {
-			t.Fatal(err)
-		}
-		if expired {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	// The worker must release its only connection and retain a durable
+	// registration barrier until the remote operation is acknowledged.
+	var fenced bool
+	if err = f.db.QueryRow(f.ctx, `select remote_started_at is not null from oss_object_deletion_outbox where id=$1 for update nowait`, job.ID).Scan(&fenced); err != nil || !fenced {
+		t.Fatal("no durable fence or connection still locked", err)
+	}
+	if _, err = f.db.Exec(f.ctx, `update oss_files set status='active' where object_key=$1`, storedKey); err == nil {
+		t.Fatal("late registration bypassed retirement")
 	}
 	before := f.facts(t)
 	second := NewOSSDeletionWorker(f.server.cfg, f.db)
@@ -122,11 +122,29 @@ func TestTEST037ProviderDeleteKeepsLeaseLockedUntilSideEffectCompletesIntegratio
 	if !exists || !bytes.Equal(object.data, raw) {
 		t.Fatal("blocked provider fixture did not preserve bytes before release")
 	}
-	resume()
-	if err = <-done; err != nil {
+	select {
+	case err = <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("missing request budget: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("provider outlived lease")
+	}
+	if _, err = f.db.Exec(f.ctx, `update oss_object_deletion_outbox set locked_at=now()-interval '10 minutes' where id=$1`, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = first.complete(f.ctx, job); err != nil {
+	retry, err := second.claim(f.ctx)
+	if err != nil || retry.ID != job.ID || retry.LockToken == job.LockToken {
+		t.Fatal("no recovery", err)
+	}
+	if err = first.complete(f.ctx, job); !errors.Is(err, errOSSDeletionLeaseLost) {
+		t.Fatal("late completion", err)
+	}
+	resume()
+	if err = second.deleteObject(f.ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+	if err = second.complete(f.ctx, retry); err != nil {
 		t.Fatal(err)
 	}
 	f.store.mu.Lock()

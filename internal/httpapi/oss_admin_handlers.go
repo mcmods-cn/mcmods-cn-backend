@@ -1,22 +1,14 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
+	"github.com/jackc/pgx/v5"
+	"mcmods-cn-backend/internal/diagnostic"
 
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
-	"image"
-	"image/gif"
-	"image/jpeg"
-	"image/png"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -27,8 +19,6 @@ import (
 
 	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
-	"github.com/jackc/pgx/v5"
-	xwebp "golang.org/x/image/webp"
 
 	"mcmods-cn-backend/internal/activity"
 )
@@ -36,25 +26,46 @@ import (
 func (s *Server) ossFiles(w http.ResponseWriter, r *http.Request) {
 	limit := boundedLimit(r.URL.Query().Get("limit"), 100, 500)
 	category := strings.TrimSpace(r.URL.Query().Get("category"))
-	prefix := strings.TrimSpace(r.URL.Query().Get("prefix"))
+	q := r.URL.Query()
+	prefix := strings.TrimSpace(q.Get("prefix"))
+	fileID, scan := strings.TrimSpace(q.Get("fileId")), q.Get("scanStatus")
+	scope := "oss-files/" + strings.Join([]string{category, prefix, fileID, scan}, "\x00")
+	cursor, err := parseUserCursor(q.Get("cursor"), scope)
+	if err != nil || !cursor.At.IsZero() && cursor.ID <= 0 || len(prefix) > 1024 || len(category) > 512 || fileID != "" && !validCatalogPublicID(fileID) || scan != "" && !stringSet("pending", "clean", "trusted_generated", "rejected")[scan] {
+		writeError(w, 400, "invalid OSS directory filter or cursor")
+		return
+	}
 	args := []any{}
 	where := []string{"1 = 1"}
 	if category != "" {
 		args = append(args, category)
 		where = append(where, fmt.Sprintf(`(category = $%[1]d or exists(select 1 from mod_gallery_images g join mods m on m.id=g.mod_id
-			where g.oss_file_id=oss_files.id and $%[1]d='project/mods/'||m.project_code||'/files/text/'||m.project_code||'/gallery'))`, len(args)))
+			where g.oss_file_id=file.id and $%[1]d='project/mods/'||m.project_code||'/files/text/'||m.project_code||'/gallery'))`, len(args)))
 	}
 	if prefix != "" {
-		args = append(args, prefix+"%")
+		args = append(args, strings.NewReplacer(`\`, `\\`, "_", `\_`, "%", `\%`).Replace(prefix)+"%")
 		where = append(where, fmt.Sprintf("object_key like $%d", len(args)))
 	}
-	args = append(args, limit)
+	if fileID != "" {
+		args = append(args, fileID)
+		where = append(where, fmt.Sprintf("public_id=$%d", len(args)))
+	}
+	if scan != "" {
+		args = append(args, scan)
+		where = append(where, fmt.Sprintf("scan_status=$%d", len(args)))
+	}
+	if !cursor.At.IsZero() {
+		args = append(args, cursor.At, cursor.ID)
+		where = append(where, fmt.Sprintf("(created_at,id)<($%d,$%d)", len(args)-1, len(args)))
+	}
+	args = append(args, limit+1)
 	rows, err := s.db.Query(
 		r.Context(),
-		`select public_id, bucket, endpoint, region, object_key, category, source, original_name, source_original_name, content_type, size_bytes, source_size_bytes, sha256, status, scan_status, created_at, updated_at
-		 from oss_files
+		`select public_id, bucket, endpoint, region, object_key, category, source, original_name, source_original_name, content_type, size_bytes, source_size_bytes, sha256, status, scan_status, created_at, updated_at,id,stored_sha256,source_hash_verified,api_endpoint,location_id,use_cname,
+         (`+ossCommittedSourceHashProofSQL+`) as receipt_verified
+		 from oss_files file
 		 where `+strings.Join(where, " and ")+`
-		 order by created_at desc
+		 order by created_at desc,id desc
 		 limit $`+strconv.Itoa(len(args)),
 		args...,
 	)
@@ -64,22 +75,36 @@ func (s *Server) ossFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
+	var last userPageCursor
+	next := ""
 	files := make([]map[string]any, 0)
 	for rows.Next() {
+		if len(files) == limit {
+			next = last.encode(scope)
+			break
+		}
+		var stored, api, location string
+		var verified, cname, receiptVerified bool
 		var size, sourceSize int64
 		var id, bucket, endpoint, region, objectKey, category, source, originalName, sourceOriginalName, contentType, sha, status, scanStatus string
 		var createdAt, updatedAt time.Time
-		if err := rows.Scan(&id, &bucket, &endpoint, &region, &objectKey, &category, &source, &originalName, &sourceOriginalName, &contentType, &size, &sourceSize, &sha, &status, &scanStatus, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&id, &bucket, &endpoint, &region, &objectKey, &category, &source, &originalName, &sourceOriginalName, &contentType, &size, &sourceSize, &sha, &status, &scanStatus, &createdAt, &updatedAt, &last.ID, &stored, &verified, &api, &location, &cname, &receiptVerified); err != nil {
 			writeError(w, http.StatusInternalServerError, "解析 OSS 文件目录失败")
 			return
 		}
-		files = append(files, ossFileRecord(id, bucket, endpoint, region, objectKey, category, source, originalName, sourceOriginalName, contentType, size, sourceSize, sha, status, scanStatus, createdAt, updatedAt))
+		last.At = createdAt
+		item := ossFileRecord(id, bucket, endpoint, region, objectKey, category, source, originalName, sourceOriginalName, contentType, size, sourceSize, sha, status, scanStatus, createdAt, updatedAt)
+		item["sourceSha256"], item["storedSha256"], item["sourceHashVerified"], item["storedHashVerified"] = sha, stored, verified && receiptVerified, receiptVerified && stored != ""
+		if api != "" {
+			item["locationId"], item["apiEndpoint"], item["useCName"] = location, api, cname
+		}
+		files = append(files, item)
 	}
 	if err = rows.Err(); err != nil {
 		writeError(w, http.StatusInternalServerError, "读取 OSS 文件目录失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, files)
+	writeJSON(w, 200, map[string]any{"items": files, "hasMore": next != "", "nextCursor": next})
 }
 
 func (s *Server) updateOSSFileScanStatus(w http.ResponseWriter, r *http.Request) {
@@ -112,6 +137,11 @@ func (s *Server) updateOSSFileScanStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer tx.Rollback(r.Context())
+	// Match close/reopen lock order before locking evidence and file.
+	if _, err = tx.Exec(r.Context(), `select rep.id from reports rep join report_evidence e on e.report_id=rep.id join oss_files f on f.object_key=e.object_key where f.public_id=$1 for update of rep`, publicID); err != nil {
+		writeError(w, 500, "cannot lock report")
+		return
+	}
 	// Evidence retention locks its metadata before retiring the file. Scans of
 	// that same attachment must take the two locks in the same order.
 	if _, err = tx.Exec(r.Context(), `select evidence.id from report_evidence evidence
@@ -168,12 +198,18 @@ func (s *Server) updateOSSFileScanStatus(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	if _, err = tx.Exec(r.Context(), `update report_evidence set
-		scan_status=$2,
-		status=case when $2='rejected' then 'pending_delete' else status end,
-		cleanup_after=case when $2='rejected' then now() else cleanup_after end,
-		last_error=case when $2='rejected' then $3 else '' end
-		where object_key=(select object_key from oss_files where id=$1) and status<>'deleted'`,
+	if _, err = tx.Exec(r.Context(), `update report_evidence e set
+ scan_status=$2,scan_retired=($2='rejected'),
+ status=case when $2='rejected' then 'pending_delete'
+ when e.report_id is null then 'temporary'
+ when exists(select from reports r where r.id=e.report_id and r.status in ('pending','in_review')) then 'bound'
+ else 'pending_delete' end,
+ cleanup_after=case when $2='rejected' then now()
+ when e.report_id is null then e.created_at+interval '24 hours'
+ else (select case when r.status in ('pending','in_review') then 'infinity'::timestamptz
+ else coalesce(r.resolved_at,r.updated_at)+interval '14 days' end from reports r where r.id=e.report_id) end,
+ last_error=case when $2='rejected' then $3 else '' end
+ where object_key=(select object_key from oss_files where id=$1) and status<>'deleted'`,
 		internalID, request.Status, request.Note); err != nil {
 		writeError(w, http.StatusInternalServerError, "无法同步举报附件扫描状态")
 		return
@@ -210,466 +246,6 @@ func (s *Server) resolveActiveOSSFileInternalIDForUploader(ctx context.Context, 
 	return internalID, err
 }
 
-func requiresSynchronousCatalogImageValidation(source string) bool {
-	source = strings.ToLower(strings.TrimSpace(source))
-	return strings.HasPrefix(source, "mod_resource:") ||
-		strings.HasPrefix(source, "recipe_gui:") ||
-		strings.HasPrefix(source, "catalog_resource:") ||
-		strings.HasPrefix(source, "catalog_recipe:") ||
-		strings.HasPrefix(source, "blueprint_cover:") ||
-		strings.HasPrefix(source, "creator_avatar:")
-}
-
-const maximumSynchronousRasterBytes = int64(16 << 20)
-
-func readOSSUploadedRaster(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string, expectedSize int64, expectedSHA256 string) ([]byte, error) {
-	if expectedSize <= 0 || expectedSize > maximumSynchronousRasterBytes {
-		return nil, errors.New("resource image exceeds the upload limit")
-	}
-	result, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{
-		Bucket: aliyunoss.Ptr(cfg.Bucket),
-		Key:    aliyunoss.Ptr(objectKey),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("read uploaded image: %w", err)
-	}
-	defer result.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(result.Body, maximumSynchronousRasterBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read uploaded image body: %w", err)
-	}
-	if int64(len(data)) != expectedSize || int64(len(data)) > maximumSynchronousRasterBytes {
-		return nil, errors.New("uploaded image size mismatch")
-	}
-	if expectedSHA256 != "" {
-		digest := sha256.Sum256(data)
-		if hex.EncodeToString(digest[:]) != expectedSHA256 {
-			return nil, errors.New("uploaded image hash mismatch")
-		}
-	}
-	return data, nil
-}
-
-func validateOSSUploadedRaster(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey, declaredContentType string, expectedSize int64, expectedSHA256, source string) error {
-	data, err := readOSSUploadedRaster(ctx, client, cfg, objectKey, expectedSize, expectedSHA256)
-	if err != nil {
-		return err
-	}
-	if _, err = validateRasterImageBytes(data, declaredContentType); err != nil {
-		return err
-	}
-	return validateModResourceImageSpec(data, declaredContentType, source)
-}
-
-const maxModResourceRenderEdge = 1024
-
-func validateModResourceImageSpec(data []byte, declaredContentType, source string) error {
-	source = strings.ToLower(strings.TrimSpace(source))
-	expectedWidth, expectedHeight := 0, 0
-	renderImage := false
-	switch {
-	case strings.HasSuffix(source, ":icon_32"):
-		expectedWidth, expectedHeight = 32, 32
-	case strings.HasSuffix(source, ":icon_128"):
-		expectedWidth, expectedHeight = 128, 128
-	case isModResourceRenderUploadSource(source):
-		renderImage = true
-	default:
-		return nil
-	}
-	config, err := validateModResourcePNGConfig(data, declaredContentType)
-	if err != nil {
-		return err
-	}
-	if renderImage {
-		if max(config.Width, config.Height) > maxModResourceRenderEdge {
-			return fmt.Errorf("mod resource rendered image longest edge must not exceed %dpx", maxModResourceRenderEdge)
-		}
-		return nil
-	}
-	if config.Width != expectedWidth || config.Height != expectedHeight {
-		return fmt.Errorf("mod resource image must be %dx%d PNG", expectedWidth, expectedHeight)
-	}
-	return nil
-}
-
-func validateModResourcePNGConfig(data []byte, declaredContentType string) (image.Config, error) {
-	if normalizeRasterContentType(declaredContentType) != "image/png" {
-		return image.Config{}, errors.New("mod resource images must use PNG")
-	}
-	config, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || format != "png" || config.Width <= 0 || config.Height <= 0 {
-		return image.Config{}, errors.New("mod resource image must be a valid PNG")
-	}
-	// PNG color types 4 and 6 have an alpha channel. Indexed PNG may carry
-	// transparency through a validated tRNS chunk.
-	if !pngSupportsTransparency(data) {
-		return image.Config{}, errors.New("mod resource PNG must support a transparent background")
-	}
-	return config, nil
-}
-
-func pngSupportsTransparency(data []byte) bool {
-	if len(data) < 33 || !bytes.Equal(data[:8], []byte("\x89PNG\r\n\x1a\n")) {
-		return false
-	}
-	colorType := data[25]
-	transparent := colorType == 4 || colorType == 6
-	seenImageData, paletteSize := false, 0
-	for offset := 8; offset < len(data); {
-		if len(data)-offset < 12 {
-			return false
-		}
-		length := uint64(binary.BigEndian.Uint32(data[offset : offset+4]))
-		end := uint64(offset) + 12 + length
-		if end > uint64(len(data)) {
-			return false
-		}
-		kind := string(data[offset+4 : offset+8])
-		payload := data[offset+8 : int(end)-4]
-		if crc32.ChecksumIEEE(data[offset+4:int(end)-4]) != binary.BigEndian.Uint32(data[int(end)-4:int(end)]) {
-			return false
-		}
-		switch kind {
-		case "PLTE":
-			paletteSize = len(payload) / 3
-		case "IDAT":
-			seenImageData = true
-		case "tRNS":
-			if seenImageData {
-				return false
-			}
-			switch colorType {
-			case 0:
-				transparent = len(payload) == 2
-			case 2:
-				transparent = len(payload) == 6
-			case 3:
-				transparent = len(payload) > 0 && len(payload) <= paletteSize
-			default:
-				return false
-			}
-			if !transparent {
-				return false
-			}
-		case "IEND":
-			return transparent && seenImageData && len(payload) == 0 && int(end) == len(data)
-		}
-		offset = int(end)
-	}
-	return false
-}
-
-func webPDimensions(data []byte) (int, int, bool) {
-	if len(data) < 20 || !bytes.Equal(data[:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
-		return 0, 0, false
-	}
-	// RIFF size is the number of bytes after the first eight bytes. Requiring
-	// an exact match rejects both truncated files and data hidden after the
-	// declared container.
-	if uint64(binary.LittleEndian.Uint32(data[4:8]))+8 != uint64(len(data)) {
-		return 0, 0, false
-	}
-	width, height := 0, 0
-	canvasWidth, canvasHeight := 0, 0
-	foundCanvasHeader := false
-	foundImageData := false
-	for offset := 12; offset < len(data); {
-		if len(data)-offset < 8 {
-			return 0, 0, false
-		}
-		chunkType := string(data[offset : offset+4])
-		chunkSize := uint64(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
-		payloadStart := uint64(offset + 8)
-		payloadEnd := payloadStart + chunkSize
-		paddedEnd := payloadEnd + chunkSize%2
-		if payloadEnd < payloadStart || paddedEnd > uint64(len(data)) {
-			return 0, 0, false
-		}
-		if chunkSize%2 != 0 && data[int(payloadEnd)] != 0 {
-			return 0, 0, false
-		}
-		payload := data[int(payloadStart):int(payloadEnd)]
-		switch chunkType {
-		case "VP8X":
-			// VP8X only describes the extended canvas. It is not image data
-			// by itself and must be followed by a complete VP8/VP8L payload.
-			if foundCanvasHeader || foundImageData || len(payload) != 10 {
-				return 0, 0, false
-			}
-			canvasWidth = 1 + int(payload[4]) + int(payload[5])<<8 + int(payload[6])<<16
-			canvasHeight = 1 + int(payload[7]) + int(payload[8])<<8 + int(payload[9])<<16
-			foundCanvasHeader = true
-		case "VP8L":
-			if foundImageData || len(payload) < 10 || payload[0] != 0x2f {
-				return 0, 0, false
-			}
-			width = 1 + ((int(payload[1]) | int(payload[2])<<8) & 0x3fff)
-			height = 1 + ((int(payload[2])>>6 | int(payload[3])<<2 | int(payload[4])<<10) & 0x3fff)
-			foundImageData = true
-		case "VP8 ":
-			if foundImageData || len(payload) < 11 || !bytes.Equal(payload[3:6], []byte{0x9d, 0x01, 0x2a}) {
-				return 0, 0, false
-			}
-			frameTag := uint32(payload[0]) | uint32(payload[1])<<8 | uint32(payload[2])<<16
-			firstPartitionSize := int(frameTag >> 5)
-			if frameTag&1 != 0 || (frameTag>>1)&7 > 3 || (frameTag>>4)&1 == 0 ||
-				firstPartitionSize <= 0 || 10+firstPartitionSize > len(payload) {
-				return 0, 0, false
-			}
-			width = (int(payload[6]) | int(payload[7])<<8) & 0x3fff
-			height = (int(payload[8]) | int(payload[9])<<8) & 0x3fff
-			foundImageData = true
-		case "ANIM", "ANMF":
-			// Animated WebP needs frame-by-frame compressed-stream validation
-			// that the standard library does not provide. Reject it instead of
-			// treating a syntactically complete RIFF as a decoded image.
-			return 0, 0, false
-		}
-		offset = int(paddedEnd)
-	}
-	if !foundImageData || width <= 0 || height <= 0 {
-		return 0, 0, false
-	}
-	if foundCanvasHeader {
-		if canvasWidth <= 0 || canvasHeight <= 0 || canvasWidth != width || canvasHeight != height {
-			return 0, 0, false
-		}
-		width, height = canvasWidth, canvasHeight
-	}
-	return width, height, true
-}
-
-const (
-	maxValidatedRasterPixels   = int64(16_777_216)
-	maxValidatedGIFFrames      = 120
-	maxValidatedGIFTotalPixels = int64(64_000_000)
-	maxValidatedGIFDuration    = 30 * time.Second
-	gifGraphicControlExtension = 0xf9
-	gifExtensionIntroducer     = 0x21
-	gifImageDescriptor         = 0x2c
-	gifTrailer                 = 0x3b
-)
-
-type gifAnimationFacts struct {
-	width, height  int
-	frames         int
-	totalPixels    int64
-	durationIn10MS int64
-}
-
-func decodeGIFAnimationWithBudget(data []byte, maxFrames int, maxTotalPixels int64, maxDuration time.Duration) (*gif.GIF, error) {
-	facts, err := inspectGIFAnimationBudget(data, maxFrames, maxTotalPixels, maxDuration)
-	if err != nil {
-		return nil, err
-	}
-	animation, err := gif.DecodeAll(bytes.NewReader(data))
-	if err != nil || len(animation.Image) != facts.frames || len(animation.Delay) != facts.frames ||
-		animation.Config.Width != facts.width || animation.Config.Height != facts.height {
-		return nil, errors.New("GIF animation is invalid or truncated")
-	}
-	var decodedPixels, decodedDuration int64
-	for index, frame := range animation.Image {
-		bounds := frame.Bounds()
-		if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Min.X < 0 || bounds.Min.Y < 0 ||
-			bounds.Max.X > facts.width || bounds.Max.Y > facts.height {
-			return nil, errors.New("GIF frame bounds are invalid")
-		}
-		pixels := int64(bounds.Dx()) * int64(bounds.Dy())
-		if pixels <= 0 || decodedPixels > maxTotalPixels-pixels {
-			return nil, errors.New("GIF decoded pixel budget exceeded")
-		}
-		decodedPixels += pixels
-		if animation.Delay[index] < 0 || decodedDuration > int64(maxDuration/(10*time.Millisecond))-int64(animation.Delay[index]) {
-			return nil, errors.New("GIF animation duration exceeded")
-		}
-		decodedDuration += int64(animation.Delay[index])
-	}
-	if decodedPixels != facts.totalPixels || decodedDuration > facts.durationIn10MS {
-		return nil, errors.New("GIF animation metadata is inconsistent")
-	}
-	return animation, nil
-}
-
-func inspectGIFAnimationBudget(data []byte, maxFrames int, maxTotalPixels int64, maxDuration time.Duration) (gifAnimationFacts, error) {
-	var facts gifAnimationFacts
-	if maxFrames <= 0 || maxTotalPixels <= 0 || maxDuration <= 0 || len(data) < 13 ||
-		(!bytes.Equal(data[:6], []byte("GIF87a")) && !bytes.Equal(data[:6], []byte("GIF89a"))) {
-		return facts, errors.New("GIF header or safety budget is invalid")
-	}
-	facts.width = int(binary.LittleEndian.Uint16(data[6:8]))
-	facts.height = int(binary.LittleEndian.Uint16(data[8:10]))
-	if facts.width <= 0 || facts.height <= 0 {
-		return facts, errors.New("GIF logical screen is invalid")
-	}
-	offset := 13
-	if data[10]&0x80 != 0 {
-		colorTableBytes := 3 * (1 << ((data[10] & 0x07) + 1))
-		if colorTableBytes > len(data)-offset {
-			return facts, errors.New("GIF global color table is truncated")
-		}
-		offset += colorTableBytes
-	}
-	maxDurationIn10MS := int64(maxDuration / (10 * time.Millisecond))
-	for offset < len(data) {
-		blockType := data[offset]
-		offset++
-		switch blockType {
-		case gifTrailer:
-			if offset != len(data) || facts.frames == 0 {
-				return facts, errors.New("GIF trailer or frame count is invalid")
-			}
-			return facts, nil
-		case gifExtensionIntroducer:
-			if offset >= len(data) {
-				return facts, errors.New("GIF extension is truncated")
-			}
-			label := data[offset]
-			offset++
-			if label == gifGraphicControlExtension {
-				if len(data)-offset < 6 || data[offset] != 4 || data[offset+5] != 0 {
-					return facts, errors.New("GIF graphic control extension is invalid")
-				}
-				delay := int64(binary.LittleEndian.Uint16(data[offset+2 : offset+4]))
-				if delay > maxDurationIn10MS-facts.durationIn10MS {
-					return facts, errors.New("GIF animation duration exceeded")
-				}
-				facts.durationIn10MS += delay
-				offset += 6
-				continue
-			}
-			var skipErr error
-			offset, skipErr = skipGIFDataSubBlocks(data, offset)
-			if skipErr != nil {
-				return facts, skipErr
-			}
-		case gifImageDescriptor:
-			if len(data)-offset < 9 {
-				return facts, errors.New("GIF image descriptor is truncated")
-			}
-			left := int(binary.LittleEndian.Uint16(data[offset : offset+2]))
-			top := int(binary.LittleEndian.Uint16(data[offset+2 : offset+4]))
-			width := int(binary.LittleEndian.Uint16(data[offset+4 : offset+6]))
-			height := int(binary.LittleEndian.Uint16(data[offset+6 : offset+8]))
-			packed := data[offset+8]
-			offset += 9
-			if width <= 0 || height <= 0 || left > facts.width-width || top > facts.height-height {
-				return facts, errors.New("GIF frame dimensions are invalid")
-			}
-			pixels := int64(width) * int64(height)
-			if facts.frames >= maxFrames || pixels <= 0 || facts.totalPixels > maxTotalPixels-pixels {
-				return facts, errors.New("GIF frame or decoded pixel budget exceeded")
-			}
-			facts.frames++
-			facts.totalPixels += pixels
-			if packed&0x80 != 0 {
-				colorTableBytes := 3 * (1 << ((packed & 0x07) + 1))
-				if colorTableBytes > len(data)-offset {
-					return facts, errors.New("GIF local color table is truncated")
-				}
-				offset += colorTableBytes
-			}
-			if offset >= len(data) || data[offset] < 2 || data[offset] > 8 {
-				return facts, errors.New("GIF LZW code size is invalid")
-			}
-			offset++
-			var skipErr error
-			offset, skipErr = skipGIFDataSubBlocks(data, offset)
-			if skipErr != nil {
-				return facts, skipErr
-			}
-		default:
-			return facts, errors.New("GIF contains an unknown block")
-		}
-	}
-	return facts, errors.New("GIF is missing its trailer")
-}
-
-func skipGIFDataSubBlocks(data []byte, offset int) (int, error) {
-	for {
-		if offset >= len(data) {
-			return offset, errors.New("GIF data sub-block is truncated")
-		}
-		size := int(data[offset])
-		offset++
-		if size == 0 {
-			return offset, nil
-		}
-		if size > len(data)-offset {
-			return offset, errors.New("GIF data sub-block exceeds the file")
-		}
-		offset += size
-	}
-}
-
-func validateRasterImageBytes(data []byte, declaredContentType string) (string, error) {
-	if len(data) == 0 {
-		return "", errors.New("empty raster image")
-	}
-	declared := normalizeRasterContentType(declaredContentType)
-	detected := normalizeRasterContentType(http.DetectContentType(data))
-	if !supportedRasterContentType(declared) {
-		return "", errors.New("unsupported resource image content type")
-	}
-	if detected != declared {
-		return "", fmt.Errorf("resource image type mismatch: declared %s, detected %s", declared, detected)
-	}
-	if declared == "image/webp" {
-		width, height, ok := webPDimensions(data)
-		if !ok || int64(width)*int64(height) > maxValidatedRasterPixels {
-			return "", errors.New("invalid or oversized WebP image")
-		}
-		config, err := xwebp.DecodeConfig(bytes.NewReader(data))
-		if err != nil || config.Width != width || config.Height != height {
-			return "", errors.New("invalid WebP image bitstream")
-		}
-		if _, err = xwebp.Decode(bytes.NewReader(data)); err != nil {
-			return "", errors.New("invalid or truncated WebP image")
-		}
-		return declared, nil
-	}
-	config, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || normalizeRasterContentType("image/"+format) != declared || config.Width <= 0 || config.Height <= 0 {
-		return "", errors.New("invalid raster image")
-	}
-	if int64(config.Width)*int64(config.Height) > maxValidatedRasterPixels {
-		return "", errors.New("resource image dimensions are too large")
-	}
-	switch declared {
-	case "image/png":
-		_, err = png.Decode(bytes.NewReader(data))
-	case "image/jpeg":
-		_, err = jpeg.Decode(bytes.NewReader(data))
-	case "image/gif":
-		_, err = decodeGIFAnimationWithBudget(data, maxValidatedGIFFrames, maxValidatedGIFTotalPixels, maxValidatedGIFDuration)
-	}
-	if err != nil {
-		return "", errors.New("invalid or truncated raster image")
-	}
-	return declared, nil
-}
-
-func normalizeRasterContentType(value string) string {
-	value = strings.ToLower(strings.TrimSpace(strings.Split(value, ";")[0]))
-	switch value {
-	case "image/apng":
-		return "image/png"
-	case "image/jpg":
-		return "image/jpeg"
-	default:
-		return value
-	}
-}
-
-func supportedRasterContentType(value string) bool {
-	switch normalizeRasterContentType(value) {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return true
-	default:
-		return false
-	}
-}
-
 func ossFileRecord(id string, bucket string, endpoint string, region string, objectKey string, category string, source string, originalName string, sourceOriginalName string, contentType string, size int64, sourceSize int64, sha string, status string, scanStatus string, createdAt time.Time, updatedAt time.Time) map[string]any {
 	if sourceOriginalName == "" {
 		sourceOriginalName = originalName
@@ -702,53 +278,77 @@ func ossFileRecord(id string, bucket string, endpoint string, region string, obj
 	}
 }
 
-func (s *Server) enforceUserFileUploadLimits(r *http.Request, sizeBytes int64, deferStoredSizeCheck bool) error {
-	limits, err := ossUserQuotaLimitsForRequest(r)
-	if err != nil {
-		return err
-	}
-	if err = limits.validateSingle(sizeBytes); err != nil {
-		return err
-	}
-	total, daily, err := s.loadOSSUserQuotaAdmissionSnapshots(r.Context(), currentClaims(r).Subject)
-	if err != nil {
-		return err
-	}
-	if !quotaAllows(daily.activeSource, daily.reservedSource, sizeBytes, limits.daily) {
-		return newOSSUserQuotaError(fmt.Sprintf("超过每日上传额度：%s", formatLimitBytes(limits.daily)))
-	}
-	storedBytes := sizeBytes
-	if deferStoredSizeCheck {
-		storedBytes = 0
-	}
-	if !quotaAllows(total.activeStored, total.reservedStored, storedBytes, limits.total) {
-		return newOSSUserQuotaError(fmt.Sprintf("超过用户文件总容量：%s", formatLimitBytes(limits.total)))
-	}
-	return nil
-}
-
-func (s *Server) enforceUserStoredFileLimit(r *http.Request, sizeBytes int64) error {
-	limits, err := ossUserQuotaLimitsForRequest(r)
-	if err != nil {
-		return err
-	}
-	total, _, err := s.loadOSSUserQuotaAdmissionSnapshots(r.Context(), currentClaims(r).Subject)
-	if err != nil {
-		return err
-	}
-	if !quotaAllows(total.activeStored, total.reservedStored, sizeBytes, limits.total) {
-		return newOSSUserQuotaError(fmt.Sprintf("超过用户文件总容量：%s", formatLimitBytes(limits.total)))
-	}
-	return nil
-}
-
 func (s *Server) presignOSSFile(w http.ResponseWriter, r *http.Request) {
 	var req ossPresignRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	s.presignOSSFileWithRequest(w, r, req)
+	req.FilePublicID = strings.TrimSpace(req.FilePublicID)
+	req.ObjectKey = strings.TrimSpace(req.ObjectKey)
+	if req.FilePublicID == "" && req.ObjectKey == "" || req.FilePublicID != "" && !validCatalogPublicID(req.FilePublicID) {
+		writeError(w, 400, "invalid managed file identity")
+		return
+	}
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if err != nil {
+		writeError(w, 503, "OSS unavailable")
+		return
+	}
+	if req.ObjectKey != "" {
+		req.ObjectKey, err = s.resolvedOSSUploadObjectKey(r.Context(), cfg, req.ObjectKey, 0)
+		if err != nil {
+			writeError(w, 503, "OSS lookup unavailable")
+			return
+		}
+	}
+	const managed = `select file.id,file.object_key,file.original_name from oss_files file where
+ ($1='' or file.public_id=$1) and ($2='' or file.object_key=$2)
+ and file.bucket=$3 and file.region=$4 and ` + userFileStorageEndpoint + `=$5
+ and file.status='active' and file.scan_status in ('clean','trusted_generated')
+ and file.source<>'report_evidence' and not exists(select from report_evidence e where e.object_key=file.object_key)`
+	var id int64
+	var key, name string
+	args := []any{req.FilePublicID, req.ObjectKey, cfg.Bucket, cfg.Region, cfg.Endpoint}
+	err = s.db.QueryRow(r.Context(), managed, args...).Scan(&id, &key, &name)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !isAllowedObjectKey(key, cfg.Prefix) {
+		writeError(w, 404, "managed file unavailable")
+		return
+	}
+	if err != nil {
+		writeError(w, 503, "OSS lookup unavailable")
+		return
+	}
+	req.ObjectKey = key
+	payload, err := s.prepareOSSFileDownloadWithConfig(r.Context(), cfg, req, name)
+	if err != nil {
+		writeError(w, 502, "download unavailable")
+		return
+	}
+	ctx := withOSSDownloadTransactionHook(r.Context(), func(ctx context.Context, tx pgx.Tx) error {
+		if err := s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+			return err
+		}
+		var check int64
+		var current, filename string
+		err := tx.QueryRow(ctx, managed+" for share of file", args...).Scan(&check, &current, &filename)
+		if err != nil {
+			return err
+		}
+		if check != id || current != key || filename != name {
+			return errOSSCompletedIdentityConflict
+		}
+		return nil
+	})
+	if err = s.commitOSSDownloadTicket(r.WithContext(ctx), key); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errOSSCompletedIdentityConflict) || errors.Is(err, errOSSDeletionCredentialsUnavailable) {
+			writeError(w, 409, "file changed or ticket unavailable")
+		} else {
+			writeError(w, 500, "failed to persist OSS download")
+		}
+		return
+	}
+	writeJSON(w, 200, payload)
 }
 
 func (s *Server) presignOSSFileWithRequest(w http.ResponseWriter, r *http.Request, req ossPresignRequest) bool {
@@ -823,7 +423,19 @@ func (s *Server) prepareOSSFileDownloadWithConfig(ctx context.Context, cfg ossCo
 func (s *Server) ossUploadLogs(w http.ResponseWriter, r *http.Request) {
 	// Reading operational telemetry is a view, never an upload/download contribution.
 	annotateActivity(r, activity.ActionView, activity.ObjectFile, "", 0)
-	items, err := s.querySimpleRows(r, `select id, file_id, uploader_id, object_key, original_name, size_bytes, ip, user_agent, result, message, created_at from oss_upload_logs order by created_at desc limit $1`, boundedLimit(r.URL.Query().Get("limit"), 100, 500))
+	columns := "id,file_id,size_bytes,result,created_at"
+	if r.URL.Query().Get("details") == "true" {
+		if !claimsAllow(currentClaims(r), "log.read") {
+			writeError(w, 403, "log.read required")
+			return
+		}
+		if _, err := s.db.Exec(r.Context(), `insert into audit_events(aggregate_type,aggregate_key,actor_id,action,ip,user_agent,metadata) values('oss_logs','uploads',$1,'read_client_details',$2,$3,'{}')`, currentClaims(r).Subject, s.requestClientLocation(r).IP, r.UserAgent()); err != nil {
+			writeError(w, 503, "cannot audit log access")
+			return
+		}
+		columns += ",uploader_id,object_key,original_name,ip,user_agent"
+	}
+	items, err := s.querySimpleRows(r, "select "+columns+" from oss_upload_logs where created_at>=now()-interval '7 days' order by created_at desc,id desc limit $1", boundedLimit(r.URL.Query().Get("limit"), 100, 500))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read OSS upload logs")
 		return
@@ -832,7 +444,7 @@ func (s *Server) ossUploadLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ossScanLogs(w http.ResponseWriter, r *http.Request) {
-	items, err := s.querySimpleRows(r, `select id, file_id, object_key, engine, result, message, payload, created_at from oss_scan_logs order by created_at desc limit $1`, boundedLimit(r.URL.Query().Get("limit"), 100, 500))
+	items, err := s.querySimpleRows(r, `select id, file_id, engine, result, created_at from oss_scan_logs where created_at>=now()-interval '7 days' order by created_at desc,id desc limit $1`, boundedLimit(r.URL.Query().Get("limit"), 100, 500))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read OSS scan logs")
 		return
@@ -843,7 +455,7 @@ func (s *Server) ossScanLogs(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ossDownloadStats(w http.ResponseWriter, r *http.Request) {
 	// Reading operational telemetry is a view, never an upload/download contribution.
 	annotateActivity(r, activity.ActionView, activity.ObjectFile, "", 0)
-	items, err := s.querySimpleRows(r, `select object_key, downloads, total_bytes, last_download_at from oss_download_stats order by downloads desc, last_download_at desc nulls last limit $1`, boundedLimit(r.URL.Query().Get("limit"), 100, 500))
+	items, err := s.querySimpleRows(r, `select object_key, downloads as tickets_issued, null::bigint as transfers, null::bigint as total_bytes, last_download_at as last_issued_at from oss_download_stats order by downloads desc, last_download_at desc nulls last limit $1`, boundedLimit(r.URL.Query().Get("limit"), 100, 500))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read OSS download statistics")
 		return
@@ -888,28 +500,28 @@ func configuredOSSClient(cfg ossConfigPayload, useCName bool) (*aliyunoss.Client
 func newOSSClient(cfg ossConfigPayload, endpoint string, useCName bool) *aliyunoss.Client {
 	ossCfg := aliyunoss.LoadDefaultConfig().
 		WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.AccessKeySecret, cfg.SecurityToken)).
-		WithRegion(cfg.Region).
-		WithEndpoint(endpoint).
+		WithRegion(cfg.Region).WithAdditionalHeaders([]string{"content-length"}).
+		WithEndpoint(endpoint).WithEnabledRedirect(false).
 		WithUseCName(useCName || isCustomOSSEndpoint(endpoint))
 	return aliyunoss.NewClient(ossCfg)
 }
 
 func redactOSSConfig(payload ossConfigPayload) map[string]any {
 	return map[string]any{
-		"enabled":                 payload.Enabled,
-		"region":                  payload.Region,
-		"endpoint":                payload.Endpoint,
-		"publicEndpoint":          payload.PublicEndpoint,
-		"bucket":                  payload.Bucket,
-		"accessKeyId":             payload.AccessKeyID,
-		"hasAccessKeySecret":      strings.TrimSpace(payload.AccessKeySecret) != "",
-		"hasSecurityToken":        strings.TrimSpace(payload.SecurityToken) != "",
-		"useCName":                payload.UseCName || isCustomOSSEndpoint(payload.Endpoint),
-		"prefix":                  payload.Prefix,
-		"downloadUrlTtlMinutes":   payload.DownloadURLTTLMinutes,
-		"downloadUrlMode":         payload.DownloadURLMode,
-		"allowedExtensions":       payload.AllowedExtensions,
-		"bucketAccessPolicy":      "private-read-write",
+		"enabled":                    payload.Enabled,
+		"region":                     payload.Region,
+		"endpoint":                   payload.Endpoint,
+		"publicEndpoint":             payload.PublicEndpoint,
+		"bucket":                     payload.Bucket,
+		"accessKeyId":                payload.AccessKeyID,
+		"hasAccessKeySecret":         strings.TrimSpace(payload.AccessKeySecret) != "",
+		"hasSecurityToken":           strings.TrimSpace(payload.SecurityToken) != "",
+		"useCName":                   payload.UseCName || isCustomOSSEndpoint(payload.Endpoint),
+		"prefix":                     payload.Prefix,
+		"downloadUrlTtlMinutes":      payload.DownloadURLTTLMinutes,
+		"downloadUrlMode":            payload.DownloadURLMode,
+		"allowedExtensions":          payload.AllowedExtensions,
+		"requiredBucketAccessPolicy": "private-read-write", "bucketAccessPolicy": "unknown",
 		"temporaryDownloadPolicy": payload.DownloadURLMode,
 	}
 }
@@ -929,17 +541,10 @@ func normalizeOSSConfig(payload ossConfigPayload) ossConfigPayload {
 	if payload.Region != "" && payload.Endpoint == "" {
 		payload.Endpoint = defaultOSSEndpoint(payload.Region)
 	}
-	if payload.PublicEndpoint == "" && isCustomOSSEndpoint(payload.Endpoint) {
-		payload.PublicEndpoint = payload.Endpoint
-		payload.Endpoint = defaultOSSEndpoint(payload.Region)
-		payload.UseCName = false
-	}
 	if payload.PublicEndpoint == "" {
 		payload.PublicEndpoint = "https://oss.mcmods.cn"
 	}
-	if !isCustomOSSEndpoint(payload.Endpoint) {
-		payload.UseCName = false
-	}
+	payload.UseCName = isCustomOSSEndpoint(payload.Endpoint)
 	if payload.DownloadURLTTLMinutes <= 0 {
 		payload.DownloadURLTTLMinutes = 10
 	}
@@ -1016,7 +621,7 @@ func (s *Server) insertOSSUploadLog(ctx context.Context, fileID *int64, uploader
 		ip,
 		userAgent,
 		result,
-		message,
+		diagnostic.Text(message, 1000),
 	)
 	if err != nil {
 		s.observeOSSWriteFailure("upload_log", objectKey, err)
@@ -1037,19 +642,11 @@ func (s *Server) resolveUserOSSUploadCategory(r *http.Request, category, source 
 		return "", errors.New("模组资料正文上传目标不完整")
 	}
 	if strings.HasPrefix(normalizedSource, "mod_resource:") {
-		parts := strings.SplitN(strings.TrimPrefix(normalizedSource, "mod_resource:"), ":", 4)
-		if len(parts) < 3 {
-			return "", errors.New("模组资料图片上传目标不完整")
-		}
-		siteID := strings.TrimSpace(parts[0])
-		resourceKind := normalizeObjectSegment(parts[1])
-		assetKind := normalizeObjectSegment(parts[2])
-		if resourceKind == "" {
-			resourceKind = "resource"
-		}
-		if assetKind != "icon" && assetKind != "render" {
+		parsed, ok := parseModResourceUploadSource(normalizedSource)
+		if !ok {
 			return "", errors.New("模组资料图片类型不正确")
 		}
+		siteID, resourceKind := parsed.site, normalizeObjectSegment(parsed.kind)
 		identity, err := s.modIdentity(r.Context(), siteID)
 		if err != nil || !canEditMod(claims, identity) {
 			return "", errors.New("没有权限向该模组资料目录上传文件")
@@ -1099,6 +696,16 @@ func (s *Server) resolveUserOSSUploadCategory(r *http.Request, category, source 
 		}
 		return ossProjectCategory(kind, publicID, "icons", "avatar", "original"), nil
 	}
+	// Tickets expose the canonical user category and the frontend returns it
+	// unchanged on complete/abort. Unwrap only this authenticated user's exact
+	// single-scope prefix; project source permissions above remain authoritative.
+	userCategoryPrefix := path.Join(ossUserDirectory, strconv.FormatInt(claims.Subject, 10), "files") + "/"
+	if scope, ok := strings.CutPrefix(strings.TrimSpace(category), userCategoryPrefix); ok {
+		if scope == "" || scope != normalizeObjectSegment(scope) {
+			return "", errors.New("用户文件目录不正确")
+		}
+		category = scope
+	}
 	for _, candidate := range []struct {
 		prefix      string
 		destination string
@@ -1137,16 +744,6 @@ func (s *Server) resolveUserOSSUploadCategory(r *http.Request, category, source 
 			return ossProjectTextCategory("mod", identity.UniqueID, identity.UniqueID, "gallery"), nil
 		}
 		return ossModImportCategory(identity.UniqueID, candidate.destination, "catalog"), nil
-	}
-	// Tickets expose the canonical user category and the frontend returns it
-	// unchanged on complete/abort. Unwrap only this authenticated user's exact
-	// single-scope prefix; project source permissions above remain authoritative.
-	userCategoryPrefix := path.Join(ossUserDirectory, strconv.FormatInt(claims.Subject, 10), "files") + "/"
-	if scope, ok := strings.CutPrefix(strings.TrimSpace(category), userCategoryPrefix); ok {
-		if scope == "" || scope != normalizeObjectSegment(scope) {
-			return "", errors.New("用户文件目录不正确")
-		}
-		category = scope
 	}
 	return ossUserCategory(claims.Subject, normalizeOSSUserFileScope(category, source)), nil
 }
@@ -1203,13 +800,8 @@ func (s *Server) persistOversizedModResourceRender(
 	cfg ossConfigPayload,
 	sourceObjectKey string,
 	contentType string,
-	sourceSize int64,
-	sourceSHA256 string,
+	data []byte,
 ) (persistedModResourceRenderObject, bool, error) {
-	data, err := readOSSUploadedRaster(ctx, client, cfg, sourceObjectKey, sourceSize, sourceSHA256)
-	if err != nil {
-		return persistedModResourceRenderObject{}, false, err
-	}
 	config, err := validateModResourcePNGConfig(data, contentType)
 	if err != nil {
 		return persistedModResourceRenderObject{}, false, err
@@ -1368,8 +960,12 @@ func defaultOSSEndpoint(region string) string {
 }
 
 func isCustomOSSEndpoint(endpoint string) bool {
-	endpoint = strings.ToLower(endpoint)
-	return endpoint != "" && !strings.Contains(endpoint, ".aliyuncs.com") && !strings.Contains(endpoint, ".aliyun.com")
+	u, err := url.Parse(normalizeOSSEndpoint(endpoint))
+	if err != nil {
+		return true
+	}
+	h := strings.ToLower(u.Hostname())
+	return h != "" && !strings.HasSuffix(h, ".aliyuncs.com") && !strings.HasSuffix(h, ".aliyun.com")
 }
 
 func requiresSecurityToken(accessKeyID string) bool {
@@ -1432,7 +1028,7 @@ func allowedUploadExtension(ext string, allowedExtensions []string) bool {
 }
 
 func normalizeAllowedExtensions(values []string) []string {
-	if len(values) == 0 {
+	if values == nil {
 		values = defaultOSSAllowedExtensions
 	}
 	seen := make(map[string]struct{}, len(values))
@@ -1448,9 +1044,7 @@ func normalizeAllowedExtensions(values []string) []string {
 		seen[ext] = struct{}{}
 		result = append(result, ext)
 	}
-	if len(result) == 0 {
-		return append([]string(nil), defaultOSSAllowedExtensions...)
-	}
+
 	return result
 }
 

@@ -66,6 +66,7 @@ func appendBlueprintMaterialNamespace(namespaces []string, seen map[string]struc
 }
 
 type blueprintContentSnapshot struct {
+	ExpectedCoverID      *string                   `json:"expectedCoverFileId,omitempty"`
 	PublicID             string                    `json:"publicId"`
 	Title                string                    `json:"title"`
 	Description          string                    `json:"description"`
@@ -299,19 +300,23 @@ func (s *Server) blueprintForExistingFileTx(ctx context.Context, tx pgx.Tx, file
 	return s.completeBlueprintUploadTx(ctx, tx, fileID, ownerID, objectKey, originalName, contentType, size, sha)
 }
 
-func (s *Server) reusableBlueprintByHash(ctx context.Context, sha string, size, requesterID int64) (map[string]any, error) {
+func (s *Server) reusableBlueprintByHash(ctx context.Context, sha string, size, requesterID int64, loc ...ossConfigPayload) (map[string]any, error) {
 	if sha == "" || size <= 0 {
 		return nil, nil
 	}
 	var publicID, status string
+	var cfg ossConfigPayload
+	if len(loc) > 0 {
+		cfg = loc[0]
+	}
 	err := s.db.QueryRow(ctx, `select blueprint.public_id,blueprint.status
-		from blueprints blueprint
+        from blueprints blueprint
 		join oss_files file on file.id=blueprint.original_file_id and file.status='active'
 		where file.sha256=$1 and file.source_hash_verified and coalesce(nullif(file.source_size_bytes,0),file.size_bytes)=$2
-		  and `+ossCommittedSourceHashProofSQL+`
+		  and ($4::text='' or (file.bucket=$4 and file.region=$5 and `+userFileStorageEndpoint+`=$6)) and `+ossCommittedSourceHashProofSQL+`
 		  and blueprint.status<>'deleted'
 		  and (blueprint.owner_id=$3 or (blueprint.status='ready' and blueprint.review_status in ('not_required','approved')))
-		order by (blueprint.owner_id=$3) desc,blueprint.created_at asc limit 1`, sha, size, requesterID).Scan(&publicID, &status)
+		order by (blueprint.owner_id=$3) desc,blueprint.created_at asc limit 1`, sha, size, requesterID, cfg.Bucket, cfg.Region, cfg.Endpoint).Scan(&publicID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -511,16 +516,16 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	admin := claimsAllow(claims, "admin.*")
 	var blueprintID, ownerID int64
-	var title, description, format, status, reviewStatus, normalizedKey, coverKey, coverSource, lastError, uploaderPublicID, username, avatar string
+	var coverPublicID, title, description, format, status, reviewStatus, normalizedKey, coverKey, coverSource, lastError, uploaderPublicID, username, avatar string
 	var sizeX, sizeY, sizeZ, paletteCount, entityCount, dataVersion int
 	var blockCount int64
 	var createdAt, updatedAt time.Time
 	err := s.db.QueryRow(r.Context(), `select b.id,b.owner_id,b.title,b.description_markdown,b.source_format,b.status,b.review_status,
-		b.normalized_object_key,b.cover_object_key,coalesce(cover.source,''),b.size_x,b.size_y,b.size_z,b.block_count,b.palette_count,b.entity_count,b.data_version,case when b.owner_id=$2 or $3 then b.last_error else '' end,b.created_at,b.updated_at,
+		b.normalized_object_key,b.cover_object_key,coalesce(cover.source,''),coalesce(cover.public_id,''),b.size_x,b.size_y,b.size_z,b.block_count,b.palette_count,b.entity_count,b.data_version,case when b.owner_id=$2 or $3 then b.last_error else '' end,b.created_at,b.updated_at,
 		u.public_id,u.username,u.avatar_url from blueprints b join users u on u.id=b.owner_id
 		left join oss_files cover on cover.id=b.cover_file_id where b.public_id=$1 and b.status<>'deleted'
 		and (b.review_status in ('not_required','approved') or b.owner_id=$2 or $3)`, publicID, claims.Subject, admin).
-		Scan(&blueprintID, &ownerID, &title, &description, &format, &status, &reviewStatus, &normalizedKey, &coverKey, &coverSource, &sizeX, &sizeY, &sizeZ, &blockCount, &paletteCount, &entityCount, &dataVersion, &lastError, &createdAt, &updatedAt, &uploaderPublicID, &username, &avatar)
+		Scan(&blueprintID, &ownerID, &title, &description, &format, &status, &reviewStatus, &normalizedKey, &coverKey, &coverSource, &coverPublicID, &sizeX, &sizeY, &sizeZ, &blockCount, &paletteCount, &entityCount, &dataVersion, &lastError, &createdAt, &updatedAt, &uploaderPublicID, &username, &avatar)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "蓝图不存在")
 		return
@@ -565,7 +570,7 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 		"createdAt": createdAt, "updatedAt": updatedAt, "canEdit": claims.Subject == ownerID || admin,
 		"uploader": map[string]any{"id": uploaderPublicID, "username": username, "avatarUrl": avatar},
 		"variants": variants, "materials": materials, "requiredMods": requiredModsByID[blueprintID], "assetRevisions": assetRevisions, "renderAvailable": normalizedKey != "",
-		"coverUrl": blueprintCoverPath(publicID, updatedAt), "coverGenerated": isGeneratedBlueprintCover(coverSource, coverKey),
+		"coverUrl": blueprintCoverPath(publicID, updatedAt), "coverFileId": coverPublicID, "coverGenerated": isGeneratedBlueprintCover(coverSource, coverKey),
 	})
 }
 
@@ -819,11 +824,13 @@ func setBlueprintPreviewCacheControl(w http.ResponseWriter, reviewStatus, public
 }
 
 type blueprintUpdateRequest struct {
-	Title         string                    `json:"title"`
-	Description   string                    `json:"description"`
-	Reason        string                    `json:"reason,omitempty"`
-	DefaultLocale string                    `json:"defaultLocale"`
-	Localizations []catalogLocalizationEdit `json:"localizations"`
+	CoverFileID     string                    `json:"coverFileId,omitempty"`
+	ExpectedCoverID *string                   `json:"expectedCoverFileId,omitempty"`
+	Title           string                    `json:"title"`
+	Description     string                    `json:"description"`
+	Reason          string                    `json:"reason,omitempty"`
+	DefaultLocale   string                    `json:"defaultLocale"`
+	Localizations   []catalogLocalizationEdit `json:"localizations"`
 }
 
 func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
@@ -883,7 +890,23 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "没有权限编辑该蓝图")
 		return
 	}
-	snapshotValue := blueprintContentSnapshot{PublicID: publicID, Title: request.Title, Description: request.Description, CoverFileID: coverFileID, CoverKey: coverKey,
+	if request.CoverFileID == "" {
+		request.ExpectedCoverID = nil
+	}
+	if request.CoverFileID != "" {
+		if request.ExpectedCoverID == nil || *request.ExpectedCoverID != coverFileID {
+			writeError(w, 409, "blueprint cover changed")
+			return
+		}
+		candidate, coverErr := resolveTrustedRasterOSSFilePublicID(r.Context(), tx, request.CoverFileID, ossRasterBindingScope{UploaderID: ownerID})
+		var purpose string
+		if coverErr != nil || actor.Subject != ownerID || tx.QueryRow(r.Context(), `select source from oss_files where id=$1 for share`, candidate.ID).Scan(&purpose) != nil || purpose != "blueprint_cover:"+publicID {
+			writeError(w, 422, "invalid blueprint cover")
+			return
+		}
+		coverFileID, coverKey = candidate.PublicID, candidate.ObjectKey
+	}
+	snapshotValue := blueprintContentSnapshot{PublicID: publicID, ExpectedCoverID: request.ExpectedCoverID, Title: request.Title, Description: request.Description, CoverFileID: coverFileID, CoverKey: coverKey,
 		DefaultLocale: request.DefaultLocale, Localizations: request.Localizations, ReplaceLocalizations: replaceLocalizations}
 	snapshot, _ := json.Marshal(snapshotValue)
 	var latestRevisionSource string
@@ -954,6 +977,15 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 
 func applyBlueprintContentSnapshotTx(ctx context.Context, tx pgx.Tx, blueprintID, revisionID, actorID int64, snapshot blueprintContentSnapshot) error {
 	var coverFileID *int64
+	if snapshot.ExpectedCoverID != nil {
+		var valid bool
+		if err := tx.QueryRow(ctx, `select coalesce((select public_id from oss_files where id=b.cover_file_id),'')=$2 and b.public_id=$3 and exists(select from oss_files f where f.public_id=$4 and f.source='blueprint_cover:'||b.public_id and f.uploader_id=b.owner_id and f.object_key=$5 and f.status='active' and f.scan_status in ('clean','trusted_generated')) from blueprints b where b.id=$1 and b.status<>'deleted' for update`, blueprintID, *snapshot.ExpectedCoverID, snapshot.PublicID, snapshot.CoverFileID, snapshot.CoverKey).Scan(&valid); err != nil {
+			return err
+		}
+		if !valid {
+			return errReusableBlueprintCoverChanged
+		}
+	}
 	if snapshot.CoverFileID != "" {
 		var existingID int64
 		var existingKey string

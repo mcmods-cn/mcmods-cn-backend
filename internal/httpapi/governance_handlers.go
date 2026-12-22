@@ -1038,7 +1038,7 @@ func (s *Server) reopenUnifiedReport(w http.ResponseWriter, r *http.Request) {
 	// Only cancel deletion that has not yet been claimed. Evidence already
 	// deleted from OSS remains metadata-only and cannot be reconstructed.
 	if _, err = tx.Exec(r.Context(), `update report_evidence set status='bound',cleanup_after='infinity'
-		where report_id=$1 and status='pending_delete'`, reportID); err != nil {
+		where report_id=$1 and status='pending_delete' and not scan_retired`, reportID); err != nil {
 		writeError(w, http.StatusInternalServerError, "取消附件清理失败")
 		return
 	}

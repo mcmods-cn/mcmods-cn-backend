@@ -99,10 +99,10 @@ func (worker *BlueprintWorker) writePendingBlueprintArtifact(
 	artifact := blueprintArtifact{jobID: jobID, attempt: attempt, role: role, objectKey: objectKey}
 	err = tx.QueryRow(ctx, `insert into oss_files(
 		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','trusted_generated') returning id`,
+		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
+		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','trusted_generated',$12,$13) returning id`,
 		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey,
-		ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, nullableUserID(uploaderID)).
+		ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, nullableUserID(uploaderID), cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).
 		Scan(&artifact.fileID)
 	if err != nil {
 		return blueprintArtifact{}, err

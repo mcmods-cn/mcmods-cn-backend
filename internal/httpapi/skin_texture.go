@@ -320,10 +320,10 @@ func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingU
 	var fileID int64
 	err = tx.QueryRow(ctx, `insert into oss_files(
 		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-		content_type,size_bytes,source_size_bytes,sha256,status,scan_status)
-		values($1,$2,$3,$4,$5,'minecraft_texture_derived',$6,$6,'image/png',$7,0,$8,'active','trusted_generated')
+		content_type,size_bytes,source_size_bytes,sha256,status,scan_status,api_endpoint,use_cname)
+		values($1,$2,$3,$4,$5,'minecraft_texture_derived',$6,$6,'image/png',$7,0,$8,'active','trusted_generated',$9,$10)
 		returning id`, cfg.Bucket, cfg.Endpoint, cfg.Region, objectKey, textureCategory, computedHash+".png",
-		len(texture.Data), computedHash).Scan(&fileID)
+		len(texture.Data), computedHash, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&fileID)
 	if err != nil {
 		return result, pendingUpload, fmt.Errorf("record sanitized texture: %w", err)
 	}

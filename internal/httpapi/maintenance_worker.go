@@ -189,6 +189,7 @@ func (worker *MaintenanceWorker) pruneBlueprintUploads(ctx context.Context) {
 		}
 		rows, err := tx.Query(ctx, `select id from blueprints
 			where status='uploading' and upload_expires_at is not null and upload_expires_at<=now()
+            and not exists(select from oss_multipart_sessions m where m.object_key=blueprints.original_object_key and (m.status='completing' or m.merge_uncertain))
 			order by upload_expires_at,id for update skip locked limit $1`, maintenanceBatchSize)
 		if err != nil {
 			tx.Rollback(ctx)

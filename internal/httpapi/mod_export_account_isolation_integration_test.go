@@ -33,9 +33,12 @@ func TestModExportUploadRecoverySourcesCarryAuthenticatedOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(goFunctionBody(t, string(ossSource), "completeOSSDirectUploadWithScope"), "normalizeUploadCompletion(") {
+		t.Fatal("completion bypassed authenticated normalization")
+	}
 	for _, entry := range []struct{ name, source string }{
 		{"createOSSDirectUploadWithScope", string(ossSource)},
-		{"completeOSSDirectUploadWithScope", string(ossSource)},
+		{"normalizeUploadCompletion", string(ossSource)},
 		{"resumeModExportUpload", string(handlerSource)},
 	} {
 		if !strings.Contains(goFunctionBody(t, entry.source, entry.name), "ossModExportUploadCategories") {

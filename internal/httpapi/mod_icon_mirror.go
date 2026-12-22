@@ -214,9 +214,9 @@ func (s *Server) reserveExternalImage(ctx context.Context, cfg ossConfigPayload,
 	}
 	var fileID int64
 	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-        content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-        values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','pending')
-        on conflict(object_key) do nothing returning id`, cfg.Bucket, cfg.Endpoint, cfg.Region, key, options.category, options.source, name, contentType, size, digest, uploaderID).Scan(&fileID)
+        content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
+        values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','pending',$12,$13)
+        on conflict(object_key) do nothing returning id`, cfg.Bucket, cfg.Endpoint, cfg.Region, key, options.category, options.source, name, contentType, size, digest, uploaderID, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&fileID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return key, nil
 	}

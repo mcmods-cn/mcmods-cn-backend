@@ -91,12 +91,12 @@ func (s *Server) registerCatalogImportArtifacts(
 		}
 		err = tx.QueryRow(ctx, `insert into oss_files(
 			bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-			content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-			values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','clean')
+			content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
+			values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','clean',$12,$13)
 			on conflict(object_key) do nothing returning id`,
 			cfg.Bucket, cfg.Endpoint, cfg.Region, objectKey,
 			ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, asset.Original,
-			asset.ContentType, asset.ByteLength, asset.Digest, nullableUserID(uploaderID)).Scan(&fileID)
+			asset.ContentType, asset.ByteLength, asset.Digest, nullableUserID(uploaderID), cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&fileID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = tx.QueryRow(ctx, `select file.id from catalog_import_job_artifacts artifact
 				join oss_files file on file.id=artifact.oss_file_id

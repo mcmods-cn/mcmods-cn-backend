@@ -26,7 +26,7 @@ func TestAuditCMP005NormalUploadAdoptsVerifiedServerBytesAndReplaysOriginalIdent
 			if storedKey == ticket.ObjectKey || !isOSSSealedObjectKey(storedKey) || file["category"] != ticket.Category || file["sourceSha256"] != ticket.SHA256 || file["storedSha256"] != ticket.SHA256 {
 				t.Fatal("ordinary completion did not separate logical identity from server-owned verified bytes")
 			}
-			if got := f.get(t, file["accessUrl"].(string), 200); !bytes.Equal(got, raw) {
+			if got := f.get(t, inspectPendingReceipt(t, f, file), 200); !bytes.Equal(got, raw) {
 				t.Fatal("actual adopted bytes changed")
 			}
 			var n int
@@ -111,7 +111,7 @@ func TestAuditCMP005CopyFailureCompensatesOnlyOwnCandidateAndKeepsOriginalRetryI
 	file := decodeTEST022Data[map[string]any](t, auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201))
 	worker := NewOSSDeletionWorker(f.server.cfg, f.db)
 	worker.drain(f.ctx)
-	if got := f.get(t, file["accessUrl"].(string), 200); !bytes.Equal(got, raw) {
+	if got := f.get(t, inspectPendingReceipt(t, f, file), 200); !bytes.Equal(got, raw) {
 		t.Fatal("candidate cleanup removed adopted retry bytes")
 	}
 }

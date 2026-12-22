@@ -156,7 +156,7 @@ func loadMarkdownPlaygroundDraftRecord(ctx context.Context, db markdownDraftQuer
 const userFileStorageEndpoint = `coalesce((select b.endpoint from oss_upload_byte_bindings b
  where b.file_id=file.id and b.status='committed' and b.owner_id=file.uploader_id
  and b.bucket=file.bucket and b.file_endpoint=file.endpoint and b.stored_object_key=file.object_key
- and b.stored_verified_sha256=file.stored_sha256 and b.stored_verified_size_bytes=file.size_bytes),file.endpoint)`
+ and b.stored_verified_sha256=file.stored_sha256 and b.stored_verified_size_bytes=file.size_bytes),nullif(file.api_endpoint,''),file.endpoint)`
 const userFileLocks = `case
  when exists(select from creator_claim_attachments a join creator_claims c on c.id=a.claim_id where a.oss_file_id=file.id and c.status='pending') then 'creator_claim_review'
  when exists(select from minecraft_server_proof_files p join minecraft_servers s on s.id=p.server_id where p.oss_file_id=file.id and s.review_status='pending') then 'server_review'
@@ -486,13 +486,13 @@ func normalizeOSSUserFileScope(category string, source string) string {
 			return "playground"
 		case "avatar", "avatars":
 			return "avatars"
-		case "profile-background", "profile":
+		case "profile-background", "profile_background", "profile":
 			return "profile"
 		case "application", "applications":
 			return "applications"
 		case "server", "servers", "server-proof", "server-content":
 			return "servers"
-		case "minecraft-skin", "minecraft-cape", "skin", "cape":
+		case "minecraft-skin", "minecraft_skin", "minecraft_cape", "minecraft-cape", "skin", "cape":
 			return "skins"
 		case "blueprint-library", "blueprint-cover":
 			return "blueprints"

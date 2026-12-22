@@ -275,10 +275,13 @@ func (run *ossMaintenanceRun) adoptLegacy(ctx context.Context, e OSSByteMaintena
 	if !refs.Complete || refs.Rows > 0 {
 		return errOSSMaintenanceConflict
 	}
-	if _, err = tx.Exec(ctx, `update public.oss_files set object_key=$2,sha256=$3,stored_sha256=$4,source_hash_verified=true,updated_at=clock_timestamp() where id=$1`, file.ID, b.StoredKey, source.SHA, stored.SHA); err != nil {
+	if _, err = tx.Exec(ctx, `update public.oss_files set object_key=$2,sha256=$3,stored_sha256=$4,source_hash_verified=true,api_endpoint=$5,use_cname=$6,updated_at=clock_timestamp() where id=$1`, file.ID, b.StoredKey, source.SHA, stored.SHA, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)); err != nil {
 		return err
 	}
 	if err = commitOSSByteBindingTx(ctx, tx, b, file.ID, source.SHA, source.Size, stored.SHA, stored.Size); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `update oss_upload_byte_bindings b set raw_role='stored' from oss_upload_maintenance_actions a where b.id=$1::uuid and a.id=$2::uuid and a.target_key=b.upload_object_key and a.source_key<>a.target_key`, b.ID, e.ActionID); err != nil {
 		return err
 	}
 	// File updates and reference work may cross the action expiry. Recheck
@@ -334,7 +337,7 @@ func (run *ossMaintenanceRun) restoreTypedEndpoint(ctx context.Context, e OSSByt
 	if _, err = tx.Exec(ctx, `update public.oss_upload_byte_bindings set file_endpoint=$2,updated_at=clock_timestamp() where id=$1::uuid`, proof.ID, e.ExpectedDisplayEndpoint); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `update public.oss_files set source_hash_verified=true where id=$1`, file.ID); err != nil {
+	if _, err = tx.Exec(ctx, `update public.oss_files set source_hash_verified=true,api_endpoint=$2,use_cname=$3 where id=$1`, file.ID, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)); err != nil {
 		return err
 	}
 	// File updates and reference work may cross the action expiry. Recheck

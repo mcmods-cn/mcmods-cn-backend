@@ -223,17 +223,17 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	actorID := currentClaims(r).Subject
-	iconSmallFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.IconSmallFilePublicID, actorID, resourceID, versionID, false, "icon_32")
+	iconSmallFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.IconSmallFilePublicID, actorID, resourceID, versionID, false, edit.KindCode, modIconSmall)
 	if err != nil {
 		writeModContentInputError(w, err, "resource 32px icon is unavailable")
 		return
 	}
-	iconFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.IconFilePublicID, actorID, resourceID, versionID, false, "icon_128")
+	iconFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.IconFilePublicID, actorID, resourceID, versionID, false, edit.KindCode, modIconLarge)
 	if err != nil {
 		writeModContentInputError(w, err, "resource icon is unavailable")
 		return
 	}
-	renderFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.RenderFilePublicID, actorID, resourceID, versionID, false, "render")
+	renderFileID, err := resolveModContentImageFileID(r.Context(), tx, edit.RenderFilePublicID, actorID, resourceID, versionID, false, edit.KindCode, modRender)
 	if err != nil {
 		writeModContentInputError(w, err, "resource render image is unavailable")
 		return
@@ -527,15 +527,15 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 		edit.RenderFilePublicID = &currentRenderFilePublicID
 	}
 	actorID := currentClaims(r).Subject
-	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.IconSmallFilePublicID, actorID, resourceID, versionID, false, "icon_32"); err != nil {
+	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.IconSmallFilePublicID, actorID, resourceID, versionID, false, edit.KindCode, modIconSmall); err != nil {
 		writeModContentInputError(w, err, "resource 32px icon is unavailable")
 		return
 	}
-	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.IconFilePublicID, actorID, resourceID, versionID, false, "icon_128"); err != nil {
+	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.IconFilePublicID, actorID, resourceID, versionID, false, edit.KindCode, modIconLarge); err != nil {
 		writeModContentInputError(w, err, "resource icon is unavailable")
 		return
 	}
-	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.RenderFilePublicID, actorID, resourceID, versionID, false, "render"); err != nil {
+	if _, err := resolveModContentImageFileID(r.Context(), s.db, edit.RenderFilePublicID, actorID, resourceID, versionID, false, edit.KindCode, modRender); err != nil {
 		writeModContentInputError(w, err, "resource render image is unavailable")
 		return
 	}
@@ -761,15 +761,15 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 		}
 		snapshot.Resource.Definition = canonicalDefinition
 		definition, _ := json.Marshal(canonicalDefinition)
-		iconSmallFileID, iconSmallErr := resolveModContentImageFileID(ctx, tx, snapshot.Resource.IconSmallFilePublicID, actorID, resourceID, versionID, true, "icon_32")
+		iconSmallFileID, iconSmallErr := resolveModContentImageFileID(ctx, tx, snapshot.Resource.IconSmallFilePublicID, actorID, resourceID, versionID, true, snapshot.Resource.KindCode, modIconSmall)
 		if iconSmallErr != nil {
 			return iconSmallErr
 		}
-		iconFileID, iconErr := resolveModContentImageFileID(ctx, tx, snapshot.Resource.IconFilePublicID, actorID, resourceID, versionID, true, "icon_128")
+		iconFileID, iconErr := resolveModContentImageFileID(ctx, tx, snapshot.Resource.IconFilePublicID, actorID, resourceID, versionID, true, snapshot.Resource.KindCode, modIconLarge)
 		if iconErr != nil {
 			return iconErr
 		}
-		renderFileID, renderErr := resolveModContentImageFileID(ctx, tx, snapshot.Resource.RenderFilePublicID, actorID, resourceID, versionID, true, "render")
+		renderFileID, renderErr := resolveModContentImageFileID(ctx, tx, snapshot.Resource.RenderFilePublicID, actorID, resourceID, versionID, true, snapshot.Resource.KindCode, modRender)
 		if renderErr != nil {
 			return renderErr
 		}
