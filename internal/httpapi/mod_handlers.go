@@ -210,31 +210,41 @@ func (s *Server) createMod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	if err := normalizeAndValidateModRequest(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	cmd := projectCreationCommand{claims: currentClaims(r), request: r}
+	result, err := s.executeModCreation(r.Context(), cmd, req)
+	if err != nil {
+		writeCreationFailure(w, err)
+		return
+	}
+	if !s.requireSecurityVersionRefresh(w, r, "create_mod", 0, s.refreshProjectACLVersion(r.Context())) {
 		return
 	}
 
-	claims := currentClaims(r)
-	ossCfg := s.ossConfigFromSettings(r.Context())
+	writeJSON(w, 201, result.Response)
+}
+
+func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationCommand, req createModRequest) (projectCreationTransactionResult, error) {
+	claims, r := cmd.claims, cmd.request
+	if err := normalizeAndValidateModRequest(&req); err != nil {
+		return projectFailure(http.StatusBadRequest, err.Error(), err)
+	}
+
+	ossCfg := s.ossConfigFromSettings(ctx)
 	var err error
 	if req.SiteID == "" {
-		req.SiteID, err = availableModSiteID(r.Context(), s.db, req.PrimaryName)
+		req.SiteID, err = availableModSiteID(ctx, s.db, req.PrimaryName)
 	} else {
-		err = ensureModSiteIDAvailable(r.Context(), s.db, req.SiteID, 0)
+		err = ensureModSiteIDAvailable(ctx, s.db, req.SiteID, 0)
 	}
 	if errors.Is(err, errModSiteIDTaken) {
-		writeError(w, http.StatusConflict, "模组站内 ID 已被占用")
-		return
+		return projectFailure(http.StatusConflict, "模组站内 ID 已被占用", err)
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "生成模组站内 ID 失败")
-		return
+		return projectFailure(http.StatusInternalServerError, "生成模组站内 ID 失败", err)
 	}
-	uniqueID, err := availableModUniqueID(r.Context(), s.db)
+	uniqueID, err := availableModUniqueID(ctx, s.db)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "生成模组唯一 ID 失败")
-		return
+		return projectFailure(http.StatusInternalServerError, "生成模组唯一 ID 失败", err)
 	}
 	if req.SubmissionMethod != "manual" {
 		for index := range req.Authors {
@@ -246,7 +256,7 @@ func (s *Server) createMod(w http.ResponseWriter, r *http.Request) {
 			if kind == "" {
 				kind = "author"
 			}
-			mirroredAvatar, mirrorErr := s.mirrorExternalCreatorAvatar(r.Context(), author.AvatarURL, kind, author.Name, claims.Subject)
+			mirroredAvatar, mirrorErr := s.mirrorExternalCreatorAvatar(ctx, author.AvatarURL, kind, author.Name, claims.Subject)
 			if mirrorErr != nil {
 				log.Printf("store imported mod author avatar: provider=%s error_type=%T", req.SubmissionMethod, mirrorErr)
 				author.AvatarURL = ""
@@ -260,38 +270,34 @@ func (s *Server) createMod(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.IconURL != "" && req.SubmissionMethod != "manual" {
-		mirroredIconURL, mirrorErr := s.mirrorExternalProjectIcon(r.Context(), req.IconURL, "mod", uniqueID, claims.Subject)
+		mirroredIconURL, mirrorErr := s.mirrorExternalProjectIcon(ctx, req.IconURL, "mod", uniqueID, claims.Subject)
 		if mirrorErr != nil {
-			writeError(w, http.StatusBadGateway, "failed to store imported mod icon")
-			return
+			return projectFailure(http.StatusBadGateway, "failed to store imported mod icon", err)
 		}
 		req.IconURL = mirroredIconURL
 	}
 	// Mirroring reads settings and registers its owned OSS file through the pool.
 	// Prepare it before acquiring the business connection; final file ownership
 	// and live scan state are still checked and locked inside this transaction.
-	tx, err := s.db.Begin(r.Context())
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "创建模组失败")
-		return
+		return projectFailure(http.StatusInternalServerError, "创建模组失败", err)
 	}
-	defer tx.Rollback(r.Context())
-	req.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, req.IconURL, "", claims.Subject)
+	defer tx.Rollback(ctx)
+	req.IconURL, err = validateStoredProjectIconURL(ctx, tx, ossCfg, req.IconURL, "", claims.Subject)
 	if errors.Is(err, errInvalidStoredProjectIcon) {
-		writeError(w, http.StatusBadRequest, errInvalidStoredProjectIcon.Error())
-		return
+		return projectFailure(http.StatusBadRequest, errInvalidStoredProjectIcon.Error(), err)
 	}
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "failed to validate project icon")
-		return
+		return projectFailure(http.StatusServiceUnavailable, "failed to validate project icon", err)
 	}
-	claims, reviewStatus, allowed := currentProjectCreation(w, r, tx, "mod")
-	if !allowed {
-		return
+	claims, reviewStatus, err := cmd.authorize(ctx, tx, "mod")
+	if err != nil {
+		return projectCreationTransactionResult{}, err
 	}
 	var modID int64
 	err = tx.QueryRow(
-		r.Context(),
+		ctx,
 		`insert into mods (
 			project_code, slug, primary_name, secondary_name, abbreviation, summary, environment, primary_category,
 			official_status, source_status, license, curseforge_project_id, modrinth_project_id, github_project_path, icon_url,
@@ -304,33 +310,27 @@ func (s *Server) createMod(w http.ResponseWriter, r *http.Request) {
 	).Scan(&modID)
 	if err != nil {
 		if isUniqueViolation(err) {
-			writeError(w, http.StatusConflict, "模组站内 ID 已被占用")
-			return
+			return projectFailure(http.StatusConflict, "模组站内 ID 已被占用", err)
 		}
-		writeError(w, http.StatusInternalServerError, "保存模组资料失败")
-		return
+		return projectFailure(http.StatusInternalServerError, "保存模组资料失败", err)
 	}
-	if err = validateModGalleryFilesTx(r.Context(), tx, 0, claims.Subject, req.GalleryImages); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	if err = validateModGalleryFilesTx(ctx, tx, 0, claims.Subject, req.GalleryImages); err != nil {
+		return projectFailure(http.StatusBadRequest, err.Error(), err)
 	}
 	canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 	if reviewStatus != "approved" {
-		if err = insertModIdentifiersTx(r.Context(), tx, modID, req.ModIDs); err != nil {
-			writeModCreationError(w, modIdentifierWriteError(err))
-			return
+		if err = insertModIdentifiersTx(ctx, tx, modID, req.ModIDs); err != nil {
+			return projectCreationTransactionResult{}, modIdentifierWriteError(err)
 		}
-		if err = insertModAssociationsTx(r.Context(), tx, modID, req, claims.Subject, false, canManageAuthors, canManageTeams, r); err != nil {
-			writeModCreationError(w, err)
-			return
+		if err = insertModAssociationsTx(ctx, tx, modID, req, claims.Subject, false, canManageAuthors, canManageTeams, r); err != nil {
+			return projectCreationTransactionResult{}, err
 		}
 	}
 	snapshot, err := json.Marshal(req)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "生成审核快照失败")
-		return
+		return projectFailure(http.StatusInternalServerError, "生成审核快照失败", err)
 	}
-	createdRevision, err := createContentRevisionTx(r.Context(), tx, createContentRevisionParams{
+	createdRevision, err := createContentRevisionTx(ctx, tx, createContentRevisionParams{
 		EntityType:    "mod",
 		EntityID:      modID,
 		AggregateType: "mod",
@@ -343,54 +343,43 @@ func (s *Server) createMod(w http.ResponseWriter, r *http.Request) {
 		Request:       r,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "保存审核版本失败")
-		return
+		return projectFailure(http.StatusInternalServerError, "保存审核版本失败", err)
 	}
 	if reviewStatus == "approved" {
-		if err = applyModSnapshot(r.Context(), tx, modID, createdRevision.RevisionID, claims.Subject,
+		if err = applyModSnapshot(ctx, tx, modID, createdRevision.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, req, r); err != nil {
-			writeModCreationError(w, err)
-			return
+			return projectCreationTransactionResult{}, err
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, createdRevision.ChangeRequestID, "approved", claims.Subject, "automatic approval", r); err != nil {
+		if err = appendReviewResolutionTx(ctx, tx, createdRevision.ChangeRequestID, "approved", claims.Subject, "automatic approval", r); err != nil {
 			log.Printf("record automatic mod approval: mod=%s change_request=%d: %v", uniqueID, createdRevision.ChangeRequestID, err)
-			writeError(w, http.StatusInternalServerError, "记录自动审核失败")
-			return
+			return projectFailure(http.StatusInternalServerError, "记录自动审核失败", err)
 		}
-		if err = enqueueOSSRehomeJobTx(r.Context(), tx, modID); err != nil {
-			writeError(w, http.StatusInternalServerError, "安排资料图片迁址失败")
-			return
+		if err = enqueueOSSRehomeJobTx(ctx, tx, modID); err != nil {
+			return projectFailure(http.StatusInternalServerError, "安排资料图片迁址失败", err)
 		}
 	}
-	if err = runProjectCreationTransactionHook(r.Context(), tx, projectCreationTransactionResult{
+	result := projectCreationTransactionResult{
 		ProjectType: "mod", ProjectID: modID, ProjectPublicID: uniqueID, SiteID: req.SiteID,
 		ProjectTitle: req.PrimaryName, TargetURL: "/mods/" + url.PathEscape(req.SiteID), ReviewStatus: reviewStatus,
 		ChangeRequestID: createdRevision.ChangeRequestID, ChangeRequestUID: createdRevision.ChangeRequestPublicID,
-	}); err != nil {
-		log.Printf("finalize transactional mod creation: mod=%s: %v", uniqueID, err)
-		writeError(w, http.StatusInternalServerError, "提交模组关联事实失败")
-		return
 	}
-	if err = enqueueRequestActivityTx(r, tx); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist project activity")
-		return
+	if err = cmd.finish(ctx, tx, result); err != nil {
+		if cmd.hook != nil {
+			return projectCreationTransactionResult{}, err
+		}
+		return projectFailure(500, "failed to persist project activity", err)
 	}
-	mod, err := modByID(r.Context(), tx, modID, claims.Subject)
+	mod, err := modByID(ctx, tx, modID, claims.Subject)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取已创建模组失败")
-		return
+		return projectFailure(http.StatusInternalServerError, "读取已创建模组失败", err)
 	}
 	mod.SubmissionRevisionID = createdRevision.RevisionPublicID
 	mod.ChangeRequestID = createdRevision.ChangeRequestPublicID
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "提交模组资料失败")
-		return
+	if err = tx.Commit(ctx); err != nil {
+		return projectFailure(http.StatusInternalServerError, "提交模组资料失败", err)
 	}
-	if !s.requireSecurityVersionRefresh(w, r, "create_mod", 0, s.refreshProjectACLVersion(r.Context())) {
-		return
-	}
-
-	writeJSON(w, http.StatusCreated, mod)
+	result.Response = mod
+	return result, nil
 }
 
 var publicModCatalogFilter = `where (m.review_status='approved' or m.submitted_by=$1)

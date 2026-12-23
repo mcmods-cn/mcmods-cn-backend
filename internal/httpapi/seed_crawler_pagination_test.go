@@ -77,14 +77,14 @@ func TestSeedCrawlerPageSQLUsesExclusiveStableKeysetsAndSummaryProjection(t *tes
 	candidateSQL, candidateArgs := seedCrawlerCandidatePageSQL(candidateRequest)
 	for _, required := range []string{
 		"join seed_crawler_runs first_seen", "join seed_crawler_runs last_seen",
-		"left join lateral", "order by value.updated_at desc,value.id desc limit 1",
+		"left join user_drafts draft on draft.public_id=candidate.bound_draft_id", "draft.expires_at>now()", "draft.user_id=first_seen.actor_id",
 		"(candidate.downloads,candidate.id)<($2,$3)", "limit $4",
 	} {
 		if !strings.Contains(candidateSQL, required) {
 			t.Errorf("candidate query is missing %q: %s", required, candidateSQL)
 		}
 	}
-	if strings.Contains(candidateSQL, "candidate.payload") {
+	if strings.Contains(candidateSQL, "lateral") || strings.Contains(candidateSQL, "candidate.payload") {
 		t.Fatal("candidate summary query includes its payload")
 	}
 	if len(candidateArgs) != 4 || candidateArgs[0] != "failed" || candidateArgs[3] != 16 {

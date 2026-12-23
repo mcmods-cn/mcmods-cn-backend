@@ -31,5 +31,6 @@ func coreSchemaStatements() []string {
 	statements = append(statements, adminOperationsStatements()...)
 	statements = append(statements, communitySettlementStatements()...)
 	statements = append(statements, notificationDeliveryStatements()...)
-	return append(statements, notificationIncarnationStatements()...)
+	statements = append(statements, notificationIncarnationStatements()...)
+	return append(statements, automationAccountingStatements()...)
 }

@@ -10,12 +10,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -27,7 +30,9 @@ import (
 )
 
 const (
-	logRedactionVersion    = 3
+	logRedactionVersion    = 4
+	maxLogSanitizedBytes   = 2 * maxLogSourceBytes
+	maxLogSanitizedBatch   = 2 * maxLogUncompressed
 	maxLogSourceBytes      = int64(20 << 20)
 	maxLogUncompressed     = int64(100 << 20)
 	maxLogArchiveFiles     = 200
@@ -42,12 +47,14 @@ type logShareEntryWrite struct {
 }
 
 type createPasteLogShareRequest struct {
+	Preview       bool   `json:"preview,omitempty"`
 	Title         string `json:"title"`
 	Content       string `json:"content"`
 	RetentionDays int    `json:"retentionDays"`
 }
 
 type createFileLogSharesRequest struct {
+	Preview       bool     `json:"preview,omitempty"`
 	FileIDs       []string `json:"fileIds"`
 	RetentionDays int      `json:"retentionDays"`
 }
@@ -78,22 +85,50 @@ func redactLogText(input string) (string, map[string]int) {
 	input = stripANSIControlSequences(input)
 	counts := make(map[string]int)
 	for _, rule := range logRedactionRules {
-		input = rule.pattern.ReplaceAllStringFunc(input, func(value string) string {
-			replacement := "❄"
-			if match := rule.pattern.FindStringSubmatch(value); len(match) > 1 && match[1] != "" {
-				if rule.name == "connection_userinfo" {
-					replacement = match[1] + "❄@"
-				} else if rule.name == "secret_field" && len(match) > 2 && (strings.HasPrefix(match[2], "\"") || strings.HasPrefix(match[2], "'")) {
-					replacement = match[1] + match[2][:1] + "❄" + match[2][:1]
-				} else {
-					replacement = match[1] + "❄"
+		if rule.pattern.NumSubexp() == 0 {
+			input = rule.pattern.ReplaceAllStringFunc(input, func(value string) string {
+				if value != "❄" {
+					counts[rule.name]++
+				}
+				return "❄"
+			})
+			continue
+		}
+		var out strings.Builder
+		pos := 0
+		// Keep only one match in memory, even on a 40 MiB credential dump.
+		for scan := 0; scan < len(input); {
+			idx := rule.pattern.FindStringSubmatchIndex(input[scan:])
+			if idx == nil {
+				break
+			}
+			for j := range idx {
+				if idx[j] >= 0 {
+					idx[j] += scan
 				}
 			}
-			if replacement != value {
-				counts[rule.name]++
+			scan = idx[1]
+			replacement := input[idx[2]:idx[3]] + "❄"
+			if rule.name == "connection_userinfo" {
+				replacement += "@"
 			}
-			return replacement
-		})
+			if rule.name == "secret_field" && idx[4] >= 0 {
+				if quote := input[idx[4]]; quote == '"' || quote == '\'' {
+					replacement = input[idx[2]:idx[3]] + string(quote) + "❄" + string(quote)
+				}
+			}
+			if input[idx[0]:idx[1]] == replacement {
+				continue
+			}
+			out.WriteString(input[pos:idx[0]])
+			out.WriteString(replacement)
+			pos = idx[1]
+			counts[rule.name]++
+		}
+		if pos > 0 {
+			out.WriteString(input[pos:])
+			input = out.String()
+		}
 	}
 	return input, counts
 }
@@ -128,6 +163,11 @@ func (s *Server) createPasteLogShare(w http.ResponseWriter, r *http.Request) {
 	}
 	sanitized, counts := redactLogText(request.Content)
 	entry := makeLogShareEntry("pasted.log", "text/plain; charset=utf-8", sanitized)
+	if request.Preview {
+		skipRequestActivity(r)
+		writeJSON(w, 200, logMetadataPreview(request.Title, "", counts, []logShareEntryWrite{entry}, nil))
+		return
+	}
 	claims := currentClaims(r)
 	result, err := s.persistReadyLogShare(r.Context(), claims.Subject, "paste", 0, request.Title, "", expiresAt, counts, []logShareEntryWrite{entry})
 	if err != nil {
@@ -149,7 +189,7 @@ func (s *Server) createFileLogShares(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	items, err := s.createFileLogShareBatch(r, request.FileIDs, expiresAt)
+	items, err := s.createFileLogShareBatch(r, request.FileIDs, expiresAt, request.Preview)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "LOG_SHARE_BATCH_PERSIST_FAILED", "保存脱敏日志及活动失败，请稍后重试", 0, nil)
 		return
@@ -162,6 +202,28 @@ func (s *Server) readLogOSSObject(ctx context.Context, objectKey string, expecte
 	if err != nil {
 		return nil, errors.New("对象存储暂时不可用")
 	}
+	return readLogObject(ctx, client, cfg, objectKey, expectedSize, expectedDigest)
+}
+func (s *Server) batchLogReader() logSourceReader {
+	var client *aliyunoss.Client
+	var cfg ossConfigPayload
+	return func(ctx context.Context, key string, size int64, digest string) ([]byte, error) {
+		var err error
+		if client != nil && s.cfg.OSSGate != nil {
+			if h := s.cfg.OSSGate.Health(); h.State != "ready" || h.Revision != cfg.revision {
+				client = nil
+			}
+		}
+		if client == nil {
+			client, cfg, err = s.ossClient(ctx)
+			if err != nil {
+				return nil, errors.New("对象存储暂时不可用")
+			}
+		}
+		return readLogObject(ctx, client, cfg, key, size, digest)
+	}
+}
+func readLogObject(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string, expectedSize int64, expectedDigest string) ([]byte, error) {
 	result, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
 	if err != nil {
 		return nil, errors.New("读取日志文件失败")
@@ -182,9 +244,16 @@ func (s *Server) readLogOSSObject(ctx context.Context, objectKey string, expecte
 
 // Count all advertised bytes (including filtered entries) before opening any
 // member. One budget covers the entire request, including plain text files.
+type skippedLogEntry struct {
+	Index  int    `json:"index"`
+	Reason string `json:"reason"`
+}
 type logExpansionBudget struct {
-	bytes   uint64
-	entries int
+	preview   bool
+	sanitized int64
+	skipped   []skippedLogEntry
+	bytes     uint64
+	entries   int
 }
 
 func (b *logExpansionBudget) charge(size uint64) error {
@@ -202,6 +271,7 @@ func (b *logExpansionBudget) charge(size uint64) error {
 }
 
 func (b *logExpansionBudget) sanitizeLogFile(name, contentType string, raw []byte) ([]logShareEntryWrite, map[string]int, error) {
+	b.skipped = nil
 	extension := strings.ToLower(filepath.Ext(filepath.Base(name)))
 	switch extension {
 	case ".log", ".txt":
@@ -213,6 +283,9 @@ func (b *logExpansionBudget) sanitizeLogFile(name, contentType string, raw []byt
 			return nil, nil, err
 		}
 		sanitized, counts := redactLogText(text)
+		if err = b.chargeSanitized(sanitized); err != nil {
+			return nil, nil, err
+		}
 		return []logShareEntryWrite{makeLogShareEntry(filepath.Base(name), "text/plain; charset=utf-8", sanitized)}, counts, nil
 	case ".zip":
 		if len(raw) < 4 || !bytes.Equal(raw[:4], []byte{'P', 'K', 3, 4}) || !(strings.Contains(strings.ToLower(contentType), "zip") || strings.Contains(strings.ToLower(contentType), "octet-stream")) {
@@ -245,7 +318,7 @@ func (b *logExpansionBudget) sanitizeLogZip(raw []byte) ([]logShareEntryWrite, m
 	counts := map[string]int{}
 	seenNames := make(map[string]struct{}, len(archive.File))
 	var total int64
-	for _, file := range archive.File {
+	for index, file := range archive.File {
 		clean, safePath := portableArchiveEntryName(file.Name, maxLogArchiveDepth)
 		unsafeMode := file.Mode() & (os.ModeSymlink | os.ModeDevice | os.ModeCharDevice | os.ModeNamedPipe | os.ModeSocket)
 		if !safePath || unsafeMode != 0 {
@@ -266,7 +339,8 @@ func (b *logExpansionBudget) sanitizeLogZip(raw []byte) ([]logShareEntryWrite, m
 			return nil, nil, errors.New("不支持嵌套 ZIP")
 		}
 		extension := strings.ToLower(filepath.Ext(clean))
-		if !stringSet(".log", ".txt", ".json", ".cfg", ".properties", ".toml", ".yml", ".yaml", ".xml", ".md")[extension] {
+		if !logVisibleExtensions[extension] {
+			b.skipped = append(b.skipped, skippedLogEntry{index, "non_text"})
 			continue
 		}
 		if file.UncompressedSize64 > uint64(maxLogSourceBytes) || file.CompressedSize64 > uint64(maxLogSourceBytes) {
@@ -292,9 +366,13 @@ func (b *logExpansionBudget) sanitizeLogZip(raw []byte) ([]logShareEntryWrite, m
 		}
 		text, decodeErr := decodeLogText(data)
 		if decodeErr != nil {
+			b.skipped = append(b.skipped, skippedLogEntry{index, "decode_failed"})
 			continue
 		}
 		sanitized, entryCounts := redactLogText(text)
+		if err = b.chargeSanitized(sanitized); err != nil {
+			return nil, nil, err
+		}
 		for key, count := range entryCounts {
 			counts[key] += count
 		}
@@ -316,7 +394,7 @@ func decodeLogText(raw []byte) (string, error) {
 		return string(raw), nil
 	}
 	decoded, _, err := transform.Bytes(simplifiedchinese.GBK.NewDecoder(), raw)
-	if err != nil || !utf8.Valid(decoded) {
+	if err != nil || !utf8.Valid(decoded) || bytes.Contains(decoded, []byte("�")) {
 		return "", errors.New("日志编码不受支持")
 	}
 	return string(decoded), nil
@@ -344,7 +422,7 @@ func (s *Server) persistReadyLogShare(ctx context.Context, ownerID int64, source
 	return result.response, nil
 }
 
-func persistReadyLogShareTx(ctx context.Context, tx pgx.Tx, ownerID int64, sourceType string, sourceFileID int64, commentScopeID *int64, title, originalName string, expiresAt time.Time, counts map[string]int, entries []logShareEntryWrite) (publishedLogShare, error) {
+func persistReadyLogShareTx(ctx context.Context, tx pgx.Tx, ownerID int64, sourceType string, sourceFileID int64, commentScopeID *int64, title, originalName string, expiresAt time.Time, counts map[string]int, entries []logShareEntryWrite, skips ...[]skippedLogEntry) (publishedLogShare, error) {
 	code, err := randomLogShareCode()
 	if err != nil {
 		return publishedLogShare{}, err
@@ -357,21 +435,136 @@ func persistReadyLogShareTx(ctx context.Context, tx pgx.Tx, ownerID int64, sourc
 	if sourceFileID > 0 {
 		sourceFile = sourceFileID
 	}
-	countsJSON, _ := jsonMarshal(counts)
-	err = tx.QueryRow(ctx, `insert into log_shares(public_code,owner_user_id,source_type,source_file_id,comment_scope_id,title,original_name,status,redaction_version,redaction_applied_version,redaction_counts,expires_at)
-		values($1,$2,$3,$4,$5,$6,$7,'ready',$8,$8,$9::jsonb,$10) returning id`, code, owner, sourceType, sourceFile, commentScopeID,
-		truncateRunes(strings.TrimSpace(title), 200), filepath.Base(originalName), logRedactionVersion, countsJSON, expiresAt).Scan(&shareID)
+	var skipped []skippedLogEntry
+	if len(skips) > 0 {
+		skipped = skips[0]
+	}
+	title, originalName, entries = publicLogNames(title, originalName, entries)
+	var createdAt time.Time
+	err = tx.QueryRow(ctx, `insert into log_shares(public_code,owner_user_id,source_type,source_file_id,comment_scope_id,title,original_name,status,redaction_version,redaction_applied_version,redaction_counts,expires_at,skipped_entries)
+ values($1,$2,$3,$4,$5,$6,$7,'ready',$8,$8,$9,$10,$11) returning id,created_at,expires_at`, code, owner, sourceType, sourceFile, commentScopeID, title, originalName, logRedactionVersion, counts, expiresAt, append([]skippedLogEntry{}, skipped...)).Scan(&shareID, &createdAt, &expiresAt)
 	if err != nil {
 		return publishedLogShare{}, err
 	}
-	for index, entry := range entries {
-		if _, err = tx.Exec(ctx, `insert into log_share_entries(log_share_id,entry_index,original_name,safe_display_name,content_type,sanitized_text,byte_size,line_count,checksum,status)
-			values($1,$2,$3,$3,$4,$5,$6,$7,$8,'ready')`, shareID, index, entry.Name, entry.ContentType, entry.Text, entry.Size, entry.Lines, entry.Checksum); err != nil {
-			return publishedLogShare{}, err
+	metadata := publicLogShareResponse{PublicCode: code, SourceType: sourceType, Title: title, OriginalName: originalName, Status: "ready", RedactionVersion: logRedactionVersion, RedactionCounts: counts, CreatedAt: createdAt, ExpiresAt: expiresAt, Downloadable: sourceType == "file"}
+	var total int64
+	for i, e := range entries {
+		total += e.Size
+		if e.Size > maxLogSanitizedBytes || total > maxLogSanitizedBatch || e.Size != int64(len(e.Text)) {
+			return publishedLogShare{}, errors.New("sanitized log size invalid")
 		}
+		metadata.Entries = append(metadata.Entries, e.metadata(i))
 	}
-	return publishedLogShare{id: shareID, created: true, response: map[string]any{"publicCode": code, "url": "/log/s/" + code, "status": "ready", "expiresAt": expiresAt,
-		"redactionVersion": logRedactionVersion, "redactionCounts": counts, "entryCount": len(entries)}}, nil
+	if _, err = encodeLogMetadata(metadata); err != nil {
+		return publishedLogShare{}, err
+	}
+	_, err = tx.CopyFrom(ctx, pgx.Identifier{"log_share_entries"}, []string{"log_share_id", "entry_index", "original_name", "safe_display_name", "content_type", "sanitized_text", "byte_size", "line_count", "checksum", "applied_version"}, pgx.CopyFromSlice(len(entries), func(i int) ([]any, error) {
+		e := entries[i]
+		return []any{shareID, i, e.Name, e.Name, e.ContentType, e.Text, e.Size, e.Lines, e.Checksum, logRedactionVersion}, nil
+	}))
+	if err != nil {
+		return publishedLogShare{}, err
+	}
+	if err = copyLogChunks(ctx, tx, shareID, 0, entries); err != nil {
+		return publishedLogShare{}, err
+	}
+	return publishedLogShare{id: shareID, created: true, response: map[string]any{"publicCode": code, "url": "/log/s/" + code, "status": "ready", "expiresAt": expiresAt, "createdAt": createdAt,
+		"redactionVersion": logRedactionVersion, "redactionCounts": counts, "entryCount": len(entries), "skippedCount": len(skipped), "skippedEntries": append([]skippedLogEntry{}, skipped...), "partial": len(skipped) > 0}}, nil
+}
+
+func (b *logExpansionBudget) chargeSanitized(text string) error {
+	n := int64(len(text))
+	if n > maxLogSanitizedBytes || b.sanitized+n > maxLogSanitizedBatch {
+		return errors.New("清洗后的日志超过 UTF-8 大小限制")
+	}
+	b.sanitized += n
+	return nil
+}
+
+func publicLogNames(title, name string, input []logShareEntryWrite) (string, string, []logShareEntryWrite) {
+	title, _ = redactLogText(strings.TrimSpace(title))
+	if name != "" {
+		name = safeLogEntryName(filepath.Base(name), 0, false)
+	}
+	entries := slices.Clone(input)
+	seen := map[string]bool{}
+	for i, e := range entries {
+		n := safeLogEntryName(e.Name, i, false)
+		if seen[portableArchiveKey(n)] {
+			n = safeLogEntryName(e.Name, i, true)
+		}
+		for seen[portableArchiveKey(n)] {
+			n = "x-" + n
+		}
+		entries[i].Name = n
+		entries[i].ContentType = truncateRunes(e.ContentType, 128)
+		seen[portableArchiveKey(n)] = true
+	}
+	return truncateRunes(title, 200), name, entries
+}
+
+var logVisibleExtensions = stringSet(".zip", ".log", ".txt", ".json", ".cfg", ".properties", ".toml", ".yml", ".yaml", ".xml", ".md")
+
+func safeLogEntryName(raw string, index int, force bool) string {
+	ext := filepath.Ext(raw)
+	if !logVisibleExtensions[strings.ToLower(ext)] {
+		ext = ".log"
+	}
+	name, _ := redactLogText(raw)
+	if valid, ok := portableArchiveEntryName(name, maxLogArchiveDepth); ok && !force && len(valid) <= 192 && filepath.Ext(valid) == ext {
+		return valid
+	}
+	base, _ := redactLogText(strings.TrimSuffix(filepath.Base(raw), filepath.Ext(raw)))
+	base = boundedAccessLogText(base, 128)
+	suffix := fmt.Sprintf("-%03d-%s%s", index, sha256Hex([]byte(raw))[:12], ext)
+	if safe, ok := portableArchiveEntryName(base+suffix, 0); ok {
+		return safe
+	}
+	return "entry" + suffix
+}
+
+func (e logShareEntryWrite) metadata(index int) logShareEntryMetadata {
+	return logShareEntryMetadata{Index: index, Name: e.Name, ContentType: e.ContentType, ByteSize: e.Size, Checksum: e.Checksum, LineCount: e.Lines}
+}
+
+func logMetadataPreview(title, name string, counts map[string]int, entries []logShareEntryWrite, skipped []skippedLogEntry) map[string]any {
+	title, name, entries = publicLogNames(title, name, entries)
+	metadata := make([]logShareEntryMetadata, len(entries))
+	for i, e := range entries {
+		metadata[i] = e.metadata(i)
+	}
+	return map[string]any{"preview": true, "title": title, "originalName": name, "entries": metadata,
+		"redactionVersion": logRedactionVersion, "redactionCounts": counts, "skippedCount": len(skipped),
+		"skippedEntries": append([]skippedLogEntry{}, skipped...), "partial": len(skipped) > 0}
+}
+
+func encodeLogMetadata(share publicLogShareResponse) ([]byte, error) {
+	payload, err := json.Marshal(apiResponse{Data: share})
+	if err != nil || len(payload)+1 > maxLogShareMetadataResponseBytes || len(share.Entries) == 0 || len(share.Entries) > maxLogArchiveFiles {
+		return nil, fileLogShareConflict("日志分享元数据超过限制")
+	}
+	return payload, nil
+}
+
+func copyLogChunks(ctx context.Context, tx pgx.Tx, shareID int64, first int, entries []logShareEntryWrite) error {
+	// Projection slices reference the already-validated text without a second
+	// full-size rune array. Byte boundaries always fall at UTF-8 rune starts.
+	var rows [][]any
+	for i, e := range entries {
+		part, start, n := 0, 0, 0
+		for j := range e.Text {
+			if n == maxLogShareChunkRunes {
+				rows = append(rows, []any{shareID, first + i, part, e.Text[start:j]})
+				start = j
+				part++
+				n = 0
+			}
+			n++
+		}
+		rows = append(rows, []any{shareID, first + i, part, e.Text[start:]})
+	}
+	_, err := tx.CopyFrom(ctx, pgx.Identifier{"log_share_chunks"}, []string{"log_share_id", "entry_index", "part", "body"}, pgx.CopyFromRows(rows))
+	return err
 }
 
 func (s *Server) publicLogShare(w http.ResponseWriter, r *http.Request) {
@@ -388,7 +581,7 @@ func (s *Server) publicLogShare(w http.ResponseWriter, r *http.Request) {
 		writeLogShareReadError(w, err)
 		return
 	}
-	payload, err := json.Marshal(apiResponse{Data: share})
+	payload, err := encodeLogMetadata(share)
 	if err != nil || len(payload)+1 > maxLogShareMetadataResponseBytes {
 		writeAPIError(w, http.StatusRequestEntityTooLarge, "LOG_SHARE_METADATA_RESPONSE_BUDGET", "log share metadata exceeds response budget", 0, nil)
 		return
@@ -432,34 +625,8 @@ func (s *Server) downloadLogShare(w http.ResponseWriter, r *http.Request) {
 	}
 	name := record.OriginalName
 	if strings.EqualFold(filepath.Ext(name), ".zip") || len(share.Entries) > 1 {
-		rows, queryErr := s.db.Query(r.Context(), `select entry_index,sanitized_text
-			from log_share_entries where log_share_id=$1 and status='ready' and sanitized_text is not null order by entry_index`, record.ID)
-		if queryErr != nil {
-			writeLogShareReadError(w, queryErr)
-			return
-		}
-		defer rows.Close()
-		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", contentDispositionAttachment(safeLogDownloadName(name, ".zip")))
-		writer := zip.NewWriter(w)
-		for _, entry := range share.Entries {
-			var index int
-			var text string
-			if !rows.Next() || rows.Scan(&index, &text) != nil || index != entry.Index || int64(len(text)) != entry.ByteSize {
-				// A streamed response cannot change status. An interrupted transfer
-				// lets the client retry without treating a partial ZIP as complete.
-				panic(http.ErrAbortHandler)
-			}
-			part, createErr := writer.Create(entry.Name)
-			if createErr != nil {
-				panic(http.ErrAbortHandler)
-			}
-			if _, err = io.WriteString(part, text); err != nil {
-				panic(http.ErrAbortHandler)
-			}
-		}
-		if rows.Next() || rows.Err() != nil || writer.Close() != nil {
-			panic(http.ErrAbortHandler)
+		if err = s.sendLogArchive(w, r, share, record); err != nil {
+			writeLogShareReadError(w, err)
 		}
 		return
 	}
@@ -469,8 +636,13 @@ func (s *Server) downloadLogShare(w http.ResponseWriter, r *http.Request) {
 	}
 	var text string
 	if err = s.db.QueryRow(r.Context(), `select sanitized_text from log_share_entries
-		where log_share_id=$1 and entry_index=$2 and status='ready' and sanitized_text is not null`, record.ID, share.Entries[0].Index).Scan(&text); err != nil {
+		where log_share_id=$1 and entry_index=$2 and status='ready' and sanitized_text is not null and checksum=$3
+ and exists(select from log_shares where id=$1 and status='ready' and expires_at>now() and deleted_at is null and greatest(redaction_version,redaction_applied_version)=$4)`, record.ID, share.Entries[0].Index, share.Entries[0].Checksum, record.RedactionVersion).Scan(&text); err != nil {
 		writeError(w, http.StatusInternalServerError, "读取脱敏日志下载内容失败")
+		return
+	}
+	if int64(len(text)) != share.Entries[0].ByteSize || len(share.Entries[0].Checksum) == 64 && sha256Hex([]byte(text)) != share.Entries[0].Checksum {
+		writeLogShareReadError(w, errors.New("content changed"))
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -481,7 +653,10 @@ func (s *Server) downloadLogShare(w http.ResponseWriter, r *http.Request) {
 func (s *Server) myLogShares(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	limit := boundedLimit(r.URL.Query().Get("limit"), 30, 100)
-	offset := boundedOffset(r.URL.Query().Get("offset"))
+	if r.URL.Query().Has("offset") {
+		writeError(w, 400, "use cursor")
+		return
+	}
 	sourceType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("sourceType")))
 	if sourceType != "" && !stringSet("file", "paste")[sourceType] {
 		writeError(w, http.StatusBadRequest, "invalid log source type")
@@ -497,31 +672,105 @@ func (s *Server) myLogShares(w http.ResponseWriter, r *http.Request) {
 	if direction != "asc" {
 		direction = "desc"
 	}
-	var total int
-	if err := s.db.QueryRow(r.Context(), `select count(*)::int from log_shares
-		where owner_user_id=$1 and deleted_at is null and ($2='' or source_type=$2) and ($3='' or status=$3)
-		and ($4='' or title ilike '%'||$4||'%' or original_name ilike '%'||$4||'%')`, claims.Subject, sourceType, status, query).Scan(&total); err != nil {
-		writeError(w, http.StatusInternalServerError, "读取日志历史数量失败")
+	v := r.URL.Query()
+	backward := v.Get("before") != ""
+	if backward && v.Get("cursor") != "" {
+		writeError(w, 400, "conflicting cursors")
 		return
 	}
-	order := "created_at desc,id desc"
-	if direction == "asc" {
-		order = "created_at asc,id asc"
+	raw := v.Get("cursor")
+	if backward {
+		raw = v.Get("before")
 	}
-	items, err := s.querySimpleRows(r, `select public_code,source_type,title,original_name,status,redaction_version,created_at,expires_at
-		from log_shares where owner_user_id=$1 and deleted_at is null and ($2='' or source_type=$2) and ($3='' or status=$3)
-		and ($4='' or title ilike '%'||$4||'%' or original_name ilike '%'||$4||'%')
-		order by `+order+` limit $5 offset $6`, claims.Subject, sourceType, status, query, limit, offset)
+	v.Del("before")
+	v.Del("cursor")
+	v.Del("includeTotal")
+	scope := sha256Hex([]byte(fmt.Sprint(claims.Subject) + ":" + v.Encode()))
+	args := []any{claims.Subject, sourceType, status, query}
+	where := ` from log_shares where owner_user_id=$1 and deleted_at is null and ($2='' or source_type=$2) and ($3='' or status=$3)
+ and ($4='' or title ilike '%'||$4||'%' or original_name ilike '%'||$4||'%')`
+	order, op := "desc", "<"
+	if (direction == "asc") != backward {
+		order, op = "asc", ">"
+	}
+	result := map[string]any{"limit": limit}
+	if v := r.URL.Query().Get("includeTotal"); v == "true" {
+		var total int64
+		if err := s.db.QueryRow(r.Context(), "select count(*)"+where, args...).Scan(&total); err != nil {
+			writeError(w, 500, "读取日志历史数量失败")
+			return
+		}
+		result["total"] = total
+	}
+	if raw != "" {
+		c, err := decodeLogPageCursor(raw, scope)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		args = append(args, c.CreatedAt, c.ID)
+		where += " and (created_at,id)" + op + "($5,$6)"
+	}
+	args = append(args, limit+1)
+	items, err := s.querySimpleRows(r, `select id,public_code,source_type,title,original_name,status,greatest(redaction_version,redaction_applied_version) as redaction_version,created_at,expires_at`+where+" order by created_at "+order+",id "+order+" limit $"+strconv.Itoa(len(args)), args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取日志历史失败")
+		writeError(w, 500, "读取日志历史失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
+	more := len(items) > limit
+	if more {
+		items = items[:limit]
+	}
+	if backward {
+		slices.Reverse(items)
+	}
+	result["items"], result["hasMore"] = items, more
+	if len(items) > 0 {
+		cursor := func(i int) string {
+			return encodeLogPageCursor(logPageCursor{Version: logPageCursorVersion, Scope: scope, CreatedAt: items[i]["created_at"].(time.Time), ID: items[i]["id"].(int64)})
+		}
+		if !backward && more || backward {
+			result["nextCursor"] = cursor(len(items) - 1)
+		}
+		if backward && more || !backward && raw != "" {
+			result["previousCursor"] = cursor(0)
+		}
+	}
+	for _, i := range items {
+		delete(i, "id")
+	}
+	writeJSON(w, 200, result)
+}
+
+func (s *Server) changeLogExpiry(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RetentionDays int       `json:"retentionDays"`
+		ExpiresAt     time.Time `json:"expiresAt"`
+	}
+	if decodeJSON(r, &req) != nil || req.RetentionDays <= 0 || req.ExpiresAt.IsZero() {
+		writeError(w, 400, "invalid retention request")
+		return
+	}
+	expires, err := logShareExpiry(time.Now(), req.RetentionDays)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	err = s.db.QueryRow(r.Context(), `update log_shares set expires_at=$4 where owner_user_id=$1 and public_code=$2 and expires_at=$3 and expires_at>now() and status='ready' and deleted_at is null and comment_scope_id is null returning expires_at`, currentClaims(r).Subject, r.PathValue("code"), req.ExpiresAt, expires).Scan(&expires)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 409, "日志已失效、不可修改或期限已变化")
+		return
+	}
+	if err != nil {
+		writeError(w, 500, "更新日志有效期失败")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"expiresAt": expires})
 }
 
 func (s *Server) deleteLogShare(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
-	tag, err := s.db.Exec(r.Context(), `update log_shares set status='deleted',deleted_at=now()
+	tag, err := s.db.Exec(r.Context(), `update log_shares set status='deleted',deleted_at=now(),title='',original_name=''
 		where public_code=$1 and owner_user_id=$2 and deleted_at is null`, r.PathValue("code"), claims.Subject)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "删除日志分享失败")
@@ -540,7 +789,7 @@ func logShareExpiry(now time.Time, days int) (time.Time, error) {
 		days = 30
 	}
 	expires := now.UTC().AddDate(0, 0, days)
-	if days < 1 || expires.After(now.UTC().AddDate(3, 0, 0)) {
+	if days < 1 || days > 1096 || expires.After(now.UTC().AddDate(3, 0, 0)) {
 		return time.Time{}, errors.New("保留时间必须在 1 天到 3 年之间")
 	}
 	return expires, nil
@@ -574,4 +823,90 @@ func contentDispositionAttachment(name string) string {
 func jsonMarshal(value any) (string, error) {
 	raw, err := json.Marshal(value)
 	return string(raw), err
+}
+
+// Assemble a complete archive before sending headers. Each query releases its
+// connection before compression; the slow reader holds only the disk reservation.
+func (s *Server) sendLogArchive(w http.ResponseWriter, r *http.Request, share publicLogShareResponse, record logShareRecord) error {
+	var size int64
+	for _, e := range share.Entries {
+		if e.ByteSize < 0 || e.ByteSize > maxLogSanitizedBytes {
+			return errTempBudget
+		}
+		size += e.ByteSize
+	}
+	if size > maxLogSanitizedBatch {
+		return errTempBudget
+	}
+	root, release, err := reserveTemp(size + (size >> 4) + int64(len(share.Entries))*4096 + 8192)
+	if err != nil {
+		return err
+	}
+	defer release()
+	dir, err := newLogStage(root)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || !privateLogStage(dir, info) {
+		return errors.New("private stage unavailable")
+	}
+	path := filepath.Join(dir, "sanitized.zip")
+	defer func() {
+		if now, e := os.Lstat(dir); e == nil && os.SameFile(info, now) && privateLogStage(dir, now) {
+			if e = os.Remove(path); e == nil || errors.Is(e, os.ErrNotExist) {
+				_ = os.Remove(dir)
+			}
+		}
+	}()
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	names := map[string]bool{}
+	for _, e := range share.Entries {
+		name, ok := portableArchiveEntryName(e.Name, maxLogArchiveDepth)
+		if !ok || names[portableArchiveKey(name)] {
+			return errors.New("invalid export name")
+		}
+		names[portableArchiveKey(name)] = true
+		var body string
+		err = s.db.QueryRow(r.Context(), `select sanitized_text from log_share_entries e join log_shares s on s.id=e.log_share_id
+ where s.id=$1 and e.entry_index=$2 and e.status='ready' and e.checksum=$3 and s.status='ready' and s.expires_at>now() and s.deleted_at is null and greatest(s.redaction_version,s.redaction_applied_version)=$4`, record.ID, e.Index, e.Checksum, record.RedactionVersion).Scan(&body)
+		if err != nil {
+			return err
+		}
+		if int64(len(body)) != e.ByteSize || e.Checksum != "" && sha256Hex([]byte(body)) != e.Checksum {
+			return errors.New("log content changed")
+		}
+		part, err := zw.Create(name)
+		if err != nil {
+			return err
+		}
+		if _, err = io.WriteString(part, body); err != nil {
+			return err
+		}
+	}
+	if err = zw.Close(); err != nil {
+		return err
+	}
+	n, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err = s.loadLogShareRecord(r.Context(), record.PublicCode, currentClaims(r)); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+	w.Header().Set("Content-Disposition", contentDispositionAttachment(safeLogDownloadName(record.OriginalName, ".zip")))
+	if _, err = io.CopyN(w, f, n); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	return nil
 }

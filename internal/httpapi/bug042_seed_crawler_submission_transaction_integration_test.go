@@ -24,6 +24,7 @@ func TestBUG042SeedCrawlerSubmissionFactsCommitTogetherAndRetryIntegration(t *te
 
 	var metadataRequests atomic.Int32
 	var nextDay atomic.Bool
+	var searches atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		response.Header().Set("Content-Type", "application/json")
 		if request.URL.Path != "/search" {
@@ -31,6 +32,7 @@ func TestBUG042SeedCrawlerSubmissionFactsCommitTogetherAndRetryIntegration(t *te
 		}
 		switch request.URL.Path {
 		case "/search":
+			searches.Add(1)
 			if nextDay.Load() {
 				_, _ = response.Write([]byte(`{"hits":[{"project_id":"bug042-manual-external","slug":"bug042-manual","title":"Atomic manual draft","downloads":3000},{"project_id":"another-mod","slug":"another-mod","title":"Another mod","downloads":3000}],"total_hits":2}`))
 				return
@@ -148,9 +150,10 @@ func TestBUG042SeedCrawlerSubmissionFactsCommitTogetherAndRetryIntegration(t *te
 		minimum_downloads=0,ai_daily_token_budget=0,auto_submit_review=true where id`); err != nil {
 		t.Fatal(err)
 	}
+	beforeSearch := searches.Load()
 	beforeRetry := metadataRequests.Load()
 	stats, err := worker.executeRun(ctx, runID, actor, false)
-	if err != nil || stats["submitted"] != 1 || stats["failed"] != 0 || metadataRequests.Load() != beforeRetry {
+	if err != nil || searches.Load() != beforeSearch || stats["submitted"] != 1 || stats["failed"] != 0 || metadataRequests.Load() != beforeRetry {
 		t.Fatalf("retrying saved draft at full daily limit: stats=%v metadata requests=%d err=%v", stats, metadataRequests.Load()-beforeRetry, err)
 	}
 	var skippedFresh bool

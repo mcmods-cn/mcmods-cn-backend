@@ -74,6 +74,8 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 		worker.pruneSiteLogoUploads,
 		worker.pruneSkinTextureBlobs,
 		worker.pruneCatalogImportArtifacts,
+		worker.upgradeLogShares,
+		worker.reconcileSeedBudget,
 	} {
 		if !lifecycle.CanClaim(ctx) {
 			return
@@ -85,17 +87,27 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 	// Claim only unlocked rows. A renewal or deletion may already be in progress
 	// while the preceding row version still looks expired.
 	for _, statement := range []string{
+		`delete from ai_task_logs where id in (select id from ai_task_logs where request_state='settled' and created_at<now()-interval '90 days'
+ order by created_at,id for update skip locked limit $1)`,
+		`delete from ai_quota_periods where ctid in (select ctid from ai_quota_periods where starts_at<now()-interval '120 days'
+ order by starts_at for update skip locked limit $1)`,
 		`delete from nats_instances where instance_id in (
          select instance_id from nats_instances where heartbeat_at<now()-interval '1 day'
          order by heartbeat_at,instance_id for update skip locked limit $1
         )`,
-		`update log_shares set status='expired' where id in (
+		`update log_shares set title='',original_name='',redaction_counts='{}',skipped_entries='[]' where id in (
+ select id from log_shares where status in ('expired','deleted','source_deleted','failed')
+ and (title<>'' or original_name<>'' or redaction_counts<>'{}' or skipped_entries<>'[]') order by coalesce(deleted_at,expires_at),id for update skip locked limit $1)`,
+		`delete from log_shares where id in (select s.id from log_shares s where status in ('expired','deleted','source_deleted','failed') and coalesce(deleted_at,expires_at)<now()-interval '30 days'
+ and not exists(select from comment_log_bindings b where b.log_share_id=s.id) and not exists(select from log_share_entries e where e.log_share_id=s.id)
+ order by coalesce(deleted_at,expires_at),s.id for update skip locked limit $1)`,
+		`update log_shares set status='expired',title='',original_name=''  where id in (
 			select id from log_shares where expires_at<=now() and status in ('processing','ready')
 			order by expires_at,id for update skip locked limit $1
 		)`,
 		`delete from log_share_entries where id in (
 			select entry.id from log_share_entries entry join log_shares share on share.id=entry.log_share_id
-			where share.status in ('expired','deleted','source_deleted') order by entry.id for update of entry skip locked limit $1
+			where share.status in ('expired','deleted','source_deleted','failed') order by entry.id for update of entry skip locked limit $1
 		)`,
 		`delete from user_drafts where id in (
 			select id from user_drafts where expires_at<=now() order by expires_at,id for update skip locked limit $1

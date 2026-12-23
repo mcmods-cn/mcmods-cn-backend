@@ -59,7 +59,7 @@ func TestBUG053LogReadsAndCleanupFailuresAreNotSuccessfulEmptyResultsIntegration
 	}
 
 	payload := logRetentionConfig{
-		Enabled: true, DefaultDays: 1,
+		Revision: 1, Enabled: true, DefaultDays: 1,
 		CategoryDays: map[string]int{
 			"api_access": 1, "permission_change": 1, "login_security": 1, "file_upload": 1, "file_scan": 1,
 		},
@@ -81,7 +81,7 @@ func TestBUG053LogReadsAndCleanupFailuresAreNotSuccessfulEmptyResultsIntegration
 	}
 
 	cleanupResponse := httptest.NewRecorder()
-	server.runLogCleanup(cleanupResponse, httptest.NewRequest(http.MethodPost, "/api/v1/admin/logs/cleanup", nil))
+	server.runLogCleanup(cleanupResponse, httptest.NewRequest(http.MethodPost, "/api/v1/admin/logs/cleanup", strings.NewReader(`{"revision":2}`)))
 
 	var envelope apiResponse
 	if err = json.Unmarshal(cleanupResponse.Body.Bytes(), &envelope); err != nil {

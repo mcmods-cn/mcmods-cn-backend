@@ -371,63 +371,71 @@ func (s *Server) createSimpleProject(w http.ResponseWriter, r *http.Request, pro
 		writeError(w, http.StatusBadRequest, "invalid project")
 		return
 	}
+	cmd := projectCreationCommand{claims: currentClaims(r), request: r}
+	result, err := s.executeSimpleProjectCreation(r.Context(), cmd, projectType, snapshot)
+	if err != nil {
+		writeCreationFailure(w, err)
+		return
+	}
+	if !s.requireSecurityVersionRefresh(w, r, "create_simple_project", 0,
+		s.refreshProjectACLVersion(r.Context())) {
+		return
+	}
+	writeJSON(w, 201, result.Response)
+}
+
+func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCreationCommand, projectType string, snapshot simpleProjectSnapshot) (projectCreationTransactionResult, error) {
+	claims, r := cmd.claims, cmd.request
 	snapshot.ProjectType = projectType
 	if err := normalizeAndValidateSimpleProject(&snapshot); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		return projectFailure(http.StatusBadRequest, err.Error(), err)
 	}
-	ossCfg := s.ossConfigFromSettings(r.Context())
-	publicID, err := availableModUniqueID(r.Context(), s.db)
+	ossCfg := s.ossConfigFromSettings(ctx)
+	publicID, err := availableModUniqueID(ctx, s.db)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to allocate project ID")
-		return
+		return projectFailure(http.StatusInternalServerError, "failed to allocate project ID", err)
 	}
-	if err = s.prepareImportedSimpleProjectAssets(r.Context(), &snapshot, publicID, claims.Subject); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	if err = s.prepareImportedSimpleProjectAssets(ctx, &snapshot, publicID, claims.Subject); err != nil {
+		return projectFailure(http.StatusBadRequest, err.Error(), err)
 	}
 	// External mirroring reads settings and registers files through the pool.
 	// Keep slug allocation, parent checks and final live-file locks in the Tx.
-	tx, err := s.db.Begin(r.Context())
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to start project creation")
-		return
+		return projectFailure(http.StatusInternalServerError, "failed to start project creation", err)
 	}
-	defer tx.Rollback(r.Context())
-	parents, err := resolveSimpleProjectParentsTx(r.Context(), tx, snapshot.ParentProjects)
+	defer tx.Rollback(ctx)
+	parents, err := resolveSimpleProjectParentsTx(ctx, tx, snapshot.ParentProjects)
 	if err != nil {
-		writeSimpleProjectParentValidationError(w, err)
-		return
+		return projectCreationTransactionResult{}, projectParentFailure{err}
 	}
 	if snapshot.SiteID == "" {
-		snapshot.SiteID, err = availableSimpleProjectSiteID(r.Context(), tx, projectType, defaultSimpleProjectLocalization(snapshot).Name)
+		snapshot.SiteID, err = availableSimpleProjectSiteID(ctx, tx, projectType, defaultSimpleProjectLocalization(snapshot).Name)
 	} else {
-		err = ensureSimpleProjectSiteIDAvailable(r.Context(), tx, projectType, snapshot.SiteID, 0)
+		err = ensureSimpleProjectSiteIDAvailable(ctx, tx, projectType, snapshot.SiteID, 0)
 	}
 	if err != nil {
 		if errors.Is(err, errSimpleProjectSiteIDTaken) {
-			writeError(w, http.StatusConflict, "project site ID is already used")
+			return projectFailure(http.StatusConflict, "project site ID is already used", err)
 		} else {
-			writeError(w, http.StatusInternalServerError, "failed to allocate project site ID")
+			return projectFailure(http.StatusInternalServerError, "failed to allocate project site ID", err)
 		}
-		return
 	}
-	snapshot.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, snapshot.IconURL, "", claims.Subject)
+	snapshot.IconURL, err = validateStoredProjectIconURL(ctx, tx, ossCfg, snapshot.IconURL, "", claims.Subject)
 	if err != nil {
 		if errors.Is(err, errInvalidStoredProjectIcon) {
-			writeError(w, http.StatusBadRequest, "project icon must be an accessible, scanned raster image")
+			return projectFailure(http.StatusBadRequest, "project icon must be an accessible, scanned raster image", err)
 		} else {
-			writeError(w, http.StatusServiceUnavailable, "project icon validation is unavailable")
+			return projectFailure(http.StatusServiceUnavailable, "project icon validation is unavailable", err)
 		}
-		return
 	}
-	claims, reviewStatus, allowed := currentProjectCreation(w, r, tx, projectType)
-	if !allowed {
-		return
+	claims, reviewStatus, err := cmd.authorize(ctx, tx, projectType)
+	if err != nil {
+		return projectCreationTransactionResult{}, err
 	}
 	localization := defaultSimpleProjectLocalization(snapshot)
 	var projectID int64
-	err = tx.QueryRow(r.Context(), `insert into simple_projects(public_id,project_type,slug,default_locale,primary_name,summary,
+	err = tx.QueryRow(ctx, `insert into simple_projects(public_id,project_type,slug,default_locale,primary_name,summary,
 		body_markdown,abbreviation,minecraft_versions,loaders,categories,features,resolution,performance,map_size,
 		official_status,source_status,license,curseforge_project_id,modrinth_project_id,icon_url,search_keywords,
 		submission_method,review_status,submitted_by,published_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
@@ -438,72 +446,60 @@ func (s *Server) createSimpleProject(w http.ResponseWriter, r *http.Request, pro
 		snapshot.SourceStatus, snapshot.License, snapshot.CurseForgeProjectID, snapshot.ModrinthProjectID, snapshot.IconURL,
 		snapshot.SearchKeywords, snapshot.SubmissionMethod, reviewStatus, claims.Subject).Scan(&projectID)
 	if err != nil {
-		writeError(w, http.StatusConflict, "failed to save project")
-		return
+		return projectFailure(http.StatusConflict, "failed to save project", err)
 	}
-	if err = validateSimpleProjectGalleryTx(r.Context(), tx, 0, claims.Subject, snapshot.GalleryImages); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	if err = validateSimpleProjectGalleryTx(ctx, tx, 0, claims.Subject, snapshot.GalleryImages); err != nil {
+		return projectFailure(http.StatusBadRequest, err.Error(), err)
 	}
 	raw, _ := json.Marshal(snapshot)
-	created, err := createContentRevisionTx(r.Context(), tx, createContentRevisionParams{
+	created, err := createContentRevisionTx(ctx, tx, createContentRevisionParams{
 		EntityType: projectType, EntityID: projectID, AggregateType: simpleProjectAggregate, AggregateKey: publicID,
 		Snapshot: raw, ActorID: claims.Subject, Source: snapshot.SubmissionMethod, Status: reviewStatus,
 		Metadata: map[string]any{"projectType": projectType, "siteId": snapshot.SiteID, "initial": true}, Request: r,
 	})
 	if err != nil {
 		if errors.Is(err, errReviewInProgress) {
-			writeError(w, http.StatusConflict, errReviewInProgress.Error())
+			return projectFailure(http.StatusConflict, errReviewInProgress.Error(), err)
 		} else {
-			writeError(w, http.StatusInternalServerError, "failed to create project revision")
+			return projectFailure(http.StatusInternalServerError, "failed to create project revision", err)
 		}
-		return
 	}
 	canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 	if reviewStatus == "approved" {
-		if err = applySimpleProjectSnapshotTx(r.Context(), tx, projectID, created.RevisionID, claims.Subject,
+		if err = applySimpleProjectSnapshotTx(ctx, tx, projectID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, snapshot, parents); err == nil {
-			err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
+			err = appendReviewResolutionTx(ctx, tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to publish project")
-			return
+			return projectFailure(http.StatusInternalServerError, "failed to publish project", err)
 		}
-	} else if err = replaceSimpleProjectAssociationsTx(r.Context(), tx, projectID, projectType, created.RevisionID,
+	} else if err = replaceSimpleProjectAssociationsTx(ctx, tx, projectID, projectType, created.RevisionID,
 		claims.Subject, false, canManageAuthors, canManageTeams, snapshot, parents); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save project relations")
-		return
+		return projectFailure(http.StatusInternalServerError, "failed to save project relations", err)
 	}
-	if err = runProjectCreationTransactionHook(r.Context(), tx, projectCreationTransactionResult{
+	result := projectCreationTransactionResult{
 		ProjectType: projectType, ProjectID: projectID, ProjectPublicID: publicID, SiteID: snapshot.SiteID,
 		ProjectTitle: localization.Name, TargetURL: simpleProjectWebPath(projectType, url.PathEscape(snapshot.SiteID)),
 		ReviewStatus: reviewStatus, ChangeRequestID: created.ChangeRequestID, ChangeRequestUID: created.ChangeRequestPublicID,
-	}); err != nil {
-		log.Printf("finalize transactional %s creation: project=%s: %v", projectType, publicID, err)
-		writeError(w, http.StatusInternalServerError, "failed to commit project associations")
-		return
 	}
-	if err = enqueueRequestActivityTx(r, tx); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist project activity")
-		return
+	if err = cmd.finish(ctx, tx, result); err != nil {
+		if cmd.hook != nil {
+			return projectCreationTransactionResult{}, err
+		}
+		return projectFailure(500, "failed to persist project activity", err)
 	}
-	item, err := simpleProjectBySiteID(r.Context(), tx, projectType, snapshot.SiteID, claims.Subject, true)
+	item, err := simpleProjectBySiteID(ctx, tx, projectType, snapshot.SiteID, claims.Subject, true)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read created project")
-		return
+		return projectFailure(http.StatusInternalServerError, "failed to read created project", err)
 	}
 	item.CanEdit = canEditSimpleProject(claims, item)
 	item.SubmissionRevisionID = created.RevisionPublicID
 	item.ChangeRequestID = created.ChangeRequestPublicID
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to commit project")
-		return
+	if err = tx.Commit(ctx); err != nil {
+		return projectFailure(http.StatusInternalServerError, "failed to commit project", err)
 	}
-	if !s.requireSecurityVersionRefresh(w, r, "create_simple_project", 0,
-		s.refreshProjectACLVersion(r.Context())) {
-		return
-	}
-	writeJSON(w, http.StatusCreated, item)
+	result.Response = item
+	return result, nil
 }
 
 func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Request, projectType, siteID string) {

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
+
 	"strings"
 	"time"
 
@@ -339,7 +339,7 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 	}
 	freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	rawPayload, _ := json.Marshal(payload)
-	reserved, err := aiTranslationReservationForPayload(aiTaskNotificationTranslation, binding, model, rawPayload)
+	plan, err := planAITranslation(aiTaskNotificationTranslation, binding, model, rawPayload)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "通知内容超过模型翻译限制")
 		return
@@ -351,7 +351,7 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	concurrencyKey := "notification:" + strconv.FormatInt(notificationID, 10) + ":" + req.TargetLocale + ":actor:" + strconv.FormatInt(claims.Subject, 10)
+	concurrencyKey := notificationAIKey(notificationID, req.TargetLocale, claims.Subject)
 	if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, concurrencyKey); err != nil {
 		writeError(w, http.StatusInternalServerError, "创建翻译任务失败")
 		return
@@ -370,7 +370,7 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 	var existingUID, existingStatus string
 	err = tx.QueryRow(r.Context(), `select uid,state,title,body from (
  select ''::text uid,'cached'::text state,p.title,p.body,0 priority`+currentNotificationProjectionSQL+`
- union all (select task_uid,status,'','',1 from ai_tasks where task_type=$4 and concurrency_key=$5
+ union all (select task_uid,status,'','',1 from ai_tasks where task_type=$4 and md5(concurrency_key)=md5($5) and concurrency_key=$5
  and payload=$6::jsonb and status in ('queued','running','retrying') order by created_at desc limit 1)
  ) candidates order by priority limit 1`, notificationID, claims.Subject, req.TargetLocale, aiTaskNotificationTranslation, concurrencyKey, rawPayload).Scan(&existingUID, &existingStatus, &cachedTitle, &cachedBody)
 	if err == nil && existingStatus == "cached" {
@@ -390,7 +390,8 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取 AI Token 额度失败")
 		return
 	}
-	if err = reserveAITaskQuotaTx(r.Context(), tx, claims.Subject, limit, reserved); errors.Is(err, errAIQuotaExceeded) {
+	reserved, err := reserveAITaskQuotaTx(r.Context(), tx, claims.Subject, limit, plan)
+	if errors.Is(err, errAIQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, "今日 AI Token 余额不足")
 		return
 	}
@@ -433,7 +434,6 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "创建翻译任务失败")
 		return
 	}
-	s.logQueuedAITask(r.Context(), taskID, taskUID, aiTaskNotificationTranslation)
 	writeJSON(w, http.StatusAccepted, map[string]any{"cached": false, "taskId": taskUID, "status": "queued"})
 }
 
@@ -506,14 +506,7 @@ func decodeStoredNotificationTranslation(payloadRaw, resultRaw []byte) (map[stri
 
 func (s *Server) userAIDailyUsage(ctx context.Context, userID int64) (int64, int64, error) {
 	var used, reserved int64
-	err := s.db.QueryRow(
-		ctx,
-		`select
-		 coalesce(sum(case when status in ('completed','failed') then greatest(input_tokens + output_tokens,quota_reserved_tokens) else 0 end), 0),
-		 coalesce(sum(case when status in ('queued', 'running', 'retrying') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end), 0)
-		 from ai_tasks where created_by = $1 and created_at >= date_trunc('day', now())`,
-		userID,
-	).Scan(&used, &reserved)
+	err := s.db.QueryRow(ctx, userAIUsageSQL, userID).Scan(&used, &reserved)
 	return used, reserved, err
 }
 

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
+
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -105,11 +105,11 @@ func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID s
 		"quotaBacked": true, "items": []map[string]string{{"key": "title", "text": title}, {"key": "bodyMarkdown", "text": body}}}
 	glossaryKey := freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	raw, _ := json.Marshal(payload)
-	reserved, err := aiTranslationReservationForPayload(aiTaskContentTranslation, binding, model, raw)
+	plan, err := planAITranslation(aiTaskContentTranslation, binding, model, raw)
 	if err != nil {
 		return enqueuedContentTranslation{}, fmt.Errorf("%w: %w", errContentTranslationSize, err)
 	}
-	concurrencyKey := "community-post:" + publicID + ":" + targetLocale + ":" + strconv.FormatInt(revisionID, 10) + glossaryKey
+	concurrencyKey := communityAIKey(publicID, targetLocale, revisionID, glossaryKey)
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return enqueuedContentTranslation{}, err
@@ -135,7 +135,7 @@ func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID s
 		select ''::text task_uid,'cached'::text status,title,body_markdown,0 priority,0::bigint task_id,false shared
 		from community_post_translations where post_id=$3 and locale=$4 and source_revision_id=$5 and glossary_hash=$6
 		union all
-		(select task_uid,status,'','',1,id,created_by is distinct from $7 from ai_tasks where task_type=$1 and concurrency_key=$2
+		(select task_uid,status,'','',1,id,created_by is distinct from $7 from ai_tasks where task_type=$1 and md5(concurrency_key)=md5($2) and concurrency_key=$2
 		and status in ('queued','running','retrying') order by created_at desc,id desc limit 1)
 		) candidates order by priority limit 1`, aiTaskContentTranslation, concurrencyKey, postID, targetLocale, revisionID, glossaryFingerprint(cfg.Translation.Glossary), actorID).
 		Scan(&existing.TaskUID, &existing.Status, &cachedTitle, &cachedBody, &existing.taskID, &existing.Shared)
@@ -161,7 +161,7 @@ func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID s
 	}
 	task, err := insertQuotaBackedTranslationTx(ctx, tx, quotaBackedTranslation{
 		provider: provider.Code, model: model.Model, concurrencyKey: concurrencyKey, payload: raw,
-		actorID: actorID, tokenLimit: tokenLimit, reserved: reserved, eventType: "ai.community_post_translation.requested",
+		actorID: actorID, tokenLimit: tokenLimit, plan: plan, eventType: "ai.community_post_translation.requested",
 	}, request)
 	if err != nil {
 		return enqueuedContentTranslation{}, err
@@ -169,7 +169,6 @@ func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID s
 	if err = tx.Commit(ctx); err != nil {
 		return enqueuedContentTranslation{}, err
 	}
-	s.logQueuedAITask(ctx, task.taskID, task.TaskUID, aiTaskContentTranslation)
 	return task, nil
 }
 

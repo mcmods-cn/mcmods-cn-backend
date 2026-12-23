@@ -148,6 +148,9 @@ func newDefaultAccessLogIngestor(db *pgxpool.Pool) *accessLogIngestor {
 }
 
 func (ingestor *accessLogIngestor) Capture(method, path string, status int, record accessLogRecord) {
+	ingestor.captureLazy(method, path, status, func() accessLogRecord { return record })
+}
+func (ingestor *accessLogIngestor) captureLazy(method, path string, status int, record func() accessLogRecord) {
 	if ingestor == nil {
 		return
 	}
@@ -162,7 +165,7 @@ func (ingestor *accessLogIngestor) Capture(method, path string, status int, reco
 	case accessLogPolicyDrop:
 		ingestor.metrics.policyDropped.Add(1)
 	default:
-		ingestor.Enqueue(record)
+		ingestor.Enqueue(record())
 	}
 }
 

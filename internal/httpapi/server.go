@@ -63,7 +63,7 @@ type Server struct {
 }
 
 const corsAllowedHeaders = "Authorization, Content-Type, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token"
-const corsExposedHeaders = "X-Request-ID, Retry-After, Link, X-Texture-Visibility, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
+const corsExposedHeaders = "X-Request-ID, Retry-After, Link, X-Texture-Visibility, X-Has-More, X-Next-Cursor, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
 
 // NewWorkerServices provides business operations without HTTP middleware,
 // permission registration, realtime subscriptions or request log queues.
@@ -195,6 +195,7 @@ func (s *Server) reportsAndLogSharesRoutes() {
 	s.mux.HandleFunc("POST /api/v1/log-shares/paste", s.optionalAuth(s.createPasteLogShare))
 	s.mux.HandleFunc("POST /api/v1/log-shares/files", s.requireAuth(s.createFileLogShares))
 	s.mux.HandleFunc("GET /api/v1/log-shares/me", s.requireAuth(s.myLogShares))
+	s.mux.HandleFunc("PUT /api/v1/log-shares/{code}/expiry", s.requireAuth(s.changeLogExpiry))
 	s.mux.HandleFunc("DELETE /api/v1/log-shares/{code}", s.requireAuth(s.deleteLogShare))
 	s.mux.HandleFunc("GET /api/v1/log-shares/s/{code}", s.optionalAuth(s.publicLogShare))
 	s.mux.HandleFunc("GET /api/v1/log-shares/s/{code}/entries/{entryIndex}/content", s.optionalAuth(s.publicLogShareEntryContent))
@@ -675,6 +676,8 @@ func (s *Server) adminReviewsRoutes() {
 	s.mux.HandleFunc("POST /api/v1/admin/bans/{id}/revoke", s.requirePermission("ban.revoke", s.revokeBan))
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler", s.requirePermission("seed_crawler.view", s.adminSeedCrawler))
 	s.mux.HandleFunc("PUT /api/v1/admin/seed-crawler", s.requirePermission("seed_crawler.configure", s.adminSeedCrawler))
+	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/runs/{id}", s.requirePermission("seed_crawler.view", s.seedRunDetail))
+	s.mux.HandleFunc("POST /api/v1/admin/seed-crawler/candidates/{id}/translations/{locale}/review", s.requirePermission("seed_crawler.run", s.reviewSeedTranslation))
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/runs", s.requirePermission("seed_crawler.view", s.adminSeedCrawlerRuns))
 	s.mux.HandleFunc("POST /api/v1/admin/seed-crawler/runs", s.requirePermission("seed_crawler.run", s.adminSeedCrawlerRuns))
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/candidates", s.requirePermission("seed_crawler.view", s.adminSeedCrawlerCandidates))
@@ -776,6 +779,7 @@ func (s *Server) adminAssetsAndTasksRoutes() {
 }
 
 func (s *Server) adminDiagnosticsRoutes() {
+	s.mux.HandleFunc("POST /api/v1/admin/logs/detail", s.requirePermission("log.read", s.adminLogDetail))
 	s.mux.HandleFunc("GET /api/v1/admin/logs", s.requirePermission("log.read", s.adminLogs))
 	s.mux.HandleFunc("GET /api/v1/admin/runtime-logs", s.requirePermission("log.read", s.adminRuntimeLogs))
 	s.mux.HandleFunc("GET /api/v1/admin/logs/config", s.requirePermission("log.read", s.getLogConfig))

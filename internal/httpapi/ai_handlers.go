@@ -154,7 +154,7 @@ func (worker *AIWorker) handleTask(ctx context.Context, raw []byte) error {
 	if msg.TaskID <= 0 {
 		return errors.New("ai task message missing task id")
 	}
-	started := time.Now()
+
 	run, err := claimAITaskExecution(ctx, worker.db, msg.TaskID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -163,7 +163,6 @@ func (worker *AIWorker) handleTask(ctx context.Context, raw []byte) error {
 		return err
 	}
 	ctx = context.WithValue(ctx, aiTaskExecutionKey{}, run)
-	worker.writeTaskLog(ctx, msg.TaskID, "info", "task_started", "AI task claimed by reliable worker", msg)
 
 	var taskType, provider, model string
 	var createdBy int64
@@ -178,6 +177,9 @@ func (worker *AIWorker) handleTask(ctx context.Context, raw []byte) error {
 	}
 
 	result, _, err := worker.executeTask(ctx, taskType, provider, model, rawPayload)
+	if errors.Is(err, errAIConcurrencyBusy) {
+		return worker.deferForCapacity(ctx, run, msg.TaskUID, taskType)
+	}
 	if err != nil {
 		failureErr := worker.failTask(ctx, msg.TaskID, err)
 		return errors.Join(err, failureErr)
@@ -186,10 +188,6 @@ func (worker *AIWorker) handleTask(ctx context.Context, raw []byte) error {
 		failureErr := worker.failTask(ctx, msg.TaskID, err)
 		return errors.Join(err, failureErr)
 	}
-	worker.writeTaskLog(ctx, msg.TaskID, "info", "task_completed", "AI translation completed", map[string]any{
-		"durationMs": time.Since(started).Milliseconds(),
-	})
-	worker.writeAICallLog(ctx, msg.TaskID, msg.TaskType, provider, model, time.Since(started))
 	return nil
 }
 
@@ -225,7 +223,7 @@ func (worker *AIWorker) completeAITask(ctx context.Context, run aiTaskExecution,
 	}
 	tag, err := tx.Exec(ctx, `update ai_tasks
 		set status='completed',result=$2::jsonb,
-			quota_reserved_tokens=case when input_tokens+output_tokens>0 then 0 else quota_reserved_tokens end,
+			quota_reserved_tokens=`+aiTerminalReservationSQL+`,
 			finished_at=now(),updated_at=now()
 		where id=$1 and status='running' and started_at=$3`, run.ID, string(rawResult), run.Started)
 	if err != nil {
@@ -233,6 +231,9 @@ func (worker *AIWorker) completeAITask(ctx context.Context, run aiTaskExecution,
 	}
 	if tag.RowsAffected() != 1 {
 		return fmt.Errorf("complete AI task %d: expected one running task, updated %d", run.ID, tag.RowsAffected())
+	}
+	if err = recordAITaskTx(ctx, tx, run.ID, "info", "task_completed", "AI translation published", map[string]any{"durationMs": time.Since(run.Started).Milliseconds()}); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -262,68 +263,27 @@ func (worker *AIWorker) failTask(ctx context.Context, taskID int64, cause error)
 	if cause != nil {
 		message = cause.Error()
 	}
-	query := `update ai_tasks
-		 set status = 'failed', error = $2, finished_at = now(), updated_at = now()
-		 where id = $1 and status = 'running'`
-	args := []any{taskID, message}
+	var started any
 	if run, ok := ctx.Value(aiTaskExecutionKey{}).(aiTaskExecution); ok {
-		query = `update ai_tasks set status='failed',error=$2,finished_at=now(),updated_at=now(),
-			quota_reserved_tokens=case when input_tokens+output_tokens>0 or ($4 and not exists(
-				select 1 from ai_task_logs where event=$5 and payload->>'taskId'=cast(ai_tasks.id as text)
-			)) then 0 else quota_reserved_tokens end
-			where id=$1 and status='running'`
-		query += " and started_at=$3"
-		args = append(args, run.Started, errors.Is(cause, errAIExecutionPolicy), aiRequestBudgetEvent)
+		started = run.Started
 	}
-	tag, err := worker.db.Exec(
-		ctx,
-		query,
-		args...,
-	)
+	err := pgx.BeginFunc(ctx, worker.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `update ai_tasks set status='failed',error=$2,finished_at=now(),updated_at=now(),
+ quota_reserved_tokens=`+aiTerminalReservationSQL+` where id=$1 and status='running' and ($3::timestamptz is null or started_at=$3)`, taskID, message, started)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("persist failed AI task %d: expected one running task, updated %d", taskID, tag.RowsAffected())
+		}
+		return recordAITaskTx(ctx, tx, taskID, "error", "task_failed", message, nil)
+	})
 	if err != nil {
 		logAITranslationFailure("persist_failed_state", strconv.FormatInt(taskID, 10), err)
 		return fmt.Errorf("persist failed AI task %d: %w", taskID, err)
 	}
-	if tag.RowsAffected() != 1 {
-		err = fmt.Errorf("persist failed AI task %d: expected one running task, updated %d", taskID, tag.RowsAffected())
-		logAITranslationFailure("persist_failed_state", strconv.FormatInt(taskID, 10), err)
-		return err
-	}
 	logAITranslationFailure("task_failed", strconv.FormatInt(taskID, 10), cause)
-	worker.writeTaskLog(ctx, taskID, "error", "task_failed", message, nil)
 	return nil
-}
-
-func (worker *AIWorker) writeTaskLog(ctx context.Context, taskID int64, level string, event string, message string, payload any) {
-	raw, _ := json.Marshal(payload)
-	_, _ = worker.db.Exec(
-		ctx,
-		`insert into ai_task_logs (task_id, level, event, message, payload)
-		 values ($1, $2, $3, $4, $5::jsonb)`,
-		taskID,
-		level,
-		event,
-		message,
-		string(raw),
-	)
-}
-
-func (worker *AIWorker) writeAICallLog(ctx context.Context, taskID int64, taskType string, provider string, model string, duration time.Duration) {
-	payload, _ := json.Marshal(map[string]any{
-		"taskId":   taskID,
-		"taskType": taskType,
-		"provider": provider,
-		"model":    model,
-	})
-	_, _ = worker.db.Exec(
-		ctx,
-		`insert into app_logs (category, level, action, target, latency_ms, payload)
-		 values ('ai_call', 'info', $1, $2, $3, $4::jsonb)`,
-		taskType,
-		provider+"/"+model,
-		duration.Milliseconds(),
-		string(payload),
-	)
 }
 
 func (s *Server) adminAITasks(w http.ResponseWriter, r *http.Request) {
@@ -340,36 +300,84 @@ func (s *Server) adminAITasks(w http.ResponseWriter, r *http.Request) {
 		args = append(args, taskType)
 		where = append(where, fmt.Sprintf("t.task_type = $%d", len(args)))
 	}
+	values := r.URL.Query()
+	uid := strings.ToLower(strings.TrimSpace(values.Get("taskUid")))
+	body := values.Get("searchBody")
+	if len(query) > 256 || len(uid) > 80 || body != "" && body != "true" && body != "false" {
+		writeError(w, 400, "invalid AI task filter")
+		return
+	}
+	if strings.HasPrefix(query, "ai_") && uid == "" && body != "true" {
+		uid = strings.ToLower(query)
+		query = ""
+	}
+	if uid != "" {
+		args = append(args, uid)
+		where = append(where, fmt.Sprintf("t.task_uid=$%d", len(args)))
+	}
 	if query != "" {
-		args = append(args, "%"+strings.ToLower(query)+"%")
-		placeholder := fmt.Sprintf("$%d", len(args))
-		where = append(where, "(lower(t.task_uid) like "+placeholder+" or lower(t.provider) like "+placeholder+" or lower(t.model) like "+placeholder+" or lower(t.payload::text) like "+placeholder+")")
+		args = append(args, strings.ToLower(query))
+		ph := "$" + strconv.Itoa(len(args))
+		filter := "strpos(lower(t.provider)," + ph + ")>0 or strpos(lower(t.model)," + ph + ")>0"
+		if body == "true" {
+			filter += " or strpos(lower(t.search_excerpt)," + ph + ")>0"
+		}
+		where = append(where, "("+filter+")")
 	}
-	if from, ok := parseLogTime(r.URL.Query().Get("from"), false); ok {
-		args = append(args, from)
-		where = append(where, fmt.Sprintf("t.created_at >= $%d", len(args)))
+	for _, k := range []string{"from", "to"} {
+		if v := values.Get(k); v != "" {
+			dt, ok := parseLogTime(v, k == "to")
+			if !ok {
+				writeError(w, 400, "invalid "+k)
+				return
+			}
+			op := ">="
+			if k == "to" {
+				op = "<"
+			}
+			args = append(args, dt)
+			where = append(where, fmt.Sprintf("t.created_at %s $%d", op, len(args)))
+		}
 	}
-	if to, ok := parseLogTime(r.URL.Query().Get("to"), true); ok {
-		args = append(args, to)
-		where = append(where, fmt.Sprintf("t.created_at <= $%d", len(args)))
+	limit := boundedLimit(values.Get("limit"), 100, 100)
+	values.Del("cursor")
+	scope := sha256Hex([]byte("ai:" + values.Encode()))
+	if raw := r.URL.Query().Get("cursor"); raw != "" {
+		c, err := decodeLogPageCursor(raw, scope)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		args = append(args, c.CreatedAt, c.ID)
+		where = append(where, fmt.Sprintf("(t.created_at,t.id)<($%d,$%d)", len(args)-1, len(args)))
 	}
-	args = append(args, boundedLimit(r.URL.Query().Get("limit"), 100, 500))
+	args = append(args, limit+1)
 	rows, err := s.querySimpleRows(
 		r,
 		`select t.task_uid as id, t.task_uid, t.task_type, t.provider, t.model, t.status, t.priority,
-		        t.concurrency_key, t.input_tokens, t.output_tokens, t.cost_micros, t.payload,
-		        t.result, t.error, u.public_id as created_by, u.username as created_by_username,
+		        t.id as page_id,t.quota_channel,'display' as priority_mode,t.input_tokens,t.output_tokens,t.cost_micros,
+ left(t.error,512) as error, u.public_id as created_by, u.username as created_by_username,
 		        t.created_at, t.queued_at, t.started_at, t.finished_at, t.updated_at, `+aiTaskExecutionLinksSQL+`, `+aiTaskDeliveryFailureProjectionSQL+`
 		 from ai_tasks t
 		 left join users u on u.id = t.created_by
 		 where `+strings.Join(where, " and ")+`
-		 order by t.created_at desc
+		 order by t.created_at desc,t.id desc
 		 limit $`+strconv.Itoa(len(args)),
 		args...,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取 AI 任务失败")
 		return
+	}
+	more := len(rows) > limit
+	if more {
+		rows = rows[:limit]
+		last := rows[limit-1]
+		w.Header().Set("X-Next-Cursor", encodeLogPageCursor(logPageCursor{Version: logPageCursorVersion, Scope: scope, CreatedAt: last["created_at"].(time.Time), ID: last["page_id"].(int64)}))
+	}
+	w.Header().Set("X-Has-More", strconv.FormatBool(more))
+	for _, row := range rows {
+		delete(row, "page_id")
 	}
 	writeJSON(w, http.StatusOK, rows)
 }
@@ -383,7 +391,7 @@ func (s *Server) adminAITask(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.querySimpleRows(
 		r,
 		`select task_uid as id, task_uid, task_type, provider, model, status, input_tokens, output_tokens,
-		        cost_micros, result, error, created_at, started_at, finished_at, updated_at, `+aiTaskExecutionLinksSQL+`, `+aiTaskDeliveryFailureProjectionSQL+`
+		        cost_micros, payload, result, quota_channel, priority, 'display' as priority_mode, concurrency_key, error, created_at, started_at, finished_at, updated_at, `+aiTaskExecutionLinksSQL+`, `+aiTaskDeliveryFailureProjectionSQL+`
 		 from ai_tasks t
 		 where task_uid = $1
 		 limit 1`,
@@ -414,36 +422,10 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "任务类型不能为空")
 		return
 	}
-	cfg, err := readAIConfigFromSettings(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
-	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "AI_SETTINGS_UNAVAILABLE", "AI settings are temporarily unavailable", 0, nil)
-		return
-	}
-	binding, ok := findAITaskModel(cfg.TaskModels, req.TaskType)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "该 AI 任务尚未配置任务模型")
-		return
-	}
-	provider, model, ok := resolveAIModel(cfg, binding.ModelKey)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "任务绑定的模型不存在、未启用或供应商未启用")
-		return
-	}
-	req.Provider = provider.Code
-	req.Model = model.Model
 	if req.Payload == nil {
 		req.Payload = map[string]any{}
 	}
-	freezeTranslationGlossary(req.Payload, cfg.Translation.Glossary)
-	rawPayload, err := json.Marshal(req.Payload)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "任务 Payload 格式不正确")
-		return
-	}
-	if _, err = aiTranslationReservationForPayload(req.TaskType, binding, model, rawPayload); err != nil {
-		writeError(w, http.StatusBadRequest, "AI translation payload exceeds the model limits or has invalid source items")
-		return
-	}
+	clientKey := req.ConcurrencyKey
 	requestID, keyErr := requestKey(r, "")
 	if keyErr != nil {
 		writeError(w, 400, keyErr.Error())
@@ -451,8 +433,6 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 	}
 	fingerprint, _ := json.Marshal(req)
 	digest := sha256.Sum256(fingerprint)
-	payloadHash := sha256.Sum256(rawPayload)
-	req.ConcurrencyKey = strings.Join([]string{req.TaskType, provider.Code, model.Model, req.ConcurrencyKey, hex.EncodeToString(payloadHash[:]), strconv.FormatInt(currentClaims(r).Subject, 10)}, ":")
 	suffix, randomErr := secureHex(16)
 	if randomErr != nil {
 		writeError(w, 503, "random source unavailable")
@@ -491,13 +471,35 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext($1))`, req.ConcurrencyKey); err != nil {
-		writeError(w, http.StatusInternalServerError, "创建 AI 任务失败")
+	cfg, err := readAIConfigFromSettings(r.Context(), tx, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+	if err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "AI_SETTINGS_UNAVAILABLE", "AI settings are temporarily unavailable", 0, nil)
 		return
 	}
-	var existingUID, existingStatus string
-	err = tx.QueryRow(r.Context(), `select task_uid,status from ai_tasks where task_type=$1 and concurrency_key=$2
-		and status in ('queued','running','retrying') order by created_at desc limit 1`, req.TaskType, req.ConcurrencyKey).Scan(&existingUID, &existingStatus)
+	binding, ok := findAITaskModel(cfg.TaskModels, req.TaskType)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "该 AI 任务尚未配置任务模型")
+		return
+	}
+	provider, model, ok := resolveAIModel(cfg, binding.ModelKey)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "任务绑定的模型不存在、未启用或供应商未启用")
+		return
+	}
+	req.Provider = provider.Code
+	req.Model = model.Model
+	freezeTranslationGlossary(req.Payload, cfg.Translation.Glossary)
+	rawPayload, err := json.Marshal(req.Payload)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "任务 Payload 格式不正确")
+		return
+	}
+	if _, err = aiTranslationReservationForPayload(req.TaskType, binding, model, rawPayload); err != nil {
+		writeError(w, http.StatusBadRequest, "AI translation payload exceeds the model limits or has invalid source items")
+		return
+	}
+	req.ConcurrencyKey = adminAIKey(req.TaskType, provider.Code, model.Model, clientKey, rawPayload, actor)
+	existingUID, existingStatus, err := lockActiveAITask(r.Context(), tx, req.TaskType, req.ConcurrencyKey, nil)
 	if err == nil {
 		if requestID != "" {
 			if _, err = tx.Exec(r.Context(), `update ai_request_keys set task_uid=$3 where actor_id=$1 and request_key=$2`, actor, requestID, existingUID); err != nil {
@@ -519,8 +521,8 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 	}
 	err = tx.QueryRow(
 		r.Context(),
-		`insert into ai_tasks (task_uid, task_type, provider, model, status, priority, concurrency_key, payload, created_by, queued_at)
-		 values ($1, $2, $3, $4, 'queued', $5, $6, $7::jsonb, $8, now())
+		`insert into ai_tasks (task_uid, task_type, provider, model, status, priority, concurrency_key, payload, created_by, queued_at,client_key)
+		 values ($1, $2, $3, $4, 'queued', $5, $6, $7::jsonb, $8, now(),$9)
 		 returning id`,
 		taskUID,
 		req.TaskType,
@@ -529,7 +531,7 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 		req.Priority,
 		req.ConcurrencyKey,
 		string(rawPayload),
-		currentClaims(r).Subject,
+		currentClaims(r).Subject, clientKey,
 	).Scan(&taskID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建 AI 任务失败")
@@ -547,7 +549,6 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "创建 AI 任务失败")
 		return
 	}
-	s.logQueuedAITask(r.Context(), taskID, taskUID, req.TaskType)
 	writeJSON(w, http.StatusCreated, map[string]any{"id": taskUID, "taskUid": taskUID, "status": "queued"})
 }
 
@@ -593,19 +594,8 @@ func (s *Server) adminAIStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"byStatus":      stats,
 		"byProvider":    byProvider,
-		"requestBudget": requestBudget,
+		"requestBudget": requestBudget, "auditWriteFailures": aiAuditFailureCounts(),
 	})
-}
-
-func (s *Server) logQueuedAITask(ctx context.Context, taskID int64, taskUID, taskType string) {
-	raw, _ := json.Marshal(aiTaskMessage{TaskID: taskID, TaskUID: taskUID, TaskType: taskType})
-	_, _ = s.db.Exec(
-		ctx,
-		`insert into ai_task_logs (task_id, level, event, message, payload)
-		 values ($1, 'info', 'task_queued', 'AI task committed to the reliable outbox', $2::jsonb)`,
-		taskID,
-		string(raw),
-	)
 }
 
 func defaultAIConfig() aiConfigPayload {
@@ -616,7 +606,7 @@ func defaultAIConfig() aiConfigPayload {
 			{Code: "anthropic", Name: "Anthropic", Enabled: false, BaseURL: "https://api.anthropic.com", Protocol: "anthropic"},
 		},
 		Models: []aiModelConfig{
-			{Provider: "openai", Model: "gpt-4.1-mini", DisplayName: "GPT-4.1 mini", Enabled: false, ContextTokens: 1047576, MaxOutputTokens: 32768},
+			{Provider: "openai", Model: "gpt-4.1-mini", DisplayName: "GPT-4.1 mini", Enabled: false, ContextTokens: 1047576, MaxOutputTokens: 4096},
 		},
 		TaskModels: defaultAITaskModels(),
 		Quotas: []aiQuotaConfig{

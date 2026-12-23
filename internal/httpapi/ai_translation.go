@@ -146,36 +146,35 @@ func (worker *AIWorker) prepareTask(
 }
 
 func (worker *AIWorker) executePreparedTask(ctx context.Context, prepared preparedAITask) (map[string]any, aiTaskUsage, error) {
-	ledgerID, budget, err := worker.reserveProviderRequestBudget(ctx, prepared)
-	for errors.Is(err, errAIConcurrencyBusy) {
-		select {
-		case <-ctx.Done():
-			return nil, aiTaskUsage{}, context.Cause(ctx)
-		case <-time.After(200 * time.Millisecond):
+	var ledgerID int64
+	var budget aiRequestBudget
+	// The transport invokes admission only after building and validating the
+	// request and acquiring the circuit permit, immediately before client.Do.
+	gate := func(permit *aiProviderPermit) (context.Context, context.CancelFunc, error) {
+		var err error
+		ledgerID, budget, err = worker.waitForAIRequest(ctx, prepared, permit)
+		if err != nil {
+			return nil, nil, err
 		}
-		ledgerID, budget, err = worker.reserveProviderRequestBudget(ctx, prepared)
+		c, cancel := context.WithTimeout(ctx, prepared.timeout)
+		return c, cancel, nil
 	}
-	if err != nil {
-		return nil, aiTaskUsage{}, err
-	}
-	requestContext, cancel := context.WithTimeout(ctx, prepared.timeout)
-	defer cancel()
+	requestContext := context.WithValue(ctx, aiAdmissionKey{}, aiAdmission(gate))
 	content, usage, err := requestAICompletion(
 		requestContext, prepared.provider, prepared.model.Model, prepared.prompt, prepared.maxOutputTokens,
 	)
-	if usage.InputTokens > prepared.reservationTokens-int64(prepared.maxOutputTokens) || usage.OutputTokens > int64(prepared.maxOutputTokens) {
+	if ledgerID == 0 {
+		return nil, usage, err
+	}
+	if usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.InputTokens > prepared.reservationTokens-int64(prepared.maxOutputTokens) || usage.OutputTokens > int64(prepared.maxOutputTokens) {
+		budget.Reported = &aiTaskUsage{InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens}
+		budget.Anomaly = "outside_admission"
 		usage = aiTaskUsage{}
 		err = errors.New("AI provider reported token usage beyond the admitted request limits")
 	}
 	usage.CostMicros = calculateAICostMicros(prepared.model, usage)
 	if settleErr := worker.settleProviderRequestBudget(ctx, ledgerID, budget, usage); settleErr != nil {
 		return nil, usage, errors.Join(err, fmt.Errorf("settle AI provider request budget: %w", settleErr))
-	}
-	if run, ok := ctx.Value(aiTaskExecutionKey{}).(aiTaskExecution); ok {
-		if _, writeErr := worker.db.Exec(ctx, `update ai_tasks set input_tokens=input_tokens+$3,output_tokens=output_tokens+$4,cost_micros=cost_micros+$5
-			where id=$1 and status='running' and started_at=$2`, run.ID, run.Started, usage.InputTokens, usage.OutputTokens, usage.CostMicros); writeErr != nil {
-			return nil, usage, errors.Join(err, fmt.Errorf("persist AI provider usage: %w", writeErr))
-		}
 	}
 	if err != nil {
 		return nil, usage, err
@@ -357,7 +356,7 @@ func requestOpenAICompatibleCompletion(
 		OutputTokens: response.Usage.CompletionTokens,
 	}
 	if response.Usage.PromptTokens < 0 || response.Usage.CompletionTokens < 0 {
-		return "", aiTaskUsage{}, errors.New("AI provider returned invalid token usage")
+		return "", usage, errors.New("AI provider returned invalid token usage")
 	}
 	if len(response.Choices) > 0 && response.Choices[0].FinishReason != "" && response.Choices[0].FinishReason != "stop" {
 		return "", usage, errors.New("AI provider did not finish the translation normally")
@@ -406,7 +405,7 @@ func requestAnthropicCompletion(
 		OutputTokens: response.Usage.OutputTokens,
 	}
 	if response.Usage.InputTokens < 0 || response.Usage.OutputTokens < 0 {
-		return "", aiTaskUsage{}, errors.New("AI provider returned invalid token usage")
+		return "", usage, errors.New("AI provider returned invalid token usage")
 	}
 	if response.StopReason != "" && response.StopReason != "end_turn" && response.StopReason != "stop_sequence" {
 		return "", usage, errors.New("AI provider did not finish the translation normally")
@@ -415,6 +414,28 @@ func requestAnthropicCompletion(
 		return "", usage, errors.New("AI provider returned no translated content")
 	}
 	return strings.Join(parts, "\n"), usage, nil
+}
+
+type aiAdmissionKey struct{}
+type aiAdmission func(*aiProviderPermit) (context.Context, context.CancelFunc, error)
+type aiProviderPermit struct {
+	origin string
+	finish func(bool, bool)
+}
+
+func (p *aiProviderPermit) acquire() error {
+	if p == nil || p.finish != nil {
+		return nil
+	}
+	var err error
+	p.finish, err = providerCircuits.begin(p.origin)
+	return err
+}
+func (p *aiProviderPermit) release() {
+	if p != nil && p.finish != nil {
+		p.finish(false, true)
+		p.finish = nil
+	}
 }
 
 func sendAIJSONRequest(ctx context.Context, endpoint string, headers map[string]string, payload any, target any) error {
@@ -434,6 +455,9 @@ func sendAIJSONRequest(ctx context.Context, endpoint string, headers map[string]
 		req.Header.Set(key, value)
 	}
 	timeout := 45 * time.Second
+	if _, ok := ctx.Value(aiAdmissionKey{}).(aiAdmission); ok {
+		timeout = 600 * time.Second
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = time.Until(deadline)
 		if timeout <= 0 {
@@ -444,7 +468,22 @@ func sendAIJSONRequest(ctx context.Context, endpoint string, headers map[string]
 	if err != nil {
 		return fmt.Errorf("AI provider endpoint is invalid: %w", err)
 	}
-	response, err := doProviderRequest(client, req)
+	var response *http.Response
+	if gate, ok := ctx.Value(aiAdmissionKey{}).(aiAdmission); ok {
+		permit := &aiProviderPermit{origin: strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)}
+		if err := permit.acquire(); err != nil {
+			return err
+		}
+		admitted, cancel, admitErr := gate(permit)
+		if admitErr != nil {
+			permit.release()
+			return admitErr
+		}
+		defer cancel()
+		response, err = sendWithProviderPermit(client, req.WithContext(admitted), false, permit.finish)
+	} else {
+		response, err = doProviderRequest(client, req)
+	}
 	if err != nil {
 		var requestError *url.Error
 		if errors.As(err, &requestError) {
@@ -504,10 +543,15 @@ func completionEndpoint(baseURL string, operation string) string {
 
 func parseAIJSONResult(content string) (map[string]any, error) {
 	content = strings.TrimSpace(content)
-	content = strings.TrimPrefix(content, "```json")
-	content = strings.TrimPrefix(content, "```")
-	content = strings.TrimSuffix(content, "```")
-	content = strings.TrimSpace(content)
+	if strings.HasPrefix(content, "```") {
+		line, rest, ok := strings.Cut(content, "\n")
+		label := strings.TrimSpace(strings.TrimPrefix(line, "```"))
+		end := strings.LastIndex(rest, "\n")
+		if !ok || label != "" && !strings.EqualFold(label, "json") || end < 0 || strings.TrimSpace(rest[end+1:]) != "```" {
+			return nil, errors.New("invalid AI JSON fence")
+		}
+		content = strings.TrimSpace(rest[:end])
+	}
 	decoded, err := decodeUniqueAIJSON(content)
 	if err != nil {
 		return nil, fmt.Errorf("AI translation JSON is invalid: %w", err)

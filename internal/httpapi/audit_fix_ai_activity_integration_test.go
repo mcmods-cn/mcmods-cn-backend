@@ -103,6 +103,14 @@ func TestAuditFixCMP003AITaskActivityAndDeliveryCreationIdempotencyIntegration(t
 			t.Fatal("keyed replay changed original task")
 		}
 	}
+	// Replay must return the first task even while the live binding is unreadable.
+	if _, err := f.db.Exec(f.ctx, `update system_settings set value='"unreadable"' where key='ai.config'`); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(keyed(202), []byte(first.ID)) {
+		t.Fatal("receipt depends on new execution settings")
+	}
+	auditFixConfigureEnqueueAI(t, f)
 	body["concurrencyKey"] = "other-intent"
 	if !bytes.Contains(keyed(409), []byte("AI_IDEMPOTENCY_CONFLICT")) {
 		t.Fatal("intent conflict failed at unrelated boundary")

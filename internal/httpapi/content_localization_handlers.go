@@ -620,25 +620,29 @@ func (s *Server) requestContentLocales(r *http.Request) (string, string) {
 
 var errAIQuotaExceeded = errors.New("AI token quota exceeded")
 
-func reserveAITaskQuotaTx(ctx context.Context, tx pgx.Tx, actorID, tokenLimit, reserved int64) error {
-	if actorID <= 0 || tokenLimit <= 0 || reserved <= 0 {
-		return errAIQuotaExceeded
+const userAIUsageSQL = `select
+ coalesce(sum(case when status in ('completed','failed') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end),0),
+ coalesce(sum(case when status in ('queued','running','retrying') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end),0)
+ from ai_tasks where created_by=$1 and quota_channel='user' and created_at>=date_trunc('day',now())`
+
+func reserveAITaskQuotaTx(ctx context.Context, tx pgx.Tx, actorID, tokenLimit int64, plan aiTokenPlan) (int64, error) {
+	if actorID <= 0 || tokenLimit <= 0 || plan.minimum <= 0 || plan.preferred < plan.minimum {
+		return 0, errAIQuotaExceeded
 	}
 	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('ai-quota:'||$1::bigint::text,0))`, actorID); err != nil {
-		return err
+		return 0, err
 	}
 	var used, pending int64
-	if err := tx.QueryRow(ctx, `
-		select
-		 coalesce(sum(case when status in ('completed','failed') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end),0),
-		 coalesce(sum(case when status in ('queued','running','retrying') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end),0)
-		from ai_tasks where created_by=$1 and created_at>=date_trunc('day',now())`, actorID).Scan(&used, &pending); err != nil {
-		return err
+	if err := tx.QueryRow(ctx, userAIUsageSQL, actorID).Scan(&used, &pending); err != nil {
+		return 0, err
 	}
-	if tokenLimit != int64(maxPermissionValue) && used+pending+reserved > tokenLimit {
-		return errAIQuotaExceeded
+	if tokenLimit == int64(maxPermissionValue) {
+		return plan.preferred, nil
 	}
-	return nil
+	if used >= tokenLimit || pending > tokenLimit-used-plan.minimum {
+		return 0, errAIQuotaExceeded
+	}
+	return min(plan.preferred, tokenLimit-used-pending), nil
 }
 
 func (s *Server) enqueueCatalogContentTranslation(
@@ -685,7 +689,7 @@ func (s *Server) enqueueCatalogContentTranslation(
 	}
 	glossaryKey := freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	rawPayload, _ := json.Marshal(payload)
-	reserved, err := aiTranslationReservationForPayload(aiTaskContentTranslation, binding, model, rawPayload)
+	plan, err := planAITranslation(aiTaskContentTranslation, binding, model, rawPayload)
 	if err != nil {
 		return enqueuedContentTranslation{}, fmt.Errorf("%w: %w", errContentTranslationSize, err)
 	}
@@ -700,16 +704,14 @@ func (s *Server) enqueueCatalogContentTranslation(
 	}
 	var existing enqueuedContentTranslation
 	err = tx.QueryRow(ctx, `
-		select task.task_uid,task.status from ai_tasks task
-		where task.task_type=$1 and task.concurrency_key=$2 and (
-		 task.status in ('queued','running','retrying') or (
-		  task.status='completed' and exists(
-		   select 1 from change_requests request
-		   where request.aggregate_type=$3 and request.status='pending'
-		     and request.metadata->>'aiTaskId'=task.task_uid
-		  )
-		 ))
-		order by task.created_at desc limit 1`, aiTaskContentTranslation, concurrencyKey, catalogAggregateLocalization).Scan(
+		select task_uid,status from (
+ (select task_uid,status,created_at,id from ai_tasks where task_type=$1 and md5(concurrency_key)=md5($2) and concurrency_key=$2
+ and status in ('queued','running','retrying') order by created_at desc,id desc limit 1)
+ union all
+ (select task.task_uid,task.status,task.created_at,task.id from change_requests request
+ join ai_tasks task on task.task_uid=request.metadata->>'aiTaskId' where request.aggregate_type=$3 and request.status='pending'
+ and task.task_type=$1 and task.concurrency_key=$2 and task.status='completed' order by task.created_at desc,task.id desc limit 1)
+ ) existing order by created_at desc,id desc limit 1`, aiTaskContentTranslation, concurrencyKey, catalogAggregateLocalization).Scan(
 		&existing.TaskUID, &existing.Status,
 	)
 	if err == nil {
@@ -726,7 +728,7 @@ func (s *Server) enqueueCatalogContentTranslation(
 	}
 	task, err := insertQuotaBackedTranslationTx(ctx, tx, quotaBackedTranslation{
 		provider: provider.Code, model: model.Model, concurrencyKey: concurrencyKey, payload: rawPayload,
-		actorID: actorID, tokenLimit: tokenLimit, reserved: reserved, eventType: "ai.content_translation.requested",
+		actorID: actorID, tokenLimit: tokenLimit, plan: plan, eventType: "ai.content_translation.requested",
 	}, request)
 	if err != nil {
 		return enqueuedContentTranslation{}, err
@@ -734,18 +736,19 @@ func (s *Server) enqueueCatalogContentTranslation(
 	if err = tx.Commit(ctx); err != nil {
 		return enqueuedContentTranslation{}, err
 	}
-	s.logQueuedAITask(ctx, task.taskID, task.TaskUID, aiTaskContentTranslation)
 	return task, nil
 }
 
 type quotaBackedTranslation struct {
 	provider, model, concurrencyKey, eventType string
 	payload                                    []byte
-	actorID, tokenLimit, reserved              int64
+	actorID, tokenLimit                        int64
+	plan                                       aiTokenPlan
 }
 
 func insertQuotaBackedTranslationTx(ctx context.Context, tx pgx.Tx, input quotaBackedTranslation, request *http.Request) (enqueuedContentTranslation, error) {
-	if err := reserveAITaskQuotaTx(ctx, tx, input.actorID, input.tokenLimit, input.reserved); err != nil {
+	reserved, err := reserveAITaskQuotaTx(ctx, tx, input.actorID, input.tokenLimit, input.plan)
+	if err != nil {
 		return enqueuedContentTranslation{}, err
 	}
 	suffix, randomErr := secureHex(16)
@@ -753,11 +756,11 @@ func insertQuotaBackedTranslationTx(ctx context.Context, tx pgx.Tx, input quotaB
 		return enqueuedContentTranslation{}, randomErr
 	}
 	task := enqueuedContentTranslation{TaskUID: "ai_" + suffix, Status: "queued"}
-	err := tx.QueryRow(ctx, `insert into ai_tasks(
+	err = tx.QueryRow(ctx, `insert into ai_tasks(
 		task_uid,task_type,provider,model,status,priority,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens)
 		values($1,$2,$3,$4,'queued',0,$5,$6::jsonb,$7,now(),$8) returning id`,
 		task.TaskUID, aiTaskContentTranslation, input.provider, input.model, input.concurrencyKey, input.payload,
-		input.actorID, input.reserved).Scan(&task.taskID)
+		input.actorID, reserved).Scan(&task.taskID)
 	if err != nil {
 		return enqueuedContentTranslation{}, err
 	}

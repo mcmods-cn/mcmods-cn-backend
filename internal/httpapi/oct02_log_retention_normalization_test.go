@@ -42,7 +42,7 @@ func TestSavedLogCategoryCanInheritTheSiteRetentionIntegration(t *testing.T) {
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.reviewer], "log.write", "log.read")
 	const settings = "/api/v1/admin/logs/config"
 	f.require(t, f.reviewer, http.MethodPut, settings, logRetentionConfig{
-		Enabled: true, DefaultDays: 365, CategoryDays: map[string]int{"api_access": 0},
+		Revision: 1, Enabled: true, DefaultDays: 365, CategoryDays: map[string]int{"api_access": 0},
 	}, http.StatusOK)
 	config := decodeTEST022Data[logRetentionConfig](t, f.require(t, f.reviewer, http.MethodGet, settings, nil, http.StatusOK))
 	if days, explicit := config.CategoryDays["api_access"]; !explicit || days != 0 {
@@ -54,7 +54,7 @@ func TestSavedLogCategoryCanInheritTheSiteRetentionIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	f.require(t, f.reviewer, http.MethodPost, "/api/v1/admin/logs/cleanup", nil, http.StatusOK)
+	f.require(t, f.reviewer, http.MethodPost, "/api/v1/admin/logs/cleanup", map[string]any{"revision": config.Revision}, http.StatusOK)
 	var within, expired int
 	err := f.db.QueryRow(f.ctx, `select count(*) filter(where created_at>now()-interval '365 days'),
 		count(*) filter(where created_at<now()-interval '365 days') from app_logs where action='inherit-retention'`).Scan(&within, &expired)

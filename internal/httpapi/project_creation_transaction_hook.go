@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
@@ -10,6 +9,7 @@ import (
 )
 
 type projectCreationTransactionResult struct {
+	Response         any
 	ProjectType      string
 	ProjectID        int64
 	ProjectPublicID  string
@@ -28,43 +28,62 @@ type projectCreationTransactionHook struct {
 	finish func(context.Context, pgx.Tx, projectCreationTransactionResult) error
 }
 
-type projectCreationTransactionHookContextKey struct{}
-
-func withProjectCreationTransactionHook(ctx context.Context, hook projectCreationTransactionHook) context.Context {
-	return context.WithValue(ctx, projectCreationTransactionHookContextKey{}, hook)
+type projectCreationCommand struct {
+	claims  security.Claims
+	request *http.Request
+	hook    *projectCreationTransactionHook
+}
+type projectCreationError struct {
+	status  int
+	message string
+	cause   error
 }
 
-func runProjectCreationTransactionHook(ctx context.Context, tx pgx.Tx, result projectCreationTransactionResult) error {
-	hook, ok := ctx.Value(projectCreationTransactionHookContextKey{}).(projectCreationTransactionHook)
-	if !ok {
-		return nil
+func (e *projectCreationError) Error() string { return e.message }
+func (e *projectCreationError) Unwrap() error { return e.cause }
+func projectFailure(status int, message string, cause error) (projectCreationTransactionResult, error) {
+	return projectCreationTransactionResult{}, &projectCreationError{status, message, cause}
+}
+
+type projectActorFailure struct{ error }
+type projectParentFailure struct{ error }
+
+func writeCreationFailure(w http.ResponseWriter, err error) {
+	switch e := err.(type) {
+	case *projectCreationError:
+		writeError(w, e.status, e.message)
+	case projectActorFailure:
+		writeCurrentWriteActorFailure(w, e.error)
+	case projectParentFailure:
+		writeSimpleProjectParentValidationError(w, e.error)
+	default:
+		writeModCreationError(w, err)
 	}
-	return hook.finish(ctx, tx, result)
 }
 
-// Resolve the actor after asset preparation and final file validation, just
-// before creating the project. Each kind keeps its own creation and review policy.
-func currentProjectCreation(w http.ResponseWriter, r *http.Request, tx pgx.Tx, projectType string) (security.Claims, string, bool) {
+func currentProjectCreation(w http.ResponseWriter, r *http.Request, tx pgx.Tx, kind string) (security.Claims, string, bool) {
+	a, status, err := (projectCreationCommand{claims: currentClaims(r), request: r}).authorize(r.Context(), tx, kind)
+	if err != nil {
+		writeCreationFailure(w, err)
+		return a, "", false
+	}
+	return a, status, true
+}
+func (cmd projectCreationCommand) authorize(ctx context.Context, tx pgx.Tx, projectType string) (security.Claims, string, error) {
 	var actor security.Claims
 	var err error
-	if hook, ok := r.Context().Value(projectCreationTransactionHookContextKey{}).(projectCreationTransactionHook); ok {
-		actor, err = hook.actor(r.Context(), tx)
+	if cmd.hook != nil {
+		actor, err = cmd.hook.actor(ctx, tx)
 		if err != nil {
-			if errors.Is(err, errAutomationPermissionDenied) {
-				writeError(w, http.StatusForbidden, "project creation permission is required")
-			} else {
-				writeError(w, http.StatusServiceUnavailable, "project creation authorization is unavailable")
-			}
-			return actor, "", false
+			return actor, "", err
 		}
 	} else {
-		actor, err = resolveCurrentWriteActorTx(r.Context(), tx, currentClaims(r))
+		actor, err = resolveCurrentWriteActorTx(ctx, tx, cmd.claims)
 		if err != nil {
-			writeCurrentWriteActorFailure(w, err)
-			return actor, "", false
+			return actor, "", projectActorFailure{err}
 		}
 	}
-	config := loadReviewConfig(r.Context(), tx)
+	config := loadReviewConfig(ctx, tx)
 	var allowed, review bool
 	switch projectType {
 	case "mod":
@@ -78,11 +97,22 @@ func currentProjectCreation(w http.ResponseWriter, r *http.Request, tx pgx.Tx, p
 		review = simpleProjectReviewRequired(config, projectType, "create") && !projectMutationBypassesReview(actor)
 	}
 	if !allowed {
-		writeError(w, http.StatusForbidden, "project creation permission is required")
-		return actor, "", false
+		return actor, "", &projectCreationError{http.StatusForbidden, "project creation permission is required", errAutomationPermissionDenied}
 	}
-	if review || antiAbuseModerationRequired(r) {
-		return actor, "pending", true
+	if review || cmd.request != nil && antiAbuseModerationRequired(cmd.request) {
+		return actor, "pending", nil
 	}
-	return actor, "approved", true
+	return actor, "approved", nil
+}
+
+func (cmd projectCreationCommand) finish(ctx context.Context, tx pgx.Tx, result projectCreationTransactionResult) error {
+	if cmd.hook != nil {
+		if err := cmd.hook.finish(ctx, tx, result); err != nil {
+			return err
+		}
+	}
+	if cmd.request != nil {
+		return enqueueRequestActivityTx(cmd.request, tx)
+	}
+	return nil
 }

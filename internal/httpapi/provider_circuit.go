@@ -145,6 +145,10 @@ func requestProvider(client *http.Client, req *http.Request, download bool) (*ht
 	if err != nil {
 		return nil, err
 	}
+	return sendWithProviderPermit(client, req, download, finish)
+}
+
+func sendWithProviderPermit(client *http.Client, req *http.Request, download bool, finish func(bool, bool)) (*http.Response, error) {
 	canceled := func() bool { return errors.Is(req.Context().Err(), context.Canceled) }
 	started := time.Now()
 	response, err := client.Do(req)

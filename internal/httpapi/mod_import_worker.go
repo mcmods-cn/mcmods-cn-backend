@@ -601,6 +601,7 @@ func getProviderText(ctx context.Context, client *http.Client, endpoint string, 
 }
 
 type providerHTTPStatusError struct {
+	retryAfter time.Duration
 	statusCode int
 	message    string
 }
@@ -620,7 +621,14 @@ func getProviderBytes(ctx context.Context, client *http.Client, endpoint string,
 
 var errProviderResponseTooLarge = errors.New("provider response is too large")
 
-func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint string, headers http.Header, maximumBytes int64) ([]byte, error) {
+func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint string, headers http.Header, maximumBytes int64) (body []byte, err error) {
+	if db, ok := ctx.Value(seedProviderPoolKey{}).(*pgxpool.Pool); ok {
+		release, e := claimSeedProvider(ctx, db, endpoint, client.Timeout)
+		if e != nil {
+			return nil, e
+		}
+		defer func() { err = errors.Join(err, release(err)) }()
+	}
 	if maximumBytes < 1 || maximumBytes > maxModImportResponseBytes {
 		return nil, errors.New("invalid provider response limit")
 	}
@@ -636,9 +644,10 @@ func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint 
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		// Provider errors can contain private documents or credential-bearing URLs.
-		return nil, &providerHTTPStatusError{statusCode: response.StatusCode, message: "provider request failed"}
+		return nil, &providerHTTPStatusError{statusCode: response.StatusCode, retryAfter: providerRetryDelay(response.Header.Get("Retry-After"), time.Now()), message: "provider request failed"}
 	}
-	body, readErr := io.ReadAll(io.LimitReader(response.Body, maximumBytes+1))
+	var readErr error
+	body, readErr = io.ReadAll(io.LimitReader(response.Body, maximumBytes+1))
 	if readErr != nil {
 		return nil, readErr
 	}

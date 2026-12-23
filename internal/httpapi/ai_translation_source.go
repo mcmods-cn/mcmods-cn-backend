@@ -95,7 +95,7 @@ func verifyPendingCatalogTranslationTx(ctx context.Context, tx pgx.Tx, snapshot 
 	var task preparedAITask
 	var status string
 	var actorID, reserved int64
-	err := tx.QueryRow(ctx, `select task_type,payload,status,coalesce(created_by,0),quota_reserved_tokens from ai_tasks
+	err := tx.QueryRow(ctx, `select task_type,payload,status,coalesce(created_by,0),case when quota_channel='user' then greatest(quota_reserved_tokens,1) else 0 end from ai_tasks
         where ($1::text is not null and task_uid=$1 or $1::text is null and id=$2) and ($2::bigint is null or id=$2) for share`,
 		snapshot.AITaskPublicID, snapshot.AITaskID).Scan(&task.taskType, &task.rawPayload, &status, &actorID, &reserved)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -115,7 +115,7 @@ func verifyPendingCatalogTranslationTx(ctx context.Context, tx pgx.Tx, snapshot 
 		(snapshot.SubjectPublicID != "" && source.PublicID != snapshot.SubjectPublicID) || (source.EntityType != "" && source.EntityType != snapshot.SubjectType) {
 		return errAIExecutionPolicy
 	}
-	actor, err := authorizeAIRequesterTx(ctx, tx, actorID, task.taskType, max(reserved, 1))
+	actor, err := authorizeAIRequesterTx(ctx, tx, actorID, task.taskType, reserved)
 	if err != nil {
 		return err
 	}
