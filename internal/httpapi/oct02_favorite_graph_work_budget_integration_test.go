@@ -51,11 +51,11 @@ func TestOCT02FavoriteDependencyGraphBoundsTraversalWorkIntegration(t *testing.T
 			if _, err = pool.Exec(ctx, `create temporary table public_routes(
 				id bigint primary key,public_id text not null,entity_type text not null,internal_id bigint not null);
 			create unique index oct02_graph_route_subject on public_routes(entity_type,internal_id);
-			create temporary table mods(id bigint primary key,primary_name text not null,review_status text not null);
+			create temporary table mods(id bigint primary key,primary_name text not null,review_status text not null,environment text not null default 'bothRequired');
 			create temporary table mod_relationships(id bigint primary key,mod_id bigint not null,
 				relation_type text not null,related_mod_id bigint,group_id bigint,display_order integer not null);
 			create index oct02_graph_relationship_source on mod_relationships(mod_id,display_order,id);
-			create temporary table mod_relationship_groups(id bigint primary key,minecraft_versions text[] not null,loader text not null);
+			create temporary table mod_relationship_groups(id bigint primary key,minecraft_versions text[] not null,loader text not null,mod_version text not null default '');
 			create temporary table project_external_sources(project_route_id bigint not null,source_type text not null,external_project_id text not null);
 			create unique index oct02_graph_external_source on project_external_sources(project_route_id,source_type)`); err != nil {
 				t.Fatal(err)

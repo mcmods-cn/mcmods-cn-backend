@@ -117,6 +117,21 @@ func TestAuditFixCMP003RatingCreateUpdateDeleteActivityIsAtomic(t *testing.T) {
 	}
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], false)
 	f.require(t, f.editor, http.MethodPut, path, request, 200)
+	// An identical PUT must not touch the rating, its dimensions, or the activity outbox.
+	versions := func() string {
+		var v string
+		if err := f.db.QueryRow(f.ctx, `select xmin::text||':'||updated_at::text||':'||(select string_agg(xmin::text,',' order by dimension_code) from content_rating_scores) from content_ratings where author_id=$1`, f.userIDs[f.editor]).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	original := versions()
+	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], true)
+	f.require(t, f.editor, http.MethodPut, path, request, 200)
+	if versions() != original {
+		t.Fatal("identical submission wrote rating rows")
+	}
+	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], false)
 	request.OverallScore = 4
 	for code := range request.Scores {
 		request.Scores[code] = 4

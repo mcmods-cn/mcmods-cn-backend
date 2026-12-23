@@ -11,6 +11,10 @@ import (
 )
 
 func economyIdempotencyKey(w http.ResponseWriter, r *http.Request, body string) (string, bool) {
+	return requiredRequestKey(w, r, body)
+}
+
+func requiredRequestKey(w http.ResponseWriter, r *http.Request, body string) (string, bool) {
 	key, err := requestKey(r, body)
 	if err != nil {
 		writeAPIError(w, 400, "IDEMPOTENCY_KEY_INVALID", "supply one consistent idempotency key", 0, nil)

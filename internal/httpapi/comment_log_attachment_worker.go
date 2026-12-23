@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -83,6 +85,10 @@ func (worker *CommentLogAttachmentWorker) processJob(ctx context.Context, jobID 
 	if err != nil || !claimed {
 		return err
 	}
+	return worker.processClaimedJob(ctx, job)
+}
+
+func (worker *CommentLogAttachmentWorker) processClaimedJob(ctx context.Context, job claimedCommentLogAttachmentJob) error {
 	var publicFileID string
 	var target commentTargetInfo
 	workErr := worker.db.QueryRow(ctx, `select file.public_id,parent.target_type,parent.target_id,parent.target_version_id
@@ -109,6 +115,10 @@ func (worker *CommentLogAttachmentWorker) processJob(ctx context.Context, jobID 
 	if workErr == nil {
 		return nil
 	}
+	var invalid permanentLogInputError
+	if errors.As(workErr, &invalid) {
+		workErr = permanentLogInputError{fmt.Errorf("invalid log source sha256=%s redaction_version=%d: %w", prepared.Digest, logRedactionVersion, invalid.error)}
+	}
 	persistErr := worker.failJob(ctx, job, workErr)
 	return errors.Join(workErr, persistErr)
 }
@@ -131,16 +141,23 @@ func requireCommentLogAttachmentTarget(ctx context.Context, queryer permissionQu
 
 func (worker *CommentLogAttachmentWorker) claimJob(ctx context.Context, jobID int64) (claimedCommentLogAttachmentJob, bool, error) {
 	job := claimedCommentLogAttachmentJob{id: jobID, lockToken: worker.workerID + ":" + newExportID()}
+	const due = `attempts<max_attempts and (
+ (status='queued' and next_attempt_at<=now()) or
+ (status='processing' and coalesce(lease_expires_at,updated_at)<=now()))`
+	where := "id=$3 and " + due
+	args := []any{job.lockToken, pgInterval(commentLogAttachmentLeaseTTL)}
+	if jobID == 0 {
+		where = `id=(select id from comment_log_attachment_jobs where ` + due + `
+ order by case when status='processing' then coalesce(lease_expires_at,updated_at) else next_attempt_at end,id
+ limit 1 for update skip locked)`
+	} else {
+		args = append(args, jobID)
+	}
 	err := worker.db.QueryRow(ctx, `update comment_log_attachment_jobs set
-		status='processing',attempts=attempts+1,started_at=coalesce(started_at,now()),finished_at=null,
-		locked_by=$2,lease_expires_at=now()+$3::interval,updated_at=now()
-		where id=$1 and attempts<max_attempts and (
-			(status='queued' and next_attempt_at<=now()) or
-			(status='processing' and coalesce(lease_expires_at,updated_at)<=now())
-		)
-		returning comment_id,attachment_file_id,requested_by,attempts,max_attempts`,
-		jobID, job.lockToken, pgInterval(commentLogAttachmentLeaseTTL)).Scan(
-		&job.commentID, &job.fileID, &job.requestedBy, &job.attempts, &job.maxAttempts)
+ status='processing',attempts=attempts+1,started_at=coalesce(started_at,now()),finished_at=null,
+ locked_by=$1,lease_expires_at=clock_timestamp()+$2::interval,updated_at=clock_timestamp()
+ where `+where+` returning id,comment_id,attachment_file_id,requested_by,attempts,max_attempts`, args...).Scan(
+		&job.id, &job.commentID, &job.fileID, &job.requestedBy, &job.attempts, &job.maxAttempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return claimedCommentLogAttachmentJob{}, false, nil
 	}
@@ -232,7 +249,8 @@ func (worker *CommentLogAttachmentWorker) failJob(ctx context.Context, job claim
 	}
 	lastError := truncateRunes(cause.Error(), 1000)
 	var tag pgconn.CommandTag
-	if attempts >= maxAttempts {
+	var invalid permanentLogInputError
+	if attempts >= maxAttempts || errors.As(cause, &invalid) {
 		if _, err = tx.Exec(ctx, `update comment_attachments set kind='log',processing_status='failed'
 			where comment_id=$1 and attachment_file_id=$2`, job.commentID, job.fileID); err != nil {
 			return err
@@ -291,40 +309,43 @@ func (worker *CommentLogAttachmentWorker) recoverDueJobs(ctx context.Context) (i
 	from failed where attachment.comment_id=failed.comment_id and attachment.attachment_file_id=failed.attachment_file_id`, commentLogAttachmentRecoveryBatch); err != nil {
 		return 0, err
 	}
-	rows, err := worker.db.Query(ctx, `select id from comment_log_attachment_jobs
-		where (status='queued' and next_attempt_at<=now() and attempts<max_attempts)
-		   or (status='processing' and coalesce(lease_expires_at,updated_at)<=now() and attempts<max_attempts)
-		order by case when status='processing' then coalesce(lease_expires_at,updated_at) else next_attempt_at end,id
-		limit $1`, commentLogAttachmentRecoveryBatch)
-	if err != nil {
-		return 0, err
-	}
-	jobIDs := make([]int64, 0, commentLogAttachmentRecoveryBatch)
-	for rows.Next() {
-		var jobID int64
-		if err = rows.Scan(&jobID); err != nil {
-			break
-		}
-		jobIDs = append(jobIDs, jobID)
-	}
-	rows.Close()
-	if err == nil {
-		err = rows.Err()
-	}
-	if err != nil {
-		return 0, err
-	}
-	var recoveryErr error
-	for i, jobID := range jobIDs {
-		err = runDatabaseRecoveryTask(ctx, worker.queue, "comment_log_attachment", func(work context.Context) error {
-			return worker.processJob(work, jobID)
+	// Acquire a runtime concurrency slot *before* starting a lease. A slow
+	// download must not age leases waiting behind it in another goroutine.
+	const parallelism = 4
+	var slots atomic.Int32
+	var group sync.WaitGroup
+	var counts [parallelism]int
+	var failures [parallelism]error
+	for i := range parallelism {
+		group.Go(func() {
+			for slots.Add(1) <= commentLogAttachmentRecoveryBatch {
+				var job claimedCommentLogAttachmentJob
+				var claimed bool
+				err := runDatabaseRecoveryTask(ctx, worker.queue, "comment_log_attachment", func(work context.Context) error {
+					var err error
+					job, claimed, err = worker.claimJob(work, 0)
+					if err != nil || !claimed {
+						return err
+					}
+					return worker.processClaimedJob(work, job)
+				})
+				if errors.Is(err, queue.ErrTaskDisabled) {
+					return
+				}
+				if err != nil {
+					failures[i] = errors.Join(failures[i], fmt.Errorf("process comment log attachment job %d: %w", job.id, err))
+				}
+				if !claimed {
+					return
+				}
+				counts[i]++
+			}
 		})
-		if errors.Is(err, queue.ErrTaskDisabled) {
-			return i, recoveryErr
-		}
-		if err != nil {
-			recoveryErr = errors.Join(recoveryErr, fmt.Errorf("process comment log attachment job %d: %w", jobID, err))
-		}
 	}
-	return len(jobIDs), recoveryErr
+	group.Wait()
+	total := 0
+	for _, count := range counts {
+		total += count
+	}
+	return total, errors.Join(failures[:]...)
 }

@@ -40,6 +40,7 @@ type ratingReviewPageRow struct {
 	AuthorName   string
 	AuthorAvatar string
 	OverallScore int
+	Scores       map[string]int
 	Message      string
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
@@ -124,7 +125,7 @@ func decodeRatingReviewPageCursor(raw, scope string) (*ratingReviewPageCursor, e
 }
 
 func ratingReviewPageSQL(request ratingReviewPageRequest) (string, []any) {
-	query := `select rating.id,rating.public_id,author.public_id,author.username,author.avatar_url,
+	query := `select rating.id,rating.public_id,author.public_id as author_public_id,author.username,author.avatar_url,
 		rating.overall_score,rating.message,rating.created_at,rating.updated_at
 		from content_ratings rating join users author on author.id=rating.author_id
 		where rating.object_route_id=$1 and rating.status='published'`
@@ -135,7 +136,8 @@ func ratingReviewPageSQL(request ratingReviewPageRequest) (string, []any) {
 	}
 	arguments = append(arguments, request.Limit+1)
 	query += fmt.Sprintf(" order by rating.updated_at desc,rating.id desc limit $%d", len(arguments))
-	return query, arguments
+	// Resolve dimensions only for the bounded keyset, under the same statement snapshot.
+	return `select r.*,` + ratingDimensionScoresSQL + ` from (` + query + `) r order by r.updated_at desc,r.id desc`, arguments
 }
 
 func ratingReviewNextCursor(request ratingReviewPageRequest, row ratingReviewPageRow) string {
@@ -155,6 +157,7 @@ func (row ratingReviewPageRow) response() ratingItemResponse {
 		AuthorName:   row.AuthorName,
 		AuthorAvatar: row.AuthorAvatar,
 		OverallScore: row.OverallScore,
+		Scores:       row.Scores,
 		Message:      row.Message,
 		CreatedAt:    row.CreatedAt,
 		UpdatedAt:    row.UpdatedAt,

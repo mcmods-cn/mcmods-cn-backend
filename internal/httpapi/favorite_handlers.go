@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"mcmods-cn-backend/internal/activity"
 	"mcmods-cn-backend/internal/security"
@@ -56,6 +57,7 @@ var favoriteTargetTypes = map[string]struct{}{
 	"mod": {}, "modpack": {}, "blueprint": {},
 }
 
+var errFavoriteActivity = errors.New("failed to persist favorite activity")
 var errFavoriteCollectionNotOwned = errors.New("favorite collection does not exist")
 
 const favoriteTargetJoinsSQL = `
@@ -153,10 +155,6 @@ func validateFavoriteCollectionsTx(ctx context.Context, tx pgx.Tx, userID int64,
 func (s *Server) favoriteCollections(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	userID := claims.Subject
-	if _, err := s.ensureDefaultFavoriteCollection(r.Context(), userID); err != nil && !errors.Is(err, errFavoriteCollectionQuota) {
-		writeError(w, http.StatusInternalServerError, "failed to create the default favorite collection")
-		return
-	}
 	s.writeFavoriteCollectionPage(w, r, userID, true, claims)
 }
 
@@ -173,6 +171,12 @@ func (s *Server) writeFavoriteCollectionPage(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if includePrivate && page.Cursor == nil {
+		if _, err = s.ensureDefaultFavoriteCollection(r.Context(), ownerID); err != nil && !errors.Is(err, errFavoriteCollectionQuota) {
+			writeError(w, 500, "failed to create the default favorite collection")
+			return
+		}
 	}
 	query, arguments := favoriteCollectionPageSQL(page)
 	rows, err := s.db.Query(r.Context(), query, arguments...)
@@ -305,13 +309,22 @@ func (s *Server) updateFavoriteCollection(w http.ResponseWriter, r *http.Request
 	}
 	defer tx.Rollback(r.Context())
 	var item favoriteCollectionSummary
-	err = tx.QueryRow(r.Context(), `update favorite_collections set
-		name=case when is_default or $3='' then name else $3 end,
-		is_public=coalesce($4::boolean,is_public),updated_at=now()
-		where public_id=$1 and user_id=$2
-		returning public_id,name,is_default,is_public`,
-		publicID, claims.Subject, name, visibility).
-		Scan(&item.ID, &item.Name, &item.IsDefault, &item.IsPublic)
+	err = tx.QueryRow(r.Context(), `select public_id,name,is_default,is_public from favorite_collections where public_id=$1 and user_id=$2 for update`,
+		publicID, claims.Subject).Scan(&item.ID, &item.Name, &item.IsDefault, &item.IsPublic)
+	if err == nil {
+		if item.IsDefault && request.Name != nil && name != item.Name {
+			writeError(w, http.StatusConflict, "default favorite collection cannot be renamed")
+			return
+		}
+		if (request.Name == nil || name == item.Name) && (request.IsPublic == nil || *request.IsPublic == item.IsPublic) {
+			skipRequestActivity(r)
+			writeJSON(w, 200, item)
+			return
+		}
+		err = tx.QueryRow(r.Context(), `update favorite_collections set name=coalesce(nullif($3,''),name),
+            is_public=coalesce($4::boolean,is_public),updated_at=now()
+            where public_id=$1 and user_id=$2 returning name,is_public`, publicID, claims.Subject, name, visibility).Scan(&item.Name, &item.IsPublic)
+	}
 	if err != nil {
 		if isUniqueViolation(err) {
 			writeError(w, http.StatusConflict, "a favorite collection with this name already exists")
@@ -439,78 +452,10 @@ func (s *Server) patchFavoriteMembership(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	claims := currentClaims(r)
-	membershipTx, err := s.beginFavoriteMembershipTx(r.Context(), claims.Subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save favorites")
-		return
-	}
-	defer membershipTx.close()
-	tx := membershipTx.tx
-	target, err := resolveFavoriteMutationTargetWithQueryer(r.Context(), tx, request.EntityType, request.EntityPublicID, claims, len(request.AddCollectionIDs) == 0)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "favorite target does not exist or is not visible")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load favorite target")
-		return
-	}
-	policy := s.favoriteQuotaPolicy()
-	collectionIDs := append(append([]string{}, request.AddCollectionIDs...), request.RemoveCollectionIDs...)
-	if err = validateFavoriteCollectionsTx(r.Context(), tx, claims.Subject, collectionIDs); err != nil {
-		if errors.Is(err, errFavoriteCollectionNotOwned) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "failed to validate favorite collections")
-		return
-	}
-	if err = enforceFavoritePatchQuotaTx(r.Context(), tx, claims.Subject, target.Type, target.InternalID,
-		request.AddCollectionIDs, request.RemoveCollectionIDs, policy); err != nil {
-		if writeFavoriteQuotaError(w, err, policy) {
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "failed to reserve favorite quota")
-		return
-	}
-	changed := false
-	for _, collectionID := range request.RemoveCollectionIDs {
-		tag, err := tx.Exec(r.Context(), `delete from favorite_collection_items item using favorite_collections collection
-			where item.collection_id=collection.id and collection.user_id=$1 and collection.public_id=$2
-			  and item.entity_type=$3 and item.entity_id=$4`, claims.Subject, collectionID, target.Type, target.InternalID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save favorites")
-			return
-		}
-		changed = changed || tag.RowsAffected() > 0
-	}
-	for _, collectionID := range request.AddCollectionIDs {
-		tag, err := tx.Exec(r.Context(), `insert into favorite_collection_items(collection_id,entity_type,entity_id)
-			select id,$3,$4 from favorite_collections where user_id=$1 and public_id=$2
-			on conflict do nothing`, claims.Subject, collectionID, target.Type, target.InternalID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save favorites")
-			return
-		}
-		changed = changed || tag.RowsAffected() > 0
-	}
-	var selected bool
-	if err = tx.QueryRow(r.Context(), `select exists(select 1 from favorite_collection_items item
-		join favorite_collections collection on collection.id=item.collection_id
-		where collection.user_id=$1 and item.entity_type=$2 and item.entity_id=$3)`,
-		claims.Subject, target.Type, target.InternalID).Scan(&selected); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load favorite membership")
-		return
-	}
-	if err = recordFavoriteMembershipActivity(r, tx, changed); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist favorite activity")
-		return
-	}
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save favorites")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "selected": selected})
+	change := favoriteChange{CollectionIDs: request.AddCollectionIDs, Remove: request.RemoveCollectionIDs}
+	s.saveFavoriteChange(w, r, claims.Subject, change, func(tx pgx.Tx) (followProjectTarget, error) {
+		return resolveFavoriteMutationTargetWithQueryer(r.Context(), tx, request.EntityType, request.EntityPublicID, claims, len(request.AddCollectionIDs) == 0)
+	})
 }
 
 func (s *Server) setFavoriteMembership(w http.ResponseWriter, r *http.Request) {
@@ -519,8 +464,8 @@ func (s *Server) setFavoriteMembership(w http.ResponseWriter, r *http.Request) {
 		EntityPublicID string   `json:"entityPublicId"`
 		CollectionIDs  []string `json:"collectionIds"`
 	}
-	if decodeJSON(r, &request) != nil {
-		writeError(w, http.StatusBadRequest, "invalid favorite membership")
+	if decodeJSON(r, &request) != nil || request.CollectionIDs == nil {
+		writeError(w, http.StatusBadRequest, "collectionIds must be an explicit array")
 		return
 	}
 	request.EntityType = strings.ToLower(strings.TrimSpace(request.EntityType))
@@ -536,94 +481,146 @@ func (s *Server) setFavoriteMembership(w http.ResponseWriter, r *http.Request) {
 	}
 	request.CollectionIDs = collectionIDs
 	claims := currentClaims(r)
-	userID := claims.Subject
+	change := favoriteChange{CollectionIDs: collectionIDs, Replace: true}
+	s.saveFavoriteChange(w, r, claims.Subject, change, func(tx pgx.Tx) (followProjectTarget, error) {
+		return resolveFavoriteMutationTargetWithQueryer(r.Context(), tx, request.EntityType, request.EntityPublicID, claims, len(request.CollectionIDs) == 0)
+	})
+}
+
+type favoriteChange struct {
+	CollectionIDs, Remove []string
+	Replace               bool
+}
+
+func (s *Server) saveFavoriteChange(w http.ResponseWriter, r *http.Request, userID int64, change favoriteChange, resolve func(pgx.Tx) (followProjectTarget, error)) {
+	policy := s.favoriteQuotaPolicy()
+	var selected bool
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		selected, err = s.tryFavoriteChange(r, userID, change, resolve, policy)
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "40001" || r.Context().Err() != nil {
+			break
+		}
+	}
+	switch {
+	case err == nil:
+		skipRequestActivity(r)
+		if change.Replace {
+			writeJSON(w, 200, map[string]any{"saved": true, "collectionIds": change.CollectionIDs})
+		} else {
+			writeJSON(w, 200, map[string]any{"saved": true, "selected": selected})
+		}
+	case errors.Is(err, pgx.ErrNoRows):
+		writeError(w, 404, "favorite target does not exist or is not visible")
+	case errors.Is(err, errFavoriteCollectionNotOwned):
+		writeError(w, 400, err.Error())
+	case errors.Is(err, errFavoriteActivity):
+		writeError(w, 500, errFavoriteActivity.Error())
+	case writeFavoriteQuotaError(w, err, policy):
+	default:
+		writeError(w, 500, "failed to save favorites")
+	}
+}
+
+func (s *Server) tryFavoriteChange(r *http.Request, userID int64, request favoriteChange, resolve func(pgx.Tx) (followProjectTarget, error), policy favoriteQuotaPolicy) (bool, error) {
 	membershipTx, err := s.beginFavoriteMembershipTx(r.Context(), userID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save favorites")
-		return
+		return false, err
 	}
 	defer membershipTx.close()
-	tx := membershipTx.tx
-	target, err := resolveFavoriteMutationTargetWithQueryer(r.Context(), tx, request.EntityType, request.EntityPublicID, claims, len(request.CollectionIDs) == 0)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "favorite target does not exist or is not visible")
-		return
-	}
+	tx, ctx := membershipTx.tx, r.Context()
+	target, err := resolve(tx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load favorite target")
-		return
+		return false, err
 	}
-	policy := s.favoriteQuotaPolicy()
-	if err = validateFavoriteCollectionsTx(r.Context(), tx, userID, request.CollectionIDs); err != nil {
-		if errors.Is(err, errFavoriteCollectionNotOwned) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "failed to validate favorite collections")
-		return
+	ids := append(append([]string{}, request.CollectionIDs...), request.Remove...)
+	if err = validateFavoriteCollectionsTx(ctx, tx, userID, ids); err != nil {
+		return false, err
 	}
-	if err = enforceFavoriteReplacementQuotaTx(r.Context(), tx, userID, target.Type, target.InternalID,
-		request.CollectionIDs, policy); err != nil {
-		if writeFavoriteQuotaError(w, err, policy) {
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "failed to reserve favorite quota")
-		return
-	}
-	existingIDs, err := favoriteMembershipCollectionIDsTx(r.Context(), tx, userID, target.Type, target.InternalID)
+	adds, removes, selected, err := request.plan(ctx, tx, userID, target.Type, target.InternalID, policy)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read favorites")
-		return
+		return false, err
 	}
-	changed := false
+	if len(adds)+len(removes) > 0 {
+		if err = applyFavoriteDiff(ctx, tx, userID, target, adds, removes); err != nil {
+			return false, err
+		}
+		// Only mark middleware activity handled after commit. A rolled back
+		// serialization attempt must persist the event again on retry.
+		annotation, _ := ctx.Value(requestActivityContextKey).(*requestActivity)
+		if event, valid := requestActivityEvent(r, annotation); valid && activity.IsDurableAction(event.ActionID) {
+			if err = activity.EnqueueDurableTx(ctx, tx, event); err != nil {
+				return false, errors.Join(errFavoriteActivity, err)
+			}
+		}
+	}
+	return selected, tx.Commit(ctx)
+}
+
+func (request favoriteChange) plan(ctx context.Context, tx pgx.Tx, userID int64, entityType string, entityID int64, policy favoriteQuotaPolicy) ([]string, []string, bool, error) {
+	current, err := favoriteMembershipCollectionIDsTx(ctx, tx, userID, entityType, entityID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	adds, removes := request.diff(current)
+	delta := len(adds) - len(removes)
+	return adds, removes, len(current)+delta > 0, enforceFavoriteGrowthTx(ctx, tx, userID, delta, policy)
+}
+
+func (request favoriteChange) diff(current []string) (adds, removes []string) {
+	existing := make(map[string]bool, len(current))
 	desired := make(map[string]bool, len(request.CollectionIDs))
+	for _, id := range current {
+		existing[id] = true
+	}
 	for _, id := range request.CollectionIDs {
 		desired[id] = true
-	}
-	existing := make(map[string]bool, len(existingIDs))
-	for _, id := range existingIDs {
-		existing[id] = true
-		if desired[id] {
-			continue
-		}
-		if _, err = tx.Exec(r.Context(), `delete from favorite_collection_items item using favorite_collections collection
-			where item.collection_id=collection.id and collection.user_id=$1 and collection.public_id=$2
-			  and item.entity_type=$3 and item.entity_id=$4`, userID, id, target.Type, target.InternalID); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save favorites")
-			return
-		}
-		changed = true
-	}
-	for _, id := range request.CollectionIDs {
 		if existing[id] {
 			continue
 		}
-		tag, insertErr := tx.Exec(r.Context(), `insert into favorite_collection_items(collection_id,entity_type,entity_id)
-			select id,$3,$4 from favorite_collections where user_id=$1 and public_id=$2
-			on conflict do nothing`, userID, id, target.Type, target.InternalID)
-		if insertErr != nil || tag.RowsAffected() != 1 {
-			writeError(w, http.StatusInternalServerError, "failed to save favorites")
-			return
+		adds = append(adds, id)
+	}
+	if request.Replace {
+		for _, id := range current {
+			if !desired[id] {
+				removes = append(removes, id)
+			}
 		}
-		changed = true
+	} else {
+		for _, id := range request.Remove {
+			if existing[id] {
+				removes = append(removes, id)
+			}
+		}
 	}
-	if err = recordFavoriteMembershipActivity(r, tx, changed); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist favorite activity")
-		return
-	}
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save favorites")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "collectionIds": request.CollectionIDs})
+	return adds, removes
 }
 
-func recordFavoriteMembershipActivity(r *http.Request, tx pgx.Tx, changed bool) error {
-	if !changed {
-		skipRequestActivity(r)
-		return nil
+// Separate statements preserve per-relation popularity transitions.
+func applyFavoriteDiff(ctx context.Context, tx pgx.Tx, userID int64, target followProjectTarget, adds, removes []string) error {
+	batch := &pgx.Batch{}
+	for _, id := range removes {
+		batch.Queue(`delete from favorite_collection_items item using favorite_collections collection
+            where item.collection_id=collection.id and collection.user_id=$1 and collection.public_id=$2
+              and item.entity_type=$3 and item.entity_id=$4`, userID, id, target.Type, target.InternalID)
 	}
-	return enqueueRequestActivityTx(r, tx)
+	for _, id := range adds {
+		batch.Queue(`insert into favorite_collection_items(collection_id,entity_type,entity_id)
+            select id,$3,$4 from favorite_collections where user_id=$1 and public_id=$2`, userID, id, target.Type, target.InternalID)
+	}
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	for range batch.Len() {
+		tag, err := results.Exec()
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("favorite relation changed during write")
+		}
+	}
+	return results.Close()
 }
 
 func favoriteMembershipCollectionIDsTx(ctx context.Context, tx pgx.Tx, userID int64, entityType string, entityID int64) ([]string, error) {
@@ -680,6 +677,10 @@ func (s *Server) writeFavoriteCollectionItems(w http.ResponseWriter, r *http.Req
 		return
 	}
 	pageRows, err := collectFavoriteItemPageRows(rows, page.Limit+1)
+	if err == nil && includePrivate && len(pageRows) == 1 && pageRows[0].ID == 0 {
+		writeError(w, 404, "favorite collection not found, refresh the list")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load favorite collection items")
 		return
@@ -729,7 +730,7 @@ func (s *Server) writeFavoriteCollectionItems(w http.ResponseWriter, r *http.Req
 
 func publicPathID(w http.ResponseWriter, r *http.Request, key string) (string, bool) {
 	id := strings.ToLower(strings.TrimSpace(r.PathValue(key)))
-	if len(id) != 9 {
+	if !validCatalogPublicID(id) {
 		writeError(w, http.StatusBadRequest, "invalid public ID")
 		return "", false
 	}
@@ -774,4 +775,55 @@ func resolveFavoriteMutationTargetWithQueryer(ctx context.Context, queryer follo
 			where collection.user_id=$3 and item.entity_type=route.entity_type and item.entity_id=route.internal_id
 		)`, publicID, entityType, claims.Subject).Scan(&target.InternalID, &target.Type)
 	return target, err
+}
+
+// Keep the full collection count off the paginated read path. Never expose
+// identifiers or metadata from a relationship the owner can no longer view.
+func (s *Server) unavailableFavorites(w http.ResponseWriter, r *http.Request) {
+	id, ok := publicPathID(w, r, "id")
+	if !ok {
+		return
+	}
+	ctx, claims := r.Context(), currentClaims(r)
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		writeError(w, 500, "failed to open favorites")
+		return
+	}
+	defer tx.Rollback(ctx)
+	deleting := r.Method == http.MethodDelete
+	if deleting {
+		if err = lockFavoriteStockQuotaTx(ctx, tx, claims.Subject); err != nil {
+			writeError(w, 500, "failed to lock favorites")
+			return
+		}
+	}
+	var collectionID int64
+	err = tx.QueryRow(ctx, `select id from favorite_collections where user_id=$1 and public_id=$2 for share`, claims.Subject, id).Scan(&collectionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "favorite collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, 500, "failed to load favorite collection")
+		return
+	}
+	query := `select item.id from favorite_collection_items item ` + favoriteTargetJoinsSQL + ` where item.collection_id=$1 and (route.public_id is null or (` + favoriteTargetVisibilitySQL("$2", "$3") + `) is not true)`
+	var count int64
+	if deleting {
+		tag, e := tx.Exec(ctx, `delete from favorite_collection_items where id in (`+query+`)`, collectionID, claims.Subject, favoriteClaimsModerator(claims))
+		count, err = tag.RowsAffected(), e
+		if err == nil && count > 0 {
+			err = enqueueRequestActivityTx(r, tx)
+		} else {
+			skipRequestActivity(r)
+		}
+	} else {
+		err = tx.QueryRow(ctx, `select count(*) from (`+query+`) unavailable`, collectionID, claims.Subject, favoriteClaimsModerator(claims)).Scan(&count)
+	}
+	if err != nil || tx.Commit(ctx) != nil {
+		writeError(w, 500, "failed to process unavailable favorites")
+		return
+	}
+	writeJSON(w, 200, map[string]int64{"count": count})
 }

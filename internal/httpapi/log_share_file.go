@@ -41,6 +41,8 @@ type logShareQueryRower interface {
 
 const eligibleLogShareSourceSQL = `status='active' and (scan_status in ('clean','trusted_generated') or (source in ('log_share','comment') and scan_status='pending'))`
 
+type permanentLogInputError struct{ error }
+
 type logSourceReader func(context.Context, string, int64, string) ([]byte, error)
 
 func prepareFileLogShare(ctx context.Context, db logShareQueryRower, readSource logSourceReader, ownerID int64, publicID string, commentScopeID *int64) (preparedFileLogShare, error) {
@@ -60,7 +62,7 @@ func (b *logExpansionBudget) prepareFileLogShare(ctx context.Context, db logShar
 		return p, errors.New("读取日志文件记录失败，请稍后重试")
 	}
 	if p.SourceSize <= 0 || p.SourceSize > maxLogSourceBytes {
-		return p, fmt.Errorf("文件超过 %d MiB 限制", maxLogSourceBytes>>20)
+		return p, permanentLogInputError{fmt.Errorf("文件超过 %d MiB 限制", maxLogSourceBytes>>20)}
 	}
 	_, err = readyLogShareForSource(ctx, db, ownerID, p.FileID, p.CommentScopeID)
 	if err == nil {
@@ -75,6 +77,9 @@ func (b *logExpansionBudget) prepareFileLogShare(ctx context.Context, db logShar
 		return p, err
 	}
 	p.Entries, p.Counts, err = b.sanitizeLogFile(p.Name, contentType, raw)
+	if err != nil {
+		return p, permanentLogInputError{err}
+	}
 	return p, err
 }
 

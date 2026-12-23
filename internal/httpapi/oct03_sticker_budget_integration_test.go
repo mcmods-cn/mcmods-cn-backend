@@ -113,10 +113,10 @@ func TestOCT03StickerConcurrentBudgetAdmissionAndBoundedPublicCatalogIntegration
 	if err := rows.Err(); err != nil || len(packs) != 3 {
 		t.Fatalf("pack facts=%v error=%v", packs, err)
 	}
-	files := make([]string, 8)
+	files := make([]string, 10)
 	for index := range files {
 		canvas := image.NewNRGBA(image.Rect(0, 0, 1, 1))
-		canvas.SetNRGBA(0, 0, color.NRGBA{R: uint8(index + 1), G: 50, B: 150, A: 255})
+		canvas.SetNRGBA(0, 0, color.NRGBA{R: uint8(min(index, 8) + 1), G: 50, B: 150, A: 255})
 		var raw bytes.Buffer
 		if err := png.Encode(&raw, canvas); err != nil {
 			t.Fatal(err)
@@ -127,12 +127,93 @@ func TestOCT03StickerConcurrentBudgetAdmissionAndBoundedPublicCatalogIntegration
 		f.store.mu.Lock()
 		f.store.objects[key] = test036Object{data: bytes.Clone(raw.Bytes()), contentType: "image/png", hash: hash}
 		f.store.mu.Unlock()
-		if err := f.db.QueryRow(f.ctx, `insert into oss_files(object_key,original_name,content_type,size_bytes,sha256,uploader_id,source,bucket,endpoint,region,status,scan_status)
-			values($1,'source.png','image/png',$2,$3,$4,'sticker-upload:oct03',$5,$6,$7,'active','clean') returning public_id`,
+		if err := f.db.QueryRow(f.ctx, `insert into oss_files(object_key,original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,uploader_id,source,bucket,endpoint,region,status,scan_status)
+			values($1,'source.png','image/png',$2,$2,$3,$3,$4,'sticker-upload:oct03',$5,$6,$7,'active','clean') returning public_id`,
 			key, raw.Len(), hash, claims.Subject, f.cfg.Bucket, f.cfg.Endpoint, f.cfg.Region).Scan(&files[index]); err != nil {
 			t.Fatal(err)
 		}
 	}
+	t.Run("registration and single-source consumption share the binding commit", func(t *testing.T) {
+		source := files[8]
+		create := func(code string) *httptest.ResponseRecorder {
+			return invoke(packs[2], stickerMutation{Code: code, ImageFileID: source, Status: "active", Translations: names}, f.server.createSticker)
+		}
+		if _, err := f.db.Exec(f.ctx, `create function w06_reject_sticker() returns trigger language plpgsql as $$begin raise exception 'test rollback';end$$;
+ create trigger reject_sticker before insert on sticker_translations for each row execute function w06_reject_sticker()`); err != nil {
+			t.Fatal(err)
+		}
+		if got := create("rollback"); got.Code != 500 || !strings.Contains(got.Body.String(), "translations") {
+			t.Fatalf("failed binding %d %s", got.Code, got.Body.String())
+		}
+		check := func(want int) {
+			t.Helper()
+			var bound, derived, active int
+			if err := f.db.QueryRow(f.ctx, `select (select count(*) from stickers),
+ (select count(*) from oss_files where source='sticker_derived' and status='active'),
+ (select count(*) from oss_files where public_id=$1 and status='active')`, source).Scan(&bound, &derived, &active); err != nil || bound != want || derived != want || active != 1-want {
+				t.Fatalf("bindings=%d active derivatives=%d source=%d err=%v", bound, derived, active, err)
+			}
+		}
+		check(0)
+		if _, err := f.db.Exec(f.ctx, `drop trigger reject_sticker on sticker_translations;drop function w06_reject_sticker()`); err != nil {
+			t.Fatal(err)
+		}
+		results := make(chan *httptest.ResponseRecorder, 2)
+		for _, code := range []string{"race_a", "race_b"} {
+			go func() { results <- create(code) }()
+		}
+		a, b := <-results, <-results
+		if b.Code == 201 {
+			a, b = b, a
+		}
+		if a.Code != 201 || (b.Code != 404 && b.Code != 409) {
+			t.Fatalf("one source statuses %d/%s %d/%s", a.Code, a.Body.String(), b.Code, b.Body.String())
+		}
+		check(1)
+		var winner string
+		if err := f.db.QueryRow(f.ctx, `select code from stickers`).Scan(&winner); err != nil {
+			t.Fatal(err)
+		}
+		// A second upload with identical bytes belongs only to this sticker.
+		var originalID int64
+		if err := f.db.QueryRow(f.ctx, `select image_file_id from stickers where code=$1`, winner).Scan(&originalID); err != nil {
+			t.Fatal(err)
+		}
+		replace := func() *httptest.ResponseRecorder {
+			return invoke(packs[2], stickerMutation{ImageFileID: files[9], Status: "disabled", Translations: names}, func(w http.ResponseWriter, r *http.Request) {
+				r.Method = http.MethodPut
+				r.SetPathValue("code", winner)
+				f.server.updateSticker(w, r)
+			})
+		}
+		if got := replace(); got.Code != 200 {
+			t.Fatalf("identical replacement %d %s", got.Code, got.Body.String())
+		}
+		var reused, consumed bool
+		if err := f.db.QueryRow(f.ctx, `select image_file_id=$1 and status='disabled',
+			(select status='deleted' from oss_files where public_id=$2) from stickers where code=$3`, originalID, files[9], winner).Scan(&reused, &consumed); err != nil || !reused || !consumed {
+			t.Fatalf("reuse=%t consumed=%t error=%v", reused, consumed, err)
+		}
+		if got := replace(); got.Code != 404 {
+			t.Fatalf("source replay %d %s", got.Code, got.Body.String())
+		}
+		check(1)
+		conflict := invoke(packs[2], nil, func(w http.ResponseWriter, r *http.Request) {
+			r.SetPathValue("code", packs[2])
+			f.server.deleteUnusedStickerPack(w, r)
+		})
+		if conflict.Code != 409 || !strings.Contains(conflict.Body.String(), `"remaining":1`) || !strings.Contains(conflict.Body.String(), `"referenced":0`) {
+			t.Fatalf("disabled sticker still occupies a slot: %d %s", conflict.Code, conflict.Body.String())
+		}
+		response := invoke(packs[2], nil, func(w http.ResponseWriter, r *http.Request) {
+			r.SetPathValue("code", winner)
+			f.server.deleteUnusedSticker(w, r)
+		})
+		if response.Code != 204 {
+			t.Fatalf("cleanup %d %s", response.Code, response.Body.String())
+		}
+	})
+	files = files[:8]
 	t.Run("global and per-pack limits fence concurrent image creates", func(t *testing.T) {
 		concurrent(t, len(files), func(index int) *httptest.ResponseRecorder {
 			return invoke(packs[index%2], stickerMutation{Code: fmt.Sprintf("oct03_sticker_%d", index), ImageFileID: files[index], Status: "active", Translations: names}, f.server.createSticker)
@@ -142,7 +223,7 @@ func TestOCT03StickerConcurrentBudgetAdmissionAndBoundedPublicCatalogIntegration
 			t.Fatalf("persisted catalog total/maxPack=%d/%d error=%v", total, maximum, err)
 		}
 	})
-	t.Run("public response is bounded and over-budget rows fail closed", func(t *testing.T) {
+	t.Run("public response is bounded and over-budget rows have resumable pages", func(t *testing.T) {
 		read := func() *httptest.ResponseRecorder {
 			w := httptest.NewRecorder()
 			f.server.publicStickerCatalog(w, httptest.NewRequest(http.MethodGet, "/api/v1/stickers?locale=en-US", nil).WithContext(f.ctx))
@@ -173,9 +254,44 @@ func TestOCT03StickerConcurrentBudgetAdmissionAndBoundedPublicCatalogIntegration
 			t.Fatalf("public catalog count=%d packs=%d", count, len(envelope.Data.Packs))
 		}
 		f.server.cfg.Sticker.MaxCatalogItems = 2
-		bad := read()
-		if bad.Code != http.StatusInternalServerError || strings.Contains(bad.Body.String(), "imageURL") {
-			t.Fatalf("over-budget public response must be failure without a partial catalog: %d %s", bad.Code, bad.Body.String())
+		first := read()
+		if first.Code != 200 || !strings.Contains(first.Body.String(), `"truncated":true`) {
+			t.Fatalf("bounded continuation %d %s", first.Code, first.Body.String())
+		}
+		type page struct {
+			Packs []struct {
+				Stickers []struct {
+					Code string `json:"code"`
+				} `json:"stickers"`
+			} `json:"packs"`
+			Next string `json:"nextCursor"`
+		}
+		seen := map[string]bool{}
+		for i := 0; i < 2; i++ {
+			p := decodeTEST022Data[page](t, first.Body.Bytes())
+			n := 0
+			for _, pack := range p.Packs {
+				for _, item := range pack.Stickers {
+					if seen[item.Code] {
+						t.Fatalf("duplicate sticker %s", item.Code)
+					}
+					seen[item.Code] = true
+					n++
+				}
+			}
+			if n != 2-i || (i == 0) != (p.Next != "") {
+				t.Fatalf("page %d count=%d next=%s", i, n, p.Next)
+			}
+			if i == 0 {
+				first = httptest.NewRecorder()
+				f.server.publicStickerCatalog(first, httptest.NewRequest("GET", "/api/v1/stickers?locale=en-US&cursor="+p.Next, nil).WithContext(f.ctx))
+			}
+		}
+		f.server.cfg.Sticker.MaxPacks = 1
+		admin := httptest.NewRecorder()
+		f.server.adminStickerCatalog(admin, httptest.NewRequest("GET", "/api/v1/admin/stickers", nil).WithContext(f.ctx))
+		if admin.Code != 200 || !strings.Contains(admin.Body.String(), `"excessPacks":2`) || !strings.Contains(admin.Body.String(), `"excessItems":1`) {
+			t.Fatalf("over-capacity admin %s", admin.Body.String())
 		}
 	})
 }

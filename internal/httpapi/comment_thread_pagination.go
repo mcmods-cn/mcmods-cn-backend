@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"time"
 
 	"mcmods-cn-backend/internal/security"
@@ -23,6 +24,7 @@ type commentThreadPageRow struct {
 }
 
 type commentThreadPageResponse struct {
+	scanned       *commentThreadPageRow
 	Items         []commentResponse `json:"items"`
 	FocusID       string            `json:"focusId"`
 	Target        commentTargetInfo `json:"target"`
@@ -122,9 +124,7 @@ func (s *Server) loadCommentThreadPage(
 	}
 	selectedIDs := make([]int64, 0, len(ancestorIDs)+len(replyRows)+1)
 	selectedIDs = append(selectedIDs, ancestorIDs...)
-	if cursor == nil {
-		selectedIDs = append(selectedIDs, visible.ID)
-	}
+	selectedIDs = append(selectedIDs, visible.ID)
 	for _, row := range replyRows {
 		selectedIDs = append(selectedIDs, row.id)
 	}
@@ -144,10 +144,13 @@ func (s *Server) loadCommentThreadPage(
 			actualAncestorCount++
 		}
 	}
+	focus, ok := byNumericID[visible.ID]
+	if !ok {
+		return commentThreadPageResponse{}, 0, nil, false, pgx.ErrNoRows
+	}
 	if cursor == nil {
-		focus, ok := byNumericID[visible.ID]
-		if !ok {
-			return commentThreadPageResponse{}, 0, nil, false, errors.New("visible focus comment disappeared")
+		if focus.Depth > actualAncestorCount {
+			pathTruncated = true
 		}
 		// The branch-level cursor owns this reply page. Per-node reply cursors
 		// remain available for every other node in the returned neighborhood.
@@ -161,8 +164,12 @@ func (s *Server) loadCommentThreadPage(
 			actualReplyRows = append(actualReplyRows, row)
 		}
 	}
+	var scanned *commentThreadPageRow
+	if len(replyRows) > 0 {
+		scanned = &replyRows[len(replyRows)-1]
+	}
 	return commentThreadPageResponse{
-		Items: ordered, FocusID: focusPublicID, Target: visible.Target, PathTruncated: pathTruncated,
+		scanned: scanned, Items: ordered, FocusID: focusPublicID, Target: visible.Target, PathTruncated: pathTruncated,
 	}, actualAncestorCount, actualReplyRows, hasMore, nil
 }
 
@@ -176,38 +183,73 @@ func marshalBoundedCommentThreadResponse(
 	sourceHasMore bool,
 	cursorScope string,
 ) ([]byte, error) {
-	childrenTrimmed := false
-	for {
-		hasMore := sourceHasMore || childrenTrimmed
-		response.NextCursor = ""
-		if hasMore {
-			if len(childRows) == 0 {
-				return nil, errCommentThreadResponseBudget
-			}
-			last := childRows[len(childRows)-1]
-			response.NextCursor = encodeCommentReplyPageCursor(commentReplyPageCursor{
-				Version: commentPageCursorVersion, Scope: cursorScope, CreatedAt: last.createdAt, ID: last.id,
-			})
-		}
-		payload, err := json.Marshal(apiResponse{Data: response})
-		if err != nil {
-			return nil, err
-		}
-		if len(payload) <= maxCommentThreadResponseBytes {
-			return payload, nil
-		}
-		if len(childRows) > 1 {
-			childRows = childRows[:len(childRows)-1]
-			response.Items = response.Items[:len(response.Items)-1]
-			childrenTrimmed = true
-			continue
-		}
-		if ancestorCount > 0 {
-			response.Items = response.Items[1:]
-			ancestorCount--
-			response.PathTruncated = true
-			continue
-		}
+	all := response.Items
+	if len(childRows)+ancestorCount > len(all) {
 		return nil, errCommentThreadResponseBudget
 	}
+	base := len(all) - len(childRows)
+	response.Items = []commentResponse{}
+	response.NextCursor = ""
+	fixed, err := json.Marshal(apiResponse{Data: response})
+	if err != nil {
+		return nil, err
+	}
+	if len(fixed) > maxCommentThreadResponseBytes {
+		return nil, errCommentThreadResponseBudget
+	}
+	sizes, err := jsonArrayPrefixSizes(all)
+	if err != nil {
+		return nil, err
+	}
+	cursorFor := func(n int) string {
+		if n == len(childRows) && !sourceHasMore {
+			return ""
+		}
+		var last commentThreadPageRow
+		if n == len(childRows) && response.scanned != nil {
+			last = *response.scanned
+		} else if n > 0 {
+			last = childRows[n-1]
+		} else {
+			return ""
+		}
+		return encodeCommentReplyPageCursor(commentReplyPageCursor{Version: commentPageCursorVersion, Scope: cursorScope, CreatedAt: last.createdAt, ID: last.id})
+	}
+	// A vanished batch still advances over the scanned rows. Only a real
+	// reply must fit when there is one to send.
+	minimum := min(1, len(childRows))
+	n := largestJSONPrefix(sizes, maxCommentThreadResponseBytes-len(fixed)) - base
+	n = max(n, minimum)
+	start := 0
+	for {
+		response.NextCursor = cursorFor(n)
+		size := len(fixed) + len(response.NextCursor) + sizes.bytes(start, base+n)
+		if start > 0 && !response.PathTruncated {
+			size--
+		} // true is shorter than false
+		if size <= maxCommentThreadResponseBytes {
+			break
+		}
+		if n > minimum {
+			n--
+			continue
+		}
+		if start == ancestorCount {
+			return nil, errCommentThreadResponseBudget
+		}
+		start++
+	}
+	response.PathTruncated = response.PathTruncated || start > 0
+	response.Items = all[start : base+n]
+	if response.Items == nil {
+		response.Items = []commentResponse{}
+	}
+	payload, err := json.Marshal(apiResponse{Data: response})
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > maxCommentThreadResponseBytes {
+		return nil, errCommentThreadResponseBudget
+	}
+	return payload, nil
 }

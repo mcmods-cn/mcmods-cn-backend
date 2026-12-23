@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,10 +19,9 @@ import (
 )
 
 var allowedCommentReactions = stringSet("thumbs_up", "thumbs_down", "laugh", "hooray", "confused", "heart", "rocket", "eyes")
-var commentMarkdownLinkPattern = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]+\)`)
-var commentHTMLTagPattern = regexp.MustCompile(`<[^>]+>`)
 
 const (
+	maxCommentDepth           = 256
 	maxCommentMarkdownRunes   = 10_000
 	commentIdempotencyLockSQL = `select pg_advisory_xact_lock(
 		hashtextextended($1::text,0))`
@@ -130,7 +128,7 @@ func (request createCommentRequest) key(header string) string {
 }
 
 func (request createCommentRequest) watchOnly() bool {
-	return strings.TrimSpace(request.ParentID) != "" && isPureCY(request.Body)
+	return len(request.AttachmentFileIDs) == 0 && strings.TrimSpace(request.ParentID) != "" && isPureCY(request.Body)
 }
 
 type updateCommentRequest struct {
@@ -260,6 +258,10 @@ func (s *Server) commentFloor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items, err := s.queryCommentItems(r.Context(), []int64{commentID}, false, 0, claims)
+	if err == nil && len(items) == 0 {
+		writeError(w, 404, "该楼层不存在或当前不可见")
+		return
+	}
 	if err != nil || len(items) != 1 {
 		writeError(w, http.StatusInternalServerError, "读取楼层失败")
 		return
@@ -292,7 +294,17 @@ func (s *Server) listTargetComments(w http.ResponseWriter, r *http.Request, targ
 			return
 		}
 	}
-	query, args := buildCommentRootPageQuery(target, claims.Subject, limit, sortName, cursor)
+	viewerID := claims.Subject
+	adjustReplies := false
+	if viewerID > 0 && sortName == "replies" {
+		var blocked bool
+		if err = s.db.QueryRow(r.Context(), `select exists(select 1 from user_blocks where blocker_id=$1)`, viewerID).Scan(&blocked); err != nil {
+			writeError(w, 500, "failed to check comment visibility")
+			return
+		}
+		adjustReplies = blocked
+	}
+	query, args := buildCommentRootPageQuery(target, viewerID, limit, sortName, cursor, adjustReplies)
 	rows, err := s.db.Query(r.Context(), query, args...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取评论失败")
@@ -421,6 +433,10 @@ func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target co
 	if antiAbuseModerationRequired(r) {
 		request.Status = "pending"
 	}
+	if request.ParentID != "" && len(request.AttachmentFileIDs) > 0 && isPureCY(request.Body) {
+		writeAPIError(w, 400, "COMMENT_WATCH_ATTACHMENTS", "插眼不会发布附件，请保留草稿并修改正文，或移除附件后插眼", 0, nil)
+		return
+	}
 	if request.watchOnly() {
 		// “CY” is a private watch command rather than a public comment action.
 		if !claimsAllow(claims, "comment.watch") {
@@ -428,7 +444,7 @@ func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target co
 			return
 		}
 		skipRequestActivity(r)
-		commentID, err := s.commentIDForTarget(r.Context(), request.ParentID, target)
+		commentID, err := s.commentIDForTarget(r.Context(), request.ParentID, target, claims.Subject)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "回复目标不存在")
 			return
@@ -492,6 +508,10 @@ func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target co
 		return
 	}
 	inserted, err := insertCommentTree(r.Context(), tx, target, claims.Subject, request)
+	if errors.Is(err, errCommentDepth) {
+		writeAPIError(w, 409, "COMMENT_DEPTH_LIMIT", "回复已达 256 层，请返回上层评论回复", 0, map[string]int{"maxDepth": maxCommentDepth})
+		return
+	}
 	if errors.Is(err, pgx.ErrNoRows) && request.ParentID != "" {
 		writeError(w, http.StatusBadRequest, "回复目标不存在")
 		return
@@ -571,6 +591,8 @@ func commentIdempotencyLockKey(userID int64, idempotencyKey string) string {
 	return fmt.Sprintf("comment-idempotency:%d:%s", userID, idempotencyKey)
 }
 
+var errCommentDepth = errors.New("maximum comment depth reached")
+
 func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo, authorID int64, request createCommentRequest) (insertedCommentTree, error) {
 	var inserted insertedCommentTree
 	err := tx.QueryRow(ctx, `with parent as materialized (
@@ -579,7 +601,7 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 			where $5::text<>'' and comment.public_id=$5::text
 			  and comment.target_type=$1::text and comment.target_id=$2::bigint
 			  and comment.target_version_id is not distinct from $3::bigint
-			  and comment.status='published'
+			  and comment.status='published' and not exists(select 1 from user_blocks b where b.blocker_id=$4 and b.blocked_id=comment.author_id)
 			for update
 		), floor_counter as (
 			insert into comment_floor_counters(target_type,target_id,target_version_key,last_floor)
@@ -596,7 +618,7 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 				$6::text,$7::text,$8::text,$9
  from (values (1)) seed(value)
 			left join parent on true
-			where $5::text='' or parent.id is not null
+			where $5::text='' or (parent.id is not null and parent.depth<=$10)
 			returning id,public_id,parent_id,root_id,depth
 		), inserted_path as (
 			insert into comment_closure(ancestor_id,descendant_id,depth)
@@ -609,20 +631,25 @@ func insertCommentTree(ctx context.Context, tx pgx.Tx, target commentTargetInfo,
 		select inserted.id,inserted.public_id,inserted.parent_id,inserted.root_id,inserted.depth,
 			coalesce(parent.author_id,0)
 		from inserted_comment inserted
-		left join parent on parent.id=inserted.parent_id`,
-		target.Type, target.InternalID, target.VersionID, authorID, request.ParentID, request.Body, request.IdempotencyKey, request.Status, request.digest()).
+		left join parent on parent.id=inserted.parent_id
+        union all select 0,''::text,null::bigint,null::bigint,depth,0 from parent where depth>$10`,
+		target.Type, target.InternalID, target.VersionID, authorID, request.ParentID, request.Body, request.IdempotencyKey, request.Status, request.digest(), maxCommentDepth).
 		Scan(&inserted.ID, &inserted.PublicID, &inserted.ParentID, &inserted.RootID, &inserted.Depth, &inserted.DirectRecipientID)
+	if err == nil && inserted.Depth > maxCommentDepth {
+		return inserted, errCommentDepth
+	}
 	return inserted, err
 }
 
 func recordCommentWatchReplies(ctx context.Context, tx pgx.Tx, parentID, commentID, authorID int64) ([]pendingWatchNotification, error) {
 	rows, err := tx.Query(ctx, `with relevant as materialized (
-			select watch.id
+			select watch.id,path.depth
 			from comment_watches watch
 			join comment_closure path on path.ancestor_id=watch.comment_id
 			where path.descendant_id=$1::bigint and watch.status='active' and watch.user_id<>$3::bigint
 			  and not exists(select 1 from user_blocks block
 				where block.blocker_id=watch.user_id and block.blocked_id=$3::bigint)
+            order by watch.id for update of watch
 		), inserted_replies as (
 			insert into comment_watch_replies(watch_id,comment_id)
 			select relevant.id,$2::bigint from relevant
@@ -638,7 +665,7 @@ func recordCommentWatchReplies(ctx context.Context, tx pgx.Tx, parentID, comment
 			returning watch.id,watch.user_id,
 				(watch.muted_forever or (watch.muted_until is not null and watch.muted_until>now())) muted
 		)
-		select id,user_id,muted from updated_watches`,
+		select u.id,u.user_id,u.muted from updated_watches u join relevant r using(id) order by r.depth,u.id`,
 		parentID, commentID, authorID)
 	if err != nil {
 		return nil, err
@@ -676,13 +703,21 @@ func (s *Server) commentThread(w http.ResponseWriter, r *http.Request) {
 	page, ancestorCount, replyRows, hasMore, err := s.loadCommentThreadPage(
 		r.Context(), visible, focusPublicID, claims, cursor,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "评论不存在或当前不可见")
+		return
+	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取评论失败")
+		writeError(w, 500, "读取评论失败")
 		return
 	}
 	payload, err := marshalBoundedCommentThreadResponse(page, ancestorCount, replyRows, hasMore, scope)
+	if err != nil && !errors.Is(err, errCommentThreadResponseBudget) {
+		writeError(w, 500, "编码评论失败")
+		return
+	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "评论分支响应超过安全上限")
+		writeAPIError(w, 413, "COMMENT_THREAD_RESPONSE_BUDGET", "评论分支响应超过安全上限", 0, nil)
 		return
 	}
 	writeJSONBytes(w, http.StatusOK, payload)
@@ -763,12 +798,12 @@ func (s *Server) commentItem(w http.ResponseWriter, r *http.Request) {
 	}
 	publicID := strings.ToLower(strings.TrimSpace(r.PathValue("commentId")))
 	var commentID, authorID int64
-	var projectID, targetKind, previousBody string
+	var projectID, targetKind string
 	var targetAuthorID int64
-	if err := s.db.QueryRow(r.Context(), `select comment.id,comment.author_id,comment.body,
+	if err := s.db.QueryRow(r.Context(), `select comment.id,comment.author_id,
 		`+commentOwnershipFieldsSQL+`
 		`+commentOwnershipJoinSQL+`
-		where comment.id=$1`, visible.ID).Scan(&commentID, &authorID, &previousBody, &projectID, &targetAuthorID, &targetKind); err != nil {
+		where comment.id=$1`, visible.ID).Scan(&commentID, &authorID, &projectID, &targetAuthorID, &targetKind); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "评论不存在")
 		} else {
@@ -854,14 +889,26 @@ func (s *Server) commentItem(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := tx.Exec(r.Context(), `update comments set body='',status='deleted',deleted_at=now(),
 			pinned_at=null,pinned_by=null,updated_at=now()
-			where id=$1 and status<>'deleted'
+			where id=$1 and status='published'
 			and not exists(select 1 from community_posts where accepted_comment_id=$1)`, commentID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "删除评论失败")
 			return
 		}
 		if result.RowsAffected() == 0 {
-			writeError(w, http.StatusConflict, "已选为最佳回答的评论不能删除")
+			var current string
+			err = tx.QueryRow(r.Context(), `select status from comments where id=$1 for update`, commentID).Scan(&current)
+			switch {
+			case err != nil && !errors.Is(err, pgx.ErrNoRows):
+				writeError(w, 500, "读取评论失败")
+			case current == "deleted":
+				skipRequestActivity(r)
+				writeJSON(w, 200, map[string]bool{"deleted": true})
+			case current == "published":
+				writeError(w, http.StatusConflict, "已选为最佳回答的评论不能删除")
+			default:
+				writeError(w, 404, "评论不存在或当前不可见")
+			}
 			return
 		}
 		if _, err = tx.Exec(r.Context(), `delete from comment_log_bindings where comment_id=$1`, commentID); err != nil {
@@ -963,25 +1010,32 @@ func (s *Server) commentPin(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	pinned := r.Method == http.MethodPut
-	tag, err := tx.Exec(r.Context(), `update comments set pinned_at=case when $2 then now() end,
-		pinned_by=case when $2 then $3::bigint end,updated_at=now()
-		where id=$1 and status='published'`, commentID, pinned, claims.Subject)
+	var pinnedAt *time.Time
+	var updatedAt time.Time
+	err = tx.QueryRow(r.Context(), `select pinned_at,updated_at from comments where id=$1 and status='published' and parent_id is null for update`, commentID).Scan(&pinnedAt, &updatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 409, "评论状态已变化")
+		return
+	}
 	if err != nil {
-		if pinned {
-			writeError(w, http.StatusInternalServerError, "置顶评论失败")
-		} else {
-			writeError(w, http.StatusInternalServerError, "取消置顶失败")
+		writeError(w, 500, "读取评论置顶失败")
+		return
+	}
+	if (pinnedAt != nil) != pinned {
+		err = tx.QueryRow(r.Context(), `update comments set pinned_at=case when $2 then clock_timestamp() end,
+            pinned_by=case when $2 then $3::bigint end,updated_at=clock_timestamp()
+            where id=$1 returning pinned_at,updated_at`, commentID, pinned, claims.Subject).Scan(&pinnedAt, &updatedAt)
+		if err != nil {
+			writeError(w, 500, "更新评论置顶失败")
+			return
 		}
-		return
-	}
-	if tag.RowsAffected() != 1 {
-		writeError(w, http.StatusConflict, "评论状态已变化")
-		return
-	}
-	annotateActivity(r, activity.ActionEdit, activity.ObjectComment, publicID, 0)
-	if err = enqueueRequestActivityTx(r, tx); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist comment interaction activity")
-		return
+		annotateActivity(r, activity.ActionEdit, activity.ObjectComment, publicID, 0)
+		if err = enqueueRequestActivityTx(r, tx); err != nil {
+			writeError(w, 500, "failed to persist comment interaction activity")
+			return
+		}
+	} else {
+		skipRequestActivity(r)
 	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "更新评论置顶失败")
@@ -989,10 +1043,10 @@ func (s *Server) commentPin(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.queryCommentItems(r.Context(), []int64{commentID}, false, 0, claims)
 	if err != nil || len(items) == 0 {
-		writeError(w, http.StatusInternalServerError, "读取评论失败")
+		writeJSON(w, 200, map[string]any{"id": publicID, "pinned": pinned, "pinnedAt": pinnedAt, "updatedAt": updatedAt})
 		return
 	}
-	writeJSON(w, http.StatusOK, items[0])
+	writeJSON(w, 200, items[0])
 }
 
 func (s *Server) commentReaction(w http.ResponseWriter, r *http.Request) {
@@ -1007,11 +1061,13 @@ func (s *Server) commentReaction(w http.ResponseWriter, r *http.Request) {
 	}
 	commentID := visible.ID
 	reaction := strings.TrimSpace(r.URL.Query().Get("reaction"))
-	if r.Method == http.MethodPut {
+	if r.Method == http.MethodPut && r.Body != nil && r.ContentLength != 0 {
 		var request reactToCommentRequest
-		if decodeJSON(r, &request) == nil && strings.TrimSpace(request.Reaction) != "" {
-			reaction = strings.TrimSpace(request.Reaction)
+		if decodeJSON(r, &request) != nil || r.URL.Query().Has("reaction") {
+			writeError(w, 400, "请仅通过一种方式提交有效表态")
+			return
 		}
+		reaction = strings.TrimSpace(request.Reaction)
 	}
 	if !allowedCommentReactions[reaction] {
 		writeError(w, http.StatusBadRequest, "表态类型不正确")
@@ -1118,7 +1174,7 @@ func (s *Server) myCommentWatches(w http.ResponseWriter, r *http.Request) {
 	case "", "all":
 		filter = "all"
 	case "unread":
-	case "muted":
+	case "muted", "unavailable":
 	default:
 		writeError(w, http.StatusBadRequest, "插眼筛选方式不正确")
 		return
@@ -1143,12 +1199,6 @@ func (s *Server) myCommentWatches(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	query, args := buildCommentWatchPageQuery(claims.Subject, limit, filter, sortName, cursor)
-	rows, err := s.db.Query(r.Context(), query, args...)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取我的插眼失败")
-		return
-	}
 	type watchRow struct {
 		id, commentID, targetID        int64
 		publicID, targetType           string
@@ -1159,35 +1209,72 @@ func (s *Server) myCommentWatches(w http.ResponseWriter, r *http.Request) {
 		createdAt, lastActivityAt      time.Time
 	}
 	values := make([]watchRow, 0, limit+1)
-	for rows.Next() {
-		var value watchRow
-		if err = rows.Scan(&value.id, &value.publicID, &value.commentID, &value.mutedUntil, &value.mutedForever,
-			&value.unreadCount, &value.watchedReplyCount, &value.createdAt, &value.lastActivityAt,
-			&value.targetType, &value.targetID, &value.targetVersionID); err != nil {
-			rows.Close()
+	targetsByIdentity := make(map[commentTargetIdentity]commentTargetInfo)
+	cursorFor := func(row watchRow) *commentWatchPageCursor {
+		return &commentWatchPageCursor{Version: commentPageCursorVersion, Scope: scope, Sort: sortName, UnreadCount: row.unreadCount, LastActivityAt: row.lastActivityAt, CreatedAt: row.createdAt, ID: row.id}
+	}
+	// Body-free probes stop at the account quota. Only hydrate the selected
+	// page after both comment and target visibility have been checked.
+	const batchSize = 101
+	for scanned := 0; scanned < maxActiveCommentWatches && len(values) <= limit; {
+		query, args := buildCommentWatchPageQuery(claims.Subject, batchSize-1, filter, sortName, cursor)
+		rows, err := s.db.Query(r.Context(), query, args...)
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, "读取我的插眼失败")
 			return
 		}
-		values = append(values, value)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取我的插眼失败")
-		return
+		batch := make([]watchRow, 0, batchSize)
+		for rows.Next() {
+			var value watchRow
+			if err = rows.Scan(&value.id, &value.publicID, &value.commentID, &value.mutedUntil, &value.mutedForever,
+				&value.unreadCount, &value.watchedReplyCount, &value.createdAt, &value.lastActivityAt,
+				&value.targetType, &value.targetID, &value.targetVersionID); err != nil {
+				rows.Close()
+				writeError(w, http.StatusInternalServerError, "读取我的插眼失败")
+				return
+			}
+			batch = append(batch, value)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "读取我的插眼失败")
+			return
+		}
+		keys := make([]commentTargetIdentity, 0, len(batch))
+		for _, row := range batch {
+			if row.commentID != 0 {
+				keys = append(keys, newCommentTargetIdentity(row.targetType, row.targetID, row.targetVersionID))
+			}
+		}
+		targets, err := s.queryCommentTargetsByInternal(r.Context(), keys, claims)
+		if err != nil {
+			writeError(w, 500, "读取插眼目标失败")
+			return
+		}
+		for _, row := range batch {
+			identity := newCommentTargetIdentity(row.targetType, row.targetID, row.targetVersionID)
+			target, found := targets[identity]
+			if (row.commentID == 0 || !found) != (filter == "unavailable") {
+				continue
+			}
+			values = append(values, row)
+			if filter != "unavailable" {
+				targetsByIdentity[identity] = target
+			}
+			if len(values) > limit {
+				break
+			}
+		}
+		scanned += len(batch)
+		if len(batch) < batchSize {
+			break
+		}
+		cursor = cursorFor(batch[len(batch)-1])
 	}
 	hasMore := len(values) > limit
 	if hasMore {
 		values = values[:limit]
-	}
-	targetIdentities := make([]commentTargetIdentity, 0, len(values))
-	for _, value := range values {
-		targetIdentities = append(targetIdentities, newCommentTargetIdentity(value.targetType, value.targetID, value.targetVersionID))
-	}
-	targetsByIdentity, err := s.queryCommentTargetsByInternal(r.Context(), targetIdentities, claims)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取插眼目标失败")
-		return
 	}
 	commentIDs := make([]int64, 0, len(values))
 	for _, value := range values {
@@ -1205,15 +1292,13 @@ func (s *Server) myCommentWatches(w http.ResponseWriter, r *http.Request) {
 	for _, comment := range comments {
 		commentsByID[comment.internalID] = comment
 	}
-	items := make([]commentWatchListItem, 0, len(values))
+	items := make([]any, 0, len(values))
 	for _, value := range values {
 		identity := newCommentTargetIdentity(value.targetType, value.targetID, value.targetVersionID)
 		target, visible := targetsByIdentity[identity]
-		if !visible {
-			continue
-		}
-		comment, visible := commentsByID[value.commentID]
-		if !visible {
+		comment, found := commentsByID[value.commentID]
+		if !visible || !found {
+			items = append(items, map[string]any{"id": value.publicID, "unavailable": true})
 			continue
 		}
 		items = append(items, commentWatchListItem{
@@ -1224,11 +1309,7 @@ func (s *Server) myCommentWatches(w http.ResponseWriter, r *http.Request) {
 	}
 	nextCursor := ""
 	if hasMore && len(values) > 0 {
-		last := values[len(values)-1]
-		nextCursor = encodeCommentWatchPageCursor(commentWatchPageCursor{
-			Version: commentPageCursorVersion, Scope: scope, Sort: sortName, UnreadCount: last.unreadCount,
-			LastActivityAt: last.lastActivityAt, CreatedAt: last.createdAt, ID: last.id,
-		})
+		nextCursor = encodeCommentWatchPageCursor(*cursorFor(values[len(values)-1]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nextCursor})
 }
@@ -1256,4 +1337,39 @@ func requestKey(r *http.Request, body string) (string, error) {
 		return "", errors.New("invalid Idempotency-Key")
 	}
 	return header, nil
+}
+
+// Cancellation only needs the owner's watch identity. An explicit list lets
+// clients release unavailable subscriptions without learning the target IDs.
+func (s *Server) cancelCommentWatches(w http.ResponseWriter, r *http.Request) {
+	skipRequestActivity(r)
+	claims := currentClaims(r)
+	if !claimsAllow(claims, "comment.watch") {
+		writeError(w, 403, "无权管理评论插眼")
+		return
+	}
+	var request struct {
+		IDs []string `json:"watchIds"`
+	}
+	if r.Method == http.MethodDelete {
+		request.IDs = []string{r.PathValue("watchId")}
+	} else if decodeJSON(r, &request) != nil || len(request.IDs) == 0 || len(request.IDs) > 100 {
+		writeError(w, 400, "请选择 1 到 100 条插眼记录")
+		return
+	}
+	for _, id := range request.IDs {
+		if !validCatalogPublicID(id) {
+			writeError(w, 400, "插眼标识无效")
+			return
+		}
+	}
+	tag, err := s.db.Exec(r.Context(), `with selected as materialized (
+        select id from comment_watches where user_id=$1 and public_id=any($2::text[]) and status='active' order by id for update
+    ) update comment_watches set status='cancelled',cancelled_at=now(),muted_until=null,muted_forever=false,updated_at=now()
+    where id in(select id from selected)`, claims.Subject, request.IDs)
+	if err != nil {
+		writeError(w, 500, "取消插眼失败")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"cancelled": tag.RowsAffected()})
 }

@@ -703,6 +703,23 @@ func TestTEST038TransactionalCommentDeliveryPreservesMutedBlockedAndRecipientDed
 	}
 	reply := f.comment(t, f.editor, f.modCode, "delivery-policy-normal", "one intent per recipient", child.ID)
 	assertIntents(reply.ID, 1, 1)
+	var delayed notificationEvent
+	var chosen string
+	if err := f.db.QueryRow(f.ctx, `select o.payload,w.public_id from nats_outbox o join comment_watches w on w.id=(o.payload->>'watchId')::bigint where o.payload->'data'->>'commentId'=$1 and o.payload->>'kind'='comment_watch_reply'`, reply.ID).Scan(&delayed, &chosen); err != nil || chosen != watches[1].ID {
+		t.Fatalf("nearest watch=%s expected %s, err=%v", chosen, watches[1].ID, err)
+	}
+	assertAllowed := func(want bool) {
+		t.Helper()
+		tx, err := f.db.Begin(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(f.ctx)
+		if ok, err := commentNotificationRecipientAllowedTx(f.ctx, tx, delayed); err != nil || ok != want {
+			t.Fatalf("delayed delivery=%t want=%t err=%v", ok, want, err)
+		}
+	}
+	assertAllowed(true)
 	var unread int
 	if err := f.db.QueryRow(f.ctx, "select sum(unread_count) from comment_watches where user_id=$1", f.userIDs[f.denied]).Scan(&unread); err != nil || unread != 2 {
 		t.Fatalf("two watched ancestors unread=%d error=%v", unread, err)
@@ -710,6 +727,7 @@ func TestTEST038TransactionalCommentDeliveryPreservesMutedBlockedAndRecipientDed
 	for _, watch := range watches {
 		f.require(t, f.denied, http.MethodPatch, "/api/v1/comment-watches/"+watch.ID, map[string]any{"mute": "forever"}, 200)
 	}
+	assertAllowed(false)
 	reply = f.comment(t, f.editor, f.modCode, "delivery-policy-muted", "muted reply remains tracked", child.ID)
 	assertIntents(reply.ID, 1, 0)
 	if err := f.db.QueryRow(f.ctx, "select sum(unread_count) from comment_watches where user_id=$1", f.userIDs[f.denied]).Scan(&unread); err != nil || unread != 4 {
@@ -726,4 +744,22 @@ func TestTEST038TransactionalCommentDeliveryPreservesMutedBlockedAndRecipientDed
 	if err := f.db.QueryRow(f.ctx, "select sum(unread_count) from comment_watches where user_id=$1", f.userIDs[f.denied]).Scan(&unread); err != nil || unread != 4 {
 		t.Fatalf("blocked watches changed unread=%d error=%v", unread, err)
 	}
+	var commentID int64
+	if err := f.db.QueryRow(f.ctx, "select id from comments where public_id=$1", child.ID).Scan(&commentID); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := f.server.queryCommentWatch(f.ctx, f.userIDs[f.denied], commentID); err != nil || state.UnreadCount != 0 {
+		t.Fatalf("blocked unread=%+v err=%v", state, err)
+	}
+	if _, err := f.db.Exec(f.ctx, "delete from user_blocks where blocker_id=$1", f.userIDs[f.denied]); err != nil {
+		t.Fatal(err)
+	}
+	assertAllowed(true)
+	f.require(t, f.denied, http.MethodDelete, "/api/v1/comment-watches/"+chosen, nil, 200)
+	assertAllowed(false)
+	restarted := decodeTEST022Data[commentWatchState](t, f.require(t, f.denied, http.MethodPut, "/api/v1/comments/"+child.ID+"/watch", nil, 200))
+	if restarted.ID == chosen || restarted.UnreadCount != 0 {
+		t.Fatalf("stale generation %+v", restarted)
+	}
+	assertAllowed(false)
 }

@@ -81,6 +81,49 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, taskCode, eventType, aggregateTyp
 	return eventID, err
 }
 
+// OutboxEntry identifies one event in a batch for the same task and aggregate type.
+type OutboxEntry struct {
+	EventType, AggregateID string
+	Payload                any
+}
+
+// EnqueueBatchTx preserves independent delivery, tracing and replay identities.
+func EnqueueBatchTx(ctx context.Context, tx pgx.Tx, taskCode, aggregateType string, events []OutboxEntry) error {
+	if tx == nil || taskCode == "" || aggregateType == "" {
+		return errors.New("outbox batch identity is incomplete")
+	}
+	for len(events) > 0 {
+		n := min(512, len(events))
+		ids, types, keys, payloads := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+		for i, e := range events[:n] {
+			if e.EventType == "" || e.AggregateID == "" {
+				return errors.New("outbox event identity is incomplete")
+			}
+			raw, err := json.Marshal(e.Payload)
+			if err != nil {
+				return err
+			}
+			id, err := NewID()
+			if err != nil {
+				return err
+			}
+			ids[i], types[i], keys[i], payloads[i] = id, e.EventType, e.AggregateID, string(raw)
+		}
+		tag, err := tx.Exec(ctx, `insert into nats_outbox(
+            event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at,operation_id,delivery_id)
+            select id,kind,1,$5,$6,agg,$7,body::jsonb,now(),'pending',now(),gen_random_uuid()::text,gen_random_uuid()::text
+            from unnest($1::text[],$2::text[],$3::text[],$4::text[]) e(id,kind,agg,body)`, ids, types, keys, payloads, taskCode, aggregateType, diagnostic.From(ctx).ID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != int64(n) {
+			return errors.New("incomplete outbox batch")
+		}
+		events = events[n:]
+	}
+	return nil
+}
+
 func NewOutboxDispatcher(db *pgxpool.Pool, client *Client) *OutboxDispatcher {
 	id, err := NewID()
 	return &OutboxDispatcher{db: db, queue: client, idErr: err, workerID: "dispatcher-" + id, lease: 5 * time.Minute, active: make(map[string]int)}

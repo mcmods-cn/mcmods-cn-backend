@@ -152,6 +152,50 @@ func TestCommentTargetBatchAllBranchesCompileAgainstFullSchemaIntegration(t *tes
 		}
 	}
 	t.Logf("watch page database queries: one=%d hundred=%d", oneQueries, hundredQueries)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	fanout := make([]pendingWatchNotification, 0, 1030)
+	for i := int64(1); i <= 513; i++ {
+		fanout = append(fanout, pendingWatchNotification{RecipientID: i, WatchID: i}, pendingWatchNotification{RecipientID: i, WatchID: i + 1000})
+	}
+	counter.queries.Store(0)
+	if err = enqueueCommentDeliveryNotificationsTx(ctx, tx, authorID, "c00000001", nil, 0, fanout); err != nil {
+		t.Fatal(err)
+	}
+	if n := counter.queries.Load(); n != 2 {
+		t.Fatalf("513 recipients used %d database calls instead of two chunks", n)
+	}
+	var count, unique int
+	if err = tx.QueryRow(ctx, `select count(*),count(distinct delivery_id) from nats_outbox where payload->'data'->>'commentId'='c00000001' and payload->>'watchId'=aggregate_id`).Scan(&count, &unique); err != nil || count != 513 || unique != 513 {
+		t.Fatalf("batch count=%d deliveries=%d err=%v", count, unique, err)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var modID int64
+	if err = pool.QueryRow(ctx, `select id from mods where project_code='w00000001'`).Scan(&modID); err != nil {
+		t.Fatal(err)
+	}
+	key := newCommentTargetIdentity("mod", modID, nil)
+	for _, viewer := range []int64{0, ownerID} {
+		claims := security.Claims{Subject: viewer}
+		target, err := resolveCommentTargetByInternalWithQueryer(ctx, pool, "mod", modID, nil, claims)
+		batch, batchedErr := server.queryCommentTargetsByInternal(ctx, []commentTargetIdentity{key}, claims)
+		public, publicErr := server.resolveCommentTarget(ctx, "mod", "w00000001", claims)
+		if err != nil || batchedErr != nil || publicErr != nil || target != public || target != batch[key] {
+			t.Fatalf("target branches diverged %+v / %+v / %+v, %v %v %v", target, public, batch, err, batchedErr, publicErr)
+		}
+	}
+	if _, err = pool.Exec(ctx, `update comments set status='hidden' where public_id='c00000001'`); err != nil {
+		t.Fatal(err)
+	}
+	_, next := invoke(1)
+	if len(next) != 1 || next[0].Comment.ID != "c00000002" {
+		t.Fatalf("invisible first watch prevented visible continuation %+v", next)
+	}
 }
 
 func (queryer *countingCommentTargetQueryer) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {

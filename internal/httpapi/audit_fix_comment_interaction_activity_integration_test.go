@@ -31,6 +31,10 @@ func TestAuditFixCMP003CommentPinAndReactionActivityShareInteractionTransaction(
 		result := f.require(t, f.editor, operation.method, operation.path, operation.body, 200)
 		if operation.path == path+"/pin" {
 			actual := decodeTEST022Data[commentResponse](t, result)
+			again := decodeTEST022Data[commentResponse](t, f.require(t, f.editor, operation.method, operation.path, operation.body, 200))
+			if !again.UpdatedAt.Equal(actual.UpdatedAt) || again.Pinned != actual.Pinned {
+				t.Fatal("repeated pin changed state")
+			}
 			if actual.Pinned != (operation.method == http.MethodPut) {
 				t.Fatalf("actual pin response=%v verb=%s", actual.Pinned, operation.method)
 			}
@@ -49,6 +53,7 @@ func TestAuditFixCMP003CommentPinAndReactionActivityShareInteractionTransaction(
 			}
 		}
 	}
+	f.require(t, f.editor, http.MethodPut, path+"/reaction?reaction=heart", map[string]string{"reaction": "heart"}, 400)
 	var reactions int
 	var pinned bool
 	if err := f.db.QueryRow(f.ctx, `select pinned_at is not null,(select count(*) from comment_reactions where comment_id=c.id) from comments c where public_id=$1`, comment.ID).Scan(&pinned, &reactions); err != nil || pinned || reactions != 0 {

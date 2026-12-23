@@ -80,7 +80,7 @@ func (s *Server) beginFavoriteMembershipTx(ctx context.Context, userID int64) (*
 		return nil, errors.Join(err, database.DiscardSession(connection))
 	}
 	return &favoriteMembershipTransaction{tx: tx, close: sync.OnceFunc(func() {
-		cleanup, cancel := context.WithTimeout(ctx, 5*time.Second)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := tx.Rollback(cleanup); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
 			log.Printf("roll back favorite membership: %v", errors.Join(err, database.DiscardSession(connection)))
@@ -122,43 +122,15 @@ func enforceFavoriteCollectionGrowthTx(ctx context.Context, tx pgx.Tx, userID, g
 	return nil
 }
 
-func enforceFavoritePatchQuotaTx(ctx context.Context, tx pgx.Tx, userID int64, entityType string, entityID int64,
-	addCollectionIDs, removeCollectionIDs []string, policy favoriteQuotaPolicy) error {
+func enforceFavoriteGrowthTx(ctx context.Context, tx pgx.Tx, userID int64, delta int, policy favoriteQuotaPolicy) error {
+	if delta <= 0 {
+		return nil
+	}
 	current, err := loadBoundedFavoriteItemCountTx(ctx, tx, userID, policy.MaximumItems)
 	if err != nil {
 		return err
 	}
-	var existingAdds, existingRemovals int64
-	if err = tx.QueryRow(ctx, `select
-		count(*) filter(where collection.public_id=any($4::text[])),
-		count(*) filter(where collection.public_id=any($5::text[]))
-		from favorite_collection_items item
-		join favorite_collections collection on collection.id=item.collection_id
-		where collection.user_id=$1 and item.entity_type=$2 and item.entity_id=$3`,
-		userID, entityType, entityID, addCollectionIDs, removeCollectionIDs).Scan(&existingAdds, &existingRemovals); err != nil {
-		return err
-	}
-	delta := int64(len(addCollectionIDs)) - existingAdds - existingRemovals
-	return evaluateFavoriteItemGrowth(current, delta, policy.MaximumItems)
-}
-
-func enforceFavoriteReplacementQuotaTx(ctx context.Context, tx pgx.Tx, userID int64, entityType string, entityID int64,
-	desiredCollectionIDs []string, policy favoriteQuotaPolicy) error {
-	current, err := loadBoundedFavoriteItemCountTx(ctx, tx, userID, policy.MaximumItems)
-	if err != nil {
-		return err
-	}
-	var existingForTarget int64
-	if err = tx.QueryRow(ctx, `select count(*) from (
-		select item.id from favorite_collection_items item
-		join favorite_collections collection on collection.id=item.collection_id
-		where collection.user_id=$1 and item.entity_type=$2 and item.entity_id=$3
-		limit $4
-	) bounded_target_items`, userID, entityType, entityID, int64(len(desiredCollectionIDs))+1).Scan(&existingForTarget); err != nil {
-		return err
-	}
-	delta := int64(len(desiredCollectionIDs)) - existingForTarget
-	return evaluateFavoriteItemGrowth(current, delta, policy.MaximumItems)
+	return evaluateFavoriteItemGrowth(current, int64(delta), policy.MaximumItems)
 }
 
 func loadBoundedFavoriteItemCountTx(ctx context.Context, tx pgx.Tx, userID, maximum int64) (int64, error) {

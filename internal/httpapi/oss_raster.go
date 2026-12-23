@@ -402,8 +402,11 @@ func inspectGIFAnimationBudget(data []byte, maxFrames int, maxTotalPixels int64,
 				return facts, errors.New("GIF frame dimensions are invalid")
 			}
 			pixels := int64(width) * int64(height)
-			if facts.frames >= maxFrames || pixels <= 0 || facts.totalPixels > maxTotalPixels-pixels {
-				return facts, errors.New("GIF frame or decoded pixel budget exceeded")
+			if facts.frames >= maxFrames {
+				return facts, errors.New("GIF frame budget exceeded")
+			}
+			if pixels <= 0 || facts.totalPixels > maxTotalPixels-pixels {
+				return facts, errors.New("GIF decoded pixel budget exceeded")
 			}
 			facts.frames++
 			facts.totalPixels += pixels

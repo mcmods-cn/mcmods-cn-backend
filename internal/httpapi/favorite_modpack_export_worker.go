@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
@@ -126,9 +127,32 @@ func (worker *FavoriteModpackExportWorker) scan(ctx context.Context) {
 	}
 }
 
+// The preview row lock is also the consumption lease. Skip it even when
+// the wall-clock deadline elapses during report insertion.
+func (worker *FavoriteModpackExportWorker) expirePreviews(ctx context.Context) error {
+	var deleted, backlog int
+	var oldest *time.Time
+	err := worker.server.db.QueryRow(ctx, `with due as materialized (
+        select id from favorite_modpack_export_previews where expires_at<=statement_timestamp()
+        order by expires_at,id limit 256 for update skip locked
+    ), removed as (
+        delete from favorite_modpack_export_previews where id in(select id from due) returning id
+    ) select (select count(*) from removed),count(*),min(expires_at) from (
+        select expires_at from favorite_modpack_export_previews where expires_at<=statement_timestamp()
+        order by expires_at,id limit 1001
+    ) pending`).Scan(&deleted, &backlog, &oldest)
+	if err == nil && backlog > deleted {
+		slog.Warn("expired export previews remain", "due_before_batch_capped", backlog, "deleted", deleted, "oldest", oldest)
+	}
+	return err
+}
+
 func (worker *FavoriteModpackExportWorker) processPending(ctx context.Context) error {
 	maxAttempts := favoriteExportMaxAttempts(worker.server.cfg.FavoriteExport.MaxBuildAttempts)
 	var scanErrors []error
+	if err := worker.expirePreviews(ctx); err != nil {
+		scanErrors = append(scanErrors, fmt.Errorf("expire previews: %w", err))
+	}
 	if err := worker.recoverOrphanedArtifacts(ctx); err != nil {
 		scanErrors = append(scanErrors, fmt.Errorf("recover orphaned favorite export artifacts: %w", err))
 	}
@@ -139,7 +163,7 @@ func (worker *FavoriteModpackExportWorker) processPending(ctx context.Context) e
 		scanErrors = append(scanErrors, fmt.Errorf("fail exhausted export leases: %w", err))
 	}
 	rows, err := worker.server.db.Query(ctx, `select public_id from favorite_modpack_export_tasks
-		where (status='pending' and coalesce(lease_expires_at,now())<=now())
+		where (status='pending' and coalesce(lease_expires_at,now())<=now() and attempt_count<$1)
 		   or (status='processing' and lease_expires_at<now() and attempt_count<$1)
 		order by created_at limit 10`, maxAttempts)
 	if err != nil {
@@ -237,7 +261,7 @@ func (worker *FavoriteModpackExportWorker) failExhaustedLeases(ctx context.Conte
 	rows, err := tx.Query(ctx, `update favorite_modpack_export_tasks set status='failed',stage='failed',
 		error_code='WORKER_LEASE_EXHAUSTED',error_detail='export processing failed',lease_token='',lease_expires_at=null,
 		finished_at=now(),updated_at=now()
-		where id in (select id from favorite_modpack_export_tasks where status='processing' and lease_expires_at<now()
+		where id in (select id from favorite_modpack_export_tasks where ((status='processing' and lease_expires_at<now()) or (status='pending' and coalesce(lease_expires_at,now())<=now()))
 			and attempt_count>=$1 order by lease_expires_at,id for update skip locked limit 20)
 		returning public_id,owner_user_id,pack_name`, maxAttempts)
 	if err != nil {
@@ -276,57 +300,71 @@ func (worker *FavoriteModpackExportWorker) failExhaustedLeases(ctx context.Conte
 // its structured report stay in PostgreSQL so users can inspect or repeat an
 // old export after its download has expired.
 func (worker *FavoriteModpackExportWorker) expireCompleted(ctx context.Context) error {
-	tx, err := worker.server.db.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin favorite export expiration: %w", err)
-	}
-	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `select task.id,task.result_file_id,task.owner_user_id,task.pack_name,task.public_id from favorite_modpack_export_tasks task
-		where task.status='ready' and task.expires_at<=now()
-		order by task.expires_at,task.id for update of task skip locked limit 50`)
-	if err != nil {
-		return fmt.Errorf("query expired favorite exports: %w", err)
-	}
-	type expiredArtifact struct {
-		taskID, ownerID int64
-		fileID          *int64
-		name, publicID  string
-	}
-	artifacts := make([]expiredArtifact, 0)
-	for rows.Next() {
-		var artifact expiredArtifact
-		if err = rows.Scan(&artifact.taskID, &artifact.fileID, &artifact.ownerID, &artifact.name, &artifact.publicID); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan expired favorite export: %w", err)
+	var failures []error
+	for range 50 {
+		id, err := worker.expireOne(ctx)
+		if err == nil && id == 0 {
+			break
 		}
-		artifacts = append(artifacts, artifact)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("iterate expired favorite exports: %w", err)
-	}
-	rows.Close()
-	for _, artifact := range artifacts {
-		if artifact.fileID != nil {
-			if err = worker.server.tombstoneOSSFileTx(ctx, tx, *artifact.fileID, "favorite_modpack_export_expired"); err != nil {
-				return fmt.Errorf("tombstone expired favorite export %s: %w", artifact.publicID, err)
+		if err != nil {
+			failures = append(failures, err)
+			if id == 0 {
+				break
+			}
+			// Ready tasks have no processing lease. A failed retirement can
+			// be retried independently without extending download validity.
+			if _, backoffErr := worker.server.db.Exec(ctx, `update favorite_modpack_export_tasks
+                set lease_expires_at=clock_timestamp()+interval '1 minute'
+                where id=$1 and status='ready' and expires_at<=now()`, id); backoffErr != nil {
+				return errors.Join(err, backoffErr)
 			}
 		}
-		tag, updateErr := tx.Exec(ctx, `update favorite_modpack_export_tasks set status='expired',stage='expired',updated_at=now() where id=$1 and status='ready'`, artifact.taskID)
-		if updateErr != nil {
-			return fmt.Errorf("mark favorite export %s expired: %w", artifact.publicID, updateErr)
-		}
-		if tag.RowsAffected() != 1 {
-			return fmt.Errorf("favorite export %s lost its ready state during expiration", artifact.publicID)
-		}
-		if err = enqueueTemplatedNotificationTx(ctx, tx, "notification.direct", artifact.ownerID, 0, "modpack_export_expired", map[string]string{"pack_name": artifact.name}, map[string]any{"taskId": artifact.publicID, "url": "/user?section=favorites&exportTask=" + artifact.publicID}, ""); err != nil {
-			return fmt.Errorf("enqueue expired favorite export %s notification: %w", artifact.publicID, err)
+	}
+	var due int
+	var oldest *time.Time
+	if err := worker.server.db.QueryRow(ctx, `select count(*),min(expires_at) from (select expires_at from favorite_modpack_export_tasks
+        where status='ready' and expires_at<=now() order by expires_at,id limit 1001) pending`).Scan(&due, &oldest); err != nil {
+		failures = append(failures, err)
+	} else if due > 0 {
+		slog.Warn("expired export artifacts remain", "due_capped", due, "oldest", oldest)
+	}
+	return errors.Join(failures...)
+}
+
+func (worker *FavoriteModpackExportWorker) expireOne(ctx context.Context) (int64, error) {
+	tx, err := worker.server.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	var id, owner int64
+	var file *int64
+	var name, publicID string
+	err = tx.QueryRow(ctx, `select id,result_file_id,owner_user_id,pack_name,public_id from favorite_modpack_export_tasks
+        where status='ready' and expires_at<=now() and (lease_expires_at is null or lease_expires_at<=now())
+        order by expires_at,id limit 1 for update skip locked`).Scan(&id, &file, &owner, &name, &publicID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if file != nil {
+		if err = worker.server.tombstoneOSSFileTx(ctx, tx, *file, "favorite_modpack_export_expired"); err != nil {
+			return id, err
 		}
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit favorite export expiration: %w", err)
+	tag, err := tx.Exec(ctx, `update favorite_modpack_export_tasks set status='expired',stage='expired',lease_expires_at=null,updated_at=now() where id=$1 and status='ready'`, id)
+	if err != nil {
+		return id, err
 	}
-	return nil
+	if tag.RowsAffected() != 1 {
+		return id, errors.New("export expiry lost ready state")
+	}
+	if err = enqueueTemplatedNotificationTx(ctx, tx, "notification.direct", owner, 0, "modpack_export_expired", map[string]string{"pack_name": name}, map[string]any{"taskId": publicID, "url": "/user?section=favorites&exportTask=" + publicID}, ""); err != nil {
+		return id, err
+	}
+	return id, tx.Commit(ctx)
 }
 
 func (worker *FavoriteModpackExportWorker) handle(ctx context.Context, raw []byte) error {
@@ -448,25 +486,64 @@ func (worker *FavoriteModpackExportWorker) buildFavoriteExport(ctx context.Conte
 	if err = validateFavoriteExportCompletionCounts(taskCounts, reportCounts, result.IndexFileCount); err != nil {
 		return worker.fail(ctx, taskID, leaseToken, "REPORT_INCONSISTENT", err)
 	}
-	cfg, err := worker.server.ossConfigFromSettingsStrictWithQueryer(ctx, worker.server.db)
-	if err != nil {
-		return worker.fail(ctx, taskID, leaseToken, "OSS_UPLOAD_FAILED", err)
-	}
-	objectKey := path.Join(ossObjectPrefix(cfg.Prefix, "temporary/modpack-exports/"+taskID), randomObjectName()+".mrpack")
-	filename := safeMRPackDownloadName(name, minecraftVersion, loader)
-	fileID, err := worker.server.writeGeneratedOSSObject(ctx, objectKey, filename, "application/x-modrinth-modpack+zip", result.Data, ownerID, "favorite_modpack_export")
+	fileID, cfg, err := worker.prepareExportArtifact(ctx, taskID, leaseToken, ownerID, safeMRPackDownloadName(name, minecraftVersion, loader), result)
 	if err != nil {
 		return worker.fail(ctx, taskID, leaseToken, "OSS_UPLOAD_FAILED", err)
 	}
 	expires := time.Now().Add(favoriteExportArtifactTTL(worker.server.cfg.FavoriteExport.ArtifactTTL))
-	_, err = worker.finalizeFavoriteExportArtifact(ctx, taskID, leaseToken, fileID, result.Size, result.SHA256, expires)
+	_, err = worker.finalizeFavoriteExportArtifact(ctx, taskID, leaseToken, fileID, result.Size, result.SHA256, expires, cfg)
 	if err != nil {
+		// Keep verified candidates across transient or uncertain database
+		// failures. A durable link always wins, otherwise the orphan sweep
+		// reclaims the file after the retry grace period.
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code == "40001" || pg.Code == "40P01" || strings.HasPrefix(pg.Code, "08") {
+			return err
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		compensationErr := worker.compensateUnlinkedFavoriteExportArtifact(cleanup, taskID, fileID)
 		return errors.Join(err, compensationErr)
 	}
 	return nil
+}
+
+func (worker *FavoriteModpackExportWorker) prepareExportArtifact(ctx context.Context, task, token string, owner int64, name string, result mrpackBuildResult) (int64, ossConfigPayload, error) {
+	client, cfg, err := worker.server.ossClient(ctx)
+	if err != nil {
+		return 0, cfg, err
+	}
+	prefix := path.Join(ossObjectPrefix(cfg.Prefix, "temporary/modpack-exports/"+task), result.SHA256) + "/"
+	var id int64
+	var key string
+	err = worker.server.db.QueryRow(ctx, `select coalesce(candidate.id,0),coalesce(candidate.object_key,'')
+ from favorite_modpack_export_tasks t left join lateral (
+ select f.id,f.object_key from oss_files f
+ where f.source='favorite_modpack_export' and f.status='active' and f.scan_status='trusted_generated'
+ and f.uploader_id=t.owner_user_id and f.sha256=$4 and f.stored_sha256=$4 and f.size_bytes=$5
+ and starts_with(f.object_key,$6) and f.bucket=$7 and f.api_endpoint=$8 and f.region=$9
+ and not exists(select 1 from favorite_modpack_export_tasks linked where linked.result_file_id=f.id)
+ order by f.id desc limit 1
+ ) candidate on true
+ where t.public_id=$1 and t.lease_token=$2 and t.owner_user_id=$3 and t.status='processing' and t.lease_expires_at>clock_timestamp()`,
+		task, token, owner, result.SHA256, result.Size, prefix, cfg.Bucket, cfg.Endpoint, cfg.Region).Scan(&id, &key)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, cfg, errFavoriteExportLeaseLost
+	}
+	if err != nil {
+		return 0, cfg, err
+	}
+	if id > 0 {
+		err = verifyOSSUploadedSourceBytes(ctx, client, cfg, key, result.Size, result.SHA256)
+		if err == nil {
+			return id, cfg, nil
+		}
+		if !errors.Is(err, errOSSByteMismatch) && !isOSSRawObjectAbsent(err) {
+			return 0, cfg, err
+		}
+	}
+	receipt, err := worker.server.storeGeneratedObject(ctx, client, cfg, prefix+randomObjectName()+".mrpack", name, "application/x-modrinth-modpack+zip", result.Data, owner, "favorite_modpack_export", nil)
+	return receipt.id, cfg, err
 }
 
 // compensateUnlinkedFavoriteExportArtifact serializes with every completion
@@ -505,7 +582,7 @@ func (worker *FavoriteModpackExportWorker) compensateUnlinkedFavoriteExportArtif
 	return nil
 }
 
-func (worker *FavoriteModpackExportWorker) finalizeFavoriteExportArtifact(ctx context.Context, taskID, leaseToken string, fileID, fileSize int64, sha256 string, expires time.Time) (bool, error) {
+func (worker *FavoriteModpackExportWorker) finalizeFavoriteExportArtifact(ctx context.Context, taskID, leaseToken string, fileID, fileSize int64, sha256 string, expires time.Time, configs ...ossConfigPayload) (bool, error) {
 	tx, err := worker.server.db.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin favorite export completion: %w", err)
@@ -541,6 +618,22 @@ func (worker *FavoriteModpackExportWorker) finalizeFavoriteExportArtifact(ctx co
 	}
 	if !active {
 		return false, errors.New("generated favorite export file is no longer active")
+	}
+	if len(configs) > 0 {
+		cfg := configs[0]
+		if err = worker.server.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+			return false, err
+		}
+		prefix := path.Join(ossObjectPrefix(cfg.Prefix, "temporary/modpack-exports/"+taskID), sha256) + "/"
+		if err = tx.QueryRow(ctx, `select exists(select 1 from oss_files where id=$1 and uploader_id=$2 and size_bytes=$3
+            and stored_sha256=$4 and sha256=$4 and starts_with(object_key,$5) and source='favorite_modpack_export'
+            and scan_status='trusted_generated' and bucket=$6 and api_endpoint=$7 and region=$8
+            and not exists(select 1 from favorite_modpack_export_tasks linked where linked.result_file_id=$1))`, fileID, ownerID, fileSize, sha256, prefix, cfg.Bucket, cfg.Endpoint, cfg.Region).Scan(&active); err != nil {
+			return false, err
+		}
+		if !active {
+			return false, errors.New("export candidate identity changed")
+		}
 	}
 	template := "modpack_export_completed"
 	if skipped > 0 {
@@ -594,7 +687,8 @@ func (worker *FavoriteModpackExportWorker) fail(ctx context.Context, taskID, lea
 		where public_id=$1 and lease_token=$2 and status='processing' for no key update`, taskID, leaseToken).Scan(&attempts, &ownerID, &name); err != nil {
 		return errors.Join(cause, fmt.Errorf("load favorite export failure attempt for lease: %w", err))
 	}
-	if attempts < favoriteExportMaxAttempts(worker.server.cfg.FavoriteExport.MaxBuildAttempts) {
+	permanent := code == "REPORT_INCONSISTENT" || code == "MRPACK_BUILD_FAILED" || code == "RETRY_LIMIT_REACHED"
+	if !permanent && attempts < favoriteExportMaxAttempts(worker.server.cfg.FavoriteExport.MaxBuildAttempts) {
 		retryDelay := time.Duration(max(1, attempts)*10) * time.Second
 		tag, err := tx.Exec(ctx, `update favorite_modpack_export_tasks set status='pending',stage='retry_wait',
 			error_code=$3,error_detail='temporary processing failure',lease_token='',lease_expires_at=clock_timestamp()+$4::interval,updated_at=now()

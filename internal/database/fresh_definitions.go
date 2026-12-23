@@ -7,6 +7,7 @@ import "strings"
 // fragments for reproduction and upgrade tests.
 func freshDefinitions(source []string) []string {
 	retired := []string{
+		"create index idx_favorite_modpack_export_items_task_result ", "drop index idx_favorite_modpack_export_items_task_result",
 		"create table if not exists user_registration_attempts ", "create index if not exists idx_user_registration_attempts_ip",
 		"create index idx_favorite_items_entity ", "create index if not exists idx_catalog_import_jobs_running_heartbeat",
 		"create index idx_content_revisions_aggregate ", "create index if not exists idx_user_statistics_daily_range",

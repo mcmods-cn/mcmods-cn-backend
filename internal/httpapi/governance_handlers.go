@@ -826,12 +826,12 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.Conclusion = strings.TrimSpace(request.Conclusion)
-	if _, err := requestKey(r, request.IdempotencyKey); err != nil {
-		writeError(w, 400, "invalid report idempotency key")
+	key, validKey := requiredRequestKey(w, r, request.IdempotencyKey)
+	if !validKey {
 		return
 	}
-	request.IdempotencyKey = strings.TrimSpace(request.IdempotencyKey)
-	if (request.Conclusion != "valid" && request.Conclusion != "invalid") || request.IdempotencyKey == "" {
+	request.IdempotencyKey = key
+	if request.Conclusion != "valid" && request.Conclusion != "invalid" {
 		writeError(w, 400, "处理结论不正确")
 		return
 	}
@@ -992,14 +992,15 @@ func (s *Server) reopenUnifiedReport(w http.ResponseWriter, r *http.Request) {
 		Reason         string `json:"reason"`
 		IdempotencyKey string `json:"idempotencyKey"`
 	}
-	if decodeJSON(r, &request) != nil || strings.TrimSpace(request.Reason) == "" || strings.TrimSpace(request.IdempotencyKey) == "" {
-		writeError(w, http.StatusBadRequest, "重新打开原因和幂等键不能为空")
+	if decodeJSON(r, &request) != nil || strings.TrimSpace(request.Reason) == "" {
+		writeError(w, http.StatusBadRequest, "重新打开原因不能为空")
 		return
 	}
-	if _, err := requestKey(r, request.IdempotencyKey); err != nil {
-		writeError(w, 400, "invalid report idempotency key")
+	key, validKey := requiredRequestKey(w, r, request.IdempotencyKey)
+	if !validKey {
 		return
 	}
+	request.IdempotencyKey = key
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建举报事务失败")

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -90,17 +91,71 @@ func (s *Server) favoriteModpackExports(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+const favoriteReportColumns = `item.id,item.source_collection_item_id,item.source_project_route_id,coalesce(route.public_id,''),
+        item.source_project_type,item.source_project_name_snapshot,item.result_type,item.reason_code,item.reason_detail,
+        item.modrinth_project_id,item.modrinth_version_id,item.selected_version_name,item.selected_file_name,
+        item.minecraft_version,item.loader,item.release_type,item.env_client,item.env_server,item.file_size,item.sha1,item.sha512,
+        item.download_url,item.dependency_of
+        from favorite_modpack_export_items item left join public_routes route on route.id=item.source_project_route_id`
+
+func scanFavoriteReportItem(row pgx.Row) (int64, favoriteModpackExportItem, error) {
+	var id int64
+	var item favoriteModpackExportItem
+	var dependencies []byte
+	err := row.Scan(&id, &item.SourceCollectionItemID, &item.SourceProjectRouteID, &item.SourceProjectID,
+		&item.SourceProjectType, &item.SourceProjectName, &item.ResultType, &item.ReasonCode, &item.ReasonDetail,
+		&item.ModrinthProjectID, &item.ModrinthVersionID, &item.SelectedVersionName, &item.SelectedFileName,
+		&item.MinecraftVersion, &item.Loader, &item.ReleaseType, &item.EnvironmentClient, &item.EnvironmentServer,
+		&item.FileSize, &item.SHA1, &item.SHA512, &item.DownloadURL, &dependencies)
+	if err != nil {
+		return 0, item, err
+	}
+	if err = json.Unmarshal(dependencies, &item.DependencySources); err != nil {
+		return 0, item, err
+	}
+	for _, source := range item.DependencySources {
+		if !validCatalogPublicID(source.ID) {
+			return 0, item, errors.New("invalid dependency identity")
+		}
+	}
+	item.labelDependencies()
+	return id, item, nil
+}
+
+type favoriteReportCursor struct {
+	Scope string `json:"scope"`
+	After int64  `json:"after"`
+}
+
 func (s *Server) favoriteModpackExportDetail(w http.ResponseWriter, r *http.Request) {
 	taskID := strings.ToLower(strings.TrimSpace(r.PathValue("taskId")))
+	q := r.URL.Query()
+	for k, v := range q {
+		if (k != "limit" && k != "cursor" && k != "statusOnly") || len(v) != 1 {
+			writeError(w, 400, "invalid report parameters")
+			return
+		}
+	}
+	statusOnly := q.Get("statusOnly") == "1"
+	if q.Has("statusOnly") && (!statusOnly || len(q) > 1) {
+		writeError(w, 400, "invalid status query")
+		return
+	}
+	limit, ok := parsePageLimit(q.Get("limit"), 50, 100)
+	if !ok {
+		writeError(w, 400, "invalid report page size")
+		return
+	}
 	var task favoriteModpackExportSummary
+	var internalID int64
 	var activeFile bool
-	err := s.db.QueryRow(r.Context(), `select task.public_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,
+	err := s.db.QueryRow(r.Context(), `select task.id,task.public_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,
 		loader_version,allow_compatible_only,report_version,status,collection_item_count,exported_mod_count,auto_dependency_count,skipped_item_count,
 		failed_item_count,final_file_count,result_file_size,result_sha256,error_code,task.created_at,finished_at,expires_at,
 		exists(select 1 from oss_files file where file.id=task.result_file_id and file.status='active')
 		from favorite_modpack_export_tasks task
 		where task.public_id=$1 and owner_user_id=$2`, taskID, currentClaims(r).Subject).
-		Scan(&task.ID, &task.CollectionID, &task.PackName, &task.PackVersion, &task.MinecraftVersion, &task.Loader, &task.LoaderVersion,
+		Scan(&internalID, &task.ID, &task.CollectionID, &task.PackName, &task.PackVersion, &task.MinecraftVersion, &task.Loader, &task.LoaderVersion,
 			&task.AllowCompatibleOnly, &task.ReportVersion, &task.Status,
 			&task.CollectionItemCount, &task.ExportedModCount, &task.AutoDependencyCount, &task.SkippedItemCount, &task.FailedItemCount,
 			&task.FinalFileCount, &task.FileSize, &task.ResultSHA256, &task.ErrorCode, &task.CreatedAt, &task.FinishedAt, &task.ExpiresAt, &activeFile)
@@ -112,47 +167,55 @@ func (s *Server) favoriteModpackExportDetail(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
-	rows, err := s.db.Query(r.Context(), `select coalesce(route.public_id,''),source_project_type,source_project_name_snapshot,
-		result_type,reason_code,reason_detail,modrinth_project_id,modrinth_version_id,selected_version_name,selected_file_name,
-		minecraft_version,loader,release_type,env_client,env_server,file_size,sha1,sha512,download_url,dependency_of
-		from favorite_modpack_export_items item left join public_routes route on route.id=item.source_project_route_id
-		where task_id=(select id from favorite_modpack_export_tasks where public_id=$1) order by item.id`, taskID)
+	downloadAvailable := activeFile && task.Status == "ready" && task.ExpiresAt != nil && task.ExpiresAt.After(time.Now())
+	w.Header().Set("Cache-Control", "private, no-store")
+	if statusOnly {
+		writeJSON(w, 200, map[string]any{"status": task.Status, "reportVersion": task.ReportVersion, "downloadAvailable": downloadAvailable, "errorCode": task.ErrorCode})
+		return
+	}
+	scope := fmt.Sprintf("%d/%s/%d/%d", currentClaims(r).Subject, task.ID, task.ReportVersion, limit)
+	var cursor favoriteReportCursor
+	if raw := q.Get("cursor"); raw != "" && (decodeFavoritePageCursor(raw, &cursor) != nil || cursor.After <= 0 || cursor.Scope != scope) {
+		writeError(w, 400, "invalid report cursor")
+		return
+	}
+	rows, err := s.db.Query(r.Context(), `select `+favoriteReportColumns+` where item.task_id=$1 and item.id>$2 order by item.id limit $3`, internalID, cursor.After, limit+1)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load export report")
+		writeError(w, 500, "failed to load export report")
 		return
 	}
 	defer rows.Close()
-	items := make([]favoriteModpackExportItem, 0)
+	items := make([]favoriteModpackExportItem, 0, limit)
+	next := ""
 	for rows.Next() {
-		var item favoriteModpackExportItem
-		var dependencies []byte
-		if err = rows.Scan(&item.SourceProjectID, &item.SourceProjectType, &item.SourceProjectName, &item.ResultType, &item.ReasonCode,
-			&item.ReasonDetail, &item.ModrinthProjectID, &item.ModrinthVersionID, &item.SelectedVersionName, &item.SelectedFileName,
-			&item.MinecraftVersion, &item.Loader, &item.ReleaseType, &item.EnvironmentClient, &item.EnvironmentServer, &item.FileSize,
-			&item.SHA1, &item.SHA512, &item.DownloadURL, &dependencies); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode export report")
+		if len(items) == limit {
+			next = encodeFavoritePageCursor(cursor)
+			break
+		}
+		id, item, err := scanFavoriteReportItem(rows)
+		if err != nil {
+			writeError(w, 500, "failed to decode export report")
 			return
 		}
-		if err = json.Unmarshal(dependencies, &item.DependencyOf); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode export report")
-			return
-		}
+		item.SourceCollectionItemID = nil
+		item.SourceProjectRouteID = nil
 		items = append(items, item)
+		cursor = favoriteReportCursor{Scope: scope, After: id}
 	}
+	rows.Close()
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load export report")
+		writeError(w, 500, "failed to load export report")
 		return
 	}
-	downloadAvailable := activeFile && task.Status == "ready" && task.ExpiresAt != nil && task.ExpiresAt.After(time.Now())
-	writeJSON(w, http.StatusOK, map[string]any{"task": task, "items": items, "downloadAvailable": downloadAvailable})
+	writeJSON(w, 200, map[string]any{"task": task, "items": items, "downloadAvailable": downloadAvailable, "limit": limit, "hasMore": next != "", "nextCursor": next})
 }
 
 func (s *Server) downloadFavoriteModpackExport(w http.ResponseWriter, r *http.Request) {
 	taskID := strings.ToLower(strings.TrimSpace(r.PathValue("taskId")))
 	var objectKey, name, minecraftVersion, loader, status string
 	var expires *time.Time
-	err := s.db.QueryRow(r.Context(), `select file.object_key,task.pack_name,task.minecraft_version,task.loader_type,task.status,task.expires_at
-		from favorite_modpack_export_tasks task join oss_files file on file.id=task.result_file_id and file.status='active'
+	err := s.db.QueryRow(r.Context(), `select coalesce(file.object_key,''),task.pack_name,task.minecraft_version,task.loader_type,task.status,task.expires_at
+		from favorite_modpack_export_tasks task left join oss_files file on file.id=task.result_file_id and file.status='active'
 		where task.public_id=$1 and task.owner_user_id=$2`, taskID, currentClaims(r).Subject).Scan(&objectKey, &name, &minecraftVersion, &loader, &status, &expires)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -162,7 +225,18 @@ func (s *Server) downloadFavoriteModpackExport(w http.ResponseWriter, r *http.Re
 		}
 		return
 	}
-	if status != "ready" || expires == nil || !expires.After(time.Now()) {
+	switch status {
+	case "pending", "processing":
+		writeAPIError(w, 409, "MODPACK_EXPORT_NOT_READY", "export is still processing", 0, nil)
+		return
+	case "failed":
+		writeAPIError(w, 409, "MODPACK_EXPORT_FAILED", "export failed, inspect the report", 0, nil)
+		return
+	case "cancelled":
+		writeAPIError(w, 409, "MODPACK_EXPORT_CANCELLED", "export was cancelled", 0, nil)
+		return
+	}
+	if status != "ready" || objectKey == "" || expires == nil || !expires.After(time.Now()) {
 		writeAPIError(w, http.StatusGone, "MODPACK_EXPORT_DOWNLOAD_EXPIRED", "the temporary download is unavailable", 0, nil)
 		return
 	}

@@ -8,7 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -63,6 +64,8 @@ func encodeCommentPageCursor(cursor any) string {
 	return base64.RawURLEncoding.EncodeToString(payload)
 }
 
+var commentHotScorePattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,9})(\.[0-9]{1,6})?$`)
+
 func decodeCommentRootPageCursor(raw, scope, sortName string) (*commentRootPageCursor, error) {
 	var cursor commentRootPageCursor
 	if err := decodeCommentPageCursor(raw, &cursor); err != nil || cursor.Version != commentPageCursorVersion ||
@@ -73,12 +76,11 @@ func decodeCommentRootPageCursor(raw, scope, sortName string) (*commentRootPageC
 	switch sortName {
 	case "latest", "oldest":
 	case "hot":
-		score, err := strconv.ParseFloat(cursor.HotScore, 64)
-		if err != nil || score < 0 || math.IsNaN(score) || math.IsInf(score, 0) {
+		if !commentHotScorePattern.MatchString(cursor.HotScore) {
 			return nil, errors.New("评论游标不正确")
 		}
 	case "replies":
-		if cursor.DescendantCount < 0 {
+		if cursor.DescendantCount < 0 || cursor.DescendantCount > math.MaxInt32 {
 			return nil, errors.New("评论游标不正确")
 		}
 	default:
@@ -100,7 +102,7 @@ func decodeCommentWatchPageCursor(raw, scope, sortName string) (*commentWatchPag
 	var cursor commentWatchPageCursor
 	if err := decodeCommentPageCursor(raw, &cursor); err != nil || cursor.Version != commentPageCursorVersion ||
 		cursor.Scope != scope || cursor.Sort != sortName || cursor.ID <= 0 || cursor.CreatedAt.IsZero() ||
-		cursor.LastActivityAt.IsZero() || cursor.UnreadCount < 0 {
+		cursor.LastActivityAt.IsZero() || cursor.UnreadCount < 0 || cursor.UnreadCount > math.MaxInt32 {
 		return nil, errors.New("插眼游标不正确")
 	}
 	return &cursor, nil
@@ -165,7 +167,7 @@ func queryCommentTargetVisibleTotalWithQueryer(ctx context.Context, queryer comm
 	return total, err
 }
 
-func buildCommentRootPageQuery(target commentTargetInfo, viewerID int64, limit int, sortName string, cursor *commentRootPageCursor) (string, []any) {
+func buildCommentRootPageQuery(target commentTargetInfo, viewerID int64, limit int, sortName string, cursor *commentRootPageCursor, adjustReplies bool) (string, []any) {
 	order := "c.created_at desc,c.id desc"
 	switch sortName {
 	case "oldest":
@@ -227,6 +229,17 @@ func buildCommentRootPageQuery(target commentTargetInfo, viewerID int64, limit i
 		  and ($4::bigint=0 or not exists(select 1 from user_blocks block
 			where block.blocker_id=$4 and block.blocked_id=c.author_id))` + predicate + `
 		order by (c.pinned_at is not null) desc,c.pinned_at desc,` + order + ` limit $5`
+	if adjustReplies && sortName == "replies" {
+		// Only blocked viewers need a per-root adjustment. Compute deductions
+		// once for this target, including in the seek predicate.
+		query = strings.ReplaceAll(query, "c.descendant_count", "greatest(0,c.descendant_count-coalesce(hidden.n,0))")
+		query = strings.Replace(query, "from comments c", `from comments c left join (
+            select reply.root_id,count(*)::int n from user_blocks b join comments reply on reply.author_id=b.blocked_id
+            where b.blocker_id=$4 and reply.target_type=$1 and reply.target_id=$2
+            and coalesce(reply.target_version_id,0)=coalesce($3::bigint,0) and reply.status in ('published','deleted')
+            and reply.parent_id is not null group by reply.root_id
+        ) hidden on hidden.root_id=c.id`, 1)
+	}
 	return query, args
 }
 
@@ -244,6 +257,12 @@ func buildCommentReplyPageQuery(commentID, viewerID int64, limit int, cursor *co
 		order by created_at,id limit $3`
 	return query, args
 }
+
+// The indexed unread rows, not an old counter, determine the viewer's
+// current unread projection after moderation, deletion or a block change.
+const visibleWatchUnreadSQL = `(select count(*)::integer from comment_watch_replies wr join comments reply on reply.id=wr.comment_id
+    where wr.watch_id=watch.id and wr.read_at is null and reply.status='published'
+    and not exists(select 1 from user_blocks b where b.blocker_id=watch.user_id and b.blocked_id=reply.author_id))`
 
 func buildCommentWatchPageQuery(userID int64, limit int, filter, sortName string, cursor *commentWatchPageCursor) (string, []any) {
 	where := "watch.user_id=$1 and watch.status='active'"
@@ -275,10 +294,19 @@ func buildCommentWatchPageQuery(userID int64, limit int, filter, sortName string
 			args = append(args, cursor.UnreadCount, cursor.LastActivityAt, cursor.ID)
 		}
 	}
-	query := `select watch.id,watch.public_id,watch.comment_id,watch.muted_until,
+	const visible = `comment.status in ('published','deleted') and not exists(
+ select 1 from user_blocks b where b.blocker_id=watch.user_id and b.blocked_id=comment.author_id)`
+	commentID := "watch.comment_id"
+	if filter == "unavailable" {
+		commentID = "case when " + visible + " then watch.comment_id else 0 end"
+	} else {
+		where += " and " + visible
+	}
+	query := `select watch.id,watch.public_id,` + commentID + `,watch.muted_until,
 		watch.muted_forever,watch.unread_count,watch.watched_reply_count,watch.created_at,watch.last_activity_at,
 		comment.target_type,comment.target_id,comment.target_version_id
 		from comment_watches watch join comments comment on comment.id=watch.comment_id
 		where ` + where + predicate + ` order by ` + order + ` limit $2`
+	query = strings.ReplaceAll(query, "watch.unread_count", visibleWatchUnreadSQL)
 	return query, args
 }

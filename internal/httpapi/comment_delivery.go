@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"mcmods-cn-backend/internal/queue"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -19,52 +20,37 @@ const (
 // A comment, its watch counters and its durable delivery intents have one
 // transaction boundary; no post-commit best-effort sender may lose an intent.
 func enqueueCommentDeliveryNotificationsTx(ctx context.Context, tx pgx.Tx, actorID int64, publicID string, parentID *int64, directRecipientID int64, pendingWatches []pendingWatchNotification) error {
-	// Notification history may outlive access to its source. The thread
-	// endpoint resolves the target and body against the current viewer.
-	data := map[string]any{"commentId": publicID, "url": "/comments/" + publicID}
-	blocked := func(recipientID int64) (bool, error) {
-		var value bool
-		err := tx.QueryRow(ctx, "select exists(select 1 from user_blocks where blocker_id=$1 and blocked_id=$2)", recipientID, actorID).Scan(&value)
-		return value, err
+	// recordCommentWatchReplies locks and filters the watches in one query,
+	// then returns nearest ancestors first. Direct replies take precedence.
+	events := make([]queue.OutboxEntry, 0, len(pendingWatches)+1)
+	add := func(recipient, watch int64) {
+		event := notificationEvent{Action: "direct", RecipientID: recipient, ActorID: actorID, Kind: commentReplyNoticeKind, Title: "评论收到回复", Body: commentNoticeBody, SourceLocale: "zh-CN",
+			Data: map[string]any{"commentId": publicID, "url": "/comments/" + publicID}}
+		if watch > 0 {
+			event.Action, event.Kind, event.Title = "comment_watch", commentWatchNoticeKind, "插眼的评论有了新回复"
+			event.WatchID = watch
+			event.Data["watchId"], event.Data["replyCount"] = watch, 1
+		}
+		events = append(events, queue.OutboxEntry{EventType: "notification." + event.Action, AggregateID: strconv.FormatInt(recipient, 10), Payload: event})
 	}
-	if parentID != nil && directRecipientID != actorID {
-		denied, err := blocked(directRecipientID)
-		if err != nil {
+	if parentID != nil && directRecipientID > 0 && directRecipientID != actorID {
+		var blocked bool
+		if err := tx.QueryRow(ctx, `select exists(select 1 from user_blocks where blocker_id=$1 and blocked_id=$2)`, directRecipientID, actorID).Scan(&blocked); err != nil {
 			return err
 		}
-		if !denied {
-			if err = enqueueNotificationTaskTx(ctx, tx, "notification.direct", "user", strconv.FormatInt(directRecipientID, 10), "", notificationEvent{
-				Action: "direct", RecipientID: directRecipientID, ActorID: actorID, Kind: commentReplyNoticeKind,
-				Title: "评论收到回复", Body: commentNoticeBody, SourceLocale: "zh-CN", Data: data,
-			}); err != nil {
-				return err
-			}
+		if !blocked {
+			add(directRecipientID, 0)
 		}
 	}
-	notified := make(map[int64]bool)
-	for _, pending := range pendingWatches {
-		if pending.RecipientID == directRecipientID || pending.Muted || notified[pending.RecipientID] {
-			continue
+	seen := map[int64]bool{actorID: true, directRecipientID: true}
+	for _, watch := range pendingWatches {
+		if !watch.Muted && !seen[watch.RecipientID] {
+			seen[watch.RecipientID] = true
+			add(watch.RecipientID, watch.WatchID)
 		}
-		denied, err := blocked(pending.RecipientID)
-		if err != nil {
-			return err
-		}
-		if denied {
-			continue
-		}
-		notified[pending.RecipientID] = true
-		watchData := make(map[string]any, len(data)+2)
-		for key, value := range data {
-			watchData[key] = value
-		}
-		watchData["watchId"], watchData["replyCount"] = pending.WatchID, 1
-		if err = enqueueNotificationTaskTx(ctx, tx, "notification.comment_watch", "user", strconv.FormatInt(pending.RecipientID, 10), "", notificationEvent{
-			Action: "comment_watch", RecipientID: pending.RecipientID, ActorID: actorID, Kind: commentWatchNoticeKind,
-			Title: "插眼的评论有了新回复", Body: commentNoticeBody, SourceLocale: "zh-CN", Data: watchData,
-		}); err != nil {
-			return err
-		}
+	}
+	if len(events) > 0 {
+		return queue.EnqueueBatchTx(ctx, tx, notificationTaskCode, "user", events)
 	}
 	return nil
 }
@@ -85,6 +71,19 @@ func commentNotificationRecipientAllowedTx(ctx context.Context, tx pgx.Tx, event
 	}
 	if err != nil {
 		return false, err
+	}
+	if event.Kind == commentWatchNoticeKind {
+		var active bool
+		err = tx.QueryRow(ctx, `select true from comment_watches w
+            join comment_watch_replies r on r.watch_id=w.id join comments c on c.id=r.comment_id
+            where w.id=$1 and w.user_id=$2 and c.public_id=$3 and w.status='active'
+            and not w.muted_forever and (w.muted_until is null or w.muted_until<=clock_timestamp()) for share of w`, event.WatchID, event.RecipientID, commentID).Scan(&active)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
 	}
 	rules, err := resolveUsersRootPermissionsQuery(ctx, tx, []int64{event.RecipientID})
 	if err != nil {

@@ -55,7 +55,7 @@ func TestFavoriteExportReportAndWorkerFailuresAreObservableIntegration(t *testin
 			error_detail text not null default ''
 		);
 		create temp table favorite_modpack_export_items(
-			id bigserial primary key,task_id bigint not null,source_project_route_id bigint,source_project_type text not null,
+			id bigserial primary key,task_id bigint not null,source_collection_item_id bigint,source_project_route_id bigint,source_project_type text not null,
 			source_project_name_snapshot text not null,result_type text not null,reason_code text not null default '',
 			reason_detail text not null default '',modrinth_project_id text not null default '',modrinth_version_id text not null default '',
 			selected_version_name text not null default '',selected_file_name text not null default '',minecraft_version text not null default '',
@@ -92,6 +92,13 @@ func TestFavoriteExportReportAndWorkerFailuresAreObservableIntegration(t *testin
 		t.Fatalf("corrupt dependency report status = %d, body=%s", response.Code, response.Body.String())
 	}
 
+	poll := request.Clone(request.Context())
+	poll.URL.RawQuery = "statusOnly=1"
+	response = httptest.NewRecorder()
+	server.favoriteModpackExportDetail(response, poll)
+	if response.Code != 200 || strings.Contains(response.Body.String(), "items") || !strings.Contains(response.Body.String(), "reportVersion") {
+		t.Fatalf("status polling depended on broken report: %d %s", response.Code, response.Body.String())
+	}
 	if _, err = pool.Exec(ctx, `alter table favorite_modpack_export_items alter column file_size type text using file_size::text;
 		update favorite_modpack_export_items set file_size='broken',dependency_of='[]'::jsonb`); err != nil {
 		t.Fatal(err)

@@ -110,11 +110,11 @@ func TestSEC024FavoriteExportHandlerHoldsOneUserQuotaLockThroughInsert(t *testin
 	call := strings.Index(source, "reserveFavoriteModpackExportQuota(r.Context(), tx")
 	insert := strings.Index(source, "insert into favorite_modpack_export_tasks")
 	lock := strings.Index(source, "favorite-modpack-export-quota:")
-	count := strings.Index(source, "count(*) filter(where status in ('pending','processing'))")
+	count := strings.Index(source, "where owner_user_id=$1 and status in ('pending','processing') limit $5")
 	if call < 0 || insert < 0 || call >= insert {
 		t.Fatal("task creation must reserve the user quota in the same transaction before inserting")
 	}
-	if lock < 0 || count < 0 || lock >= count {
+	if lock < 0 || count < 0 || lock >= count || !strings.Contains(source[lock:], "owner_user_id=$1 and created_at>statement_timestamp()-interval '24 hours'") {
 		t.Fatal("quota reservation must take the namespaced user advisory lock before reading counts")
 	}
 }

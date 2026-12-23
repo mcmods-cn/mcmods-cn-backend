@@ -21,6 +21,7 @@ const notificationTaskCode = "notifications"
 const broadcastEmailBatchSize = 128
 
 type notificationEvent struct {
+	WatchID        int64             `json:"watchId,omitempty"`
 	Action         string            `json:"action"`
 	NotificationID int64             `json:"notificationId,omitempty"`
 	AfterUserID    int64             `json:"afterUserId,omitempty"`
@@ -220,6 +221,9 @@ func (worker *NotificationWorker) createDirectNotification(ctx context.Context, 
 func (worker *NotificationWorker) aggregateCommentWatchNotification(ctx context.Context, event notificationEvent) error {
 	if event.RecipientID <= 0 {
 		return fmt.Errorf("comment watch notification recipient is required")
+	}
+	if event.WatchID > 0 {
+		event.Data["watchId"] = event.WatchID
 	}
 	watchID := fmt.Sprint(event.Data["watchId"])
 	if watchID == "" || watchID == "<nil>" {

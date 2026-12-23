@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -48,17 +49,19 @@ type ratingItemResponse struct {
 }
 
 type ratingSummaryResponse struct {
-	TargetType     string                   `json:"targetType"`
-	TargetID       string                   `json:"targetId"`
-	OverallAverage float64                  `json:"overallAverage"`
-	RatingCount    int64                    `json:"ratingCount"`
-	Dimensions     []ratingDimensionSummary `json:"dimensions"`
-	HeatScore      float64                  `json:"heatScore"`
-	HeatComponents ratingHeatComponents     `json:"heatComponents"`
-	Engagement     ratingEngagementSummary  `json:"engagement"`
-	CanRate        bool                     `json:"canRate"`
-	CanViewReviews bool                     `json:"canViewReviews"`
-	MyRating       *ratingItemResponse      `json:"myRating,omitempty"`
+	PublishedReviewCount int64                    `json:"publishedReviewCount"`
+	IncludedRatingCount  int64                    `json:"includedRatingCount"`
+	TargetType           string                   `json:"targetType"`
+	TargetID             string                   `json:"targetId"`
+	OverallAverage       float64                  `json:"overallAverage"`
+	RatingCount          int64                    `json:"ratingCount"`
+	Dimensions           []ratingDimensionSummary `json:"dimensions"`
+	HeatScore            float64                  `json:"heatScore"`
+	HeatComponents       ratingHeatComponents     `json:"heatComponents"`
+	Engagement           ratingEngagementSummary  `json:"engagement"`
+	CanRate              bool                     `json:"canRate"`
+	CanViewReviews       bool                     `json:"canViewReviews"`
+	MyRating             *ratingItemResponse      `json:"myRating,omitempty"`
 }
 
 type ratingHeatComponents struct {
@@ -128,11 +131,12 @@ func (s *Server) ratingSummary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to resolve rating target")
 		return
 	}
-	if err = s.ensurePopularityStats(r.Context(), target.RouteID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to prepare rating summary")
-		return
-	}
 	response, err := s.loadRatingSummary(r.Context(), target, currentClaims(r).Subject)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if err = s.ensurePopularityStats(r.Context(), target.RouteID); err == nil {
+			response, err = s.loadRatingSummary(r.Context(), target, currentClaims(r).Subject)
+		}
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load rating summary")
 		return
@@ -181,6 +185,16 @@ func (s *Server) ratingItem(w http.ResponseWriter, r *http.Request) {
 		deleteRating(w, r, tx, target)
 		return
 	}
+	previous, published, err := readOwnRating(r.Context(), tx, target.RouteID, authorID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 500, "failed to load rating")
+		return
+	}
+	if published && previous.OverallScore == request.OverallScore && previous.Message == request.Message && maps.Equal(previous.Scores, request.Scores) {
+		skipRequestActivity(r)
+		writeJSON(w, 200, previous)
+		return
+	}
 	var created bool
 	var item ratingItemResponse
 	// The BEFORE triggers update popularity facts. MERGE runs only the trigger
@@ -197,14 +211,20 @@ func (s *Server) ratingItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to save rating")
 		return
 	}
-	if _, err = tx.Exec(r.Context(), `delete from content_rating_scores where rating_id=$1`, item.ID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to replace rating dimensions")
-		return
-	}
-	for _, dimension := range ratingDimensions[target.Type] {
-		if _, err = tx.Exec(r.Context(), `insert into content_rating_scores(rating_id,dimension_code,score) values($1,$2,$3)`,
-			item.ID, dimension.Code, request.Scores[dimension.Code]); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save rating dimensions")
+	if previous == nil || !maps.Equal(previous.Scores, request.Scores) {
+		codes := make([]string, 0, len(request.Scores))
+		scores := make([]int16, 0, len(request.Scores))
+		for _, d := range ratingDimensions[target.Type] {
+			codes = append(codes, d.Code)
+			scores = append(scores, int16(request.Scores[d.Code]))
+		}
+		if _, err = tx.Exec(r.Context(), `with removed as (
+            delete from content_rating_scores where rating_id=$1 and not (dimension_code=any($2::text[]))
+        ) insert into content_rating_scores(rating_id,dimension_code,score)
+        select $1,code,value from unnest($2::text[],$3::smallint[]) as input(code,value)
+        on conflict(rating_id,dimension_code) do update set score=excluded.score
+        where content_rating_scores.score is distinct from excluded.score`, item.ID, codes, scores); err != nil {
+			writeError(w, 500, "failed to save rating dimensions")
 			return
 		}
 	}
@@ -276,7 +296,7 @@ func (s *Server) ratingReviews(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var row ratingReviewPageRow
 		if err = rows.Scan(&row.ID, &row.PublicID, &row.AuthorID, &row.AuthorName, &row.AuthorAvatar,
-			&row.OverallScore, &row.Message, &row.CreatedAt, &row.UpdatedAt); err != nil {
+			&row.OverallScore, &row.Message, &row.CreatedAt, &row.UpdatedAt, &row.Scores); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to decode ratings")
 			return
 		}
@@ -292,14 +312,8 @@ func (s *Server) ratingReviews(w http.ResponseWriter, r *http.Request) {
 		pageRows = pageRows[:page.Limit]
 	}
 	items := make([]ratingItemResponse, 0, len(pageRows))
-	ids := make([]int64, 0, len(pageRows))
 	for _, row := range pageRows {
-		ids = append(ids, row.ID)
 		items = append(items, row.response())
-	}
-	if err = s.loadRatingScores(r.Context(), items, ids); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load rating dimensions")
-		return
 	}
 	ossConfig := s.ossConfigFromSettings(r.Context())
 	avatarURLs := make([]string, len(items))
@@ -364,12 +378,10 @@ func resolveRateableTargetWithQueryer(ctx context.Context, query revisionQuery, 
 }
 
 func (s *Server) ensurePopularityStats(ctx context.Context, routeID int64) error {
-	result, err := s.db.Exec(ctx, `insert into content_popularity_stats(object_route_id) values($1)
-		on conflict(object_route_id) do nothing`, routeID)
-	if err != nil || result.RowsAffected() == 0 {
-		return err
-	}
-	_, err = s.db.Exec(ctx, `select enqueue_content_stats_refresh($1,true,true)`, routeID)
+	_, err := s.db.Exec(ctx, `with created as (
+        insert into content_popularity_stats(object_route_id) values($1)
+        on conflict(object_route_id) do nothing returning object_route_id)
+        select enqueue_content_stats_refresh(object_route_id,true,true) from created`, routeID)
 	return err
 }
 
@@ -378,12 +390,14 @@ func (s *Server) loadRatingSummary(ctx context.Context, target rateableTarget, v
 	var rawAverages []byte
 	err := s.db.QueryRow(ctx, `select view_count,download_count,favorite_count,comment_count,rating_count,
 		rating_average,dimension_averages,heat_score,long_term_score,trend_score,effective_view_score,
-		promotion_score,quality_modifier,new_project_boost
+		promotion_score,quality_modifier,new_project_boost,
+        (select count(*) from content_ratings where object_route_id=$1 and status='published')
 		from content_popularity_stats where object_route_id=$1`, target.RouteID).
 		Scan(&response.Engagement.Views, &response.Engagement.Downloads, &response.Engagement.Favorites,
 			&response.Engagement.Comments, &response.RatingCount, &response.OverallAverage, &rawAverages, &response.HeatScore,
 			&response.HeatComponents.LongTerm, &response.HeatComponents.Trend, &response.HeatComponents.EffectiveView,
-			&response.HeatComponents.Promotion, &response.HeatComponents.Quality, &response.HeatComponents.NewProject)
+			&response.HeatComponents.Promotion, &response.HeatComponents.Quality, &response.HeatComponents.NewProject, &response.PublishedReviewCount)
+	response.IncludedRatingCount = response.RatingCount
 	if err != nil {
 		return response, err
 	}
@@ -409,47 +423,23 @@ func (s *Server) loadRatingSummary(ctx context.Context, target rateableTarget, v
 }
 
 func (s *Server) loadOwnRating(ctx context.Context, routeID, userID int64) (*ratingItemResponse, error) {
-	var item ratingItemResponse
-	err := s.db.QueryRow(ctx, `select id,public_id,overall_score,message,created_at,updated_at from content_ratings
-		where object_route_id=$1 and author_id=$2`, routeID, userID).
-		Scan(&item.ID, &item.PublicID, &item.OverallScore, &item.Message, &item.CreatedAt, &item.UpdatedAt)
-	if err != nil {
-		return nil, err
-	}
-	items := []ratingItemResponse{item}
-	if err = s.loadRatingScores(ctx, items, []int64{item.ID}); err != nil {
-		return nil, err
-	}
-	return &items[0], nil
+	item, _, err := readOwnRating(ctx, s.db, routeID, userID)
+	return item, err
 }
 
-func (s *Server) loadRatingScores(ctx context.Context, items []ratingItemResponse, ids []int64) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	index := make(map[int64]int, len(items))
-	for itemIndex := range items {
-		items[itemIndex].Scores = make(map[string]int)
-		index[items[itemIndex].ID] = itemIndex
-	}
-	rows, err := s.db.Query(ctx, `select rating_id,dimension_code,score from content_rating_scores
-		where rating_id=any($1::bigint[]) order by rating_id,dimension_code`, ids)
+const ratingDimensionScoresSQL = `coalesce((select jsonb_object_agg(dimension_code,score) from content_rating_scores where rating_id=r.id),'{}'::jsonb)`
+
+func readOwnRating(ctx context.Context, q commentTargetQueryer, routeID, userID int64) (*ratingItemResponse, bool, error) {
+	var item ratingItemResponse
+	var published bool
+	err := q.QueryRow(ctx, `select id,public_id,overall_score,message,created_at,updated_at,status='published',
+        `+ratingDimensionScoresSQL+`
+        from content_ratings r where object_route_id=$1 and author_id=$2`, routeID, userID).
+		Scan(&item.ID, &item.PublicID, &item.OverallScore, &item.Message, &item.CreatedAt, &item.UpdatedAt, &published, &item.Scores)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var ratingID int64
-		var code string
-		var score int
-		if err = rows.Scan(&ratingID, &code, &score); err != nil {
-			return err
-		}
-		if itemIndex, ok := index[ratingID]; ok {
-			items[itemIndex].Scores[code] = score
-		}
-	}
-	return rows.Err()
+	return &item, published, nil
 }
 
 func validateRatingRequest(targetType string, request ratingUpsertRequest) error {
@@ -466,17 +456,10 @@ func validateRatingRequest(targetType string, request ratingUpsertRequest) error
 	if len(request.Scores) != len(dimensions) {
 		return errors.New("every rating dimension must be scored")
 	}
-	expected := make(map[string]struct{}, len(dimensions))
 	for _, dimension := range dimensions {
-		expected[dimension.Code] = struct{}{}
 		value, exists := request.Scores[dimension.Code]
 		if !exists || value < 1 || value > 5 {
 			return errors.New("rating dimension scores must be between 1 and 5")
-		}
-	}
-	for code := range request.Scores {
-		if _, exists := expected[code]; !exists {
-			return errors.New("rating contains an unsupported dimension")
 		}
 	}
 	return nil

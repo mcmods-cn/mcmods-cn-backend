@@ -2,9 +2,12 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -228,5 +231,65 @@ func assertTestCommentLogRead(t *testing.T, f test038Fixture, token, code string
 		if status >= 400 && bytes.Contains(raw, []byte("ordinary log line")) {
 			t.Error("inaccessible log returned its synthetic body")
 		}
+	}
+}
+
+func TestWave06LogRecoveryModerationAndPermanentFailureIntegration(t *testing.T) {
+	f := newTEST038Fixture(t)
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.reviewer], "comment.moderate")
+	worker := NewCommentLogAttachmentWorker(f.server)
+	comment, _, jobID := createTestCommentLogAttachment(t, f, f.modCode, "wave06-reject")
+	if _, err := f.db.Exec(f.ctx, "update comments set status='pending' where public_id=$1", comment.ID); err != nil {
+		t.Fatal(err)
+	}
+	job, ok, err := worker.claimJob(f.ctx, jobID)
+	if err != nil || !ok {
+		t.Fatal("cannot start test lease", err)
+	}
+	review := "/api/v1/comments/" + comment.ID + "/review"
+	f.require(t, f.reviewer, http.MethodPatch, review, map[string]string{"status": "rejected"}, 200)
+	if err = worker.failJob(f.ctx, job, errors.New("stale")); !errors.Is(err, errCommentLogAttachmentLeaseLost) {
+		t.Fatalf("old lease=%v", err)
+	}
+	if n, err := worker.recoverDueJobs(f.ctx); err != nil || n != 0 {
+		t.Fatalf("rejected job ran %d %v", n, err)
+	}
+	f.require(t, f.reviewer, http.MethodPatch, review, map[string]string{"status": "restore"}, 200)
+	f.require(t, f.reviewer, http.MethodPatch, review, map[string]string{"status": "restore"}, 409)
+	_, _, second := createTestCommentLogAttachment(t, f, f.modCode, "wave06-parallel")
+	held, err := f.db.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Rollback(f.ctx)
+	if _, err = held.Exec(f.ctx, `select id from comment_log_attachment_jobs where id=$1 for update`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := worker.recoverDueJobs(f.ctx); err != nil || n != 1 {
+		t.Fatalf("locked queue head blocked second job %d %v", n, err)
+	}
+	assertBUG082Completed(t, f.ctx, f.db, second, 1)
+	if err = held.Rollback(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := worker.recoverDueJobs(f.ctx); err != nil || n != 1 {
+		t.Fatalf("restored job %d %v", n, err)
+	}
+	assertBUG082Completed(t, f.ctx, f.db, jobID, 1)
+	_, _, bad := createTestCommentLogAttachment(t, f, f.modCode, "wave06-binary")
+	var reads atomic.Int32
+	worker.readSource = func(context.Context, string, int64, string) ([]byte, error) {
+		reads.Add(1)
+		return []byte("a\x00b"), nil
+	}
+	if err = worker.processJob(f.ctx, bad); err == nil {
+		t.Fatal("binary log parsed as text")
+	}
+	if err = worker.processJob(f.ctx, bad); err != nil || reads.Load() != 1 {
+		t.Fatalf("permanent failure retried reads=%d err=%v", reads.Load(), err)
+	}
+	var terminal bool
+	if err = f.db.QueryRow(f.ctx, `select status='failed' and attempts=1 and last_error like '%sha256=%redaction_version=%' from comment_log_attachment_jobs where id=$1`, bad).Scan(&terminal); err != nil || !terminal {
+		t.Fatalf("missing permanent failure facts %v", err)
 	}
 }

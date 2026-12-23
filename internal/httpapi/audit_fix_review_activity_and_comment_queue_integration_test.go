@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"mcmods-cn-backend/internal/activity"
@@ -66,9 +67,22 @@ func TestAuditFixCMP004ModerationQueueKeysetSurvivesDecisionsAndInvisibleParents
 		NextCursor string                   `json:"nextCursor"`
 	}
 	first := decodeTEST022Data[page](t, f.require(t, f.reviewer, http.MethodGet, "/api/v1/admin/comments/pending?limit=20", nil, 200))
-	if len(first.Items) != 15 || !first.HasMore || first.NextCursor == "" {
-		t.Fatalf("first raw20 must hide5 and retain cursor: items=%d more=%v", len(first.Items), first.HasMore)
+	if len(first.Items) != 20 || !first.HasMore || first.NextCursor == "" {
+		t.Fatalf("first page must include five redacted decisions and retain cursor: items=%d more=%v", len(first.Items), first.HasMore)
 	}
+	for i, item := range first.Items {
+		if i < 5 {
+			if !item.TargetUnavailable || item.AuthorID != "" || item.Body != "" || item.Target.Key != "" || !item.CanReject || item.CanApprove || item.CanRestore {
+				t.Fatalf("unsafe unavailable row: %+v", item)
+			}
+		} else if item.TargetUnavailable || !item.CanApprove || !item.CanReject {
+			t.Fatalf("visible row missing actions: %+v", item)
+		}
+	}
+	review := "/api/v1/comments/" + first.Items[0].ID + "/review"
+	f.require(t, f.reviewer, http.MethodPatch, review, map[string]string{"status": "approved"}, 404)
+	f.require(t, f.reviewer, http.MethodPatch, review, map[string]string{"status": "rejected", "note": strings.Repeat("界", 2001)}, 400)
+	f.require(t, f.reviewer, http.MethodPatch, review, map[string]string{"status": "rejected", "note": strings.Repeat("界", 2000)}, 200)
 	seen := map[string]bool{}
 	for _, item := range first.Items {
 		if item.Body == "HIDDEN_PARENT_QUEUE_BODY" {
@@ -96,7 +110,7 @@ func TestAuditFixCMP004ModerationQueueKeysetSurvivesDecisionsAndInvisibleParents
 		}
 		cursor = value.NextCursor
 	}
-	if len(seen) != 105 {
-		t.Fatalf("moderation pagination lost pending comments: seen=%d want105", len(seen))
+	if len(seen) != 110 {
+		t.Fatalf("moderation pagination lost pending comments: seen=%d want110", len(seen))
 	}
 }

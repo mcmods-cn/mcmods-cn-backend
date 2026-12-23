@@ -658,43 +658,6 @@ func getProviderJSONLimited(ctx context.Context, client *http.Client, endpoint s
 	return nil
 }
 
-// cachedProviderProjectFiles remains for bounded background automation and
-// favorite export selection. The public project-file list never calls it.
-func (s *Server) cachedProviderProjectFiles(ctx context.Context, source, projectID string, cfg modImportConfig) ([]providerProjectFile, error) {
-	projectID = strings.TrimSpace(projectID)
-	if projectID == "" {
-		return nil, errors.New("provider project ID is missing")
-	}
-	key := projectFileProviderCacheKey(source, "bounded", projectID, cfg)
-	payload, err := s.cache.GetOrLoad(ctx, key, func(loadContext context.Context) ([]byte, error) {
-		var files []providerProjectFile
-		var loadErr error
-		switch source {
-		case "modrinth":
-			files, loadErr = loadModrinthProjectFiles(loadContext, projectID, cfg)
-		case "curseforge":
-			files, loadErr = loadCurseForgeProjectFiles(loadContext, projectID, cfg)
-		default:
-			loadErr = errors.New("unsupported provider")
-		}
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		return json.Marshal(files)
-	})
-	if err != nil {
-		return nil, err
-	}
-	var files []providerProjectFile
-	if err = json.Unmarshal(payload, &files); err != nil {
-		return nil, err
-	}
-	if len(files) > 500 {
-		return nil, errors.New("cached provider file list exceeds its hard limit")
-	}
-	return files, nil
-}
-
 // Provider identifiers are case-sensitive. Origin and credential changes also
 // define a different cache authority; none of that material is exposed in keys.
 func projectFileProviderCacheKey(source, kind, identity string, cfg modImportConfig) string {
@@ -709,22 +672,64 @@ func projectFileProviderCacheKey(source, kind, identity string, cfg modImportCon
 	return "project-files:" + source + ":" + kind + ":" + version + ":" + hex.EncodeToString(digest[:])
 }
 
+var errModrinthBulkLimit = errors.New("too many Modrinth project files for bulk automation")
+
+func (s *Server) cachedModrinthExportFiles(ctx context.Context, id, game, loader string, cfg modImportConfig) ([]providerProjectFile, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("provider project ID is missing")
+	}
+	identity, _ := json.Marshal([]string{id, game, loader})
+	key := projectFileProviderCacheKey("modrinth", "export", string(identity), cfg)
+	payload, err := s.cache.GetOrLoad(ctx, key, func(ctx context.Context) ([]byte, error) {
+		files, err := loadFilteredModrinthFiles(ctx, id, game, loader, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(files)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var files []providerProjectFile
+	if err = json.Unmarshal(payload, &files); err != nil {
+		return nil, err
+	}
+	if len(files) > 500 {
+		return nil, errModrinthBulkLimit
+	}
+	return files, nil
+}
+
 func loadModrinthProjectFiles(ctx context.Context, projectID string, cfg modImportConfig) ([]providerProjectFile, error) {
+	return loadFilteredModrinthFiles(ctx, projectID, "", "", cfg)
+}
+
+func loadFilteredModrinthFiles(ctx context.Context, projectID, game, loader string, cfg modImportConfig) ([]providerProjectFile, error) {
 	client, err := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.Modrinth.BaseURL)
 	if err != nil {
 		return nil, err
 	}
 	headers := publicProviderHeaders(cfg.UserAgent)
-	endpoint, _ := url.Parse(cfg.Modrinth.BaseURL + "/project/" + url.PathEscape(projectID) + "/version")
+	endpoint, err := url.Parse(cfg.Modrinth.BaseURL + "/project/" + url.PathEscape(projectID) + "/version")
+	if err != nil {
+		return nil, err
+	}
 	query := endpoint.Query()
 	query.Set("include_changelog", "false")
+	if game != "" && loader != "" {
+		games, _ := json.Marshal([]string{game})
+		loaders, _ := json.Marshal([]string{loader})
+		query.Set("game_versions", string(games))
+		query.Set("loaders", string(loaders))
+	}
 	endpoint.RawQuery = query.Encode()
 	var versions []modrinthProjectVersion
 	if err = getProviderJSONLimited(ctx, client, endpoint.String(), headers, projectFileProviderJSONLimit, &versions); err != nil {
 		return nil, err
 	}
 	if len(versions) > 500 {
-		return nil, errors.New("Modrinth project contains too many versions for bulk automation")
+		return nil, errModrinthBulkLimit
 	}
 	result := make([]providerProjectFile, 0, len(versions))
 	for _, version := range versions {
@@ -732,7 +737,7 @@ func loadModrinthProjectFiles(ctx context.Context, projectID string, cfg modImpo
 			continue
 		}
 		if len(version.Files) > projectFileMaximumFilesPerVersion || len(result)+len(version.Files) > 500 {
-			return nil, errors.New("Modrinth project contains too many files for bulk automation")
+			return nil, errModrinthBulkLimit
 		}
 		result = append(result, modrinthVersionProjectFiles(version, projectID)...)
 	}

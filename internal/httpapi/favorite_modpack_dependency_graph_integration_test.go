@@ -221,6 +221,9 @@ func TestFavoriteExportDependencyGraphTraversesCyclesAndReportsLimitsIntegration
 		t.Fatal(err)
 	}
 	defer resetMinecraftSourceCacheForTest()
+	if _, err = pool.Exec(ctx, `update mods set environment=case when id=$1 then 'clientOnly' else 'serverOnly' end`, seedModID); err != nil {
+		t.Fatal(err)
+	}
 	counter.queries.Store(0)
 	preview, err := server.buildFavoriteModpackExportPreview(ctx, security.Claims{Subject: ownerID}, "p040test1",
 		favoriteModpackExportRequest{MinecraftVersion: "1.21.1", Loader: "neoforge"})
@@ -239,8 +242,39 @@ func TestFavoriteExportDependencyGraphTraversesCyclesAndReportsLimitsIntegration
 		t.Fatalf("full preview provider requests = %d, want one uncached seed plus 149 cached dependencies", got)
 	}
 
+	if preview.Items[0].EnvironmentServer != "unsupported" || preview.Items[1].EnvironmentClient != "unsupported" {
+		t.Fatal("seed/dependency environment lost")
+	}
+	// A named unresolved edge and an unapproved endpoint must never disclose
+	// either identity, even if a client allows skipping incompatible seeds.
+	if _, err = pool.Exec(ctx, `with grp as (insert into mod_relationship_groups(mod_id,mod_version) values($1,'other') returning id)
+ insert into mod_relationships(mod_id,relation_type,group_id,related_mod_name) select $1,'dependency',id,'SECRET_UNRESOLVED_NAME' from grp`, seedModID); err != nil {
+		t.Fatal(err)
+	}
+	checkMissing := func(want bool) {
+		t.Helper()
+		got, err := server.appendFavoriteExportDependencies(ctx, []favoriteModpackExportItem{preview.Items[0]}, favoriteModpackExportRequest{MinecraftVersion: "1.21.1", Loader: "neoforge"}, providerConfig)
+		if err != nil || favoriteExportHasRequiredDependencyFailure(got) != want {
+			t.Fatalf("required missing=%v expected %t, err=%v", favoriteExportHasRequiredDependencyFailure(got), want, err)
+		}
+		for _, item := range got {
+			if item.ReasonCode == exportReasonRequiredDependencyUnresolved && (item.SourceProjectID != "" || item.SourceProjectName != "" || item.SourceProjectRouteID != nil || len(item.DependencySources) != 1) {
+				t.Fatalf("disclosed unresolved dependency %+v", item)
+			}
+		}
+	}
+	checkMissing(false)
+	if _, err = pool.Exec(ctx, `update mod_relationship_groups set mod_version=$1 where mod_id=$2`, preview.Items[0].SelectedVersionName, seedModID); err != nil {
+		t.Fatal(err)
+	}
+	checkMissing(true)
+	if _, err = pool.Exec(ctx, `delete from mod_relationships where related_mod_name='SECRET_UNRESOLVED_NAME';
+ update mods set review_status='rejected' where slug='perf040-cycle-2'`); err != nil {
+		t.Fatal(err)
+	}
+	checkMissing(true)
 	if _, err = pool.Exec(ctx, `insert into mods(project_code,slug,primary_name,review_status)
-		select 'c'||lpad(to_hex(value),8,'0'),'perf040-limit-'||value,'Limit dependency '||value,'approved'
+  select 'c'||lpad(to_hex(value),8,'0'),'perf040-limit-'||value,'Limit dependency '||value,'approved'
 		from generate_series(1,1001) value;
 		with ordered as (
 			select id,row_number() over(order by id) ordinal
@@ -263,6 +297,16 @@ func TestFavoriteExportDependencyGraphTraversesCyclesAndReportsLimitsIntegration
 	if got := counter.queries.Load(); got != 1 {
 		t.Fatalf("over-limit graph used %d queries, want 1", got)
 	}
+	if _, err = pool.Exec(ctx, `insert into favorite_collection_items(collection_id,entity_type,entity_id)
+ select c.id,'mod',m.id from mods m cross join favorite_collections c where c.public_id='p040test1' and m.slug like 'perf040-limit-%'`); err != nil {
+		t.Fatal(err)
+	}
+	providerBefore := providerRequests.Load()
+	counter.queries.Store(0)
+	_, err = server.buildFavoriteModpackExportPreview(ctx, security.Claims{Subject: ownerID}, "p040test1", favoriteModpackExportRequest{MinecraftVersion: "unsupported", Loader: "fabric"})
+	if !errors.Is(err, errFavoriteExportSourceLimit) || providerBefore != providerRequests.Load() || counter.queries.Load() != 0 {
+		t.Fatalf("source limit must precede loader, graph and provider, err=%v", err)
+	}
 }
 
 func TestFavoriteExportDependencyGraphStaysIndexedAtMillionRelationshipsIntegration(t *testing.T) {
@@ -284,13 +328,13 @@ func TestFavoriteExportDependencyGraphStaysIndexedAtMillionRelationshipsIntegrat
 	if _, err = pool.Exec(ctx, `create temporary table public_routes(
 		id bigint primary key,public_id text not null,entity_type text not null,internal_id bigint not null);
 	create unique index idx_perf040_route_subject on public_routes(entity_type,internal_id);
-	create temporary table mods(id bigint primary key,primary_name text not null,review_status text not null);
+	create temporary table mods(id bigint primary key,primary_name text not null,review_status text not null,environment text not null default 'bothRequired');
 	create temporary table mod_relationships(
 		id bigint primary key,mod_id bigint not null,relation_type text not null,related_mod_id bigint,
 		group_id bigint,display_order integer not null);
 	create index idx_perf040_relationship_source on mod_relationships(mod_id,display_order,id);
 	create temporary table mod_relationship_groups(
-		id bigint primary key,minecraft_versions text[] not null,loader text not null);
+		id bigint primary key,minecraft_versions text[] not null,loader text not null,mod_version text not null default '');
 	create temporary table project_external_sources(
 		project_route_id bigint not null,source_type text not null,external_project_id text not null);
 	create unique index idx_perf040_external_source on project_external_sources(project_route_id,source_type);

@@ -618,6 +618,8 @@ func getProviderBytes(ctx context.Context, client *http.Client, endpoint string,
 	return getProviderBytesLimited(ctx, client, endpoint, headers, maxModImportResponseBytes)
 }
 
+var errProviderResponseTooLarge = errors.New("provider response is too large")
+
 func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint string, headers http.Header, maximumBytes int64) ([]byte, error) {
 	if maximumBytes < 1 || maximumBytes > maxModImportResponseBytes {
 		return nil, errors.New("invalid provider response limit")
@@ -641,7 +643,7 @@ func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint 
 		return nil, readErr
 	}
 	if int64(len(body)) > maximumBytes {
-		return nil, errors.New("provider response is too large")
+		return nil, errProviderResponseTooLarge
 	}
 	return body, nil
 }

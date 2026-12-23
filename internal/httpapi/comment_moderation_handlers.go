@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"mcmods-cn-backend/internal/activity"
@@ -20,17 +21,26 @@ type pendingCommentCursor struct {
 	PublicID  string    `json:"publicId"`
 }
 
+// Use the same audit predicate when advertising and granting restore.
+const restorableCommentSQL = `(exists(select 1 from audit_events where aggregate_type='comment_moderation' and aggregate_key=comment.public_id and action='comment.review.rejected')
+ and not exists(select 1 from audit_events where aggregate_type='comment_moderation' and aggregate_key=comment.public_id and action='comment.review.approved'))`
+
 type pendingCommentResponse struct {
-	ID              string            `json:"id"`
-	Body            string            `json:"body"`
-	Status          string            `json:"status"`
-	AuthorID        string            `json:"authorId"`
-	CreatedAt       time.Time         `json:"createdAt"`
-	Target          commentTargetInfo `json:"target"`
-	targetType      string
-	targetID        int64
-	targetVersionID *int64
-	authorID        int64
+	TargetUnavailable bool              `json:"targetUnavailable"`
+	CanRestore        bool              `json:"canRestore"`
+	CanApprove        bool              `json:"canApprove"`
+	CanReject         bool              `json:"canReject"`
+	RestoreReason     string            `json:"restoreReason,omitempty"`
+	ID                string            `json:"id"`
+	Body              string            `json:"body"`
+	Status            string            `json:"status"`
+	AuthorID          string            `json:"authorId"`
+	CreatedAt         time.Time         `json:"createdAt"`
+	Target            commentTargetInfo `json:"target"`
+	targetType        string
+	targetID          int64
+	targetVersionID   *int64
+	authorID          int64
 }
 
 func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
@@ -67,11 +77,17 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 		}
 		cursorTime, cursorID = &cursor.CreatedAt, cursor.PublicID
 	}
+	args := []any{status, limit + 1}
+	after := ""
+	if cursorTime != nil {
+		after = ` and (comment.created_at,comment.public_id)>($3::timestamptz,$4::text)`
+		args = append(args, cursorTime, cursorID)
+	}
 	rows, err := s.db.Query(r.Context(), `select comment.public_id,comment.body,comment.status,author.public_id,comment.created_at,
- comment.target_type,comment.target_id,comment.target_version_id,comment.author_id
- from comments comment join users author on author.id=comment.author_id where comment.status=$1
- and ($3::timestamptz is null or (comment.created_at,comment.public_id)>($3::timestamptz,$4::text))
- order by comment.created_at,comment.public_id limit $2`, status, limit+1, cursorTime, cursorID)
+ comment.target_type,comment.target_id,comment.target_version_id,comment.author_id,
+ case when comment.status='hidden' then `+restorableCommentSQL+` else false end
+ from comments comment join users author on author.id=comment.author_id where comment.status=$1`+after+`
+ order by comment.created_at,comment.public_id limit $2`, args...)
 	if err != nil {
 		writeError(w, 500, "failed to load pending comments")
 		return
@@ -79,7 +95,7 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 	candidates := make([]pendingCommentResponse, 0)
 	for rows.Next() {
 		var item pendingCommentResponse
-		err = rows.Scan(&item.ID, &item.Body, &item.Status, &item.AuthorID, &item.CreatedAt, &item.targetType, &item.targetID, &item.targetVersionID, &item.authorID)
+		err = rows.Scan(&item.ID, &item.Body, &item.Status, &item.AuthorID, &item.CreatedAt, &item.targetType, &item.targetID, &item.targetVersionID, &item.authorID, &item.CanRestore)
 		if err != nil {
 			break
 		}
@@ -113,10 +129,19 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 	items := make([]pendingCommentResponse, 0, len(candidates))
 	for i, item := range candidates {
 		target, ok := targets[keys[i]]
+		item.CanReject = item.Status == "pending"
+		item.CanApprove = ok && item.CanReject
 		if !ok {
-			continue
+			item.TargetUnavailable = true
+			item.Body, item.AuthorID = "", ""
+			item.CanRestore = false
+			item.RestoreReason = "TARGET_UNAVAILABLE"
+		} else {
+			item.Target = target
+			if item.Status == "hidden" && !item.CanRestore {
+				item.RestoreReason = "NOT_REVIEW_REJECTION"
+			}
 		}
-		item.Target = target
 		items = append(items, item)
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "hasMore": hasMore, "nextCursor": nextCursor})
@@ -128,8 +153,13 @@ func (s *Server) reviewPendingComment(w http.ResponseWriter, r *http.Request) {
 		Status string `json:"status"`
 		Note   string `json:"note"`
 	}
-	if !validCatalogPublicID(publicID) || decodeJSON(r, &request) != nil || (request.Status != "approved" && request.Status != "rejected" && request.Status != "restore") || len(request.Note) > 2000 {
+	if !validCatalogPublicID(publicID) || decodeJSON(r, &request) != nil || (request.Status != "approved" && request.Status != "rejected" && request.Status != "restore") {
 		writeError(w, 400, "invalid comment review")
+		return
+	}
+	const maxNoteRunes = 2000
+	if n := utf8.RuneCountInString(request.Note); n > maxNoteRunes {
+		writeAPIError(w, 400, "COMMENT_REVIEW_NOTE_TOO_LONG", "review note exceeds character limit", 0, map[string]any{"field": "note", "max": maxNoteRunes, "actual": n})
 		return
 	}
 	tx, err := s.db.Begin(r.Context())
@@ -166,6 +196,9 @@ func (s *Server) reviewPendingComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, err = resolveCommentTargetByInternalWithQueryer(r.Context(), tx, targetType, targetID, targetVersionID, security.Claims{})
+	if errors.Is(err, pgx.ErrNoRows) && globalModerator && request.Status == "rejected" {
+		err = nil
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 404, "comment target unavailable")
 		return
@@ -180,8 +213,7 @@ func (s *Server) reviewPendingComment(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.Status == "restore" {
 		var restorable bool
-		err = tx.QueryRow(r.Context(), `select exists(select 1 from audit_events where aggregate_type='comment_moderation' and aggregate_key=$1 and action='comment.review.rejected')
-  and not exists(select 1 from audit_events where aggregate_type='comment_moderation' and aggregate_key=$1 and action='comment.review.approved')`, publicID).Scan(&restorable)
+		err = tx.QueryRow(r.Context(), `select `+restorableCommentSQL+` from comments comment where comment.id=$1`, id).Scan(&restorable)
 		if err != nil {
 			writeError(w, 500, "failed to inspect comment recovery")
 			return
@@ -197,6 +229,10 @@ func (s *Server) reviewPendingComment(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err = tx.Exec(r.Context(), `update comments set status=$2,updated_at=now() where id=$1`, id, next); err != nil {
 		writeError(w, 500, "failed to update comment review")
+		return
+	}
+	if err = syncModeratedLogJobsTx(r.Context(), tx, id, authorID, next); err != nil {
+		writeError(w, 500, "failed to synchronize comment log jobs")
 		return
 	}
 	if next == "published" {

@@ -283,27 +283,47 @@ func (s *Server) writeModContentLayoutQuery(
 }
 
 func encodeBudgetedModContentLayoutPage(data map[string]any, items []modContentLayoutQueryItem, hasMore bool, budget int) ([]byte, int, error) {
+	tooLarge := errors.New("mod-content layout response budget exceeded")
+	data["items"], data["hasMore"], data["nextCursor"] = []modContentLayoutQueryItem{}, true, ""
+	fixed, err := json.Marshal(apiResponse{Data: data})
+	if err != nil {
+		return nil, 0, err
+	}
+	available := budget - 1 - len(fixed)
+	if available < 0 {
+		return nil, 0, tooLarge
+	}
+	sizes, err := jsonArrayPrefixSizes(items)
+	if err != nil {
+		return nil, 0, err
+	}
+	n := largestJSONPrefix(sizes, available)
 	for {
-		nextCursor := ""
-		pageHasMore := hasMore
-		if pageHasMore && len(items) > 0 {
-			nextCursor = encodeModContentSectionCursor(items[len(items)-1].cursor)
+		if n == 0 && (len(items) > 0 || hasMore) {
+			return nil, 0, tooLarge
 		}
-		data["items"] = items
-		data["hasMore"] = pageHasMore
-		data["nextCursor"] = nextCursor
-		payload, err := json.Marshal(apiResponse{Data: data})
-		if err != nil {
-			return nil, 0, err
+		more := hasMore || n < len(items)
+		cursor := ""
+		overhead := 1 // false is one byte longer than true
+		if more {
+			cursor = encodeModContentSectionCursor(items[n-1].cursor)
+			overhead = len(cursor)
 		}
-		if len(payload) < budget {
-			return append(payload, '\n'), len(items), nil
+		if sizes.bytes(0, n)+overhead <= available {
+			data["items"], data["hasMore"], data["nextCursor"] = items[:n], more, cursor
+			payload, err := json.Marshal(apiResponse{Data: data})
+			if err != nil {
+				return nil, 0, err
+			}
+			if len(payload) >= budget {
+				return nil, 0, tooLarge
+			}
+			return append(payload, '\n'), n, nil
 		}
-		if len(items) <= 1 {
-			return nil, 0, errors.New("mod-content layout response budget exceeded")
+		if n <= 1 {
+			return nil, 0, tooLarge
 		}
-		items = items[:len(items)-1]
-		hasMore = true
+		n--
 	}
 }
 

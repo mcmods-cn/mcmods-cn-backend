@@ -19,5 +19,14 @@ func coreSchemaStatements() []string {
 	statements = append(statements, storageLifecycleStatements()...)
 	statements = append(statements, identitySchemaStatements()...)
 	statements = append(statements, mediaPublicationStatements()...)
+	statements = append(statements,
+		`create index idx_comments_status_review_page on comments(status,created_at,public_id)`,
+		`create index idx_favorite_modpack_export_previews_expiry on favorite_modpack_export_previews(expires_at,id)`,
+		`drop index idx_favorite_modpack_export_items_task_result`,
+		`create index idx_favorite_modpack_export_items_task_order on favorite_modpack_export_items(task_id,id)`,
+		`alter table stickers add column sanitizer_version integer not null default 1 check(sanitizer_version>0)`,
+		`alter table comment_log_attachment_jobs drop constraint comment_log_attachment_jobs_status_check,
+            add check(status in ('queued','processing','completed','failed','paused'))`,
+	)
 	return append(statements, notificationIncarnationStatements()...)
 }

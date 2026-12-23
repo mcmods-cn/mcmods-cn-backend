@@ -3,9 +3,9 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -54,16 +54,13 @@ func (s *Server) commentWatchItem(w http.ResponseWriter, r *http.Request) {
 		}
 		// Read a fresh READ COMMITTED snapshot after obtaining the watch lock.
 		// Concurrent delivery increments wait until this mark-read commits.
-		tag, err := tx.Exec(r.Context(), `with selected as (
-			select id from comment_watches where public_id=$1 and user_id=$2 and status='active'
-		), marked as (
-			update comment_watch_replies reply set read_at=now()
-			where reply.watch_id in (select id from selected) and reply.read_at is null
-		)
-		update comment_watches set unread_count=0,last_read_comment_id=(
-			select comment_id from comment_watch_replies where watch_id=comment_watches.id
-			order by created_at desc,comment_id desc limit 1
-		),updated_at=now() where id in (select id from selected)`, watchID, claims.Subject)
+		tag, err := tx.Exec(r.Context(), `with marked as (
+            update comment_watch_replies set read_at=now() where watch_id=$1 and read_at is null
+            returning comment_id,created_at
+        )
+        update comment_watches set unread_count=0,last_read_comment_id=coalesce((
+            select comment_id from marked order by created_at desc,comment_id desc limit 1
+        ),last_read_comment_id),updated_at=now() where id=$1`, numericWatchID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "更新插眼已读状态失败")
 			return
@@ -118,7 +115,21 @@ func (s *Server) commentWatchItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) queryCommentItems(ctx context.Context, ids []int64, includeTree bool, maxDepth int, claims security.Claims) ([]commentResponse, error) {
-	items, err := queryCommentItemsWithQueryer(ctx, s.db, ids, includeTree, maxDepth, claims.Subject)
+	var reader commentQueryer = s.db
+	var tx pgx.Tx
+	var err error
+	if includeTree && len(ids) > 0 {
+		tx, err = s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback(ctx)
+		reader = tx
+	}
+	items, err := queryCommentItemsWithQueryer(ctx, reader, ids, includeTree, maxDepth, claims.Subject)
+	if err == nil && tx != nil {
+		err = tx.Commit(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -239,8 +250,46 @@ func enqueueCommentLogAttachmentJobsTx(
 		if status == "completed" {
 			continue
 		}
-		if _, err = queue.EnqueueTx(ctx, tx, "comment_log_attachment", "comment.log_attachment.requested",
-			"comment_log_attachment_job", strconv.FormatInt(jobID, 10), "", commentLogAttachmentJobMessage{JobID: jobID}); err != nil {
+		if err = enqueueCommentLogJobTx(ctx, tx, jobID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func enqueueCommentLogJobTx(ctx context.Context, tx pgx.Tx, jobID int64) error {
+	_, err := queue.EnqueueTx(ctx, tx, "comment_log_attachment", "comment.log_attachment.requested",
+		"comment_log_attachment_job", strconv.FormatInt(jobID, 10), "", commentLogAttachmentJobMessage{JobID: jobID})
+	return err
+}
+
+// The caller owns the parent row. Rejection invalidates an in-flight lease
+// without charging the attempt. A permanent processing error is never reset.
+func syncModeratedLogJobsTx(ctx context.Context, tx pgx.Tx, id, authorID int64, next string) error {
+	if next == "hidden" {
+		_, err := tx.Exec(ctx, `update comment_log_attachment_jobs set
+ attempts=attempts-case when status='processing' then 1 else 0 end,status='paused',locked_by='',lease_expires_at=null,updated_at=clock_timestamp()
+ where comment_id=$1 and status in ('queued','processing')`, id)
+		return err
+	}
+	rows, err := tx.Query(ctx, `with eligible as materialized (
+ select attachment.attachment_file_id from comment_attachments attachment
+ join (select * from oss_files where `+eligibleLogShareSourceSQL+`) file on file.id=attachment.attachment_file_id
+ where attachment.comment_id=$1 and file.uploader_id=$2 and attachment.kind='log'
+ and attachment.processing_status='processing' order by file.id for share
+ )
+ update comment_log_attachment_jobs job set status='queued',next_attempt_at=clock_timestamp(),updated_at=clock_timestamp()
+ from eligible where job.comment_id=$1 and job.requested_by=$2 and job.attachment_file_id=eligible.attachment_file_id
+ and job.status='paused' and job.attempts<job.max_attempts returning job.id`, id, authorID)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+	for _, jobID := range ids {
+		if err = enqueueCommentLogJobTx(ctx, tx, jobID); err != nil {
 			return err
 		}
 	}
@@ -339,21 +388,14 @@ func (s *Server) downloadCommentAttachment(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	commentID := visible.ID
-	items, err := s.queryCommentItems(r.Context(), []int64{commentID}, false, 0, currentClaims(r))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取评论附件失败")
-		return
-	}
-	if len(items) != 1 || items[0].Deleted {
-		writeError(w, http.StatusNotFound, "评论附件不存在")
-		return
-	}
 	var objectKey, fileName string
 	err = s.db.QueryRow(r.Context(), `select file.object_key,coalesce(nullif(file.source_original_name,''),file.original_name)
 		from comment_attachments attachment
 		join oss_files file on file.id=attachment.attachment_file_id
-		where attachment.comment_id=$1 and file.public_id=$2 and file.status='active'
-		  and file.scan_status in ('clean','trusted_generated')`, commentID, filePublicID).Scan(&objectKey, &fileName)
+		join comments c on c.id=attachment.comment_id
+        where attachment.comment_id=$1 and file.public_id=$2 and file.status='active' and c.status='published'
+          and attachment.kind<>'log' and not exists(select 1 from user_blocks b where b.blocker_id=$3 and b.blocked_id=c.author_id)
+		  and file.scan_status in ('clean','trusted_generated')`, commentID, filePublicID, currentClaims(r).Subject).Scan(&objectKey, &fileName)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && isCommentLogAttachmentName(fileName)) {
 		writeError(w, http.StatusNotFound, "评论附件不存在或仍在安全扫描中")
 		return
@@ -367,43 +409,66 @@ func (s *Server) downloadCommentAttachment(w http.ResponseWriter, r *http.Reques
 
 const maxCommentListPreviewReplies = 64
 
+// Breadth first, one bounded index probe per visible parent. A second
+// reply cannot displace another root's first reply. The next level only
+// expands emitted parents, so blocked or hidden branches cannot float up.
+func commentPreviewIDs(ctx context.Context, q commentQueryer, roots []int64, maxDepth int, viewerID int64) ([]int64, error) {
+	ids := append([]int64(nil), roots...)
+	parents := roots
+	remaining := maxCommentListPreviewReplies
+	for depth := 1; depth <= maxDepth && remaining > 0 && len(parents) > 0; depth++ {
+		rows, err := q.Query(ctx, `select id from (
+            select child.id,p.ord,row_number() over(partition by p.ord order by child.created_at,child.id) as turn
+            from unnest($1::bigint[]) with ordinality p(id,ord)
+            cross join lateral (
+                select c.id,c.created_at from comments c where c.parent_id=p.id and c.depth<=$2
+                and c.status in ('published','deleted') and not exists(
+                    select 1 from user_blocks b where b.blocker_id=$3 and b.blocked_id=c.author_id)
+                order by c.created_at,c.id limit $4
+            ) child
+        ) ranked order by turn,ord limit $4`, parents, maxDepth, viewerID, remaining)
+		if err != nil {
+			return nil, err
+		}
+		parents = nil
+		for rows.Next() {
+			var id int64
+			if err = rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			parents = append(parents, id)
+		}
+		rows.Close()
+		if err = rows.Err(); err != nil {
+			return nil, err
+		}
+		ids = append(ids, parents...)
+		remaining -= len(parents)
+	}
+	return ids, nil
+}
+
 func queryCommentItemsWithQueryer(ctx context.Context, queryer commentQueryer, ids []int64, includeTree bool, maxDepth int, viewerID int64) ([]commentResponse, error) {
 	if len(ids) == 0 {
 		return []commentResponse{}, nil
 	}
-	where := "c.id=any($1)"
 	if includeTree {
-		// Limit the preview before reactions, attachments and author decoration.
-		// Ordering by depth retains ancestors before their children;
-		// the existing per-comment reply endpoint loads omitted replies.
-		where = `(c.id=any($1) or c.id in (
-			select preview.id from comments preview
-			where preview.root_id=any($1) and preview.depth<=$2
-			  and not (preview.id=any($1)) and preview.status in ('published','deleted')
-			  and ($3::bigint=0 or not exists(select 1 from user_blocks block
-				where block.blocker_id=$3 and block.blocked_id=preview.author_id))
-			order by preview.depth,preview.created_at,preview.id limit $4
-		)) and c.depth<=$2`
+		var err error
+		ids, err = commentPreviewIDs(ctx, queryer, ids, maxDepth, viewerID)
+		if err != nil {
+			return nil, err
+		}
 	}
-	args := []any{ids}
-	viewerIndex := 2
-	if includeTree {
-		args = append(args, maxDepth)
-		viewerIndex = 3
-	}
-	args = append(args, viewerID)
-	if includeTree {
-		args = append(args, maxCommentListPreviewReplies)
-	}
-	rows, err := queryer.Query(ctx, fmt.Sprintf(`select c.id,c.public_id,c.floor_number,coalesce(parent.public_id,''),
-		coalesce(root.public_id,''),c.depth,c.body,c.status,c.child_count,c.descendant_count,c.hot_score,
+	rows, err := queryer.Query(ctx, `select c.id,c.public_id,c.floor_number,coalesce(parent.public_id,''),
+		coalesce(root.public_id,''),c.depth,c.body,c.status,greatest(c.child_count-coalesce(hidden.children,0),0),greatest(c.descendant_count-coalesce(hidden.descendants,0),0),c.hot_score,
 		author.id,author.public_id,author.username,author.avatar_url,author.show_online_status,
 		case when parent.status='published' and parent_block.blocker_id is null then coalesce(parent_author.username,'') else '' end,
 		case when parent.status='published' and parent_block.blocker_id is null then parent.body else '' end,
 		case when parent.status='published' and parent_block.blocker_id is null then 'published' else 'deleted' end,
 		c.created_at,c.updated_at,c.pinned_at,
 		coalesce(watch.public_id,''),coalesce(watch.status,''),watch.muted_until,
-		coalesce(watch.muted_forever,false),coalesce(watch.unread_count,0),coalesce(watch.watched_reply_count,0),
+		coalesce(watch.muted_forever,false),coalesce(`+visibleWatchUnreadSQL+`,0),coalesce(watch.watched_reply_count,0),
 		coalesce(reaction_summary.names,array[]::text[]),
 		coalesce(reaction_summary.counts,array[]::bigint[]),
 		coalesce(reaction_summary.selected,array[]::text[])
@@ -411,24 +476,30 @@ func queryCommentItemsWithQueryer(ctx context.Context, queryer commentQueryer, i
 		join users author on author.id=c.author_id
 		left join comments parent on parent.id=c.parent_id
 		left join users parent_author on parent_author.id=parent.author_id
-		left join user_blocks parent_block on parent_block.blocker_id=$%d and parent_block.blocked_id=parent.author_id
+		left join user_blocks parent_block on parent_block.blocker_id=$2 and parent_block.blocked_id=parent.author_id
 		left join comments root on root.id=c.root_id
-		left join comment_watches watch on watch.comment_id=c.id and watch.user_id=$%d
+		left join comment_watches watch on watch.comment_id=c.id and watch.user_id=$2
 		left join lateral (
 			select array_agg(grouped.reaction order by grouped.reaction) names,
 				array_agg(grouped.total order by grouped.reaction) counts,
 				array_agg(grouped.reaction order by grouped.reaction) filter(where grouped.selected) selected
 			from (
-				select reaction.reaction,count(*) total,bool_or(reaction.user_id=$%d) selected
+				select reaction.reaction,count(*) total,bool_or(reaction.user_id=$2) selected
 				from comment_reactions reaction
 				where reaction.comment_id=c.id
 				group by reaction.reaction
 			) grouped
 		) reaction_summary on true
-		where %s and c.status in ('published','deleted')
-		  and ($%d::bigint=0 or not exists(select 1 from user_blocks block
-			where block.blocker_id=$%d and block.blocked_id=c.author_id))
-		order by c.created_at,c.id`, viewerIndex, viewerIndex, viewerIndex, where, viewerIndex, viewerIndex), args...)
+        left join lateral (
+            select count(*) filter(where path.depth=1) children,count(*) descendants
+            from comment_closure path join comments reply on reply.id=path.descendant_id
+            join user_blocks b on b.blocked_id=reply.author_id and b.blocker_id=$2
+            where path.ancestor_id=c.id and path.depth>0 and reply.status in ('published','deleted')
+            and $2::bigint>0 and exists(select 1 from user_blocks where blocker_id=$2)
+        ) hidden on true
+        where c.id=any($1::bigint[]) and c.status in ('published','deleted')
+          and not exists(select 1 from user_blocks block where block.blocker_id=$2 and block.blocked_id=c.author_id)
+        order by array_position($1,c.id)`, ids, viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -562,7 +633,9 @@ func (s *Server) annotateCommentPermissions(ctx context.Context, items []comment
 			return err
 		}
 		contexts = append(contexts, value)
-		authorSet[value.AuthorID] = struct{}{}
+		if value.ProjectID != "" {
+			authorSet[value.AuthorID] = struct{}{}
+		}
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
@@ -574,10 +647,18 @@ func (s *Server) annotateCommentPermissions(ctx context.Context, items []comment
 	for authorID := range authorSet {
 		authorIDs = append(authorIDs, authorID)
 	}
-	authorPermissions, err := s.resolveUsersRootPermissions(ctx, authorIDs)
-	if err != nil {
-		return err
+	var authorPermissions map[int64]resolvedUserRootPermissions
+	if len(authorIDs) > 0 {
+		authorPermissions, err = s.resolveUsersRootPermissions(ctx, authorIDs)
+		if err != nil {
+			return err
+		}
 	}
+	type badgeKey struct {
+		user    int64
+		project string
+	}
+	badges := map[badgeKey]string{}
 	targetIdentities := make([]commentTargetIdentity, 0, len(contexts))
 	for _, value := range contexts {
 		targetIdentities = append(targetIdentities, newCommentTargetIdentity(value.TargetType, value.TargetID, value.TargetVersion))
@@ -593,10 +674,13 @@ func (s *Server) annotateCommentPermissions(ctx context.Context, items []comment
 			continue
 		}
 		if value.ProjectID != "" {
-			item.Author.ProjectRole = commentProjectRoleFromPermissions(
-				authorPermissions[value.AuthorID].Permissions,
-				value.ProjectID,
-			)
+			key := badgeKey{value.AuthorID, value.ProjectID}
+			role, seen := badges[key]
+			if !seen {
+				role = commentProjectRoleFromPermissions(authorPermissions[value.AuthorID].Permissions, value.ProjectID)
+				badges[key] = role
+			}
+			item.Author.ProjectRole = role
 		}
 		if claims.Subject == 0 {
 			continue
@@ -607,7 +691,7 @@ func (s *Server) annotateCommentPermissions(ctx context.Context, items []comment
 		item.CanEdit = !item.Deleted && (access.Moderate || own && claimsAllow(claims, "comment.edit.own"))
 		item.CanDelete = !item.Deleted && !value.AcceptedAnswer && (access.Moderate || access.PostAuthor || own && claimsAllow(claims, "comment.delete.own"))
 		item.CanPin = value.Root && !item.Deleted && (access.Pin || access.PostAuthor)
-		item.CanReply = !item.Deleted && claimsAllow(claims, "comment.create") && !targetOwnerBlocksViewer
+		item.CanReply = item.Depth < maxCommentDepth && !item.Deleted && claimsAllow(claims, "comment.create") && !targetOwnerBlocksViewer
 		item.CanReact = !item.Deleted && claimsAllow(claims, "comment.react")
 		item.CanReport = !item.Deleted && !own && claimsAllow(claims, "report.create")
 		item.CanWatch = claimsAllow(claims, "comment.watch")
@@ -664,8 +748,9 @@ func resolveVisibleCommentWithQueryer(ctx context.Context, queryer commentTarget
 	var targetID int64
 	var targetVersionID *int64
 	err := queryer.QueryRow(ctx, `select id,coalesce(root_id,id),status,target_type,target_id,target_version_id
-		from comments where public_id=$1 and status in ('published','deleted')`,
-		strings.ToLower(strings.TrimSpace(publicID))).Scan(
+		from comments where public_id=$1 and status in ('published','deleted')
+          and not exists(select 1 from user_blocks b where b.blocker_id=$2 and b.blocked_id=comments.author_id)`,
+		strings.ToLower(strings.TrimSpace(publicID)), claims.Subject).Scan(
 		&result.ID, &result.RootID, &result.Status, &targetType, &targetID, &targetVersionID,
 	)
 	if err != nil {
@@ -694,124 +779,38 @@ func (s *Server) resolveVisibleCommentWatch(ctx context.Context, watchPublicID s
 func resolveCommentTargetWithQueryer(ctx context.Context, queryer commentTargetQueryer, targetType, targetKey string, claims security.Claims) (commentTargetInfo, error) {
 	targetType = strings.ToLower(strings.TrimSpace(targetType))
 	targetKey = strings.ToLower(strings.TrimSpace(targetKey))
-	info := commentTargetInfo{Type: targetType, Key: targetKey}
-	viewerID := claims.Subject
-	moderator := claimsAllow(claims, "comment.moderate") || claimsAllow(claims, "admin.*")
+	// The identity lookup is the only public-key-specific part. All route,
+	// localization and visibility decisions share the batch projection.
+	requested := `select $1::text target_type,internal_id target_id,0::bigint target_version_key from public_routes where entity_type=$1 and public_id=$2`
 	switch targetType {
-	case "mod":
-		err := queryer.QueryRow(ctx, `select mod.id,mod.primary_name,route.canonical_path
-			from mods mod join public_routes route on route.public_id=mod.project_code and route.entity_type='mod'
-			where mod.project_code=$1 and (mod.review_status='approved' or mod.submitted_by=$2 or $3)`,
-			targetKey, viewerID, moderator).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "modpack":
-		err := queryer.QueryRow(ctx, `select pack.id,pack.primary_name,route.canonical_path
-			from modpacks pack join public_routes route on route.public_id=pack.public_id and route.entity_type='modpack'
-			where pack.public_id=$1 and (pack.review_status='approved' or pack.submitted_by=$2 or $3)`,
-			targetKey, viewerID, moderator).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "plugin", "map", "resource_pack", "shader_pack", "datapack", "addon":
-		err := queryer.QueryRow(ctx, `select project.id,project.primary_name,route.canonical_path
-			from simple_projects project join public_routes route
-				on route.public_id=project.public_id and route.entity_type=project.project_type
-			where project.public_id=$1 and project.project_type=$2
-			  and (project.review_status='approved' or project.submitted_by=$3 or $4)`,
-			targetKey, targetType, viewerID, moderator).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "blueprint":
-		err := queryer.QueryRow(ctx, `select blueprint.id,blueprint.title,route.canonical_path
-			from blueprints blueprint join public_routes route on route.public_id=blueprint.public_id and route.entity_type='blueprint'
-			where blueprint.public_id=$1 and blueprint.status<>'deleted'
-			  and (blueprint.review_status in ('not_required','approved') or blueprint.owner_id=$2 or $3)`,
-			targetKey, viewerID, moderator).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "skin":
-		err := queryer.QueryRow(ctx, `select asset.id,asset.display_name,route.canonical_path
-			from skin_assets asset join public_routes route on route.public_id=asset.public_id and route.entity_type='skin'
-			where asset.public_id=$1 and asset.status='active'
-			  and ((asset.visibility in ('public','unlisted') and asset.review_status='approved') or asset.owner_id=$2 or $3)`,
-			targetKey, viewerID, moderator).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "creator":
-		err := queryer.QueryRow(ctx, `select creator.id,creator.name,
-			case when creator.kind='team' then '/teams/' else '/authors/' end||creator.public_id
-			from creators creator where creator.public_id=$1
-			  and (creator.review_status='approved' or creator.created_by=$2 or $3)`,
-			targetKey, viewerID, moderator).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "community_post":
-		err := queryer.QueryRow(ctx, `select post.id,post.title,route.canonical_path
-			from community_posts post join public_routes route on route.public_id=post.public_id and route.entity_type='community_post'
-			where post.public_id=$1 and post.status='active'
-			  and (post.review_status='approved' or post.author_id=$2 or $3)`, targetKey, viewerID, moderator).
-			Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "ban_record":
-		err := queryer.QueryRow(ctx, `select ban.id,'小黑屋 · '||ban.username_snapshot,'/site-affairs/blackroom/'||ban.public_id
-			from ban_records ban where ban.public_id=$1`, targetKey).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "player_profile":
-		err := queryer.QueryRow(ctx, `select profile.id,profile.name,'/players/'||profile.public_id
-			from player_profiles profile where profile.public_id=$1 and profile.status='active'
-			  and (profile.visibility in ('public','unlisted') or profile.user_id=$2 or $3)`,
-			targetKey, viewerID, moderator).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "tag":
-		err := queryer.QueryRow(ctx, `select entity.id,coalesce(nullif(localization.name,''),'#'||definition.canonical_id),
-			'/mods-tag?publicId='||entity.public_id
-			from catalog_entities entity join catalog_tags definition on definition.entity_id=entity.id
-			left join lateral (select name from content_localizations where catalog_entity_id=entity.id and review_status='approved'
-				and name<>'' order by case locale when 'zh-CN' then 0 when 'en-US' then 1 else 2 end limit 1) localization on true
-			where entity.public_id=$1 and entity.entity_type='tag' and entity.status='active' and `+publicCatalogEntitySQL("entity", "tag"),
-			targetKey).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
-	case "recipe_type":
-		err := queryer.QueryRow(ctx, `select entity.id,coalesce(nullif(localization.name,''),definition.canonical_id),
-			'/recipe-types?publicId='||entity.public_id
-			from catalog_entities entity join recipe_types definition on definition.entity_id=entity.id
-			left join lateral (select name from content_localizations where catalog_entity_id=entity.id and review_status='approved'
-				and name<>'' order by case locale when 'zh-CN' then 0 when 'en-US' then 1 else 2 end limit 1) localization on true
-			where entity.public_id=$1 and entity.entity_type='recipe_type' and entity.status='active' and `+publicCatalogEntitySQL("entity", "recipe_type"),
-			targetKey).Scan(&info.InternalID, &info.Title, &info.URL)
-		return info, err
 	case "mod_resource":
-		parts := strings.Split(targetKey, "~")
-		if len(parts) != 2 || len(parts[0]) != 9 || len(parts[1]) != 9 {
-			return info, pgx.ErrNoRows
+		resource, version, ok := strings.Cut(targetKey, "~")
+		if !ok || !validCatalogPublicID(resource) || !validCatalogPublicID(version) {
+			return commentTargetInfo{}, pgx.ErrNoRows
 		}
-		var siteID, resourcePublicID, versionPublicID, canonicalID, versionLabel, localizedName string
-		var versionInternalID int64
-		err := queryer.QueryRow(ctx, `select resource.entity_id,version.id,mod.slug,entity.public_id,version.public_id,resource.canonical_id,
-			version.label,coalesce((select name from mod_resource_version_detail_localizations localization
-				where localization.resource_id=resource.entity_id and localization.version_id=version.id
-				and localization.name<>'' order by case localization.locale when 'zh-CN' then 0 when 'en-US' then 1 else 2 end limit 1),'')
-			from catalog_entities entity
-			join game_resources resource on resource.entity_id=entity.id
-			join mod_resource_bindings binding on binding.resource_id=resource.entity_id
-			join mods mod on mod.id=binding.mod_id
-			join mod_content_versions version on version.mod_id=mod.id and version.public_id=$2
-			join mod_resource_version_details detail on detail.resource_id=resource.entity_id and detail.version_id=version.id
-			where entity.public_id=$1 and entity.status='active' and detail.status='active'
-			  and version.status='active' and (mod.review_status='approved' or mod.submitted_by=$3 or $4)`,
-			parts[0], parts[1], viewerID, moderator).Scan(
-			&info.InternalID, &versionInternalID, &siteID, &resourcePublicID, &versionPublicID, &canonicalID, &versionLabel, &localizedName,
-		)
-		if err != nil {
-			return info, err
-		}
-		info.Title = localizedName
-		if info.Title == "" {
-			info.Title = canonicalID
-		}
-		if versionLabel != "" {
-			info.Title += " · " + versionLabel
-		}
-		info.VersionID = &versionInternalID
-		info.URL = "/mods/" + siteID + "/resources/" + resourcePublicID + "?version=" + versionPublicID
-		return info, nil
-	default:
+		requested = `select $1::text target_type,e.id target_id,v.id target_version_key from catalog_entities e cross join mod_content_versions v
+            where e.public_id=split_part($2,'~',1) and v.public_id=split_part($2,'~',2)`
+	case "creator", "player_profile", "ban_record", "tag", "recipe_type":
+		table := map[string]string{"creator": "creators", "player_profile": "player_profiles", "ban_record": "ban_records", "tag": "catalog_entities", "recipe_type": "catalog_entities"}[targetType]
+		requested = `select $1::text target_type,id target_id,0::bigint target_version_key from ` + table + ` where public_id=$2`
+	}
+	return querySingleCommentTarget(ctx, queryer, requested, targetType, targetKey, 0, claims)
+}
+
+func querySingleCommentTarget(ctx context.Context, q commentTargetQueryer, requested, kind string, key any, version int64, claims security.Claims) (commentTargetInfo, error) {
+	var info commentTargetInfo
+	branches := commentTargetBranches(map[string]bool{kind: true})
+	if len(branches) != 1 {
 		return info, pgx.ErrNoRows
 	}
+	query := `with requested as (select identity.*,$3::bigint version_key,$4::bigint viewer_id,$5::boolean moderator from (` + requested + `) identity) ` + branches[0]
+	moderator := claimsAllow(claims, "comment.moderate") || claimsAllow(claims, "admin.*")
+	var versionKey int64
+	err := q.QueryRow(ctx, query, kind, key, version, claims.Subject, moderator).Scan(&info.Type, &info.InternalID, &versionKey, &info.Key, &info.Title, &info.URL)
+	if versionKey != 0 {
+		info.VersionID = &versionKey
+	}
+	return info, err
 }
 
 func (s *Server) resolveCommentTargetByInternal(ctx context.Context, targetType string, targetID int64, targetVersionID *int64, claims security.Claims) (commentTargetInfo, error) {
@@ -819,38 +818,15 @@ func (s *Server) resolveCommentTargetByInternal(ctx context.Context, targetType 
 }
 
 func resolveCommentTargetByInternalWithQueryer(ctx context.Context, queryer commentTargetQueryer, targetType string, targetID int64, targetVersionID *int64, claims security.Claims) (commentTargetInfo, error) {
-	var targetKey string
-	if targetType == "mod_resource" {
-		if targetVersionID == nil {
-			return commentTargetInfo{}, pgx.ErrNoRows
-		}
-		var resourcePublicID, versionPublicID string
-		err := queryer.QueryRow(ctx, `select entity.public_id,version.public_id
-			from catalog_entities entity
-			join mod_content_versions version on version.id=$2
-			where entity.id=$1`, targetID, *targetVersionID).Scan(&resourcePublicID, &versionPublicID)
-		if err != nil {
-			return commentTargetInfo{}, err
-		}
-		targetKey = resourcePublicID + "~" + versionPublicID
-	} else if targetType == "ban_record" {
-		if err := queryer.QueryRow(ctx, `select public_id from ban_records where id=$1`, targetID).Scan(&targetKey); err != nil {
-			return commentTargetInfo{}, err
-		}
-	} else {
-		if err := queryer.QueryRow(ctx, `select public_id from public_routes
-			where entity_type=$1 and internal_id=$2`, targetType, targetID).Scan(&targetKey); err != nil {
-			return commentTargetInfo{}, err
-		}
-	}
-	return resolveCommentTargetWithQueryer(ctx, queryer, targetType, targetKey, claims)
+	identity := newCommentTargetIdentity(targetType, targetID, targetVersionID)
+	return querySingleCommentTarget(ctx, queryer, `select $1::text target_type,$2::bigint target_id,$3::bigint target_version_key`, targetType, targetID, identity.VersionKey, claims)
 }
 
-func (s *Server) commentIDForTarget(ctx context.Context, publicID string, target commentTargetInfo) (int64, error) {
+func (s *Server) commentIDForTarget(ctx context.Context, publicID string, target commentTargetInfo, viewerID int64) (int64, error) {
 	var id int64
 	err := s.db.QueryRow(ctx, `select id from comments where public_id=$1 and target_type=$2 and target_id=$3
-		and target_version_id is not distinct from $4 and status in ('published','deleted')`,
-		publicID, target.Type, target.InternalID, target.VersionID).Scan(&id)
+		and target_version_id is not distinct from $4 and status in ('published','deleted') and not exists(select 1 from user_blocks where blocker_id=$5 and blocked_id=comments.author_id)`,
+		publicID, target.Type, target.InternalID, target.VersionID, viewerID).Scan(&id)
 	return id, err
 }
 
@@ -861,8 +837,8 @@ func (s *Server) queryCommentWatch(ctx context.Context, userID, commentID int64)
 func queryCommentWatchWithQueryer(ctx context.Context, queryer commentTargetQueryer, userID, commentID int64) (commentWatchState, error) {
 	var state commentWatchState
 	var status string
-	err := queryer.QueryRow(ctx, `select public_id,status,muted_until,muted_forever,unread_count,watched_reply_count
-		from comment_watches where user_id=$1 and comment_id=$2`, userID, commentID).Scan(
+	err := queryer.QueryRow(ctx, `select public_id,status,muted_until,muted_forever,`+visibleWatchUnreadSQL+`,watched_reply_count
+		from comment_watches watch where user_id=$1 and comment_id=$2`, userID, commentID).Scan(
 		&state.ID, &status, &state.MutedUntil, &state.MutedForever, &state.UnreadCount, &state.WatchedReplies,
 	)
 	state.Active = status == "active"
@@ -902,11 +878,12 @@ func (s *Server) ensureCommentWatch(ctx context.Context, userID, commentID int64
 	if active >= maxActiveCommentWatches {
 		return commentWatchState{}, errCommentWatchLimitExceeded
 	}
-	_, err = tx.Exec(ctx, `insert into comment_watches(user_id,comment_id)
-		values($1,$2) on conflict(user_id,comment_id) do update set status='active',
-		muted_until=null,muted_forever=false,unread_count=0,watched_reply_count=0,
-		last_activity_at=now(),last_read_comment_id=null,created_at=now(),updated_at=now(),cancelled_at=null`,
-		userID, commentID)
+	// A new subscription owns a new ID. Cascading the cancelled generation
+	// also retires its unread rows and invalidates outstanding delivery intents.
+	if _, err = tx.Exec(ctx, `delete from comment_watches where user_id=$1 and comment_id=$2 and status='cancelled'`, userID, commentID); err != nil {
+		return commentWatchState{}, err
+	}
+	_, err = tx.Exec(ctx, `insert into comment_watches(user_id,comment_id) values($1,$2)`, userID, commentID)
 	if err != nil {
 		return commentWatchState{}, err
 	}
@@ -932,15 +909,37 @@ func isPureCY(value string) bool {
 	return value == "cy"
 }
 
+// Only strip recognized markup outside code spans. In particular, brackets,
+// comparison operators and underscores within a project/version are text.
+var (
+	commentCodeSpan    = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_-]*\\r?\\n)?(.*?)```|``(.+?)``|`([^`\\n]+)`")
+	commentLink        = regexp.MustCompile(`!?\[([^\]\n]*)\]\((?:[^()\n]|\([^()\n]*\))+\)`)
+	commentBlockMarker = regexp.MustCompile(`(?m)^[\t ]{0,3}(?:#{1,6}|>+|[*+-])[\t ]+`)
+	commentTag         = regexp.MustCompile(`</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?/?>`)
+	commentEmphasis    = regexp.MustCompile(`\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\*([^*\n]+)\*|(^|[[:space:]])__([^_\n]+)__\b|(^|[[:space:]])_([^_\n]+)_\b`)
+)
+
 func plainCommentSummary(value string, maximum int) string {
-	value = strings.TrimSpace(value)
-	value = commentMarkdownLinkPattern.ReplaceAllString(value, "$1")
-	value = commentHTMLTagPattern.ReplaceAllString(value, "")
-	for _, token := range []string{"#", "*", "_", "`", ">", "[", "]", "(", ")", "~"} {
-		value = strings.ReplaceAll(value, token, "")
+	var out strings.Builder
+	text := func(s string) {
+		s = commentBlockMarker.ReplaceAllString(s, "")
+		s = commentLink.ReplaceAllString(s, "$1")
+		s = commentTag.ReplaceAllString(s, "")
+		out.WriteString(commentEmphasis.ReplaceAllString(s, "$1$2$3$4$5$6$7"))
 	}
-	value = strings.Join(strings.Fields(value), " ")
-	return truncateRunes(value, maximum)
+	last := 0
+	for _, span := range commentCodeSpan.FindAllStringSubmatchIndex(value, -1) {
+		text(value[last:span[0]])
+		for i := 2; i < len(span); i += 2 {
+			if span[i] >= 0 {
+				out.WriteString(value[span[i]:span[i+1]])
+				break
+			}
+		}
+		last = span[1]
+	}
+	text(value[last:])
+	return truncateRunes(strings.Join(strings.Fields(out.String()), " "), maximum)
 }
 
 func truncateRunes(value string, maximum int) string {
@@ -949,12 +948,4 @@ func truncateRunes(value string, maximum int) string {
 	}
 	runes := []rune(value)
 	return string(runes[:maximum]) + "…"
-}
-
-func nonNegativeInt(value string) int {
-	number, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || number < 0 {
-		return 0
-	}
-	return number
 }
