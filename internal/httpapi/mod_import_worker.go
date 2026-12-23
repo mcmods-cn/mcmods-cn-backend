@@ -234,7 +234,17 @@ func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jo
 		default:
 			err = errors.New("unsupported project import provider")
 		}
-		return complete(&draft, err, func() error { return normalizeAndValidateSimpleProjectDraft(&draft, true) }, "imported project data is invalid")
+		return complete(&draft, err, func() error {
+			versions, err := loadMinecraftVersionConfig(ctx, s.db)
+			if err != nil {
+				return err
+			}
+			draft.MinecraftVersions, draft.UnmappedVersions, err = classifyMinecraftVersionCodes(versions, draft.MinecraftVersions, 500)
+			if err != nil {
+				return err
+			}
+			return normalizeAndValidateSimpleProjectDraft(&draft, true)
+		}, "imported project data is invalid")
 	}
 	var draft createModRequest
 	switch provider {
@@ -266,6 +276,7 @@ func (s *Server) updateModMetadataImportProgress(ctx context.Context, jobID stri
 }
 
 type modrinthProject struct {
+	Versions             []string `json:"versions"`
 	ID                   string   `json:"id"`
 	Slug                 string   `json:"slug"`
 	Title                string   `json:"title"`

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ func enqueueProjectUpdateEventTx(ctx context.Context, tx pgx.Tx, routeID, revisi
 		return err
 	}
 	var existingEventID int64
-	err := tx.QueryRow(ctx, `select id from project_update_events
+	err := tx.QueryRow(ctx, `select event_id from project_update_batches
 		where project_route_id=$1 and publication_batch_id=$2`, routeID, publicationBatchID).Scan(&existingEventID)
 	if err == nil {
 		return nil
@@ -45,7 +46,7 @@ func enqueueProjectUpdateEventTx(ctx context.Context, tx pgx.Tx, routeID, revisi
 		join project_update_notification_tasks task on task.event_id=event.id
 		where event.project_route_id=$1
 		and event.actor_user_id is not distinct from nullif($2::bigint,0)
-		and task.status='pending' and task.next_attempt_at>now()
+		and task.status='pending' and task.next_user_id=0 and task.generation=0 and task.next_attempt_at>now()
 		and event.created_at>=now()-$3::interval
 		order by event.id desc limit 1 for update of event,task`,
 		routeID, actorID, projectUpdateMergeWindow.String()).Scan(&mergedEventID, &mergedSections)
@@ -54,7 +55,10 @@ func enqueueProjectUpdateEventTx(ctx context.Context, tx pgx.Tx, routeID, revisi
 		_, err = tx.Exec(ctx, `update project_update_events set changed_sections=$2,
 			update_kind=case when update_kind=$3 then update_kind else 'content_updated' end
 			where id=$1`, mergedEventID, mergedSections, updateKind)
-		return err
+		if err != nil {
+			return err
+		}
+		return recordProjectUpdateBatch(ctx, tx, routeID, revisionID, mergedEventID, publicationBatchID)
 	}
 	if err != pgx.ErrNoRows {
 		return err
@@ -75,7 +79,22 @@ func enqueueProjectUpdateEventTx(ctx context.Context, tx pgx.Tx, routeID, revisi
 		values($1,now()+$2::interval)`, eventID, projectUpdateMergeWindow.String()); err != nil {
 		return err
 	}
-	_, err = queue.EnqueueTx(ctx, tx, projectUpdateNotificationTaskCode, "project.updated", "project_update_event", strconv.FormatInt(eventID, 10), "", projectUpdateTaskMessage{EventID: eventID})
+	if err = recordProjectUpdateBatch(ctx, tx, routeID, revisionID, eventID, publicationBatchID); err != nil {
+		return err
+	}
+	return wakeProjectUpdateTx(ctx, tx, eventID)
+}
+
+func recordProjectUpdateBatch(ctx context.Context, tx pgx.Tx, routeID, revisionID, eventID int64, batch string) error {
+	_, err := tx.Exec(ctx, `insert into project_update_batches(project_route_id,publication_batch_id,event_id,revision_id) values($1,$2,$3,nullif($4::bigint,0))`, routeID, batch, eventID, revisionID)
+	return err
+}
+
+func wakeProjectUpdateTx(ctx context.Context, tx pgx.Tx, eventID int64) error {
+	messageID, err := queue.EnqueueTx(ctx, tx, projectUpdateNotificationTaskCode, "project.updated", "project_update_event", strconv.FormatInt(eventID, 10), "", projectUpdateTaskMessage{EventID: eventID})
+	if err == nil {
+		_, err = tx.Exec(ctx, `update nats_outbox set available_at=task.next_attempt_at from project_update_notification_tasks task where nats_outbox.event_id=$1 and task.event_id=$2`, messageID, eventID)
+	}
 	return err
 }
 
@@ -116,14 +135,16 @@ func appendReviewedProjectUpdateEventTx(ctx context.Context, tx pgx.Tx, requestI
 	}
 	var routeID int64
 	if _, supported := followableProjectTypes[entityType]; supported {
-		_ = tx.QueryRow(ctx, `select id from public_routes where entity_type=$1 and internal_id=$2`, entityType, entityID).Scan(&routeID)
+		err = tx.QueryRow(ctx, `select id from public_routes where entity_type=$1 and internal_id=$2`, entityType, entityID).Scan(&routeID)
 	} else if strings.HasPrefix(aggregateType, "mod_content_") {
-		_ = tx.QueryRow(ctx, `select route.id from content_revisions revision
+		err = tx.QueryRow(ctx, `select route.id from content_revisions revision
 			join public_routes route on route.entity_type='mod' and route.public_id=revision.snapshot->>'modPublicId'
 			where revision.id=$1`, revisionID).Scan(&routeID)
-	}
-	if routeID == 0 {
+	} else {
 		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("resolve update route for request %s (%s): %w", requestPublicID, entityType, err)
 	}
 	rows, err := tx.Query(ctx, `select path from content_change_items where revision_id=$1 order by id`, revisionID)
 	if err != nil {

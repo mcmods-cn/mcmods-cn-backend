@@ -28,6 +28,7 @@ type resolvedProjectCreatorBinding struct {
 }
 
 type requestedProjectCreatorBinding struct {
+	Confirmed          bool
 	CreatorID          int64
 	RoleID             *int64
 	CreatorKind        string
@@ -116,10 +117,13 @@ func syncProjectCreatorBindingsTx(
 		}
 		requested[key] = struct{}{}
 		previous, found := existing[key]
+		if found && (previous.Status == "rejected" || previous.Status == "revoked") {
+			continue
+		}
 		status := "pending"
 		if found && previous.Status == "approved" {
 			status = "approved"
-		} else if projectApproved && relationshipChangeAllowed(author.CreatorKind, canManageAuthors, canManageTeams) {
+		} else if author.Confirmed && projectApproved && relationshipChangeAllowed(author.CreatorKind, canManageAuthors, canManageTeams) {
 			status = "approved"
 		}
 		if found && previous.NameSnapshot == author.NameSnapshot && previous.RoleSnapshot == author.RoleSnapshot &&
@@ -246,19 +250,20 @@ func resolveRequestedProjectCreatorBindingsTx(
 		creatorIDs[index] = creatorID
 	}
 	type creatorFacts struct {
-		Name string
-		Kind string
+		Approved bool
+		Name     string
+		Kind     string
 	}
 	creatorsByID := make(map[int64]creatorFacts, len(creatorIDs))
 	if len(creatorIDs) > 0 {
-		rows, err := tx.Query(ctx, `select id,name,kind from creators where id=any($1)`, creatorIDs)
+		rows, err := tx.Query(ctx, `select id,name,kind,review_status='approved' from creators where id=any($1)`, creatorIDs)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var creatorID int64
 			var creator creatorFacts
-			if err = rows.Scan(&creatorID, &creator.Name, &creator.Kind); err != nil {
+			if err = rows.Scan(&creatorID, &creator.Name, &creator.Kind, &creator.Approved); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -277,7 +282,7 @@ func resolveRequestedProjectCreatorBindingsTx(
 			return nil, errors.New("selected author or team does not exist")
 		}
 		value := requestedProjectCreatorBinding{
-			CreatorID: creatorIDs[index], CreatorKind: creator.Kind, NameSnapshot: creator.Name,
+			Confirmed: creator.Approved && author.CreatorID != "", CreatorID: creatorIDs[index], CreatorKind: creator.Kind, NameSnapshot: creator.Name,
 			RoleSnapshot: author.Role,
 		}
 		if author.RoleID != nil {
@@ -544,4 +549,35 @@ func (s *Server) reviewProjectAuthorshipRelation(w http.ResponseWriter, r *http.
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": r.PathValue("id"), "status": request.Status})
+}
+
+// Public cards and details require approval of both ends of every relation.
+// The relationship editor loads unapproved rows separately under its own ACL.
+func publishedProjectAuthors(ctx context.Context, reader projectDetailReader, ids []int64, kinds []string, add func(int64, modAuthorPayload)) error {
+	rows, err := reader.Query(ctx, `select b.subject_id,c.public_id,c.kind,c.name,c.avatar_url,r.public_id,coalesce(r.name,b.role_snapshot),
+        coalesce((select jsonb_agg(jsonb_build_object('creatorId',a.public_id,'kind',a.kind,'name',a.name,'avatarUrl',a.avatar_url,
+        'roleId',ar.public_id,'role',ar.name,'title',m.title) order by m.display_order,m.created_at,m.member_creator_id,m.role_id)
+        from creator_team_members m join creators a on a.id=m.member_creator_id and a.review_status='approved'
+        join creator_role_definitions ar on ar.id=m.role_id where m.team_id=c.id and m.status='approved'),'[]'::jsonb)
+        from content_creator_bindings b join creators c on c.id=b.creator_id and c.review_status='approved'
+        left join creator_role_definitions r on r.id=b.role_id
+        where b.subject_type=any($2) and b.subject_id=any($1) and b.status='approved'
+        order by b.subject_id,b.display_order,b.id`, ids, kinds)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var v modAuthorPayload
+		var raw []byte
+		if err = rows.Scan(&id, &v.CreatorID, &v.Kind, &v.Name, &v.AvatarURL, &v.RoleID, &v.Role, &raw); err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, &v.Members); err != nil {
+			return err
+		}
+		add(id, v)
+	}
+	return rows.Err()
 }

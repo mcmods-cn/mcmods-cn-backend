@@ -95,6 +95,9 @@ func (worker *OSSDeletionWorker) drain(ctx context.Context) {
 		return
 	}
 	if lifecycle.CanClaim(ctx) {
+		if err := worker.server.releaseExpiredProjectFiles(ctx); err != nil {
+			log.Printf("retire project files: %v", err)
+		}
 		if err := worker.scheduleActiveRawRetirements(ctx); err != nil {
 			log.Printf("schedule retained OSS originals: %v", err)
 		}

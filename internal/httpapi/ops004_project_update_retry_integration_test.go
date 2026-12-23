@@ -30,14 +30,14 @@ func TestOPS004ProjectUpdateRetryPersistsTerminalAttemptsIntegration(t *testing.
 	}
 	defer pool.Close()
 	if _, err = pool.Exec(ctx, `create temporary table project_update_notification_tasks(
-		event_id bigint primary key,status text not null,attempt_count integer not null default 0,
+		generation bigint not null default 0,next_user_id bigint not null default 0,failure_count bigint not null default 0,event_id bigint primary key,status text not null,attempt_count integer not null default 0,
 		next_attempt_at timestamptz not null default now(),last_error text not null default '',updated_at timestamptz not null default now());
 		insert into project_update_notification_tasks(event_id,status) values(42,'pending')`); err != nil {
 		t.Fatal(err)
 	}
 	worker := &ProjectUpdateNotificationWorker{db: pool}
 	for attempt := 1; attempt <= projectUpdateNotificationMaxAttempts; attempt++ {
-		if err = worker.retry(ctx, 42, errors.New(strings.Repeat("错", 334))); err != nil {
+		if err = worker.retry(ctx, 42, &updateBatchError{errors.New(strings.Repeat("错", 334)), 0, int64(attempt - 1)}); err != nil {
 			t.Fatal(err)
 		}
 		var gotAttempt int
@@ -53,7 +53,7 @@ func TestOPS004ProjectUpdateRetryPersistsTerminalAttemptsIntegration(t *testing.
 			t.Fatalf("after retry %d task=(attempt=%d,status=%s), want (%d,%s)", attempt, gotAttempt, status, attempt, wantStatus)
 		}
 	}
-	if err = worker.retry(ctx, 42, errors.New("duplicate terminal delivery")); err != nil {
+	if err = worker.retry(ctx, 42, &updateBatchError{errors.New("duplicate terminal delivery"), 0, projectUpdateNotificationMaxAttempts}); err != nil {
 		t.Fatal(err)
 	}
 	var finalAttempt int
@@ -72,7 +72,7 @@ func TestOPS004ProjectUpdateRetryPersistsTerminalAttemptsIntegration(t *testing.
 		alter table project_update_notification_tasks add constraint reject_retry check(event_id<>43 or attempt_count=0)`); err != nil {
 		t.Fatal(err)
 	}
-	if err = worker.retry(ctx, 43, errors.New("retry persistence failure")); err == nil {
+	if err = worker.retry(ctx, 43, &updateBatchError{errors.New("retry persistence failure"), 0, 0}); err == nil {
 		t.Fatal("retry persistence failure was swallowed")
 	}
 	var failedAttempt int

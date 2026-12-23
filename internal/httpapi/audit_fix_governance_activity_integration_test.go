@@ -79,7 +79,7 @@ func TestAuditFixCMP003TeamMembershipActivitySharesAuditTransaction(t *testing.T
 	if err := f.db.QueryRow(f.ctx, `select public_id from creator_role_definitions order by id limit 1`).Scan(&role); err != nil {
 		t.Fatal(err)
 	}
-	body := map[string]any{"members": []creatorMemberPayload{{CreatorID: author, RoleID: role, Title: "Owned member"}}}
+	body := map[string]any{"membersVersion": creatorMembersVersion([]creatorTeamMemberAuditFact{}), "members": []creatorMemberPayload{{CreatorID: author, RoleID: role, Title: "Owned member"}}}
 	auditFixGovernanceFailThenRecover(t, f, f.editor, http.MethodPut, "/api/v1/creators/"+team+"/members", body, activity.ActionEdit, activity.ObjectAuthor)
 	var count int
 	if err := f.db.QueryRow(f.ctx, `select count(*) from creator_team_members member join creators team on team.id=member.team_id join creators author on author.id=member.member_creator_id where team.public_id=$1 and author.public_id=$2 and member.status='approved'`, team, author).Scan(&count); err != nil || count != 1 {

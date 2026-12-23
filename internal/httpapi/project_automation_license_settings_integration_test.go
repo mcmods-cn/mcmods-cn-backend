@@ -28,6 +28,19 @@ func TestProjectScheduleChangesPreserveApprovedRedistributionDecisionIntegration
 	}
 	body := map[string]any{"items": schedule}
 	f.require(t, admin, http.MethodPut, path, body, http.StatusOK)
+	if response := f.require(t, editor, http.MethodGet, path, nil, 200); bytes.Contains(response, []byte("licenseOverrideReason")) || bytes.Contains(response, []byte("Publication agreement")) {
+		t.Fatal("view exposed redistribution evidence")
+	}
+	if response := f.require(t, admin, http.MethodGet, path, nil, 200); !bytes.Contains(response, []byte("Written authorization")) {
+		t.Fatal("authorized reviewer cannot read decision")
+	}
+	ordinary := []map[string]any{schedule[0], schedule[1], {"kind": "site_downloads", "sourceType": "curseforge", "interval": "month", "enabled": true}}
+	if response := f.require(t, editor, http.MethodPut, path, map[string]any{"items": ordinary}, 200); bytes.Contains(response, []byte("Written authorization")) {
+		t.Fatal("schedule update exposed evidence")
+	}
+	if response := f.require(t, admin, http.MethodGet, path, nil, 200); !bytes.Contains(response, []byte("Written authorization")) {
+		t.Fatal("schedule update erased evidence")
+	}
 	var nextRun time.Time
 	var author int64
 	readSchedule := func() (time.Time, int64) {

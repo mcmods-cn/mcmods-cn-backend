@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 )
 
@@ -105,6 +107,15 @@ func simpleProjectDraftFromExternal(data simpleProjectImportData) simpleProjectS
 		Links: compactLinks([]modLinkPayload{{Type: data.Provider, URL: data.ProviderURL}, externalSourceLink(data.SourceCodeURL),
 			{Type: "wiki", URL: data.WikiURL}, {Type: "issue", URL: data.IssuesURL}, {Type: "discord", URL: data.DiscordURL}}),
 	}
+	if len(draft.Loaders) > 0 {
+		draft.LoaderEvidence = "provider"
+	} else {
+		suggested := map[string]string{"shader_pack": "optifine", "datapack": "vanilla"}[data.ProjectType]
+		if suggested != "" {
+			draft.SuggestedLoaders = []string{suggested}
+			draft.LoaderEvidence = "suggestion"
+		}
+	}
 	if data.Provider == "modrinth" {
 		draft.ModrinthProjectID = data.ProviderProjectID
 	} else {
@@ -151,8 +162,64 @@ func curseForgeSectionFromURL(sourceURL string) string {
 	return ""
 }
 
+type forgeClassCacheEntry struct {
+	ready   chan struct{}
+	until   time.Time
+	classes map[string]int64
+	err     error
+}
+
+var forgeClassCache = struct {
+	sync.Mutex
+	entries map[string]*forgeClassCacheEntry
+}{entries: make(map[string]*forgeClassCacheEntry)}
+
 func curseForgeClassID(ctx context.Context, client *http.Client, cfg modImportConfig, headers http.Header, section string) (int64, error) {
-	endpoint, _ := url.Parse(cfg.CurseForge.BaseURL + "/categories")
+	key := projectFileProviderCacheKey("curseforge", "classes", "432", cfg)
+	section = strings.ToLower(section)
+	for attempt := 0; attempt < 2; attempt++ {
+		forgeClassCache.Lock()
+		entry := forgeClassCache.entries[key]
+		load := entry == nil || time.Now().After(entry.until)
+		if load {
+			for k, e := range forgeClassCache.entries {
+				if time.Now().After(e.until) {
+					delete(forgeClassCache.entries, k)
+				}
+			}
+			entry = &forgeClassCacheEntry{ready: make(chan struct{}), until: time.Now().Add(10 * time.Minute)}
+			forgeClassCache.entries[key] = entry
+		}
+		forgeClassCache.Unlock()
+		if load {
+			entry.classes, entry.err = loadForgeClasses(ctx, client, cfg, headers)
+			close(entry.ready)
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-entry.ready:
+		}
+		if id := entry.classes[section]; id > 0 {
+			return id, nil
+		}
+		forgeClassCache.Lock()
+		if forgeClassCache.entries[key] == entry && (entry.err != nil || attempt == 0) {
+			delete(forgeClassCache.entries, key)
+		}
+		forgeClassCache.Unlock()
+		if entry.err != nil {
+			return 0, entry.err
+		}
+	}
+	return 0, fmt.Errorf("CurseForge project section %q is unavailable", section)
+}
+
+func loadForgeClasses(ctx context.Context, client *http.Client, cfg modImportConfig, headers http.Header) (map[string]int64, error) {
+	endpoint, err := url.Parse(cfg.CurseForge.BaseURL + "/categories")
+	if err != nil {
+		return nil, fmt.Errorf("invalid CurseForge categories URL: %w", err)
+	}
 	query := endpoint.Query()
 	query.Set("gameId", "432")
 	query.Set("classesOnly", "true")
@@ -165,14 +232,15 @@ func curseForgeClassID(ctx context.Context, client *http.Client, cfg modImportCo
 		} `json:"data"`
 	}
 	if err := getProviderJSON(ctx, client, endpoint.String(), headers, &response); err != nil {
-		return 0, fmt.Errorf("read CurseForge project sections: %w", err)
+		return nil, fmt.Errorf("read CurseForge project sections: %w", err)
 	}
-	for _, category := range response.Data {
-		if strings.EqualFold(category.Slug, section) && (category.IsClass == nil || *category.IsClass) {
-			return category.ID, nil
+	classes := map[string]int64{}
+	for _, c := range response.Data {
+		if c.IsClass == nil || *c.IsClass {
+			classes[strings.ToLower(c.Slug)] = c.ID
 		}
 	}
-	return 0, fmt.Errorf("CurseForge project section %q is unavailable", section)
+	return classes, nil
 }
 
 func uniqueMinecraftVersions(values []string) []string {
@@ -216,7 +284,7 @@ func simpleProjectLoadersFromExternal(projectType string, values []string) []str
 	for _, loader := range allowed {
 		markers := []string{loader}
 		if loader == "vanilla" {
-			markers = []string{"vanilla", "datapack", "data pack", "minecraft"}
+			markers = []string{"vanilla"}
 		}
 		if containsJoinedMarker(joined, markers...) {
 			result = append(result, loader)
@@ -225,60 +293,56 @@ func simpleProjectLoadersFromExternal(projectType string, values []string) []str
 	if projectType == "plugin" && len(result) == 0 && containsJoinedMarker(joined, "bukkit plugins") {
 		result = append(result, "bukkit")
 	}
-	if projectType == "shader_pack" && len(result) == 0 {
-		result = append(result, "optifine")
-	}
-	if projectType == "datapack" && len(result) == 0 {
-		result = append(result, "vanilla")
-	}
 	return result
 }
 
+var simpleProjectCategoryLabels = map[string]map[string][]string{
+	"plugin": {
+		"administration": {"administration", "admin tools"}, "chat": {"chat"}, "economy": {"economy"}, "gameplay": {"gameplay", "mechanics"},
+		"minigame": {"minigame", "mini game"}, "permissions": {"permission"}, "protection": {"protection", "anti grief"},
+		"roleplay": {"roleplay", "role play"}, "utility": {"utility", "tools"}, "world_management": {"world management", "world manager"},
+	},
+	"map": {
+		"puzzle": {"puzzle"}, "parkour": {"parkour"}, "survival": {"survival"}, "redstone": {"redstone"}, "city": {"city"},
+		"rpg": {"rpg", "role playing"}, "adventure": {"adventure"}, "pvp": {"pvp"}, "minigame": {"minigame", "mini game"},
+		"horror": {"horror"}, "creation": {"creation", "creative"}, "story": {"story"}, "education": {"education"},
+	},
+	"resource_pack": {
+		"combat": {"combat"}, "cursed": {"cursed"}, "decoration": {"decoration", "decorative"}, "modded": {"modded", "mod support"},
+		"realistic": {"realistic", "photo realism"}, "simplistic": {"simplistic", "simple"}, "themed": {"themed", "medieval", "fantasy"},
+		"tweaks": {"tweaks"}, "utility": {"utility"}, "vanilla_like": {"vanilla like", "traditional"},
+	},
+	"shader_pack": {
+		"cartoon": {"cartoon", "stylized"}, "semi_realistic": {"semi realistic"}, "realistic": {"realistic", "photo realistic"},
+		"vanilla": {"vanilla"}, "functional": {"functional", "utility"},
+	},
+	"datapack": {
+		"adventure": {"adventure"}, "building": {"building"}, "decoration": {"decoration"}, "game_mechanics": {"game mechanics", "mechanics"},
+		"magic": {"magic", "fantasy"}, "technology": {"technology", "tech"}, "utility": {"utility", "miscellaneous"},
+		"world_generation": {"world generation", "worldgen", "structures"}, "challenge": {"challenge", "hardcore"},
+		"optimization": {"optimization", "performance"},
+	},
+}
+
 func simpleProjectCategoriesFromExternal(projectType string, values []string) []string {
-	mappings := map[string]map[string][]string{
-		"plugin": {
-			"administration": {"administration", "admin tools"}, "chat": {"chat"}, "economy": {"economy"}, "gameplay": {"gameplay", "mechanics"},
-			"minigame": {"minigame", "mini game"}, "permissions": {"permission"}, "protection": {"protection", "anti grief"},
-			"roleplay": {"roleplay", "role play"}, "utility": {"utility", "tools"}, "world_management": {"world management", "world manager"},
-		},
-		"map": {
-			"puzzle": {"puzzle"}, "parkour": {"parkour"}, "survival": {"survival"}, "redstone": {"redstone"}, "city": {"city"},
-			"rpg": {"rpg", "role playing"}, "adventure": {"adventure"}, "pvp": {"pvp"}, "minigame": {"minigame", "mini game"},
-			"horror": {"horror"}, "creation": {"creation", "creative"}, "story": {"story"}, "education": {"education"},
-		},
-		"resource_pack": {
-			"combat": {"combat"}, "cursed": {"cursed"}, "decoration": {"decoration", "decorative"}, "modded": {"modded", "mod support"},
-			"realistic": {"realistic", "photo realism"}, "simplistic": {"simplistic", "simple"}, "themed": {"themed", "medieval", "fantasy"},
-			"tweaks": {"tweaks"}, "utility": {"utility"}, "vanilla_like": {"vanilla like", "traditional"},
-		},
-		"shader_pack": {
-			"cartoon": {"cartoon", "stylized"}, "semi_realistic": {"semi realistic"}, "realistic": {"realistic", "photo realistic"},
-			"vanilla": {"vanilla"}, "functional": {"functional", "utility"},
-		},
-		"datapack": {
-			"adventure": {"adventure"}, "building": {"building"}, "decoration": {"decoration"}, "game_mechanics": {"game mechanics", "mechanics"},
-			"magic": {"magic", "fantasy"}, "technology": {"technology", "tech"}, "utility": {"utility", "miscellaneous"},
-			"world_generation": {"world generation", "worldgen", "structures"}, "challenge": {"challenge", "hardcore"},
-			"optimization": {"optimization", "performance"},
-		},
-	}
-	return mappedExternalOptions(values, mappings[projectType])
+	return mappedExternalOptions(values, simpleProjectCategoryLabels[projectType])
+}
+
+var simpleProjectFeatureLabels = map[string]map[string][]string{
+	"resource_pack": {
+		"audio": {"audio", "sound"}, "blocks": {"blocks"}, "core_shaders": {"core shaders"}, "entities": {"entities", "mobs"},
+		"environment": {"environment"}, "equipment": {"equipment", "armor", "weapons"}, "fonts": {"fonts"}, "gui": {"gui", "interface"},
+		"items": {"items"}, "locale": {"locale", "language"}, "models": {"models", "3d"},
+	},
+	"shader_pack": {
+		"ambient_light": {"ambient light", "ambient occlusion"}, "bloom": {"bloom", "glow"},
+		"colored_lighting": {"colored lighting", "colour lighting", "multicolored lighting"}, "pbr": {"pbr", "physically based"},
+		"reflection": {"reflection", "ssr"}, "shadows": {"shadow"},
+	},
 }
 
 func simpleProjectFeaturesFromExternal(projectType string, values []string) []string {
-	mappings := map[string]map[string][]string{
-		"resource_pack": {
-			"audio": {"audio", "sound"}, "blocks": {"blocks"}, "core_shaders": {"core shaders"}, "entities": {"entities", "mobs"},
-			"environment": {"environment"}, "equipment": {"equipment", "armor", "weapons"}, "fonts": {"fonts"}, "gui": {"gui", "interface"},
-			"items": {"items"}, "locale": {"locale", "language"}, "models": {"models", "3d"},
-		},
-		"shader_pack": {
-			"ambient_light": {"ambient light", "ambient occlusion"}, "bloom": {"bloom", "glow"},
-			"colored_lighting": {"colored lighting", "colour lighting", "multicolored lighting"}, "pbr": {"pbr", "physically based"},
-			"reflection": {"reflection", "ssr"}, "shadows": {"shadow"},
-		},
-	}
-	return mappedExternalOptions(values, mappings[projectType])
+	return mappedExternalOptions(values, simpleProjectFeatureLabels[projectType])
 }
 
 func simpleProjectResolutionFromExternal(values []string) string {
@@ -314,13 +378,35 @@ func simpleProjectPerformanceFromExternal(values []string) string {
 }
 
 func mappedExternalOptions(values []string, mapping map[string][]string) []string {
-	joined := externalClassificationText(values)
-	result := make([]string, 0, len(mapping))
-	for option, markers := range mapping {
-		if containsJoinedMarker(joined, markers...) {
-			result = append(result, option)
+	found := map[string]bool{}
+	for _, value := range values {
+		text := externalClassificationText([]string{value})
+		canonical := strings.ReplaceAll(text, " ", "_")
+		if _, ok := mapping[canonical]; ok {
+			found[canonical] = true
+			continue
+		}
+		// Consume longest phrases first. A distinct second label can still
+		// select the shorter option.
+		for text != "" {
+			best, key := "", ""
+			for option, markers := range mapping {
+				for _, marker := range append([]string{option}, markers...) {
+					word := externalClassificationText([]string{marker})
+					if strings.HasPrefix(text+" ", word+" ") && (len(word) > len(best) || len(word) == len(best) && option < key) {
+						best, key = word, option
+					}
+				}
+			}
+			if best != "" {
+				found[key] = true
+				text = strings.TrimSpace(text[len(best):])
+			} else {
+				_, text, _ = strings.Cut(text, " ")
+			}
 		}
 	}
+	result := mapKeys(found)
 	sort.Strings(result)
 	return result
 }

@@ -1,16 +1,13 @@
 package httpapi
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"strings"
-	"time"
 )
 
 const projectEditorApplicationCursorVersion = 1
@@ -22,12 +19,7 @@ type projectEditorApplicationPageRequest struct {
 	Cursor *projectEditorApplicationPageCursor
 }
 
-type projectEditorApplicationPageCursor struct {
-	Version   int       `json:"v"`
-	Scope     string    `json:"s"`
-	CreatedAt time.Time `json:"createdAt"`
-	ID        int64     `json:"id"`
-}
+type projectEditorApplicationPageCursor = createdTimeCursor
 
 func parseProjectEditorApplicationPageRequest(values url.Values) (projectEditorApplicationPageRequest, error) {
 	return parseScopedEditorApplicationPage(values, 0, 0)
@@ -75,32 +67,8 @@ func projectEditorApplicationPageScope(status string, limit int) string {
 }
 
 func encodeProjectEditorApplicationPageCursor(cursor projectEditorApplicationPageCursor) string {
-	raw, _ := json.Marshal(cursor)
-	return base64.RawURLEncoding.EncodeToString(raw)
+	return encodeTimeCursor(cursor)
 }
-
 func decodeProjectEditorApplicationPageCursor(raw, scope string) (*projectEditorApplicationPageCursor, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	if len(raw) > 2048 {
-		return nil, errors.New("invalid editor application cursor")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return nil, errors.New("invalid editor application cursor")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(decoded))
-	decoder.DisallowUnknownFields()
-	var cursor projectEditorApplicationPageCursor
-	if err = decoder.Decode(&cursor); err != nil {
-		return nil, errors.New("invalid editor application cursor")
-	}
-	if ensureJSONEOF(decoder) != nil || cursor.Version != projectEditorApplicationCursorVersion ||
-		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
-		return nil, errors.New("invalid editor application cursor")
-	}
-	cursor.CreatedAt = cursor.CreatedAt.UTC()
-	return &cursor, nil
+	return decodeCreatedCursor(raw, scope, projectEditorApplicationCursorVersion, "invalid editor application cursor")
 }

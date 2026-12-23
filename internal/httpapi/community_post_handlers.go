@@ -833,10 +833,11 @@ func normalizeCommunityPostReferences(snapshot *communityPostSnapshot) error {
 			ref.Identifier = ""
 			key += "public:" + ref.PublicID
 		} else {
-			if !validModIdentifier(ref.Identifier) {
+			identity, valid := projectReferenceIdentity(ref.Identifier)
+			if !valid || (!validModIdentifier(ref.Identifier) && !strings.Contains(ref.Identifier, ":")) {
 				return errors.New("project reference identifier is invalid")
 			}
-			key += "raw:" + strings.ToLower(ref.Identifier)
+			key += "raw:" + identity
 		}
 		if _, duplicate := projectKeys[key]; duplicate {
 			return errors.New("duplicate project reference")

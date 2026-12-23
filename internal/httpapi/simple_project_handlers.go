@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -49,6 +50,9 @@ type simpleProjectParent struct {
 }
 
 type simpleProjectSnapshot struct {
+	UnmappedVersions    []string                    `json:"unmappedVersions,omitempty"`
+	SuggestedLoaders    []string                    `json:"suggestedLoaders,omitempty"`
+	LoaderEvidence      string                      `json:"loaderEvidence,omitempty"`
 	ProjectType         string                      `json:"projectType"`
 	SiteID              string                      `json:"siteId"`
 	DefaultLocale       string                      `json:"defaultLocale"`
@@ -139,21 +143,19 @@ type simpleProjectCatalogCard struct {
 	PublishedAt       *time.Time                         `json:"publishedAt,omitempty"`
 }
 
-const simpleProjectCatalogFilter = `where project.project_type=$1
+var simpleProjectCatalogFilter = `where project.project_type=$1
 	and (project.review_status='approved' or project.submitted_by=$2)
 	and (($7 and project.id=any($8::bigint[])) or (not $7 and ($3='' or project.slug ilike '%%'||$3||'%%' or project.public_id ilike '%%'||$3||'%%'
 		or project.primary_name ilike '%%'||$3||'%%' or project.summary ilike '%%'||$3||'%%'
 		or exists(select 1 from simple_project_localizations localization where localization.project_id=project.id
 			and (localization.name ilike '%%'||$3||'%%' or localization.summary ilike '%%'||$3||'%%')))))
-	and (cardinality($4::text[])=0 or not exists(
-		select 1 from unnest($4::text[]) requested(value) where not requested.value=any(project.categories)))
-	and (cardinality($5::text[])=0
+	and (cardinality($4::text[])=0 or project.categories @> $4::text[])
+ and (cardinality($5::text[])=0
 		or $18='all' and project.minecraft_versions @> $5::text[]
 		or $18='any' and project.minecraft_versions && $5::text[])
 	and (cardinality($6::text[])=0 or project.loaders && $6::text[])
-	and (cardinality($9::text[])=0 or not exists(
-		select 1 from unnest($9::text[]) requested(value) where not requested.value=any(project.features)))
-	and (cardinality($10::text[])=0 or project.resolution=any($10::text[]))
+	and (cardinality($9::text[])=0 or project.features @> $9::text[])
+ and (cardinality($10::text[])=0 or project.resolution=any($10::text[]))
 	and (cardinality($11::text[])=0 or project.performance=any($11::text[]))
 	and (cardinality($12::text[])=0 or project.map_size=any($12::text[]))
 	and (cardinality($13::text[])=0 or exists(select 1 from simple_project_parent_refs parent
@@ -161,7 +163,7 @@ const simpleProjectCatalogFilter = `where project.project_type=$1
 		left join modpacks parent_pack on parent.target_type='modpack' and parent_pack.id=parent.target_id and parent_pack.review_status='approved'
 		left join simple_projects parent_project on parent.target_type=parent_project.project_type and parent_project.id=parent.target_id and parent_project.review_status='approved'
 		where parent.project_id=project.id and (parent.target_id is null or coalesce(parent_mod.id,parent_pack.id,parent_project.id) is not null)
-		and parent.target_type||':'||coalesce(parent_mod.slug,parent_pack.slug,parent_project.slug,parent.raw_identifier)=any($13::text[])))
+		and ` + simpleParentKeySQL("parent") + `=any($13::text[])))
 	and (cardinality($14::text[])=0 or project.official_status=any($14::text[]))
 	and (cardinality($15::text[])=0 or project.source_status=any($15::text[]))
 	and (cardinality($16::text[])=0 or project.license=any($16::text[]))
@@ -190,7 +192,7 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	resolutions, validResolutions := parseCatalogList(r.URL.Query().Get("resolution"), 20)
 	performances, validPerformances := parseCatalogList(r.URL.Query().Get("performance"), 20)
 	mapSizes, validMapSizes := parseCatalogList(r.URL.Query().Get("mapSize"), 20)
-	parents, validParents := parseCatalogList(r.URL.Query().Get("parent"), 20)
+	parents, validParents := parseCatalogList(strings.Join(r.URL.Query()["parent"], ","), 20)
 	statuses, validStatuses := parseCatalogList(r.URL.Query().Get("status"), 10)
 	sources, validSources := parseCatalogList(r.URL.Query().Get("source"), 10)
 	licenses, validLicenses := parseCatalogList(r.URL.Query().Get("license"), 20)
@@ -214,18 +216,33 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	limit := boundedLimit(r.URL.Query().Get("limit"), 24, 100)
 	offset := boundedOffset(r.URL.Query().Get("offset"))
 	indexed := indexedSearchPage{}
+	exactMatch := false
 	filtered := len(categories)+len(versions)+len(loaders)+len(features)+len(resolutions)+len(performances)+
 		len(mapSizes)+len(parents)+len(statuses)+len(sources)+len(licenses) > 0 || updatedDays != 0
 	if catalogSortUsesSearchIndex(sort) && !filtered && excludeSiteID == "" {
 		indexed = s.searchProjectPage(r.Context(), query, projectType, firstCatalogValue(categories), firstCatalogValue(versions), firstCatalogValue(loaders), claims, limit, offset)
 	}
-	if !indexed.Used && query != "" && catalogSortUsesSearchIndex(sort) {
+	if !indexed.Used && query != "" {
 		bounded, release := searchSQLBudget(w, r)
 		if release == nil {
 			return
 		}
 		defer release()
 		r = bounded
+		// A complete, visible public ID can use the unique index. Keep the
+		// ordinary type, visibility and facet predicates on the final read.
+		if id := strings.ToLower(query); validCatalogPublicID(id) {
+			var exact int64
+			err := s.db.QueryRow(r.Context(), `select id from simple_projects where public_id=$1 and project_type=$2 and (review_status='approved' or submitted_by=$3)`, id, projectType, claims.Subject).Scan(&exact)
+			if err == nil {
+				query = ""
+				exactMatch = true
+				indexed.IDs = []int64{exact}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				writeSearchError(w, r, "failed to resolve project ID")
+				return
+			}
+		}
 	}
 	databaseOffset := offset
 	if indexed.Used {
@@ -234,24 +251,19 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	var total int
 	if indexed.Used {
 		total = indexed.Total
-	} else if err := s.db.QueryRow(r.Context(), `select count(*) from simple_projects project `+simpleProjectCatalogFilter+` and ($19='' or project.slug<>$19)`,
-		projectType, claims.Subject, query, categories, versions, loaders, false, []int64{}, features, resolutions,
-		performances, mapSizes, parents, statuses, sources, licenses, updatedDays, versionMode, excludeSiteID).Scan(&total); err != nil {
-		writeSearchError(w, r, "failed to count projects")
-		return
 	}
 	orderSQL := catalogOrderSQL(sort, direction, indexed.Used, 8,
 		"coalesce(project.published_at,project.created_at)", "project.updated_at", "project.id", "project.primary_name")
-	rows, err := s.db.Query(r.Context(), `select project.id,project.public_id,project.project_type,project.slug,project.default_locale,
+	rows, err := s.db.Query(r.Context(), `with matched as materialized (select project.id from simple_projects project `+simpleProjectCatalogFilter+` and ($19='' or project.slug<>$19)),
+    page as (select project.id,project.public_id,project.project_type,project.slug,project.default_locale,
 		project.abbreviation,project.minecraft_versions,project.loaders,project.categories,project.features,project.resolution,
 		project.performance,project.map_size,project.official_status,project.source_status,project.license,project.icon_url,
-		project.review_status,project.created_at,project.updated_at,project.published_at from simple_projects project
+		project.review_status,project.created_at,project.updated_at,project.published_at,row_number() over(order by `+orderSQL+`) pos from matched join simple_projects project using(id)
 		left join public_routes popularity_route on popularity_route.entity_type=project.project_type and popularity_route.internal_id=project.id
 		left join content_popularity_stats popularity on popularity.object_route_id=popularity_route.id
-		`+simpleProjectCatalogFilter+` and ($19='' or project.slug<>$19)
-		order by `+orderSQL+`
-		limit $20 offset $21`, projectType, claims.Subject, query, categories, versions, loaders,
-		indexed.Used, indexed.IDs, features, resolutions, performances, mapSizes, parents, statuses, sources,
+		order by `+orderSQL+` limit $20 offset $21)
+    select page.*,(select count(*) from matched) from (values(1)) singleton(n) left join page on true order by page.pos`, projectType, claims.Subject, query, categories, versions, loaders,
+		indexed.Used || exactMatch, indexed.IDs, features, resolutions, performances, mapSizes, parents, statuses, sources,
 		licenses, updatedDays, versionMode, excludeSiteID, limit, databaseOffset)
 	if err != nil {
 		writeSearchError(w, r, "failed to load projects")
@@ -260,7 +272,24 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	items := make([]simpleProjectCatalogCard, 0)
 	for rows.Next() {
-		item, scanErr := scanSimpleProjectCatalogCard(rows)
+		if rows.RawValues()[0] == nil {
+			var count int
+			dest := make([]any, len(rows.RawValues()))
+			dest[len(dest)-1] = &count
+			if err = rows.Scan(dest...); err != nil {
+				writeSearchError(w, r, "failed to count projects")
+				return
+			}
+			if !indexed.Used {
+				total = count
+			}
+			continue
+		}
+		var count int
+		item, scanErr := scanSimpleProjectCatalogCard(rows, &count)
+		if !indexed.Used {
+			total = count
+		}
 		if scanErr != nil {
 			writeSearchError(w, r, "failed to decode project")
 			return
@@ -406,6 +435,12 @@ func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCr
 		return projectFailure(http.StatusInternalServerError, "failed to start project creation", err)
 	}
 	defer tx.Rollback(ctx)
+	if _, err = authoritativeMinecraftVersionCodes(ctx, tx, snapshot.MinecraftVersions, 500); err != nil {
+		if errors.Is(err, errUnknownMinecraftVersionCodes) || errors.Is(err, errInvalidMinecraftVersionCodes) {
+			return projectFailure(400, err.Error(), err)
+		}
+		return projectFailure(503, "version catalog unavailable", err)
+	}
 	parents, err := resolveSimpleProjectParentsTx(ctx, tx, snapshot.ParentProjects)
 	if err != nil {
 		return projectCreationTransactionResult{}, projectParentFailure{err}
@@ -447,10 +482,21 @@ func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCr
 		snapshot.SourceStatus, snapshot.License, snapshot.CurseForgeProjectID, snapshot.ModrinthProjectID, snapshot.IconURL,
 		snapshot.SearchKeywords, snapshot.SubmissionMethod, reviewStatus, claims.Subject).Scan(&projectID)
 	if err != nil {
-		return projectFailure(http.StatusConflict, "failed to save project", err)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "simple_projects_project_type_slug_key" {
+			return projectFailure(409, "project site ID is already used", err)
+		}
+		logCatalogEditorReadFailure("insert simple project", err)
+		return projectFailure(503, "failed to save project", err)
 	}
 	if err = validateSimpleProjectGalleryTx(ctx, tx, 0, claims.Subject, snapshot.GalleryImages); err != nil {
-		return projectFailure(http.StatusBadRequest, err.Error(), err)
+		if errors.Is(err, errProjectBindingChanged) {
+			return projectFailure(http.StatusBadRequest, err.Error(), err)
+		}
+		return projectFailure(503, "gallery validation unavailable", err)
+	}
+	if err = bindNewCreatorIdentities(ctx, tx, snapshot.Authors, claims.Subject, r); err != nil {
+		return projectCreationTransactionResult{}, err
 	}
 	raw, _ := json.Marshal(snapshot)
 	created, err := createContentRevisionTx(ctx, tx, createContentRevisionParams{
@@ -469,7 +515,7 @@ func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCr
 	if reviewStatus == "approved" {
 		if err = applySimpleProjectSnapshotTx(ctx, tx, projectID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, snapshot, parents); err == nil {
-			err = appendReviewResolutionTx(ctx, tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
+			err = resolveContentReviewTx(r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
 		}
 		if err != nil {
 			return projectFailure(http.StatusInternalServerError, "failed to publish project", err)
@@ -547,6 +593,9 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if !validateSimpleVersions(w, r, tx, request.Snapshot.MinecraftVersions, 400) {
+		return
+	}
 	parents, err := resolveSimpleProjectParentsTx(r.Context(), tx, request.Snapshot.ParentProjects)
 	if err != nil {
 		writeSimpleProjectParentValidationError(w, err)
@@ -562,7 +611,7 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err = validateSimpleProjectGalleryTx(r.Context(), tx, current.ID, claims.Subject, request.Snapshot.GalleryImages); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeGalleryValidationError(w, err)
 		return
 	}
 	var baseRevision *int64
@@ -570,7 +619,11 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		var value int64
 		if err = tx.QueryRow(r.Context(), `select id from content_revisions where public_id=$1 and aggregate_type=$2 and aggregate_key=$3`,
 			request.BaseRevisionID, simpleProjectAggregate, current.PublicID).Scan(&value); err != nil {
-			writeError(w, http.StatusConflict, "base revision is invalid")
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, 409, "base revision is invalid")
+			} else {
+				reviewReadError(w, err, "project revision")
+			}
 			return
 		}
 		baseRevision = &value
@@ -590,8 +643,11 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applySimpleProjectSnapshotTx(r.Context(), tx, current.ID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, request.Snapshot, parents); err == nil {
-			err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
+			err = resolveContentReviewTx(r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
 		}
+	}
+	if writeCreatorChoice(w, err) {
+		return
 	}
 	if errors.Is(err, errProjectModerationHidden) {
 		writeError(w, http.StatusConflict, errProjectModerationHidden.Error())
@@ -623,6 +679,9 @@ func normalizeAndValidateSimpleProjectDraft(snapshot *simpleProjectSnapshot, all
 	snapshot.SiteID = normalizeModSiteID(snapshot.SiteID)
 	snapshot.DefaultLocale = normalizeContentLocale(snapshot.DefaultLocale)
 	snapshot.Abbreviation = strings.TrimSpace(snapshot.Abbreviation)
+	if len(snapshot.MinecraftVersions) > 500 {
+		return errInvalidMinecraftVersionCodes
+	}
 	snapshot.MinecraftVersions = uniqueTrimmed(snapshot.MinecraftVersions, 500)
 	snapshot.Loaders = normalizedSimpleProjectOptions(snapshot.Loaders)
 	snapshot.Categories = normalizedSimpleProjectOptions(snapshot.Categories)
@@ -638,18 +697,18 @@ func normalizeAndValidateSimpleProjectDraft(snapshot *simpleProjectSnapshot, all
 	snapshot.IconURL = strings.TrimSpace(snapshot.IconURL)
 	snapshot.SearchKeywords = uniqueTrimmed(snapshot.SearchKeywords, 80)
 	snapshot.SubmissionMethod = strings.ToLower(strings.TrimSpace(snapshot.SubmissionMethod))
-	if snapshot.ProjectType == "" || snapshot.DefaultLocale == "" || snapshot.SiteID != "" && !validModSiteID(snapshot.SiteID) ||
+	if snapshot.ProjectType == "" || !validContentLocaleTag(snapshot.DefaultLocale) || !isEditableContentLocale(snapshot.DefaultLocale) || snapshot.SiteID != "" && !validModSiteID(snapshot.SiteID) ||
 		!allowedModStatuses[snapshot.OfficialStatus] || !allowedModSourceStatuses[snapshot.SourceStatus] ||
 		!allowedModLicenses[snapshot.License] || !stringSet("manual", "modrinth", "curseforge")[snapshot.SubmissionMethod] {
 		return errors.New("invalid project identity or status")
 	}
-	if len(snapshot.MinecraftVersions) == 0 {
+	if len(snapshot.MinecraftVersions) == 0 && !(allowMissingAddonParent && len(snapshot.UnmappedVersions) > 0) {
 		return errors.New("at least one Minecraft version is required")
 	}
 	if !validSimpleProjectOptions(snapshot.ProjectType, snapshot.Loaders, snapshot.Categories, snapshot.Features) {
 		return errors.New("invalid project classification")
 	}
-	if (snapshot.ProjectType == "plugin" || snapshot.ProjectType == "shader_pack") && len(snapshot.Loaders) == 0 {
+	if !allowMissingAddonParent && (snapshot.ProjectType == "plugin" || snapshot.ProjectType == "shader_pack" || (snapshot.ProjectType == "datapack" && len(snapshot.SuggestedLoaders) > 0)) && len(snapshot.Loaders) == 0 {
 		return errors.New("at least one loader is required")
 	}
 	if snapshot.ProjectType == "resource_pack" && !stringSet("", "8x_or_lower", "16x", "32x", "48x", "64x", "128x", "256x", "512x_or_higher")[snapshot.Resolution] ||
@@ -667,7 +726,7 @@ func normalizeAndValidateSimpleProjectDraft(snapshot *simpleProjectSnapshot, all
 		localization.Name = strings.TrimSpace(localization.Name)
 		localization.Summary = strings.TrimSpace(localization.Summary)
 		localization.BodyMarkdown = strings.TrimSpace(localization.BodyMarkdown)
-		if localization.Locale == "" || localization.Name == "" || seenLocales[localization.Locale] || len([]rune(localization.Name)) > 160 || len([]rune(localization.Summary)) > 500 || len(localization.BodyMarkdown) > 1<<20 {
+		if !validContentLocaleTag(localization.Locale) || !isEditableContentLocale(localization.Locale) || localization.Name == "" || seenLocales[localization.Locale] || len([]rune(localization.Name)) > 160 || len([]rune(localization.Summary)) > 500 || len(localization.BodyMarkdown) > 1<<20 {
 			return errors.New("invalid project localization")
 		}
 		seenLocales[localization.Locale] = true
@@ -702,10 +761,14 @@ func normalizeAndValidateSimpleProjectDraft(snapshot *simpleProjectSnapshot, all
 		parent.Type = strings.ToLower(strings.TrimSpace(parent.Type))
 		parent.PublicID = strings.ToLower(strings.TrimSpace(parent.PublicID))
 		parent.Identifier = strings.TrimSpace(parent.Identifier)
-		if !simpleProjectParentTypes[parent.Type] || parent.PublicID == "" && parent.Identifier == "" || parent.PublicID != "" && !validCatalogPublicID(parent.PublicID) {
+		if parent.PublicID != "" {
+			parent.Identifier = ""
+		}
+		keyID, valid := projectReferenceIdentity(parent.Identifier)
+		if !simpleProjectParentTypes[parent.Type] || parent.PublicID == "" && !valid || parent.PublicID != "" && !validCatalogPublicID(parent.PublicID) {
 			return errors.New("invalid parent project reference")
 		}
-		key := parent.Type + "\x00" + parent.PublicID + "\x00" + strings.ToLower(parent.Identifier)
+		key := parent.Type + "\x00" + parent.PublicID + "\x00" + keyID
 		if !seenParents[key] {
 			seenParents[key] = true
 			parents = append(parents, parent)
@@ -760,35 +823,24 @@ func normalizedSimpleProjectOptions(values []string) []string {
 	return uniqueTrimmed(values, 100)
 }
 
-func validSimpleProjectOptions(projectType string, loaders, categories, features []string) bool {
-	loadersByType := map[string]map[string]bool{
-		"plugin":        stringSet("bukkit", "spigot", "paper", "purpur", "folia", "sponge", "bungeecord", "waterfall", "velocity"),
-		"map":           {},
-		"resource_pack": {},
-		"shader_pack":   stringSet("optifine", "iris", "oculus", "canvas"),
-		"datapack":      stringSet("vanilla", "fabric", "forge", "neoforge", "quilt"),
-		"addon":         stringSet("vanilla", "fabric", "forge", "neoforge", "quilt", "bukkit", "spigot", "paper"),
-	}
-	categoriesByType := map[string]map[string]bool{
-		"plugin":        stringSet("administration", "chat", "economy", "gameplay", "minigame", "permissions", "protection", "roleplay", "utility", "world_management"),
-		"map":           stringSet("puzzle", "parkour", "survival", "redstone", "city", "rpg", "adventure", "pvp", "minigame", "horror", "creation", "story", "education"),
-		"resource_pack": stringSet("combat", "cursed", "decoration", "modded", "realistic", "simplistic", "themed", "tweaks", "utility", "vanilla_like"),
-		"shader_pack":   stringSet("cartoon", "semi_realistic", "realistic", "vanilla", "functional"),
-		"datapack":      stringSet("adventure", "building", "decoration", "game_mechanics", "magic", "technology", "utility", "world_generation", "challenge", "optimization"),
-		"addon":         {},
-	}
-	featuresByType := map[string]map[string]bool{
-		"resource_pack": stringSet("audio", "blocks", "core_shaders", "entities", "environment", "equipment", "fonts", "gui", "items", "locale", "models"),
-		"shader_pack":   stringSet("ambient_light", "bloom", "colored_lighting", "pbr", "reflection", "shadows"),
-	}
-	return everySimpleProjectOptionAllowed(loaders, loadersByType[projectType]) &&
-		everySimpleProjectOptionAllowed(categories, categoriesByType[projectType]) &&
-		everySimpleProjectOptionAllowed(features, featuresByType[projectType])
+var simpleProjectLoaders = map[string]map[string]bool{
+	"plugin":        stringSet("bukkit", "spigot", "paper", "purpur", "folia", "sponge", "bungeecord", "waterfall", "velocity"),
+	"map":           {},
+	"resource_pack": {},
+	"shader_pack":   stringSet("optifine", "iris", "oculus", "canvas"),
+	"datapack":      stringSet("vanilla", "fabric", "forge", "neoforge", "quilt"),
+	"addon":         stringSet("vanilla", "fabric", "forge", "neoforge", "quilt", "bukkit", "spigot", "paper"),
 }
 
-func everySimpleProjectOptionAllowed(values []string, allowed map[string]bool) bool {
+func validSimpleProjectOptions(projectType string, loaders, categories, features []string) bool {
+	return everySimpleProjectOptionAllowed(loaders, simpleProjectLoaders[projectType]) &&
+		everySimpleProjectOptionAllowed(categories, simpleProjectCategoryLabels[projectType]) &&
+		everySimpleProjectOptionAllowed(features, simpleProjectFeatureLabels[projectType])
+}
+
+func everySimpleProjectOptionAllowed[T any](values []string, allowed map[string]T) bool {
 	for _, value := range values {
-		if !allowed[value] {
+		if _, ok := allowed[value]; !ok {
 			return false
 		}
 	}
@@ -823,6 +875,9 @@ func resolveSimpleProjectParentsTx(ctx context.Context, tx pgx.Tx, parents []sim
 	publicIDs := make([]string, len(parents))
 	want := 0
 	for i, parent := range parents {
+		if parent.PublicID != "" {
+			parent.Identifier = ""
+		}
 		batch.types[i], batch.identifiers[i], publicIDs[i] = parent.Type, parent.Identifier, parent.PublicID
 		if parent.PublicID != "" {
 			want++
@@ -871,17 +926,22 @@ func resolveSimpleProjectParentsTx(ctx context.Context, tx pgx.Tx, parents []sim
 }
 
 func (parents simpleProjectParentBatch) insertTx(ctx context.Context, tx pgx.Tx, projectID int64) error {
-	if len(parents.types) == 0 {
-		return nil
-	}
-	_, err := tx.Exec(ctx, `with inserted as (
-		insert into simple_project_parent_refs(project_id,target_type,target_id,raw_identifier,display_order)
-		select $1,kind,nullif(target_id,0),raw_identifier,ordinal-1
-		from unnest($2::text[], $3::bigint[], $4::text[]) with ordinality input(kind,target_id,raw_identifier,ordinal)
-		order by ordinal returning id,target_type,target_id,raw_identifier
-	)
-	insert into unresolved_references(source_type,source_id,field_path,reference_type,raw_identifier,normalized_identifier,metadata)
-	select 'simple_project_parent',id,'parentProjects',target_type,raw_identifier,lower(raw_identifier),jsonb_build_object('projectId',$1::bigint)
+	_, err := tx.Exec(ctx, `with desired as materialized (
+        select kind,tid,raw,ord-1 pos from unnest($2::text[], $3::bigint[], $4::text[]) with ordinality input(kind,tid,raw,ord)
+    ), removed as (
+        delete from simple_project_parent_refs p where p.project_id=$1 and not exists(
+            select from desired d where (p.target_type,coalesce(p.target_id,0),p.raw_identifier)=(d.kind,d.tid,d.raw))
+        returning id
+    ), retired as (
+        delete from unresolved_references u using removed where u.source_type='simple_project_parent' and u.source_id=removed.id and u.status='pending'
+    ), inserted as (
+        insert into simple_project_parent_refs as current(project_id,target_type,target_id,raw_identifier,display_order)
+        select $1,kind,nullif(tid,0),raw,pos from desired order by pos
+        on conflict(project_id,target_type,coalesce(target_id,0),raw_identifier) do update set display_order=excluded.display_order
+        where current.display_order<>excluded.display_order returning id,target_type,target_id,raw_identifier
+    )
+    insert into unresolved_references(source_type,source_id,field_path,reference_type,raw_identifier,normalized_identifier,metadata)
+	select 'simple_project_parent',id,'parentProjects',target_type,raw_identifier,case when strpos(raw_identifier,':')>0 then raw_identifier else lower(raw_identifier) end,jsonb_build_object('projectId',$1::bigint,'source',case when strpos(raw_identifier,':')>0 then split_part(raw_identifier,':',1) else 'slug' end)
 	from inserted where target_id is null
 	on conflict(source_type,source_id,field_path,reference_type,normalized_identifier) do update set raw_identifier=excluded.raw_identifier,
 		status='pending',resolved_type='',resolved_id=null,resolved_at=null,metadata=excluded.metadata,updated_at=now()`,
@@ -928,66 +988,82 @@ func applySimpleProjectSnapshotTx(ctx context.Context, tx pgx.Tx, projectID, rev
 }
 
 func resolvePendingSimpleProjectReferencesTx(ctx context.Context, tx pgx.Tx, projectID int64, projectType string) error {
-	var slug, modrinthID, curseForgeID, reviewStatus string
-	if err := tx.QueryRow(ctx, `select slug,modrinth_project_id,curseforge_project_id,review_status
-		from simple_projects where id=$1 and project_type=$2`, projectID, projectType).
-		Scan(&slug, &modrinthID, &curseForgeID, &reviewStatus); err != nil {
-		return err
+	// Unqualified references are site slugs. Qualified references preserve
+	// provider case and need one published owner.
+	for _, ref := range []struct{ table, owner, source string }{
+		{"simple_project_parent_refs", "project_id", "simple_project_parent"},
+		{"community_post_project_refs", "post_id", "community_post_project"},
+	} {
+		query := strings.NewReplacer("@table", ref.table, "@owner", ref.owner).Replace(`with target as (
+            select * from simple_projects where id=$1 and project_type=$2 and review_status='approved'
+        ), candidates as (
+            select r.id,r.@owner parent,r.display_order,r.target_id from @table r join target t on t.project_type=r.target_type
+            where ($3<>'simple_project_parent' or r.@owner<>$1) and (r.target_id=$1 or
+             (r.target_id is null and exists(select from unresolved_references u where u.source_type=$3 and u.source_id=r.id and u.status='pending' and u.reference_type=$2)
+             and (lower(r.raw_identifier)=lower(t.slug)
+             or ((t.modrinth_project_id<>'' and r.raw_identifier='modrinth:'||t.modrinth_project_id or t.curseforge_project_id<>'' and r.raw_identifier='curseforge:'||t.curseforge_project_id)
+             and not exists(select from simple_projects x where x.project_type=$2 and x.id<>t.id and x.review_status='approved' and
+              (r.raw_identifier='modrinth:'||x.modrinth_project_id or r.raw_identifier='curseforge:'||x.curseforge_project_id))))))
+            order by r.id for update of r
+        ), ranked as (
+            select *,row_number() over(partition by parent order by target_id nulls last,display_order,id) as rn,
+            min(display_order) over(partition by parent) as first_position from candidates
+        ), duplicates as (
+            delete from @table r using ranked q where r.id=q.id and q.rn>1
+        ), resolved as (
+            update @table r set target_id=$1,raw_identifier='',display_order=q.first_position
+            from ranked q where r.id=q.id and q.rn=1 and (r.target_id is null or r.display_order<>q.first_position)
+        )
+        update unresolved_references u set status='resolved',resolved_type=$2,resolved_id=$1,resolved_at=now(),updated_at=now()
+        from ranked q where u.source_type=$3 and u.source_id=q.id and u.reference_type=$2 and u.status='pending'`)
+		if _, err := tx.Exec(ctx, query, projectID, projectType, ref.source); err != nil {
+			return fmt.Errorf("resolve %s: %w", ref.source, err)
+		}
 	}
-	if reviewStatus != "approved" {
-		return nil
+	return nil
+}
+
+func projectReferenceIdentity(value string) (string, bool) {
+	if value == "" || len(value) > 256 || strings.ContainsAny(value, ",\r\n\t") {
+		return "", false
 	}
-	matches := []string{strings.ToLower(slug)}
-	if value := strings.ToLower(strings.TrimSpace(modrinthID)); value != "" {
-		matches = append(matches, value)
+	if source, id, ok := strings.Cut(value, ":"); ok {
+		return value, (source == "modrinth" || source == "curseforge") && id != "" && !strings.ContainsAny(id, " :")
 	}
-	if value := strings.ToLower(strings.TrimSpace(curseForgeID)); value != "" {
-		matches = append(matches, value)
+	return strings.ToLower(value), true
+}
+
+func validateSimpleVersions(w http.ResponseWriter, r *http.Request, tx pgx.Tx, values []string, status int) bool {
+	_, err := authoritativeMinecraftVersionCodes(r.Context(), tx, values, 500)
+	if err == nil {
+		return true
 	}
-	if _, err := tx.Exec(ctx, `update community_post_project_refs reference set target_id=$1,raw_identifier=''
-		from unresolved_references unresolved
-		where unresolved.source_type='community_post_project' and unresolved.source_id=reference.id
-		  and unresolved.status='pending' and unresolved.reference_type=$2 and unresolved.normalized_identifier=any($3)
-		  and reference.target_id is null`, projectID, projectType, matches); err != nil {
-		return err
+	if errors.Is(err, errUnknownMinecraftVersionCodes) || errors.Is(err, errInvalidMinecraftVersionCodes) {
+		writeError(w, status, err.Error())
+	} else {
+		reviewReadError(w, err, "version catalog")
 	}
-	if _, err := tx.Exec(ctx, `update simple_project_parent_refs reference set target_id=$1,raw_identifier=''
-		from unresolved_references unresolved
-		where unresolved.source_type='simple_project_parent' and unresolved.source_id=reference.id
-		  and unresolved.status='pending' and unresolved.reference_type=$2 and unresolved.normalized_identifier=any($3)
-		  and reference.target_id is null and reference.project_id<>$1`, projectID, projectType, matches); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `update unresolved_references unresolved
-		set status='resolved',resolved_type=$2,resolved_id=$1,resolved_at=now(),updated_at=now()
-		where unresolved.status='pending' and unresolved.reference_type=$2 and unresolved.normalized_identifier=any($3)
-		  and (unresolved.source_type='community_post_project' and exists(select 1 from community_post_project_refs reference
-			where reference.id=unresolved.source_id and reference.target_id=$1)
-		    or unresolved.source_type='simple_project_parent' and exists(select 1 from simple_project_parent_refs reference
-			where reference.id=unresolved.source_id and reference.target_id=$1))`, projectID, projectType, matches)
-	return err
+	return false
 }
 
 func replaceSimpleProjectAssociationsTx(ctx context.Context, tx pgx.Tx, projectID int64, projectType string,
 	revisionID, actorID int64, projectApproved, canManageAuthors, canManageTeams bool, snapshot simpleProjectSnapshot, parents simpleProjectParentBatch) error {
-	if _, err := tx.Exec(ctx, `delete from simple_project_localizations where project_id=$1`, projectID); err != nil {
+	if _, err := tx.Exec(ctx, `with desired as materialized (
+        select v->>'locale' locale,v->>'name' name,v->>'summary' summary,v->>'bodyMarkdown' body from jsonb_array_elements(coalesce(nullif($2::jsonb,'null'),'[]')) v
+    ), removed as (delete from simple_project_localizations l where project_id=$1 and not exists(select from desired where locale=l.locale))
+    insert into simple_project_localizations as l(project_id,locale,name,summary,body_markdown)
+    select $1,locale,name,summary,body from desired
+    on conflict(project_id,locale) do update set name=excluded.name,summary=excluded.summary,body_markdown=excluded.body_markdown
+    where (l.name,l.summary,l.body_markdown) is distinct from (excluded.name,excluded.summary,excluded.body_markdown)`, projectID, snapshot.Localizations); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `delete from simple_project_links where project_id=$1`, projectID); err != nil {
+	if _, err := tx.Exec(ctx, `with desired as materialized (
+        select v->>'type' kind,v->>'url' url,coalesce(v->>'note','') note,ord-1 pos from jsonb_array_elements(coalesce(nullif($2::jsonb,'null'),'[]')) with ordinality a(v,ord)
+    ), removed as (delete from simple_project_links l where project_id=$1 and not exists(select from desired d where d.kind=l.link_type and d.url=l.url))
+    insert into simple_project_links as l(project_id,link_type,url,note,display_order)
+    select $1,kind,url,note,pos from desired on conflict(project_id,link_type,url) do update set note=excluded.note,display_order=excluded.display_order
+    where (l.note,l.display_order) is distinct from (excluded.note,excluded.display_order)`, projectID, snapshot.Links); err != nil {
 		return err
-	}
-	if _, err := tx.Exec(ctx, `delete from simple_project_parent_refs where project_id=$1`, projectID); err != nil {
-		return err
-	}
-	for _, localization := range snapshot.Localizations {
-		if _, err := tx.Exec(ctx, `insert into simple_project_localizations(project_id,locale,name,summary,body_markdown) values($1,$2,$3,$4,$5)`, projectID, localization.Locale, localization.Name, localization.Summary, localization.BodyMarkdown); err != nil {
-			return err
-		}
-	}
-	for index, link := range snapshot.Links {
-		if _, err := tx.Exec(ctx, `insert into simple_project_links(project_id,link_type,url,note,display_order) values($1,$2,$3,$4,$5)`, projectID, link.Type, link.URL, link.Note, index); err != nil {
-			return err
-		}
 	}
 	if err := syncProjectCreatorBindingsTx(ctx, tx, projectType, projectID, snapshot.Authors, actorID,
 		projectApproved, canManageAuthors, canManageTeams, nil); err != nil {
@@ -1014,12 +1090,12 @@ func scanSimpleProject(row scanner) (simpleProjectResponse, error) {
 	return item, err
 }
 
-func scanSimpleProjectCatalogCard(row scanner) (simpleProjectCatalogCard, error) {
+func scanSimpleProjectCatalogCard(row scanner, count *int) (simpleProjectCatalogCard, error) {
 	var item simpleProjectCatalogCard
 	err := row.Scan(&item.ID, &item.PublicID, &item.ProjectType, &item.SiteID, &item.DefaultLocale, &item.Abbreviation,
 		&item.MinecraftVersions, &item.Loaders, &item.Categories, &item.Features, &item.Resolution, &item.Performance,
 		&item.MapSize, &item.OfficialStatus, &item.SourceStatus, &item.License, &item.IconURL, &item.ReviewStatus,
-		&item.CreatedAt, &item.UpdatedAt, &item.PublishedAt)
+		&item.CreatedAt, &item.UpdatedAt, &item.PublishedAt, nil, count)
 	item.Localizations = []simpleProjectCatalogLocalization{}
 	item.Authors = []catalogCardAuthorPayload{}
 	item.ParentProjects = []simpleProjectCatalogParent{}
@@ -1073,7 +1149,7 @@ func (s *Server) loadSimpleProjectCatalogAssociations(ctx context.Context, items
 	rows, err = s.db.Query(ctx, `select subject_id,name,role from (
 		select binding.subject_id,creator.name,coalesce(role.name,binding.role_snapshot) role,row_number() over(
 			partition by binding.subject_id order by binding.display_order,binding.id) position
-		from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
+		from content_creator_bindings binding join creators creator on creator.id=binding.creator_id and creator.review_status='approved'
 		left join creator_role_definitions role on role.id=binding.role_id
 		join simple_projects project on project.id=binding.subject_id and project.project_type=binding.subject_type
 		where project.id=any($1) and binding.status='approved'
@@ -1182,32 +1258,7 @@ func loadSimpleProjectAssociations(ctx context.Context, reader projectDetailRead
 	if err = finishRows(rows); err != nil {
 		return err
 	}
-	rows, err = reader.Query(ctx, `select binding.subject_id,creator.public_id,creator.kind,creator.name,creator.avatar_url,
-		coalesce(role.public_id,''),coalesce(role.name,binding.role_snapshot),coalesce((select jsonb_agg(jsonb_build_object(
-		'creatorId',member.public_id,'kind',member.kind,'name',member.name,'avatarUrl',member.avatar_url,
-		'roleId',member_role.public_id,'role',member_role.name,'title',membership.title) order by membership.display_order,membership.created_at)
-		from creator_team_members membership join creators member on member.id=membership.member_creator_id
-		join creator_role_definitions member_role on member_role.id=membership.role_id
-		where membership.team_id=creator.id and membership.status='approved'),'[]'::jsonb)
-		from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
-		left join creator_role_definitions role on role.id=binding.role_id
-		where binding.subject_type=any($2) and binding.subject_id=any($1) and binding.status='approved'
-		order by binding.subject_id,binding.display_order,binding.id`, ids, simpleProjectTypeValues())
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id int64
-		var value modAuthorPayload
-		var raw []byte
-		if err = rows.Scan(&id, &value.CreatorID, &value.Kind, &value.Name, &value.AvatarURL, &value.RoleID, &value.Role, &raw); err != nil {
-			rows.Close()
-			return err
-		}
-		_ = json.Unmarshal(raw, &value.Members)
-		byID[id].Authors = append(byID[id].Authors, value)
-	}
-	if err = finishRows(rows); err != nil {
+	if err = publishedProjectAuthors(ctx, reader, ids, simpleProjectTypeValues(), func(id int64, v modAuthorPayload) { byID[id].Authors = append(byID[id].Authors, v) }); err != nil {
 		return err
 	}
 	rows, err = reader.Query(ctx, `select gallery.project_id,gallery.public_id,file.public_id,file.original_name,file.content_type,file.size_bytes
@@ -1313,49 +1364,11 @@ func ensureSimpleProjectSiteIDAvailable(ctx context.Context, query databaseQuery
 }
 
 func validateSimpleProjectGalleryTx(ctx context.Context, tx pgx.Tx, projectID, actorID int64, images []modGalleryImagePayload) error {
-	seen := map[string]bool{}
-	for _, image := range images {
-		if image.FileID == "" || seen[image.FileID] {
-			return errors.New("project gallery contains an invalid or duplicate image")
-		}
-		seen[image.FileID] = true
-		allowExisting := false
-		if image.PublicID != "" {
-			var existingProjectID int64
-			var existingFileID string
-			err := tx.QueryRow(ctx, `select gallery.project_id,file.public_id from simple_project_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id where gallery.public_id=$1`, image.PublicID).Scan(&existingProjectID, &existingFileID)
-			allowExisting = err == nil && existingProjectID == projectID && existingFileID == image.FileID
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) || err == nil && !allowExisting {
-				return errors.New("project gallery image reference is invalid")
-			}
-		}
-		file, err := resolveTrustedRasterOSSFilePublicID(ctx, tx, image.FileID, ossRasterBindingScope{UploaderID: actorID, AllowAnyUploader: allowExisting})
-		if err != nil {
-			return errors.New("project gallery image is unavailable or not owned by the editor")
-		}
-		var used bool
-		if err = tx.QueryRow(ctx, `select exists(select 1 from simple_project_gallery_images where oss_file_id=$1 and project_id<>$2)`, file.ID, projectID).Scan(&used); err != nil || used {
-			return errors.New("project gallery image is already used")
-		}
-	}
-	return nil
+	return validateProjectGalleryTx(ctx, tx, "simple", projectID, actorID, images)
 }
 
 func replaceSimpleProjectGalleryTx(ctx context.Context, tx pgx.Tx, projectID, revisionID, actorID int64, images []modGalleryImagePayload) error {
-	if _, err := tx.Exec(ctx, `delete from simple_project_gallery_images where project_id=$1`, projectID); err != nil {
-		return err
-	}
-	for index, image := range images {
-		publicID := strings.TrimSpace(image.PublicID)
-		if publicID == "" {
-			if _, err := tx.Exec(ctx, `insert into simple_project_gallery_images(project_id,oss_file_id,display_order,created_by,published_revision_id) select $1,id,$3,$4,$5 from oss_files where public_id=$2`, projectID, image.FileID, index, nullableActorID(actorID), revisionID); err != nil {
-				return err
-			}
-		} else if _, err := tx.Exec(ctx, `insert into simple_project_gallery_images(public_id,project_id,oss_file_id,display_order,created_by,published_revision_id) select $1,$2,id,$4,$5,$6 from oss_files where public_id=$3`, publicID, projectID, image.FileID, index, nullableActorID(actorID), revisionID); err != nil {
-			return err
-		}
-	}
-	return nil
+	return syncProjectGalleryTx(ctx, tx, "simple", projectID, revisionID, actorID, images)
 }
 
 func (s *Server) simpleProjectGalleryImage(w http.ResponseWriter, r *http.Request) {

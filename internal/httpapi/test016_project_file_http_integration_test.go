@@ -213,7 +213,7 @@ func (f test016FileFixture) put(t *testing.T, token, base, name string, data []b
 func (f test016FileFixture) facts(t *testing.T) map[string]string {
 	t.Helper()
 	result := map[string]string{}
-	for _, table := range []string{"project_files", "oss_files", "oss_upload_logs", "oss_scan_logs", "oss_download_stats", "oss_object_deletion_outbox", "public_routes", "nats_outbox", "project_update_events", "project_update_notification_tasks", "notifications", "audit_events"} {
+	for _, table := range []string{"project_files", "project_file_signatures", "oss_files", "oss_upload_logs", "oss_scan_logs", "oss_download_stats", "oss_object_deletion_outbox", "public_routes", "nats_outbox", "project_update_events", "project_update_notification_tasks", "notifications", "audit_events"} {
 		var data string
 		if err := f.db.QueryRow(f.ctx, `select coalesce(jsonb_agg(to_jsonb(row_value) order by to_jsonb(row_value)::text),'[]'::jsonb)::text from `+table+` row_value`).Scan(&data); err != nil {
 			t.Fatal(err)
@@ -412,11 +412,25 @@ func TestTEST016ProjectDownloadCountersFailAtomicallyBeforeSuccessHTTPIntegratio
 	id := f.attach(t, f.editor, base, ossID)
 	f.scan(t, ossID, "clean", http.StatusOK)
 	download := base + "/internal/" + id + "/download"
-	if _, err := f.db.Exec(f.ctx, `alter table project_files add constraint test016_counter_reject check(download_count=0)`); err != nil {
+	if _, err := f.db.Exec(f.ctx, `alter table project_file_signatures add constraint test016_event_reject check(false)`); err != nil {
 		t.Fatal(err)
 	}
 	before := f.facts(t)
 	f.require(t, "", http.MethodPost, download, nil, http.StatusInternalServerError)
+	if !reflect.DeepEqual(before, f.facts(t)) {
+		t.Fatal("signature append failure committed partial data")
+	}
+	if _, err := f.db.Exec(f.ctx, `alter table project_file_signatures drop constraint test016_event_reject`); err != nil {
+		t.Fatal(err)
+	}
+	raw := f.require(t, "", http.MethodPost, download, nil, http.StatusOK)
+	if _, err := f.db.Exec(f.ctx, `alter table project_files add constraint test016_counter_reject check(download_count=0)`); err != nil {
+		t.Fatal(err)
+	}
+	before = f.facts(t)
+	if err := f.server.aggregateProjectSignatures(f.ctx); err == nil {
+		t.Fatal("forced aggregate failure was ignored")
+	}
 	if !reflect.DeepEqual(before, f.facts(t)) {
 		t.Fatal("failed download count persisted partial OSS/project/audit facts")
 	}
@@ -427,14 +441,20 @@ func TestTEST016ProjectDownloadCountersFailAtomicallyBeforeSuccessHTTPIntegratio
 		t.Fatal(err)
 	}
 	before = f.facts(t)
-	f.require(t, "", http.MethodPost, download, nil, http.StatusInternalServerError)
+	if err := f.server.aggregateProjectSignatures(f.ctx); err == nil {
+		t.Fatal("forced aggregate failure was ignored")
+	}
 	if !reflect.DeepEqual(before, f.facts(t)) {
 		t.Fatal("late OSS statistics failure left the earlier project counter increment")
 	}
 	if _, err := f.db.Exec(f.ctx, `alter table oss_download_stats drop constraint test016_statistics_reject`); err != nil {
 		t.Fatal(err)
 	}
-	raw := f.require(t, "", http.MethodPost, download, nil, http.StatusOK)
+	for range 2 {
+		if err := f.server.aggregateProjectSignatures(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var response struct {
 		Data struct {
 			URL       string    `json:"url"`
@@ -494,6 +514,9 @@ func TestTEST016ProjectDownloadCountersFailAtomicallyBeforeSuccessHTTPIntegratio
 		if result.err != nil || result.status != 200 {
 			t.Fatalf("concurrent download failed: %+v", result)
 		}
+	}
+	if err := f.server.aggregateProjectSignatures(f.ctx); err != nil {
+		t.Fatal(err)
 	}
 	if err = f.db.QueryRow(f.ctx, `select download_count,(select downloads from oss_download_stats where object_key=$2) from project_files where public_id=$1 and oss_file_id=(select id from oss_files where public_id=$3)`, id, storedKey, ossID).Scan(&count, &stats); err != nil || count != 17 || stats != 17 {
 		t.Fatalf("concurrent counters lost/duplicated increments: %d/%d %v", count, stats, err)

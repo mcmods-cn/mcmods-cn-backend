@@ -19,6 +19,9 @@ func (m memberConflict) Error() string {
 func (m memberConflict) Unwrap() error { return errProjectBindingChanged }
 
 func writeProjectBindingConflict(w http.ResponseWriter, err error) bool {
+	if writeCreatorChoice(w, err) {
+		return true
+	}
 	var member memberConflict
 	if errors.As(err, &member) {
 		writeAPIError(w, http.StatusConflict, "PROJECT_BINDING_CHANGED", member.Error(), 0, map[string]string{"field": fmt.Sprintf("mods[%d]", member)})

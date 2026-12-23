@@ -53,7 +53,13 @@ func TestMetricVersionPageMustBelongToTargetResource(t *testing.T) {
 	}
 	defer tx.Rollback(ctx)
 	for _, statement := range []string{
-		`create temp table mod_content_versions(id bigint primary key,public_id text not null,status text not null) on commit drop`,
+		`create temp table game_resources(entity_id bigint) on commit drop; insert into game_resources values(10)`,
+		`create temp table catalog_entities(id bigint,status text,archived_at timestamptz) on commit drop;insert into catalog_entities values(10,'active',null)`,
+		`create temp table mod_resource_bindings(resource_id bigint,mod_id bigint) on commit drop;insert into mod_resource_bindings values(10,1)`,
+		`create temp table mods(id bigint,review_status text) on commit drop;insert into mods values(1,'approved')`,
+		`create temp table resource_import_snapshots(resource_id bigint,revision_id text,registry text,icon_path text,preview_path text,names jsonb) on commit drop`,
+		`create temp table catalog_import_revisions(id text,mod_id bigint,target_version_id bigint,created_at timestamptz,is_active boolean,status text) on commit drop`,
+		`create temp table mod_content_versions(id bigint primary key,public_id text not null,status text not null,mod_id bigint default 1) on commit drop`,
 		`create temp table mod_resource_version_details(resource_id bigint not null,version_id bigint not null,status text not null) on commit drop`,
 		`insert into mod_content_versions values(1,'abc234567','active'),(2,'def234567','active')`,
 		`insert into mod_resource_version_details values(10,1,'active'),(11,2,'active')`,
@@ -69,4 +75,24 @@ func TestMetricVersionPageMustBelongToTargetResource(t *testing.T) {
 	if _, err = resolveMetricPageKey(ctx, tx, target, "version:def234567"); !errors.Is(err, errMetricPageInvalid) {
 		t.Fatalf("foreign version page was accepted: %v", err)
 	}
+	if _, err = tx.Exec(ctx, `insert into resource_import_snapshots(resource_id,revision_id) values(10,'v2');
+        insert into catalog_import_revisions values('v2',1,2,now(),true,'partial')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = resolveMetricPageKey(ctx, tx, target, "version:def234567"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `update catalog_import_revisions set is_active=false`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = resolveMetricPageKey(ctx, tx, target, "version:def234567"); !errors.Is(err, errMetricPageInvalid) {
+		t.Fatalf("withdrawn snapshot accepted: %v", err)
+	}
+	if _, err = tx.Exec(ctx, `update mods set review_status='rejected'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = resolveMetricPageKey(ctx, tx, target, "version:abc234567"); !errors.Is(err, errMetricPageInvalid) {
+		t.Fatalf("hidden mod accepted: %v", err)
+	}
+
 }

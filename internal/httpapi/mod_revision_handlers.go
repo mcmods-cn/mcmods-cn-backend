@@ -139,7 +139,7 @@ func (s *Server) submitModRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = validateModGalleryFilesTx(r.Context(), tx, identity.ID, claims.Subject, request.Snapshot.GalleryImages); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeGalleryValidationError(w, err)
 		return
 	}
 
@@ -551,7 +551,7 @@ func canEditMod(claims security.Claims, identity modIdentityRecord) bool {
 }
 
 func canSkipProjectReview(claims security.Claims, identity modIdentityRecord) bool {
-	return projectMutationBypassesReview(claims) || claimsAllow(claims, "project.no-review."+identity.UniqueID)
+	return bypassProjectReview(claims, identity.UniqueID)
 }
 
 const modRevisionSelect = modRevisionColumns + `revision.snapshot,` + modRevisionMetadata

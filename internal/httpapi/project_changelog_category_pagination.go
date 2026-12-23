@@ -24,13 +24,9 @@ func projectChangelogCategoryScope(target projectChangelogTarget, locale string)
 
 func loadProjectChangelogCategoryPage(ctx context.Context, query interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
-}, target projectChangelogTarget, locale, rawCursor string) (projectChangelogCategoryPage, error) {
+}, target projectChangelogTarget, locale string, cursor *projectChangelogPageCursor) (projectChangelogCategoryPage, error) {
 	page := projectChangelogCategoryPage{Categories: []projectChangelogCategoryResponse{}, Limit: projectChangelogMaximumCategories}
 	scope := projectChangelogCategoryScope(target, locale)
-	cursor, err := decodeProjectChangelogPageCursor(rawCursor, scope)
-	if err != nil {
-		return page, err
-	}
 	var after time.Time
 	var afterID int64
 	if cursor != nil {
@@ -102,11 +98,12 @@ func (s *Server) projectChangelogCategories(w http.ResponseWriter, r *http.Reque
 	if locale == "" {
 		locale = "zh-CN"
 	}
-	if _, err = decodeProjectChangelogPageCursor(r.URL.Query().Get("cursor"), projectChangelogCategoryScope(target, locale)); err != nil {
+	cursor, err := decodeProjectChangelogPageCursor(r.URL.Query().Get("cursor"), projectChangelogCategoryScope(target, locale))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid changelog category cursor")
 		return
 	}
-	page, err := loadProjectChangelogCategoryPage(r.Context(), s.db, target, locale, r.URL.Query().Get("cursor"))
+	page, err := loadProjectChangelogCategoryPage(r.Context(), s.db, target, locale, cursor)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "failed to load changelog categories")
 		return

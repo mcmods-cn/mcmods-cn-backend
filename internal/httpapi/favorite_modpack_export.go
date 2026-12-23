@@ -565,19 +565,7 @@ func (s *Server) resolveFavoriteModrinthProjectFile(ctx context.Context, project
 	if !loaderMatch {
 		return providerProjectFile{}, exportReasonNoCompatibleLoader, loader
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].Primary != candidates[j].Primary {
-			return candidates[i].Primary
-		}
-		left, right := releaseChannelRank(candidates[i].ReleaseChannel), releaseChannelRank(candidates[j].ReleaseChannel)
-		if left != right {
-			return left < right
-		}
-		if !candidates[i].PublishedAt.Equal(candidates[j].PublishedAt) {
-			return candidates[i].PublishedAt.After(candidates[j].PublishedAt)
-		}
-		return candidates[i].FileName < candidates[j].FileName
-	})
+	sort.SliceStable(candidates, func(i, j int) bool { return favoriteFilePreferred(candidates[i], candidates[j]) })
 	for _, file := range candidates {
 		_, pathErr := portableMRPackFilePathKey("mods/" + file.FileName)
 		if pathErr == nil && file.SHA1 != "" && file.SHA512 != "" && file.SizeBytes > 0 && verifiedModrinthDownloadURL(file.DirectURL, projectID, file.ProviderVersionID) {
@@ -683,4 +671,18 @@ func writeFavoriteExportPreviewError(w http.ResponseWriter, err error) {
 	default:
 		writeAPIError(w, http.StatusInternalServerError, "MODPACK_EXPORT_PREVIEW_UNAVAILABLE", "failed to read the confirmed export preview", 0, nil)
 	}
+}
+
+func favoriteFilePreferred(a, b providerProjectFile) bool {
+	if a.Primary != b.Primary {
+		return a.Primary
+	}
+	left, right := releaseChannelRank(a.ReleaseChannel), releaseChannelRank(b.ReleaseChannel)
+	if left != right {
+		return left < right
+	}
+	if !a.PublishedAt.Equal(b.PublishedAt) {
+		return a.PublishedAt.After(b.PublishedAt)
+	}
+	return a.FileName < b.FileName
 }

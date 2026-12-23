@@ -13,7 +13,14 @@ func TestCurseForgeChangelogRetainsPublishedRevisionWhenProviderUnavailableInteg
 	_, worker, job, _ := f.managed(t, false)
 	seedPublishedMaintenanceModRevision(t, f.ctx, f.db, job.InternalID, job.ProjectPublicID, f.userIDs[f.editor], "active")
 	job.Kind, job.SourceType, job.ExternalID = "changelog", "curseforge", "11"
+	job.SourceURL = "https://www.curseforge.com/minecraft/mc-mods/fixture"
 	var mode atomic.Int32
+	recheck := func(value int32) {
+		mode.Store(value)
+		if _, e := f.db.Exec(f.ctx, `update project_release_cache set next_check_at=now() where file_id='23'`); e != nil {
+			t.Fatal(e)
+		}
+	}
 	serveAutomationCurseForgeFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -55,7 +62,7 @@ func TestCurseForgeChangelogRetainsPublishedRevisionWhenProviderUnavailableInteg
 		t.Fatalf("initial public release has no expected body or revision")
 	}
 	for _, unavailable := range []int32{1, 2} {
-		mode.Store(unavailable)
+		recheck(unavailable)
 		if _, code, err := worker.execute(f.ctx, job); err == nil || code != "external_service_unavailable" {
 			t.Errorf("unavailable changelog mode %d, code=%s, err=%v", unavailable, code, err)
 		}
@@ -64,11 +71,11 @@ func TestCurseForgeChangelogRetainsPublishedRevisionWhenProviderUnavailableInteg
 			t.Errorf("unavailable changelog mode %d replaced the published revision", unavailable)
 		}
 	}
-	mode.Store(0)
+	recheck(0)
 	if outcome, _, err := worker.execute(f.ctx, job); err != nil || outcome["unchanged"] != 1 {
 		t.Errorf("recovered unchanged release outcome=%v, error=%v", outcome, err)
 	}
-	mode.Store(3)
+	recheck(3)
 	if outcome, _, err := worker.execute(f.ctx, job); err != nil || outcome["updated"] != 1 {
 		t.Fatalf("declared empty release outcome=%v, error=%v", outcome, err)
 	}

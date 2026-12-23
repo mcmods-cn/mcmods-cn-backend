@@ -35,7 +35,7 @@ func TestModrinthAutomationChecksReleaseOnlyPluginLoaders(t *testing.T) {
 		case "/project/slug":
 			_, _ = w.Write([]byte(`{"id":"target","project_type":"mod","status":"approved","loaders":["fabric"]}`))
 		case "/project/target/version":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"project_id": versionProject, "status": "listed", "loaders": []string{"paper"}}})
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "pluginVersion", "project_id": versionProject, "status": "listed", "loaders": []string{"paper"}}})
 		default:
 			http.NotFound(w, r)
 		}

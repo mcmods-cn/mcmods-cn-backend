@@ -1,9 +1,7 @@
 package httpapi
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -105,34 +103,12 @@ func projectChangelogPageScope(target projectChangelogTarget, locale string, lim
 }
 
 func encodeProjectChangelogPageCursor(cursor projectChangelogPageCursor) string {
-	raw, _ := json.Marshal(cursor)
-	return base64.RawURLEncoding.EncodeToString(raw)
+	return encodeTimeCursor(cursor)
 }
-
 func decodeProjectChangelogPageCursor(raw, scope string) (*projectChangelogPageCursor, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	if len(raw) > projectChangelogMaximumCursorBytes {
-		return nil, errors.New("invalid changelog cursor")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return nil, errors.New("invalid changelog cursor")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(decoded))
-	decoder.DisallowUnknownFields()
-	var cursor projectChangelogPageCursor
-	if err = decoder.Decode(&cursor); err != nil {
-		return nil, errors.New("invalid changelog cursor")
-	}
-	if ensureJSONEOF(decoder) != nil || cursor.Version != projectChangelogCursorVersion ||
-		cursor.Scope != scope || cursor.EventAt.IsZero() || cursor.ID <= 0 {
-		return nil, errors.New("invalid changelog cursor")
-	}
-	cursor.EventAt = cursor.EventAt.UTC()
-	return &cursor, nil
+	return decodeTimeCursor(raw, scope, projectChangelogCursorVersion, "invalid changelog cursor", func(c *projectChangelogPageCursor) (int, string, *time.Time, int64) {
+		return c.Version, c.Scope, &c.EventAt, c.ID
+	})
 }
 
 func projectChangelogPageSQL(targetRouteID int64, locale string, request projectChangelogPageRequest) (string, []any) {

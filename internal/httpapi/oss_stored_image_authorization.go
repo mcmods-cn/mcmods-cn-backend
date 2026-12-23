@@ -209,7 +209,7 @@ func (s *Server) resolveStoredProjectRevisionIconURLs(ctx context.Context, cfg o
 		if err = rows.Scan(&index, &projectPublicID, &uploaderID); err != nil {
 			return nil, err
 		}
-		if canReviewProjectSubmission(claims, projectPublicID, uploaderID) || claimsAllow(claims, "project.edit") || claimsAllow(claims, "project.edit."+projectPublicID) {
+		if canReviewProjectSubmission(claims, projectPublicID, uploaderID) || projectPermission(claims, "project.edit", projectPublicID) {
 			allowed = append(allowed, index)
 		}
 	}

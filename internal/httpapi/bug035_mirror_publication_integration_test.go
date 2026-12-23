@@ -65,7 +65,13 @@ func TestBUG035CleanMirrorPromotionPublishesOneAtomicProjectUpdateIntegration(t 
 		for each row execute function pg_temp.bug035_reject_project_update()`); err != nil {
 		t.Fatal(err)
 	}
-	worker.promoteCleanMirrors(ctx)
+	if err = worker.promoteCleanMirrors(ctx); err == nil {
+		t.Fatal("failed promotion was not reported")
+	}
+	var delayed bool
+	if err = pool.QueryRow(ctx, `select promote_after>now() and promote_attempts=1 and promote_error<>'' from mirrored_project_files where external_file_id='bug035-file'`).Scan(&delayed); err != nil || !delayed {
+		t.Fatalf("failure not backed off: %v", err)
+	}
 	var mirrorStatus string
 	var fileCount int
 	if err = pool.QueryRow(ctx, `select status from mirrored_project_files where external_file_id='bug035-file'`).Scan(&mirrorStatus); err != nil {
@@ -78,7 +84,8 @@ func TestBUG035CleanMirrorPromotionPublishesOneAtomicProjectUpdateIntegration(t 
 		t.Fatalf("failed event enqueue left mirror=%q files=%d, want scanning and zero files", mirrorStatus, fileCount)
 	}
 	if _, err = pool.Exec(ctx, `drop trigger bug035_reject_project_update on project_update_events;
-		drop function pg_temp.bug035_reject_project_update()`); err != nil {
+		drop function pg_temp.bug035_reject_project_update();
+        update mirrored_project_files set promote_after=now() where external_file_id='bug035-file' `); err != nil {
 		t.Fatal(err)
 	}
 

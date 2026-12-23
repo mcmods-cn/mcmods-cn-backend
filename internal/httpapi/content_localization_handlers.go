@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -95,7 +97,8 @@ func (s *Server) catalogEntityContent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "publicId must be a 9-character mcmods.cn public ID")
 		return
 	}
-	entity, err := s.loadCatalogEntityLocalizations(r.Context(), publicID)
+	full := r.URL.Query().Get("includeBodies") == "1"
+	entity, err := s.loadCatalogLocalizations(r.Context(), publicID, full)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "localized content subject does not exist")
 		return
@@ -143,6 +146,15 @@ func (s *Server) catalogEntityContent(w http.ResponseWriter, r *http.Request) {
 	}
 	if localized, ok := entity.Localizations[resolution.ResolvedLocale]; ok {
 		copy := localized
+		if !full {
+			err = s.db.QueryRow(r.Context(), `select content_markdown from content_localizations
+                where subject_id=$1 and subject_type=$2 and locale=$3 and revision_no=$4 and review_status='approved'`,
+				entity.EntityID, entity.EntityType, localized.Locale, localized.RevisionNo).Scan(&copy.ContentMarkdown)
+			if err != nil {
+				reviewReadError(w, err, "selected localization")
+				return
+			}
+		}
 		response.Localization = &copy
 	}
 	if resolution.RequestedExists {
@@ -200,7 +212,7 @@ func (s *Server) updateCatalogEntityContent(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load localized content subject")
+		reviewReadError(w, err, "localization subject")
 		return
 	}
 
@@ -213,10 +225,14 @@ func (s *Server) updateCatalogEntityContent(w http.ResponseWriter, r *http.Reque
 		currentRevisionID, existingProvenance, err = nil, "", nil
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load localized content revision")
+		reviewReadError(w, err, "localized content revision")
 		return
 	}
 	requestedBaseRevisionID, resolveErr := resolveRevisionPublicID(r.Context(), tx, request.BaseRevisionID)
+	if revisionLookupFailed(resolveErr) {
+		reviewReadError(w, resolveErr, "localization base revision")
+		return
+	}
 	if resolveErr != nil || !sameRevision(requestedBaseRevisionID, currentRevisionID) {
 		writeError(w, http.StatusConflict, "localized content changed after this edit was loaded")
 		return
@@ -245,7 +261,7 @@ func (s *Server) updateCatalogEntityContent(w http.ResponseWriter, r *http.Reque
 		Request:  r,
 	}
 	if err = lockContentRevisionTx(r.Context(), tx, &params); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "failed to lock localized content")
+		reviewReadError(w, err, "localization lock")
 		return
 	}
 	claims, ok := requireCurrentWriteActor(w, r, tx)
@@ -539,6 +555,10 @@ func loadVisibleLocalizationSubject(ctx context.Context, query databaseQuery, pu
 }
 
 func (s *Server) loadCatalogEntityLocalizations(ctx context.Context, publicID string) (catalogEntityLocalizationSet, error) {
+	return s.loadCatalogLocalizations(ctx, publicID, true)
+}
+
+func (s *Server) loadCatalogLocalizations(ctx context.Context, publicID string, full bool) (catalogEntityLocalizationSet, error) {
 	result, err := loadVisibleLocalizationSubject(ctx, s.db, publicID)
 	if err != nil {
 		return result, err
@@ -549,13 +569,13 @@ func (s *Server) loadCatalogEntityLocalizations(ctx context.Context, publicID st
 	}
 	result.DefaultLocale = normalizeContentLocale(result.DefaultLocale)
 	rows, err := s.db.Query(ctx, `
-		select localization.locale,localization.name,localization.summary,localization.content_markdown,
+		select localization.locale,localization.name,localization.summary,case when $3 then localization.content_markdown else '' end,
 		       localization.provenance,localization.source_locale,localization.editable,localization.review_status,
 		       localization.revision_no,revision.public_id,localization.updated_at
 		from content_localizations localization
 		left join content_revisions revision on revision.id=localization.published_revision_id
 		where localization.subject_id=$1 and localization.subject_type=$2 and localization.review_status='approved'
-		order by localization.locale`, result.EntityID, result.EntityType)
+		order by localization.locale`, result.EntityID, result.EntityType, full)
 	if err != nil {
 		return result, err
 	}
@@ -603,9 +623,23 @@ func (s *Server) requestContentLocales(r *http.Request) (string, string) {
 	secondary := "en-US"
 	claims := currentClaims(r)
 	if claims.Subject > 0 {
-		_ = s.db.QueryRow(r.Context(), `
-			select preferred_content_language,secondary_content_language from users where id=$1`, claims.Subject).
-			Scan(&primary, &secondary)
+		cache, _ := r.Context().Value(localePreferenceKey{}).(*localePreference)
+		if cache == nil {
+			cache = &localePreference{}
+		}
+		cache.once.Do(func() {
+			var a, b string
+			if err := s.db.QueryRow(r.Context(), `select preferred_content_language,secondary_content_language from users where id=$1`, claims.Subject).Scan(&a, &b); err != nil {
+				if localePreferenceFailures.Add(1)%100 == 1 {
+					logCatalogEditorReadFailure("content locale preferences", err)
+				}
+				return
+			}
+			cache.owner, cache.primary, cache.secondary = claims.Subject, a, b
+		})
+		if cache.owner == claims.Subject {
+			primary, secondary = cache.primary, cache.secondary
+		}
 	}
 	primary = normalizeContentLocale(primary)
 	secondary = normalizeContentLocale(secondary)
@@ -863,3 +897,41 @@ func validCatalogPublicID(value string) bool {
 func contentLocalizationAggregateKey(publicID, subjectType, locale string) string {
 	return fmt.Sprintf("%s:%s:%s", subjectType, publicID, normalizeContentLocale(locale))
 }
+
+// The review envelope pins the type, internal ID, public ID and locale. An
+// owned submission can be applied to a private asset only while its submitter
+// still owns it. Never inject the owned route into a public read.
+func lockReviewedLocalizationTx(ctx context.Context, tx pgx.Tx, snapshot catalogLocalizationSnapshot, submitter int64) (*int64, error) {
+	kind := snapshot.SubjectType
+	if (kind == "skin" || kind == "blueprint") && snapshot.Provenance != "ai" {
+		ctx = context.WithValue(ctx, ownedLocalizationRouteKey{}, kind)
+	}
+	entity, owner, err := loadEditableContentSubjectTx(ctx, tx, snapshot.SubjectPublicID)
+	if err != nil {
+		return nil, err
+	}
+	if entity.EntityID != snapshot.EntityID || entity.EntityType != kind {
+		return nil, pgx.ErrNoRows
+	}
+	if owner != 0 && owner != submitter {
+		if _, err = loadVisibleLocalizationSubject(context.WithValue(ctx, ownedLocalizationRouteKey{}, ""), tx, snapshot.SubjectPublicID); err != nil {
+			return nil, err
+		}
+	}
+	var published *int64
+	err = tx.QueryRow(ctx, `select published_revision_id from content_localizations
+        where subject_id=$1 and subject_type=$2 and locale=$3 for update`, entity.EntityID, kind, normalizeContentLocale(snapshot.Locale)).Scan(&published)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return published, err
+}
+
+type localePreferenceKey struct{}
+type localePreference struct {
+	once               sync.Once
+	owner              int64
+	primary, secondary string
+}
+
+var localePreferenceFailures atomic.Uint64

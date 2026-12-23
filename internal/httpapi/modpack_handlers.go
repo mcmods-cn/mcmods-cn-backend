@@ -354,10 +354,16 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = validateModpackGalleryFilesTx(r.Context(), tx, 0, claims.Subject, snapshot.GalleryImages); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeGalleryValidationError(w, err)
 		return
 	}
 	canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
+	if err = bindNewCreatorIdentities(r.Context(), tx, snapshot.Authors, claims.Subject, r); err != nil {
+		if !writeCreatorChoice(w, err) {
+			reviewReadError(w, err, "modpack authors")
+		}
+		return
+	}
 	if modpackCreationNeedsPreviewAssociations(reviewStatus) {
 		if err = replaceModpackAssociationsTx(r.Context(), tx, modpackID, 0, claims.Subject,
 			false, canManageAuthors, canManageTeams, snapshot); err != nil {
@@ -385,7 +391,7 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 	if reviewStatus == "approved" {
 		if err = applyModpackSnapshotTx(r.Context(), tx, modpackID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, snapshot); err == nil {
-			err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
+			err = resolveContentReviewTx(r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
 		}
 		if err != nil {
 			if writeProjectBindingConflict(w, err) {
@@ -471,7 +477,7 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 	if err = validateModpackGalleryFilesTx(r.Context(), tx, current.ID, claims.Subject, snapshot.GalleryImages); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeGalleryValidationError(w, err)
 		return
 	}
 	var baseRevision *int64
@@ -507,7 +513,7 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applyModpackSnapshotTx(r.Context(), tx, current.ID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, snapshot); err == nil {
-			err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
+			err = resolveContentReviewTx(r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
 		}
 	}
 	if writeProjectBindingConflict(w, err) {
@@ -877,7 +883,7 @@ func (s *Server) loadCatalogCardFields(ctx context.Context, ids []int64, byID ma
 	rows, err = s.db.Query(ctx, `select subject_id,name,role from (
 		select binding.subject_id,creator.name,coalesce(role.name,binding.role_snapshot) role,row_number() over(
 			partition by binding.subject_id order by binding.display_order,binding.id) position
-		from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
+		from content_creator_bindings binding join creators creator on creator.id=binding.creator_id and creator.review_status='approved'
 		left join creator_role_definitions role on role.id=binding.role_id
 		where binding.subject_type=$2 and binding.subject_id=any($1) and binding.status='approved'
 	) ranked where position<=8 order by subject_id,position`, ids, kind)
@@ -977,36 +983,11 @@ func loadModpackAssociations(ctx context.Context, reader projectDetailReader, it
 	if err = finishRows(rows); err != nil {
 		return err
 	}
-	rows, err = reader.Query(ctx, `select binding.subject_id,creator.public_id,creator.kind,creator.name,creator.avatar_url,
-		coalesce(role.public_id,''),coalesce(role.name,binding.role_snapshot),coalesce((select jsonb_agg(jsonb_build_object(
-		'creatorId',member.public_id,'kind',member.kind,'name',member.name,'avatarUrl',member.avatar_url,
-		'roleId',member_role.public_id,'role',member_role.name,'title',membership.title) order by membership.display_order,membership.created_at)
-		from creator_team_members membership join creators member on member.id=membership.member_creator_id
-		join creator_role_definitions member_role on member_role.id=membership.role_id
-		where membership.team_id=creator.id and membership.status='approved'),'[]'::jsonb)
-		from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
-		left join creator_role_definitions role on role.id=binding.role_id
-		where binding.subject_type='modpack' and binding.subject_id=any($1) and binding.status='approved'
-		order by binding.subject_id,binding.display_order,binding.id`, ids)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id int64
-		var value modAuthorPayload
-		var raw []byte
-		if err = rows.Scan(&id, &value.CreatorID, &value.Kind, &value.Name, &value.AvatarURL, &value.RoleID, &value.Role, &raw); err != nil {
-			rows.Close()
-			return err
-		}
-		_ = json.Unmarshal(raw, &value.Members)
-		byID[id].Authors = append(byID[id].Authors, value)
-	}
-	if err = finishRows(rows); err != nil {
+	if err = publishedProjectAuthors(ctx, reader, ids, []string{"modpack"}, func(id int64, v modAuthorPayload) { byID[id].Authors = append(byID[id].Authors, v) }); err != nil {
 		return err
 	}
 	rows, err = reader.Query(ctx, `select gallery.modpack_id,gallery.public_id,file.public_id,file.original_name,file.content_type,file.size_bytes
-		from modpack_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id and file.status='active'
+		from modpack_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id and `+trustedRasterFileSQL+`
 		where gallery.modpack_id=any($1) order by gallery.modpack_id,gallery.display_order,gallery.id`, ids)
 	if err != nil {
 		return err
@@ -1072,35 +1053,7 @@ func ensureModpackSiteIDAvailable(ctx context.Context, query databaseQuery, site
 }
 
 func validateModpackGalleryFilesTx(ctx context.Context, tx pgx.Tx, modpackID, actorID int64, images []modGalleryImagePayload) error {
-	if err := lockProjectGallery(ctx, tx, "modpack", modpackID, images); err != nil {
-		return err
-	}
-	seen := map[string]bool{}
-	for _, image := range images {
-		if image.FileID == "" || seen[image.FileID] {
-			return errors.New("modpack gallery contains an invalid or duplicate image")
-		}
-		seen[image.FileID] = true
-		allowExisting := false
-		if image.PublicID != "" {
-			var existingModpackID int64
-			var existingFileID string
-			err := tx.QueryRow(ctx, `select gallery.modpack_id,file.public_id from modpack_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id where gallery.public_id=$1`, image.PublicID).Scan(&existingModpackID, &existingFileID)
-			allowExisting = err == nil && existingModpackID == modpackID && existingFileID == image.FileID
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) || err == nil && !allowExisting {
-				return errors.New("modpack gallery image reference is invalid")
-			}
-		}
-		file, err := resolveTrustedRasterOSSFilePublicID(ctx, tx, image.FileID, ossRasterBindingScope{UploaderID: actorID, AllowAnyUploader: allowExisting})
-		if err != nil {
-			return errors.New("modpack gallery image is unavailable or not owned by the editor")
-		}
-		var used bool
-		if err = tx.QueryRow(ctx, `select exists(select 1 from modpack_gallery_images where oss_file_id=$1 and modpack_id<>$2)`, file.ID, modpackID).Scan(&used); err != nil || used {
-			return errors.New("modpack gallery image is already used")
-		}
-	}
-	return nil
+	return validateProjectGalleryTx(ctx, tx, "modpack", modpackID, actorID, images)
 }
 
 func replaceModpackGalleryImagesTx(ctx context.Context, tx pgx.Tx, modpackID, revisionID, actorID int64, images []modGalleryImagePayload) error {
@@ -1114,7 +1067,7 @@ func (s *Server) modpackGalleryImage(w http.ResponseWriter, r *http.Request) {
 		coalesce(pack.review_status='approved' or pack.submitted_by=0,false)
 		from modpack_gallery_images gallery
 		join modpacks pack on pack.id=gallery.modpack_id and pack.slug=$1
-		join oss_files file on file.id=gallery.oss_file_id and file.status='active'
+		join oss_files file on file.id=gallery.oss_file_id and `+trustedRasterFileSQL+`
 		where gallery.public_id=$2 and (pack.review_status='approved' or pack.submitted_by=$3)`, normalizeModSiteID(r.PathValue("siteId")), strings.ToLower(r.PathValue("publicId")), currentClaims(r).Subject).Scan(&objectKey, &contentType, &anonymousAllowed)
 	if err != nil {
 		writeProjectReadError(w, err, "modpack gallery image")

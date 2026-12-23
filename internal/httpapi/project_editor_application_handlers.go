@@ -32,20 +32,21 @@ type projectEditorApplicationAttachment struct {
 }
 
 type projectEditorApplicationResponse struct {
-	ID            string                               `json:"id"`
-	InternalID    int64                                `json:"-"`
-	TargetType    string                               `json:"targetType"`
-	TargetID      string                               `json:"targetId"`
-	TargetName    string                               `json:"targetName"`
-	TargetURL     string                               `json:"targetUrl"`
-	UserID        string                               `json:"userId"`
-	Username      string                               `json:"username"`
-	ProofMarkdown string                               `json:"proofMarkdown"`
-	Status        string                               `json:"status"`
-	ReviewNote    string                               `json:"reviewNote"`
-	Attachments   []projectEditorApplicationAttachment `json:"attachments"`
-	CreatedAt     time.Time                            `json:"createdAt"`
-	ReviewedAt    *time.Time                           `json:"reviewedAt,omitempty"`
+	ID              string                               `json:"id"`
+	InternalID      int64                                `json:"-"`
+	TargetType      string                               `json:"targetType"`
+	TargetID        string                               `json:"targetId"`
+	TargetName      string                               `json:"targetName"`
+	TargetURL       string                               `json:"targetUrl"`
+	UserID          string                               `json:"userId"`
+	Username        string                               `json:"username"`
+	ProofMarkdown   string                               `json:"proofMarkdown"`
+	Status          string                               `json:"status"`
+	ReviewNote      string                               `json:"reviewNote"`
+	AttachmentCount int                                  `json:"attachmentCount"`
+	Attachments     []projectEditorApplicationAttachment `json:"attachments"`
+	CreatedAt       time.Time                            `json:"createdAt"`
+	ReviewedAt      *time.Time                           `json:"reviewedAt,omitempty"`
 }
 
 type projectEditorTarget struct {
@@ -134,7 +135,11 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	request.ProofMarkdown = strings.TrimSpace(request.ProofMarkdown)
-	request.AttachmentIDs = uniquePublicIDs(request.AttachmentIDs)
+	request.AttachmentIDs, err = proofPublicIDs(request.AttachmentIDs)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
 	if request.ProofMarkdown == "" || utf8.RuneCountInString(request.ProofMarkdown) > 10000 || len(request.AttachmentIDs) > 10 {
 		writeError(w, http.StatusBadRequest, "proof is required and at most 10 attachments are allowed")
 		return
@@ -163,7 +168,7 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
-	if claimsAllow(claims, "project.edit."+target.PublicID) || claimsAllow(claims, "project.edit") {
+	if canEditProjectRevision(claims, target.Type, target.PublicID) {
 		writeError(w, http.StatusConflict, "you already have access to this project")
 		return
 	}
@@ -290,6 +295,12 @@ func (s *Server) reviewProjectEditorApplication(w http.ResponseWriter, r *http.R
 		return
 	}
 	targetName, err = projectEditorTargetNameWithQueryer(r.Context(), tx, targetType, targetInternalID)
+	if errors.Is(err, pgx.ErrNoRows) && request.Status == "rejected" {
+		targetName, err = targetID, nil
+		if request.Note == "" {
+			request.Note = "Application target is no longer available"
+		}
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "application target is no longer available")
 		return
@@ -300,6 +311,10 @@ func (s *Server) reviewProjectEditorApplication(w http.ResponseWriter, r *http.R
 	}
 	claims, ok := requireCurrentProjectEditorReviewer(w, r, tx)
 	if !ok {
+		return
+	}
+	if claims.Subject == userID {
+		writeError(w, http.StatusForbidden, "independent reviewer required")
 		return
 	}
 	if _, err = tx.Exec(r.Context(), `update project_editor_applications set status=$2,reviewed_by=$3,
@@ -479,7 +494,7 @@ func queryProjectEditorApplicationsBounded(
 		left join blueprints target_blueprint on route.entity_type='blueprint' and target_blueprint.id=route.internal_id
 			and target_blueprint.status='ready' and target_blueprint.review_status in ('approved','not_required')
 		left join skin_assets target_skin on route.entity_type='skin' and target_skin.id=route.internal_id
-			and target_skin.status='active' and target_skin.review_status='approved'
+			and target_skin.status='active' and target_skin.review_status='approved' and target_skin.visibility<>'private'
 		left join community_posts target_post on route.entity_type='community_post' and target_post.id=route.internal_id and target_post.review_status='approved'
 		where ($1::bigint=0 or application.id=$1) and ($2::bigint=0 or application.target_route_id=$2)
 		  and ($3::bigint=0 or application.user_id=$3) and ($4='' or application.status=$4)
@@ -518,6 +533,7 @@ func queryProjectEditorApplicationsBounded(
 	}
 	for index := range items {
 		items[index].Attachments = attachments[items[index].InternalID]
+		items[index].AttachmentCount = len(items[index].Attachments)
 		if items[index].Attachments == nil {
 			items[index].Attachments = []projectEditorApplicationAttachment{}
 		}

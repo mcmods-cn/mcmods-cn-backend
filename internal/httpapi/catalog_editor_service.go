@@ -99,6 +99,10 @@ func (s *Server) submitCatalogEditorMutation(r *http.Request, snapshot catalogEd
 		return result, errCatalogEditorInvalid
 	}
 	requestedBaseID, err := resolveRevisionPublicID(r.Context(), tx, requestedBase)
+	if revisionLookupFailed(err) {
+		logCatalogEditorReadFailure("catalog base revision", err)
+		return result, errRevisionLookup
+	}
 	if err != nil {
 		return result, errCatalogEditorConflict
 	}
@@ -1125,6 +1129,8 @@ func catalogEditorHTTPStatus(err error) int {
 	switch {
 	case errors.Is(err, errCatalogEditorNotFound):
 		return http.StatusNotFound
+	case errors.Is(err, errRevisionLookup):
+		return http.StatusServiceUnavailable
 	case errors.Is(err, errCatalogEditorConflict):
 		return http.StatusConflict
 	case errors.Is(err, errReviewInProgress):
@@ -1207,4 +1213,10 @@ func canonicalCatalogString(value string, maximum int) (string, error) {
 		return "", errCatalogEditorInvalid
 	}
 	return value, nil
+}
+
+var errRevisionLookup = errors.New("revision lookup unavailable")
+
+func revisionLookupFailed(err error) bool {
+	return err != nil && !errors.Is(err, pgx.ErrNoRows) && !errors.Is(err, errInvalidRevisionPublicID)
 }

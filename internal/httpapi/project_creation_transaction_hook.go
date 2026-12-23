@@ -49,6 +49,9 @@ type projectActorFailure struct{ error }
 type projectParentFailure struct{ error }
 
 func writeCreationFailure(w http.ResponseWriter, err error) {
+	if writeCreatorChoice(w, err) {
+		return
+	}
 	switch e := err.(type) {
 	case *projectCreationError:
 		writeError(w, e.status, e.message)

@@ -94,6 +94,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 		statements = generation174UpgradeStatements()
 	case 174:
 		expected = generation174Definition
+	case 178:
+		expected = generation178Definition
 	case 177:
 		expected = "f9dd6a3f66d67007922576c1ee583af3a2e59183420a370435697665faf40a56"
 	case 176:
@@ -162,9 +164,12 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
  idx_fk_game_resource_aliases_game_resource_aliases_res_ed146eec`)
 		statements = append(statements, coreSchemaStatements()...)
 	}
-	// The creator/target index covers the old single-column FK index.
-	statements = append(statements, `drop index if exists idx_fk_catalog_import_jobs_catalog_import_jobs_created_ab902537`)
-	statements = append(statements, importPipelineStatements()...)
+	if generation < 178 {
+		// The creator/target index covers the old single-column FK index.
+		statements = append(statements, `drop index if exists idx_fk_catalog_import_jobs_catalog_import_jobs_created_ab902537`)
+		statements = append(statements, importPipelineStatements()...)
+	}
+	statements = append(statements, projectWorkflowUpgradeDDL()...)
 	statements = append(statements, currentForeignKeyIndexes())
 	for index, statement := range statements {
 		if _, err = tx.Exec(ctx, statement); err != nil {

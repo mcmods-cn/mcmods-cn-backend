@@ -323,7 +323,13 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 		return projectFailure(http.StatusInternalServerError, "保存模组资料失败", err)
 	}
 	if err = validateModGalleryFilesTx(ctx, tx, 0, claims.Subject, req.GalleryImages); err != nil {
-		return projectFailure(http.StatusBadRequest, err.Error(), err)
+		if errors.Is(err, errProjectBindingChanged) {
+			return projectFailure(http.StatusBadRequest, err.Error(), err)
+		}
+		return projectFailure(503, "gallery validation unavailable", err)
+	}
+	if err = bindNewCreatorIdentities(ctx, tx, req.Authors, claims.Subject, r); err != nil {
+		return projectCreationTransactionResult{}, err
 	}
 	canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 	if reviewStatus != "approved" {
@@ -850,43 +856,9 @@ func loadModAssociations(ctx context.Context, reader projectDetailReader, mod *m
 	}
 	rows.Close()
 
-	rows, err = reader.Query(ctx, `select creator.public_id,creator.kind,creator.name,creator.avatar_url,
-		role.public_id,coalesce(role.name,author.role_snapshot),
-		coalesce((select jsonb_agg(jsonb_build_object(
-			'creatorId',member.public_id,'kind',member.kind,'name',member.name,'avatarUrl',member.avatar_url,
-			'roleId',member_role.public_id,'role',member_role.name,'title',membership.title
-		) order by membership.display_order,membership.created_at)
-		from creator_team_members membership
-		join creators member on member.id=membership.member_creator_id
-		join creator_role_definitions member_role on member_role.id=membership.role_id
-		where membership.team_id=creator.id and membership.status='approved'),'[]'::jsonb)
-		from content_creator_bindings author
-		join creators creator on creator.id=author.creator_id
-		left join creator_role_definitions role on role.id=author.role_id
-		where author.subject_id=$1 and author.subject_type='mod' and author.status='approved'
-		order by author.display_order,author.id`, mod.ID)
-	if err != nil {
+	if err = publishedProjectAuthors(ctx, reader, []int64{mod.ID}, []string{"mod"}, func(_ int64, v modAuthorPayload) { mod.Authors = append(mod.Authors, v) }); err != nil {
 		return err
 	}
-	for rows.Next() {
-		var item modAuthorPayload
-		var membersRaw []byte
-		if err = rows.Scan(&item.CreatorID, &item.Kind, &item.Name, &item.AvatarURL, &item.RoleID, &item.Role, &membersRaw); err != nil {
-			rows.Close()
-			return err
-		}
-		if err = json.Unmarshal(membersRaw, &item.Members); err != nil {
-			rows.Close()
-			return err
-		}
-		mod.Authors = append(mod.Authors, item)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
 	rows, err = reader.Query(ctx, `select relationship_group.id,relationship_group.label,relationship_group.loader,
 		relationship_group.minecraft_versions,relationship_group.mod_version,
 		relationship.id,coalesce(relationship.relation_type,''),coalesce(relationship.related_mod_public_id,''),

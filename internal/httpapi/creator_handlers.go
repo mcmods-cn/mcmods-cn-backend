@@ -133,7 +133,7 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !indexed && query != "" && catalogSortUsesSearchIndex(request.Sort) {
+	if !indexed && query != "" {
 		bounded, release := searchSQLBudget(w, r)
 		if release == nil {
 			return
@@ -150,7 +150,8 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	const matched = `(($4 and creator.id=any($5::bigint[])) or
-		(not $4 and ($1='' or creator.name ilike '%' || $1 || '%')))
+		(not $4 and ($1='' or creator.name ilike '%' || $1 || '%' or creator.description_markdown ilike '%'||$1||'%' or exists(
+        select from content_localizations l where l.subject_type=creator.kind and l.subject_id=creator.id and l.review_status='approved' and l.content_markdown ilike '%'||$1||'%'))))
 		and (creator.review_status='approved' or creator.created_by=$2 or $3)`
 	// Both counts describe the full search, independent of the selected tab.
 	queryArguments := []any{query, claims.Subject, admin, indexed, rankedIDs}
@@ -174,23 +175,24 @@ func (s *Server) creators(w http.ResponseWriter, r *http.Request) {
 	queryArguments = append(queryArguments, pageLimit, indexedOffset)
 	limitParameter := len(queryArguments) - 1
 	rows, err := tx.Query(r.Context(), fmt.Sprintf(`
-		select creator.public_id,creator.kind,creator.name,creator.avatar_url,creator.review_status,
-		       exists(select 1 from creator_claims claim where claim.creator_id=creator.id and claim.status='approved'),
-		       count(distinct mod.project_code),creator.id,creator.created_at,creator.updated_at,lower(creator.name),
-		       coalesce(popularity.heat_score,0)::text,coalesce(popularity.download_count,0)::text,
-		       coalesce(popularity.favorite_count,0)::text,coalesce(popularity.bayesian_rating,0)::text,
-		       coalesce(popularity.rating_count,0),coalesce(popularity.view_count,0)::text,
-		       coalesce(popularity.comment_count,0)::text
-		from creators creator
-		left join content_creator_bindings binding on binding.creator_id=creator.id and binding.subject_type='mod' and binding.status='approved'
-		left join mods mod on mod.id=binding.subject_id and mod.review_status='approved'
-		left join public_routes popularity_route on popularity_route.entity_type=creator.kind and popularity_route.internal_id=creator.id
+		with page as materialized (select creator.public_id,creator.kind,creator.name,creator.avatar_url,creator.review_status,
+        creator.id,creator.created_at,creator.updated_at,lower(creator.name) sort_name,
+        coalesce(popularity.heat_score,0)::text heat,coalesce(popularity.download_count,0)::text downloads,
+        coalesce(popularity.favorite_count,0)::text favorites,coalesce(popularity.bayesian_rating,0)::text rating,
+        coalesce(popularity.rating_count,0) ratings,coalesce(popularity.view_count,0)::text views,coalesce(popularity.comment_count,0)::text comments,
+        row_number() over(order by %s) position
+        from creators creator
+        left join public_routes popularity_route on popularity_route.entity_type=creator.kind and popularity_route.internal_id=creator.id
 		left join content_popularity_stats popularity on popularity.object_route_id=popularity_route.id
 		where ($6='' or creator.kind=$6) and %s %s
-		group by creator.id,popularity.heat_score,popularity.view_count,popularity.download_count,
-			popularity.favorite_count,popularity.bayesian_rating,popularity.rating_count,popularity.comment_count
-		order by %s
-		limit $%d offset $%d`, matched, cursorPredicate, orderSQL, limitParameter, limitParameter+1), queryArguments...)
+		order by %s limit $%d offset $%d)
+        select p.public_id,p.kind,p.name,p.avatar_url,p.review_status,
+          exists(select from creator_claims c where c.creator_id=p.id and c.status='approved'),
+          coalesce(w.n,0),p.id,p.created_at,p.updated_at,p.sort_name,p.heat,p.downloads,p.favorites,p.rating,p.ratings,p.views,p.comments
+        from page p left join (
+          select b.creator_id,count(distinct pr.id) n from page join content_creator_bindings b on b.creator_id=page.id and b.status='approved'
+          join published_project_routes pr on pr.entity_type=b.subject_type and pr.internal_id=b.subject_id group by b.creator_id
+        ) w on w.creator_id=p.id order by p.position`, orderSQL, matched, cursorPredicate, orderSQL, limitParameter, limitParameter+1), queryArguments...)
 	if err != nil {
 		writeSearchError(w, r, "failed to load creators")
 		return
@@ -259,36 +261,23 @@ func (s *Server) creatorDetail(w http.ResponseWriter, r *http.Request) {
 	var description string
 	var avatarFileID *string
 	var createdBy *int64
-	var publishedRevisionID *int64
-	err := s.db.QueryRow(r.Context(), `
-		select id,public_id,kind,name,avatar_url,description_markdown,review_status,created_by,published_revision_id,
-		       (select public_id from oss_files where id=creators.avatar_file_id)
-		from creators
-		where public_id=$1 and (review_status='approved' or created_by=$2 or $3)`,
-		publicID, claims.Subject, admin,
-	).Scan(&id, &item.PublicID, &item.Kind, &item.Name, &item.AvatarURL, &description, &item.ReviewStatus, &createdBy, &publishedRevisionID, &avatarFileID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "creator not found")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load creator")
-		return
-	}
+	var publishedRevisionPublicID *string
 	var claimedUserID *int64
 	var currentClaimStatus string
-	err = s.db.QueryRow(r.Context(), `select user_id from creator_claims where creator_id=$1 and status='approved'`, id).Scan(&claimedUserID)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusInternalServerError, "failed to load creator claim")
+	var userPublicID, username, avatarURL string
+	err := s.db.QueryRow(r.Context(), `
+		select id,public_id,kind,name,avatar_url,description_markdown,review_status,created_by,
+        (select public_id from content_revisions where id=creators.published_revision_id),
+        (select public_id from oss_files where id=creators.avatar_file_id),
+        (select user_id from creator_claims where creator_id=creators.id and status='approved'),
+        coalesce((select status from creator_claims where creator_id=creators.id and user_id=$2 order by created_at desc,id desc limit 1),''),
+        (select count(distinct pr.id) from content_creator_bindings b join published_project_routes pr on pr.entity_type=b.subject_type and pr.internal_id=b.subject_id where b.creator_id=creators.id and b.status='approved')
+        from creators where public_id=$1 and (review_status='approved' or created_by=$2 or $3)`,
+		publicID, claims.Subject, admin,
+	).Scan(&id, &item.PublicID, &item.Kind, &item.Name, &item.AvatarURL, &description, &item.ReviewStatus, &createdBy, &publishedRevisionPublicID, &avatarFileID, &claimedUserID, &currentClaimStatus, &item.WorkCount)
+	if err != nil {
+		writeProjectReadError(w, err, "creator")
 		return
-	}
-	if claims.Subject > 0 {
-		err = s.db.QueryRow(r.Context(), `select status from creator_claims where creator_id=$1 and user_id=$2
-			order by created_at desc,id desc limit 1`, id, claims.Subject).Scan(&currentClaimStatus)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusInternalServerError, "failed to load creator claim status")
-			return
-		}
 	}
 	item.Claimed = claimedUserID != nil
 	ossCfg := s.ossConfigFromSettings(r.Context())
@@ -333,7 +322,10 @@ func (s *Server) creatorDetail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load creator links")
 		return
 	}
-	collaborators, err := s.creatorCollaborators(r.Context(), id)
+	limit := boundedLimit(r.URL.Query().Get("limit"), 24, 100)
+	workOffset := boundedOffset(r.URL.Query().Get("worksOffset"))
+	collabOffset := boundedOffset(r.URL.Query().Get("collaboratorsOffset"))
+	collaborators, err := s.creatorCollaborators(r.Context(), id, limit+1, collabOffset)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load collaborators")
 		return
@@ -353,7 +345,7 @@ func (s *Server) creatorDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	works, err := s.creatorWorks(r.Context(), id)
+	works, err := s.creatorWorks(r.Context(), id, limit+1, workOffset)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load creator works")
 		return
@@ -365,27 +357,36 @@ func (s *Server) creatorDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	var claimedUser any
 	if claimedUserID != nil {
-		var userPublicID, username, avatarURL string
+
 		if scanErr := s.db.QueryRow(r.Context(), `select public_id,username,avatar_url from users where id=$1`, *claimedUserID).
 			Scan(&userPublicID, &username, &avatarURL); scanErr != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load claimed user")
 			return
 		}
-		avatarURL, err = s.resolveStoredOSSObjectAccessURL(r.Context(), avatarURL)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, "failed to generate claimed user avatar URL")
-			return
-		}
 		claimedUser = map[string]any{"id": userPublicID, "publicId": userPublicID, "username": username, "avatarUrl": avatarURL}
 	}
 	capabilities := resolveCreatorCapabilities(claims, item.Kind, publicID)
-	publishedRevisionPublicID, revisionErr := revisionPublicIDValue(r.Context(), s.db, publishedRevisionID)
-	if revisionErr != nil {
-		writeError(w, http.StatusInternalServerError, "failed to resolve published revision")
+	var management []creatorTeamMemberAuditFact
+	var version string
+	if capabilities.ManageMembers {
+		management, err = creatorTeamMemberAuditSnapshotTx(r.Context(), s.db, id)
+		if err != nil {
+			reviewReadError(w, err, "team membership")
+			return
+		}
+		version = creatorMembersVersion(management)
+	}
+	moreWorks, moreCollaborators := len(works) > limit, len(collaborators) > limit
+	works = works[:min(len(works), limit)]
+	collaborators = collaborators[:min(len(collaborators), limit)]
+	if err = s.resolveCreatorDetailImages(r.Context(), ossCfg, collaborators, members, teams, works, claimedUser); err != nil {
+		writeError(w, 502, "failed to resolve creator images")
 		return
 	}
+	reason := claimUnavailableReason(claims, item, currentClaimStatus)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"creator": item, "descriptionMarkdown": description, "links": links,
+		"membersVersion": version, "managedMembers": management, "worksHasMore": moreWorks, "collaboratorsHasMore": moreCollaborators, "claimUnavailableReason": reason,
 		"collaborators": collaborators, "members": members, "teams": teams, "works": works,
 		"defaultLocale": defaultLocale, "localizations": localizations,
 		"claimedUser": claimedUser, "canEditProfile": capabilities.EditProfile, "canManageMembers": capabilities.ManageMembers,
@@ -393,7 +394,7 @@ func (s *Server) creatorDetail(w http.ResponseWriter, r *http.Request) {
 		"avatarFileId":                     avatarFileID,
 		"avatarStorageUrl":                 avatarStorageURL,
 		"avatarReferenceNeedsVerification": avatarNeedsVerification,
-		"canClaim":                         claims.Subject > 0 && item.Kind == "author" && claimedUserID == nil && currentClaimStatus != "pending" && item.ReviewStatus == "approved",
+		"canClaim":                         reason == "",
 		"publishedRevisionId":              publishedRevisionPublicID,
 	})
 }
@@ -618,7 +619,7 @@ func (s *Server) claimCreator(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !claimsAllow(claims, "creator.claim") {
+	if claimUnavailableReason(claims, creatorSummary{Kind: kind, ReviewStatus: "approved"}, "") == "permission" {
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
@@ -635,7 +636,11 @@ func (s *Server) claimCreator(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "author has already been claimed")
 		return
 	}
-	request.ProofFileIDs = uniquePublicIDs(request.ProofFileIDs)
+	request.ProofFileIDs, err = proofPublicIDs(request.ProofFileIDs)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
 	proofFiles, err := resolveCreatorClaimProofFiles(r.Context(), tx, claims.Subject, request.ProofFileIDs)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -678,7 +683,7 @@ func (s *Server) claimCreator(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	skipRequestActivity(r)
-	writeJSON(w, http.StatusCreated, map[string]any{"id": claimPublicID, "status": status, "name": name})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": claimPublicID, "attachmentCount": len(proofFiles), "status": status, "name": name})
 }
 
 func (s *Server) adminCreatorClaims(w http.ResponseWriter, r *http.Request) {
@@ -839,10 +844,27 @@ func (s *Server) reviewCreatorClaim(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to record author claim approval")
 			return
 		}
-		if _, err = tx.Exec(r.Context(), `update creator_claims set status='rejected',review_note='another claim was approved',
-			reviewed_by=$2,reviewed_at=now() where creator_id=$1 and id<>$3 and status='pending'`, creatorID, claims.Subject, claimID); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to close competing claims")
+		closed, closeErr := tx.Query(r.Context(), `update creator_claims set status='rejected',review_note='another claim was approved',
+            reviewed_by=$2,reviewed_at=now() where creator_id=$1 and id<>$3 and status='pending' returning user_id,public_id`, creatorID, claims.Subject, claimID)
+		if closeErr != nil {
+			reviewReadError(w, closeErr, "competing claims")
 			return
+		}
+		type competitor struct {
+			UserID int64
+			Claim  string
+		}
+		others, closeErr := pgx.CollectRows(closed, pgx.RowToStructByPos[competitor])
+		if closeErr != nil {
+			reviewReadError(w, closeErr, "competing claims")
+			return
+		}
+		for _, other := range others {
+			if err = enqueueTemplatedNotificationTx(r.Context(), tx, "creator.claim.rejected", other.UserID, claims.Subject, "creator_claim_rejected",
+				map[string]string{"name": name, "reason": "another claim was approved"}, map[string]any{"creatorId": publicID, "claimId": other.Claim, "targetLabel": name, "url": creatorPath(kind, publicID)}, ""); err != nil {
+				reviewReadError(w, err, "claim notification")
+				return
+			}
 		}
 	}
 	code := "creator_claim_approved"
@@ -1036,4 +1058,20 @@ func (s *Server) resolveCreatorAvatarUpdateTx(ctx context.Context, tx pgx.Tx, ac
 		}
 	}
 	return s.resolveCreatorAvatarTx(ctx, tx, actorID, snapshot)
+}
+
+func claimUnavailableReason(claims security.Claims, c creatorSummary, status string) string {
+	switch {
+	case claims.Subject <= 0 || !claimsAllow(claims, "creator.claim"):
+		return "permission"
+	case c.Kind != "author":
+		return "team"
+	case c.ReviewStatus != "approved":
+		return "unpublished"
+	case c.Claimed:
+		return "claimed"
+	case status == "pending":
+		return "pending"
+	}
+	return ""
 }

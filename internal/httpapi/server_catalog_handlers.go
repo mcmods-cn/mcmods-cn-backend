@@ -417,7 +417,7 @@ func (s *Server) createMinecraftServer(w http.ResponseWriter, r *http.Request) {
 	}
 	skipRequestActivity(r)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id": publicID, "reviewStatus": reviewStatus, "published": reviewStatus == "approved",
+		"attachmentCount": len(proofFiles), "id": publicID, "reviewStatus": reviewStatus, "published": reviewStatus == "approved",
 	})
 }
 
@@ -583,7 +583,12 @@ func normalizeAndValidateServerRequest(request *createMinecraftServerRequest, se
 		if len(request.ProofText) > maxServerProofTextBytes {
 			return fmt.Errorf("服主或管理成员证明说明不能超过 %d 个 UTF-8 字节", maxServerProofTextBytes)
 		}
-		if len(uniquePublicIDs(request.ProofFileIDs)) == 0 {
+		ids, err := proofPublicIDs(request.ProofFileIDs)
+		if err != nil {
+			return err
+		}
+		request.ProofFileIDs = ids
+		if len(ids) == 0 {
 			return errors.New("请至少上传一份证明附件")
 		}
 	} else {
@@ -614,7 +619,10 @@ func normalizeAndValidateServerRequest(request *createMinecraftServerRequest, se
 }
 
 func resolveServerProofFiles(ctx context.Context, tx pgx.Tx, userID int64, publicIDs []string, settings serverCatalogSettings) ([]reviewAttachmentFile, error) {
-	publicIDs = uniquePublicIDs(publicIDs)
+	publicIDs, err := proofPublicIDs(publicIDs)
+	if err != nil {
+		return nil, err
+	}
 	if len(publicIDs) < 1 || len(publicIDs) > settings.MaxProofFiles {
 		return nil, fmt.Errorf("证明附件需要 1–%d 个", settings.MaxProofFiles)
 	}

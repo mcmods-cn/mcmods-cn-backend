@@ -380,43 +380,7 @@ func synchronizeGitHubProjectLink(projectPath string, links []modLinkPayload) (s
 }
 
 func validateModGalleryFilesTx(ctx context.Context, tx pgx.Tx, modID, actorID int64, images []modGalleryImagePayload) error {
-	if err := lockProjectGallery(ctx, tx, "mod", modID, images); err != nil {
-		return err
-	}
-	seenFileIDs := make(map[string]struct{}, len(images))
-	for _, image := range images {
-		if _, duplicate := seenFileIDs[image.FileID]; duplicate {
-			return errors.New("mod gallery cannot contain the same uploaded file more than once")
-		}
-		seenFileIDs[image.FileID] = struct{}{}
-		allowExistingBinding := false
-		if image.PublicID != "" {
-			var existingModID int64
-			var existingFileID string
-			err := tx.QueryRow(ctx, `select gallery.mod_id,file.public_id from mod_gallery_images gallery join oss_files file on file.id=gallery.oss_file_id where gallery.public_id=$1`, image.PublicID).
-				Scan(&existingModID, &existingFileID)
-			if err == nil && existingModID == modID && existingFileID == image.FileID {
-				allowExistingBinding = true
-			} else if err == nil || !errors.Is(err, pgx.ErrNoRows) {
-				return errors.New("mod gallery contains an invalid image reference")
-			}
-		}
-		file, err := resolveTrustedRasterOSSFilePublicID(ctx, tx, image.FileID, ossRasterBindingScope{
-			UploaderID: actorID, AllowAnyUploader: allowExistingBinding,
-		})
-		if err != nil {
-			return errors.New("a gallery image does not exist, is not an image, or is not owned by the editor")
-		}
-		var boundToAnotherMod bool
-		if err = tx.QueryRow(ctx, `select exists(select 1 from mod_gallery_images where oss_file_id=$1 and mod_id<>$2)`,
-			file.ID, modID).Scan(&boundToAnotherMod); err != nil {
-			return err
-		}
-		if boundToAnotherMod {
-			return errors.New("a gallery image does not exist, is not an image, or is not owned by the editor")
-		}
-	}
-	return nil
+	return validateProjectGalleryTx(ctx, tx, "mod", modID, actorID, images)
 }
 
 func replaceModGalleryImagesTx(ctx context.Context, tx pgx.Tx, modID, revisionID, actorID int64, images []modGalleryImagePayload) error {

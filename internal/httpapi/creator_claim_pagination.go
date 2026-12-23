@@ -1,15 +1,11 @@
 package httpapi
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/url"
-	"strings"
-	"time"
 )
 
 const creatorClaimCursorVersion = 1
@@ -20,12 +16,7 @@ type creatorClaimPageRequest struct {
 	Cursor *creatorClaimPageCursor
 }
 
-type creatorClaimPageCursor struct {
-	Version   int       `json:"v"`
-	Scope     string    `json:"s"`
-	CreatedAt time.Time `json:"createdAt"`
-	ID        int64     `json:"id"`
-}
+type creatorClaimPageCursor = createdTimeCursor
 
 func parseCreatorClaimPageRequest(values url.Values) (creatorClaimPageRequest, error) {
 	for key, entries := range values {
@@ -56,32 +47,8 @@ func creatorClaimPageScope(limit int) string {
 }
 
 func encodeCreatorClaimPageCursor(cursor creatorClaimPageCursor) string {
-	raw, _ := json.Marshal(cursor)
-	return base64.RawURLEncoding.EncodeToString(raw)
+	return encodeTimeCursor(cursor)
 }
-
 func decodeCreatorClaimPageCursor(raw, scope string) (*creatorClaimPageCursor, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	if len(raw) > 2048 {
-		return nil, errors.New("invalid creator claim cursor")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return nil, errors.New("invalid creator claim cursor")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(decoded))
-	decoder.DisallowUnknownFields()
-	var cursor creatorClaimPageCursor
-	if err = decoder.Decode(&cursor); err != nil {
-		return nil, errors.New("invalid creator claim cursor")
-	}
-	if ensureJSONEOF(decoder) != nil || cursor.Version != creatorClaimCursorVersion ||
-		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
-		return nil, errors.New("invalid creator claim cursor")
-	}
-	cursor.CreatedAt = cursor.CreatedAt.UTC()
-	return &cursor, nil
+	return decodeCreatedCursor(raw, scope, creatorClaimCursorVersion, "invalid creator claim cursor")
 }

@@ -3,6 +3,12 @@ package database
 import "strings"
 
 func schemaInstallationStatements() []string {
+	statements := currentDomains()
+	statements = append(statements, projectWorkflowDDL()...)
+	return append(freshDefinitions(statements), currentForeignKeyIndexes())
+}
+
+func currentDomains() []string {
 	// This manifest builds the current catalog directly. No release-specific
 	// migration chain, old FK planner, data repairs or operation backfill.
 	statements := installationDomains(baselineSchemaStatements())
@@ -14,8 +20,7 @@ func schemaInstallationStatements() []string {
 	statements = append(statements, taskAndSectionDDL()...)
 	statements = append(statements, deliveryAndJobDDL()...)
 	statements = append(statements, coreSchemaStatements()...)
-	statements = append(statements, importPipelineStatements()...)
-	return append(freshDefinitions(statements), currentForeignKeyIndexes())
+	return append(statements, importPipelineStatements()...)
 }
 
 // Frozen input to the last pre-177 release.

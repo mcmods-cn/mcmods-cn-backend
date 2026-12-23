@@ -43,7 +43,11 @@ func TestMaintenancePublicationPreservesProviderCompatibilityIntegration(t *test
 			if err := db.QueryRow(ctx, `select id from public_routes where entity_type=$1 and internal_id=$2`, kind, job.InternalID).Scan(&job.RouteID); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := worker.mergeCompatibility(ctx, job, files); err != nil {
+			observations := files
+			if kind == "plugin" {
+				observations = []providerProjectFile{{GameVersions: versions, Loaders: []string{"Paper"}}}
+			}
+			if _, err := worker.mergeCompatibility(ctx, job, observations); err != nil {
 				t.Fatal(err)
 			}
 			result, err := worker.applyProjectMaintenancePolicy(ctx, job, now.AddDate(0, -7, 0), now)
@@ -51,15 +55,15 @@ func TestMaintenancePublicationPreservesProviderCompatibilityIntegration(t *test
 				t.Fatalf("expected a maintenance publication, got %+v, %v", result, err)
 			}
 			check := `select exists(select 1 from mod_loader_compatibilities c where c.mod_id=p.id and c.loader='fabric' and c.minecraft_version='1.20.1'),
-				r.snapshot @> '{"compatibilities":[{"loader":"fabric","versions":["1.20.1"]}]}',
+				c0.snapshot @> '{"compatibilities":[{"loader":"fabric","versions":["1.20.1"]}]}' and r.snapshot @> '{"compatibilities":[{"loader":"fabric","versions":["1.20.1"]}]}',
 				not(b.snapshot @> '{"compatibilities":[{"loader":"fabric","versions":["1.20.1"]}]}')
-				from mods p join content_revisions r on r.id=p.published_revision_id join content_revisions b on b.id=r.base_revision_id
+				from mods p join content_revisions r on r.id=p.published_revision_id join content_revisions c0 on c0.id=r.base_revision_id join content_revisions b on b.id=c0.base_revision_id
 				where p.id=$1 and b.id=$2`
 			if kind != "mod" {
-				check = `select p.loaders @> array['fabric'] and p.minecraft_versions @> array['1.20.1'],
-					r.snapshot @> '{"loaders":["fabric"],"minecraftVersions":["1.20.1"]}',
-					not(b.snapshot @> '{"loaders":["fabric"],"minecraftVersions":["1.20.1"]}')
-					from simple_projects p join content_revisions r on r.id=p.published_revision_id join content_revisions b on b.id=r.base_revision_id
+				check = `select p.loaders @> array['paper'] and p.minecraft_versions @> array['1.20.1'],
+					c0.snapshot @> '{"loaders":["paper"],"minecraftVersions":["1.20.1"]}' and r.snapshot @> '{"loaders":["paper"],"minecraftVersions":["1.20.1"]}',
+					not(b.snapshot @> '{"loaders":["paper"],"minecraftVersions":["1.20.1"]}')
+					from simple_projects p join content_revisions r on r.id=p.published_revision_id join content_revisions c0 on c0.id=r.base_revision_id join content_revisions b on b.id=c0.base_revision_id
 					where p.id=$1 and b.id=$2`
 			}
 			var live, snapshot, unchangedBase bool

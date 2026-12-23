@@ -75,6 +75,15 @@ func verifyClaimedTranslationSourceTx(ctx context.Context, tx pgx.Tx, actor secu
 }
 
 func verifyCatalogTranslationVisibilityTx(ctx context.Context, tx pgx.Tx, actor security.Claims, source contentTranslationTaskPayload) (string, error) {
+	if _, _, err := loadEditableContentSubjectTx(ctx, tx, source.PublicID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errCatalogEditorNotFound) {
+			return "", errAIExecutionPolicy
+		}
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `select locale from content_localizations where subject_id=$1 and subject_type=(select entity_type from public_routes where public_id=$2) and locale=any($3) order by locale for update`, source.EntityID, source.PublicID, []string{source.SourceLocale, source.TargetLocale}); err != nil {
+		return "", err
+	}
 	entity, err := loadVisibleLocalizationSubject(ctx, tx, source.PublicID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", errAIExecutionPolicy

@@ -153,7 +153,7 @@ func installPriorSchema(t *testing.T, ctx context.Context, tx pgx.Tx, generation
 	if _, err := tx.Exec(ctx, schemaMetadataDDL); err != nil {
 		t.Fatal(err)
 	}
-	prior, err := catalogFingerprintVersion(ctx, tx, "public", false)
+	prior, err := catalogFingerprintVersion(ctx, tx, "public", generation >= 177)
 	if err != nil {
 		t.Fatal(err)
 	}

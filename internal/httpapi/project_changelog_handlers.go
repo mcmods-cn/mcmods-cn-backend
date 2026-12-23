@@ -69,7 +69,15 @@ type projectChangelogCategoryResponse struct {
 	Name          string            `json:"name"`
 }
 
+type recoverableProjectChangelog struct {
+	RevisionID     string                   `json:"revisionId"`
+	ReviewStatus   string                   `json:"reviewStatus"`
+	BaseRevisionID *string                  `json:"baseRevisionId"`
+	Snapshot       projectChangelogSnapshot `json:"snapshot"`
+}
+
 type projectChangelogResponse struct {
+	Recoverable         *recoverableProjectChangelog      `json:"recoverable,omitempty"`
 	ID                  string                            `json:"id"`
 	EventAt             time.Time                         `json:"eventAt"`
 	MinecraftVersions   []string                          `json:"minecraftVersions"`
@@ -122,7 +130,7 @@ func (s *Server) projectChangelogs(w http.ResponseWriter, r *http.Request) {
 	categories := make([]projectChangelogCategoryResponse, 0)
 	categoryPage := projectChangelogCategoryPage{}
 	if pageRequest.Cursor == nil {
-		categoryPage, err = loadProjectChangelogCategoryPage(r.Context(), s.db, target, locale, "")
+		categoryPage, err = loadProjectChangelogCategoryPage(r.Context(), s.db, target, locale, nil)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load changelog categories")
 			return
@@ -148,7 +156,7 @@ func (s *Server) projectChangelogItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := currentClaims(r)
-	entry, target, publishedRevisionID, err := s.loadProjectChangelogEditor(r.Context(), publicID, claims)
+	entry, target, publishedRevisionID, err := s.loadProjectChangelogEditor(r.Context(), publicID, claims, r.Method == http.MethodGet)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "changelog not found")
 		return
@@ -175,8 +183,25 @@ func (s *Server) submitProjectChangelog(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var snapshot projectChangelogSnapshot
-	if decodeJSON(r, &snapshot) != nil || normalizeProjectChangelogSnapshot(&snapshot) != nil {
-		writeError(w, http.StatusBadRequest, "invalid changelog")
+	if err := decodeJSON(r, &snapshot); err != nil {
+		field := "body"
+		var parse *time.ParseError
+		if errors.As(err, &parse) {
+			field = "eventAt"
+		}
+		writeAPIError(w, 400, "INVALID_CHANGELOG", "invalid changelog", 0, map[string]any{"field": field})
+		return
+	}
+	if err := normalizeProjectChangelogSnapshot(&snapshot); err != nil {
+		var invalid *changelogFieldError
+		details := map[string]any{}
+		if errors.As(err, &invalid) {
+			details["field"] = invalid.field
+			if invalid.index >= 0 {
+				details["index"] = invalid.index
+			}
+		}
+		writeAPIError(w, 400, "INVALID_CHANGELOG", err.Error(), 0, details)
 		return
 	}
 	if !s.validateProjectChangelogMinecraftVersions(w, r, &snapshot) {
@@ -308,7 +333,7 @@ func (s *Server) projectChangelogHistory(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	entry, target, publishedRevisionID, err := s.loadProjectChangelogEditor(r.Context(), publicID, currentClaims(r))
+	entry, target, publishedRevisionID, err := s.loadProjectChangelogEditor(r.Context(), publicID, currentClaims(r), false)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "changelog not found")
@@ -326,60 +351,90 @@ func (s *Server) projectChangelogHistory(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, mergeContentHistoryPage(items, nil, pageRequest))
 }
 
+type changelogFieldError struct {
+	field, problem string
+	index          int
+}
+
+func (e *changelogFieldError) Error() string { return e.problem }
+func invalidChangelog(field string, index int, problem string) error {
+	return &changelogFieldError{field, problem, index}
+}
+
 func normalizeProjectChangelogSnapshot(snapshot *projectChangelogSnapshot) error {
 	snapshot.ProjectVersion = strings.TrimSpace(snapshot.ProjectVersion)
 	snapshot.DefaultLocale = normalizeContentLocale(snapshot.DefaultLocale)
 	snapshot.CategoryID = strings.ToLower(strings.TrimSpace(snapshot.CategoryID))
 	snapshot.Reason = strings.TrimSpace(snapshot.Reason)
-	if snapshot.EventAt.IsZero() || len(snapshot.ProjectVersion) == 0 || utf8.RuneCountInString(snapshot.ProjectVersion) > 120 ||
-		!isEditableContentLocale(snapshot.DefaultLocale) || utf8.RuneCountInString(snapshot.Reason) > 500 {
-		return errors.New("invalid changelog")
+	if snapshot.EventAt.IsZero() || snapshot.EventAt.Year() < 1 || snapshot.EventAt.Year() > 9999 {
+		return invalidChangelog("eventAt", -1, "invalid event date")
+	}
+	if snapshot.ProjectVersion == "" || utf8.RuneCountInString(snapshot.ProjectVersion) > 120 || strings.ContainsRune(snapshot.ProjectVersion, 0) {
+		return invalidChangelog("projectVersion", -1, "invalid project version")
+	}
+	if !isEditableContentLocale(snapshot.DefaultLocale) {
+		return invalidChangelog("defaultLocale", -1, "invalid default locale")
+	}
+	if utf8.RuneCountInString(snapshot.Reason) > 500 || strings.ContainsRune(snapshot.Reason, 0) {
+		return invalidChangelog("reason", -1, "invalid reason")
+	}
+	if len(snapshot.Localizations) > projectChangelogMaximumLocalizations {
+		return invalidChangelog("localizations", -1, "too many localizations")
 	}
 	versions, err := normalizeStringList(snapshot.MinecraftVersions, 100)
 	if err != nil || len(versions) == 0 {
-		return errors.New("invalid minecraft versions")
+		return invalidChangelog("minecraftVersions", -1, "invalid minecraft versions")
 	}
 	snapshot.MinecraftVersions = versions
 	seen := map[string]bool{}
 	localizations := make([]projectChangelogLocalization, 0, len(snapshot.Localizations))
-	for _, value := range snapshot.Localizations {
+	for i, value := range snapshot.Localizations {
 		value.Locale = normalizeContentLocale(value.Locale)
 		value.BodyMarkdown = strings.TrimSpace(value.BodyMarkdown)
-		if !isEditableContentLocale(value.Locale) || seen[value.Locale] || utf8.RuneCountInString(value.BodyMarkdown) > 200000 {
-			return errors.New("invalid changelog localization")
+		if !isEditableContentLocale(value.Locale) || seen[value.Locale] {
+			return invalidChangelog("localizations.locale", i, "invalid or duplicate locale")
 		}
+		if value.Locale == snapshot.DefaultLocale && value.BodyMarkdown == "" || strings.ContainsRune(value.BodyMarkdown, 0) || utf8.RuneCountInString(value.BodyMarkdown) > 200000 {
+			return invalidChangelog("localizations.bodyMarkdown", i, "invalid changelog localization")
+		}
+		seen[value.Locale] = true
 		if value.BodyMarkdown != "" {
-			seen[value.Locale] = true
 			localizations = append(localizations, value)
 		}
 	}
 	if !seen[snapshot.DefaultLocale] {
-		return errors.New("default changelog localization is required")
+		return invalidChangelog("localizations", -1, "default changelog localization is required")
 	}
 	snapshot.Localizations = localizations
 	if snapshot.CategoryID != "" && snapshot.NewCategory != nil || snapshot.CategoryID != "" && !validCatalogPublicID(snapshot.CategoryID) {
-		return errors.New("invalid changelog category")
+		return invalidChangelog("categoryId", -1, "invalid changelog category")
 	}
 	if snapshot.NewCategory != nil {
 		snapshot.NewCategory.DefaultLocale = normalizeContentLocale(snapshot.NewCategory.DefaultLocale)
 		if !isEditableContentLocale(snapshot.NewCategory.DefaultLocale) {
-			return errors.New("invalid changelog category locale")
+			return invalidChangelog("newCategory.defaultLocale", -1, "invalid changelog category locale")
 		}
 		categorySeen := map[string]bool{}
 		values := make([]projectChangelogCategoryLocalization, 0, len(snapshot.NewCategory.Localizations))
-		for _, value := range snapshot.NewCategory.Localizations {
+		if len(snapshot.NewCategory.Localizations) > projectChangelogMaximumLocalizations {
+			return invalidChangelog("newCategory.localizations", -1, "too many localizations")
+		}
+		for i, value := range snapshot.NewCategory.Localizations {
 			value.Locale = normalizeContentLocale(value.Locale)
 			value.Name = strings.TrimSpace(value.Name)
-			if !isEditableContentLocale(value.Locale) || categorySeen[value.Locale] || utf8.RuneCountInString(value.Name) > 80 {
-				return errors.New("invalid changelog category localization")
+			if !isEditableContentLocale(value.Locale) || categorySeen[value.Locale] {
+				return invalidChangelog("newCategory.localizations.locale", i, "invalid or duplicate category locale")
 			}
+			if value.Locale == snapshot.NewCategory.DefaultLocale && value.Name == "" || strings.ContainsRune(value.Name, 0) || utf8.RuneCountInString(value.Name) > 80 {
+				return invalidChangelog("newCategory.localizations.name", i, "invalid changelog category localization")
+			}
+			categorySeen[value.Locale] = true
 			if value.Name != "" {
-				categorySeen[value.Locale] = true
 				values = append(values, value)
 			}
 		}
 		if !categorySeen[snapshot.NewCategory.DefaultLocale] {
-			return errors.New("default changelog category name is required")
+			return invalidChangelog("newCategory.localizations", -1, "default changelog category name is required")
 		}
 		snapshot.NewCategory.Localizations = values
 	}
@@ -393,7 +448,7 @@ func (s *Server) validateProjectChangelogMinecraftVersions(w http.ResponseWriter
 			writeError(w, http.StatusInternalServerError, "failed to load Minecraft version settings")
 			return false
 		}
-		writeError(w, http.StatusBadRequest, "unknown or invalid Minecraft version")
+		writeAPIError(w, 400, "INVALID_CHANGELOG", "unknown or invalid Minecraft version", 0, map[string]any{"field": "minecraftVersions"})
 		return false
 	}
 	snapshot.MinecraftVersions = versions
@@ -456,8 +511,7 @@ func normalizeChangelogTargetType(value string) string {
 }
 
 func canSkipChangelogReview(claims security.Claims, targetPublicID string) bool {
-	return claimsAllow(claims, "admin.*") || claimsAllow(claims, "content.no-review") ||
-		claimsAllow(claims, "project.no-review") || claimsAllow(claims, "project.no-review."+targetPublicID)
+	return bypassProjectReview(claims, targetPublicID)
 }
 
 func entryInternalIDTx(ctx context.Context, query databaseQuery, publicID string) (int64, error) {
@@ -611,14 +665,20 @@ func (s *Server) loadProjectChangelogs(ctx context.Context, target projectChange
 	return projectChangelogPage{Items: items, HasMore: hasMore, NextCursor: nextCursor}, nil
 }
 
-func (s *Server) loadProjectChangelogEditor(ctx context.Context, publicID string, claims security.Claims) (projectChangelogResponse, projectChangelogTarget, *int64, error) {
+func (s *Server) loadProjectChangelogEditor(ctx context.Context, publicID string, claims security.Claims, detail bool) (projectChangelogResponse, projectChangelogTarget, *int64, error) {
 	var item projectChangelogResponse
 	var targetType, targetPublicID string
 	var categoryID, categoryDefaultLocale string
 	var categoryRaw, bodyRaw []byte
 	var createdByInternal int64
 	var publishedRevisionID *int64
-	err := s.db.QueryRow(ctx, `select entry.public_id,target.entity_type,target.public_id,
+	var err error
+	if !detail {
+		err = s.db.QueryRow(ctx, `select entry.public_id,target.entity_type,target.public_id,entry.created_by,entry.review_status,entry.published_revision_id
+         from project_changelogs entry join public_routes target on target.id=entry.object_route_id
+         where entry.public_id=$1 and entry.status='active'`, publicID).Scan(&item.ID, &targetType, &targetPublicID, &createdByInternal, &item.ReviewStatus, &publishedRevisionID)
+	} else {
+		err = s.db.QueryRow(ctx, `select entry.public_id,target.entity_type,target.public_id,
 		entry.event_at,entry.minecraft_versions,entry.project_version,entry.default_locale,entry.review_status,
 		entry.created_at,entry.updated_at,entry.created_by,creator.public_id,creator.username,entry.published_revision_id,
 		coalesce(category.public_id,''),coalesce(category.default_locale,''),
@@ -635,10 +695,11 @@ func (s *Server) loadProjectChangelogEditor(ctx context.Context, publicID string
 			select localization.locale,localization.body_markdown from project_changelog_localizations localization
 			where localization.changelog_id=entry.id order by localization.locale limit 9) value) body on true
 		where entry.public_id=$1 and entry.status='active'`, publicID, projectChangelogAggregate).Scan(
-		&item.ID, &targetType, &targetPublicID, &item.EventAt, &item.MinecraftVersions,
-		&item.ProjectVersion, &item.DefaultLocale, &item.ReviewStatus, &item.CreatedAt, &item.UpdatedAt,
-		&createdByInternal, &item.CreatedByID, &item.CreatedByName, &publishedRevisionID,
-		&categoryID, &categoryDefaultLocale, &categoryRaw, &bodyRaw, &item.PendingChange)
+			&item.ID, &targetType, &targetPublicID, &item.EventAt, &item.MinecraftVersions,
+			&item.ProjectVersion, &item.DefaultLocale, &item.ReviewStatus, &item.CreatedAt, &item.UpdatedAt,
+			&createdByInternal, &item.CreatedByID, &item.CreatedByName, &publishedRevisionID,
+			&categoryID, &categoryDefaultLocale, &categoryRaw, &bodyRaw, &item.PendingChange)
+	}
 	if err != nil {
 		return item, projectChangelogTarget{}, nil, err
 	}
@@ -649,6 +710,25 @@ func (s *Server) loadProjectChangelogEditor(ctx context.Context, publicID string
 	canReview := canReviewProjectSubmission(claims, target.PublicID, createdByInternal)
 	if item.ReviewStatus != "approved" && claims.Subject != createdByInternal && !target.CanEdit && !canReview {
 		return item, target, nil, pgx.ErrNoRows
+	}
+	if !detail {
+		return item, target, publishedRevisionID, nil
+	}
+	if claims.Subject > 0 && (claims.Subject == createdByInternal || target.CanEdit) {
+		var recovery recoverableProjectChangelog
+		err = s.db.QueryRow(ctx, `select v.public_id,q.status,b.public_id,v.snapshot
+        from change_requests q join content_revisions v on v.id=q.proposed_revision_id
+        left join content_revisions b on b.id=v.base_revision_id
+        where q.aggregate_type=$1 and q.aggregate_key=$2 and q.submitted_by=$3 and v.created_by=$3 and v.source='user'
+        and q.status in ('pending','rejected') and v.id>coalesce($4::bigint,0)
+        order by v.revision_no desc limit 1`, projectChangelogAggregate, publicID, claims.Subject, publishedRevisionID).
+			Scan(&recovery.RevisionID, &recovery.ReviewStatus, &recovery.BaseRevisionID, &recovery.Snapshot)
+		if err == nil {
+			recovery.Snapshot.BaseRevisionID = recovery.BaseRevisionID
+			item.Recoverable = &recovery
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return item, target, nil, err
+		}
 	}
 	bodyValues := map[string]string{}
 	if err = json.Unmarshal(bodyRaw, &bodyValues); err != nil || len(bodyValues) > projectChangelogMaximumLocalizations {

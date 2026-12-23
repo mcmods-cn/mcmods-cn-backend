@@ -332,7 +332,8 @@ func creatorTeamRoleMetadataRequest(r *http.Request, body []byte) bool {
 	// Keep an explicit wire shape: a future narrative field must not silently
 	// inherit the relationship-metadata classification.
 	var input struct {
-		Members []struct {
+		MembersVersion string `json:"membersVersion"`
+		Members        []struct {
 			CreatorID string `json:"creatorId"`
 			RoleID    string `json:"roleId"`
 			Title     string `json:"title"`
@@ -341,6 +342,9 @@ func creatorTeamRoleMetadataRequest(r *http.Request, body []byte) bool {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&input) != nil || input.Members == nil || decoder.Decode(new(any)) != io.EOF {
+		return false
+	}
+	if input.MembersVersion != "" && (len(input.MembersVersion) != 64 || strings.Trim(input.MembersVersion, "0123456789abcdef") != "") {
 		return false
 	}
 	members := make([]creatorMemberPayload, len(input.Members))

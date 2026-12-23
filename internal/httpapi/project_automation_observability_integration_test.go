@@ -50,6 +50,9 @@ func TestProjectAutomationSchedulerAndListsExposeDatabaseFailuresIntegration(t *
 		values($1,'changelog','modrinth','week',true,now()-interval '1 minute')`, routeID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = pool.Exec(ctx, `insert into project_external_sources(project_route_id,source_type,external_project_id,external_project_url,verified_at) values($1,'modrinth','fixture','https://modrinth.com/project/fixture',now())`, routeID); err != nil {
+		t.Fatal(err)
+	}
 	worker := NewProjectAutomationWorker(config.Load(), pool)
 	if _, err = pool.Exec(ctx, `create function pg_temp.arch013_reject_schedule_commit() returns trigger as $$
 		begin raise exception 'injected schedule commit failure'; end $$ language plpgsql;
@@ -79,6 +82,33 @@ func TestProjectAutomationSchedulerAndListsExposeDatabaseFailuresIntegration(t *
 	if status, body := invokeProjectAutomationOverview(t, server); status != http.StatusOK {
 		t.Fatalf("healthy automation overview status=%d body=%s", status, body)
 	}
+	if _, err = pool.Exec(ctx, `with second as (insert into project_auto_update_settings(project_route_id,update_kind,source_type,interval_code,enabled)
+		values($1,'minecraft_versions','modrinth','week',false) returning id) insert into project_auto_update_runs(setting_id) select id from second`, routeID); err != nil {
+		t.Fatal(err)
+	}
+	page := func(query string, want int) map[string]any {
+		request := httptest.NewRequest("GET", "/api/v1/admin/project-auto-updates?"+query, nil)
+		rec := httptest.NewRecorder()
+		server.adminProjectAutomationOverview(rec, request)
+		if rec.Code != want {
+			t.Fatalf("overview %d %s", rec.Code, rec.Body)
+		}
+		if want != 200 {
+			return nil
+		}
+		return decodeTEST022Data[map[string]any](t, rec.Body.Bytes())
+	}
+	const first = "limit=1&settingsLimit=1&projectId=arch01301&status=pending"
+	a := page(first, 200)
+	if a["hasMore"] != true || a["settingsHasMore"] != true {
+		t.Fatalf("missing overview cursors %+v", a)
+	}
+	b := page(first+"&cursor="+a["nextCursor"].(string)+"&settingsCursor="+a["settingsNextCursor"].(string), 200)
+	if b["hasMore"] != false || b["settingsHasMore"] != false || b["runs"].([]any)[0].(map[string]any)["externalId"] != "fixture" ||
+		b["runs"].([]any)[0].(map[string]any)["id"] == a["runs"].([]any)[0].(map[string]any)["id"] {
+		t.Fatalf("duplicate or missing page: %v", b)
+	}
+	page(first+"&cursor="+a["settingsNextCursor"].(string), 400)
 	if _, err = pool.Exec(ctx, `alter table project_auto_update_runs rename to arch013_broken_runs`); err != nil {
 		t.Fatal(err)
 	}

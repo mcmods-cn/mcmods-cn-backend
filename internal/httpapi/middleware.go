@@ -53,6 +53,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		setPermissionVersionHeaders(w, claims.PermissionVersion, claims.RBACVersion, claims.ProjectACLVersion)
 		markActivityUser(r, claims.Subject)
 		ctx := context.WithValue(r.Context(), claimsContextKey, claims)
+		ctx = context.WithValue(ctx, localePreferenceKey{}, &localePreference{})
 		s.serveProtectedMutation(w, r.WithContext(ctx), next)
 	}
 }
@@ -86,6 +87,7 @@ func (s *Server) optionalAuth(next http.HandlerFunc) http.HandlerFunc {
 		setPermissionVersionHeaders(w, claims.PermissionVersion, claims.RBACVersion, claims.ProjectACLVersion)
 		markActivityUser(r, claims.Subject)
 		ctx := context.WithValue(r.Context(), claimsContextKey, claims)
+		ctx = context.WithValue(ctx, localePreferenceKey{}, &localePreference{})
 		s.serveProtectedMutation(w, r.WithContext(ctx), next)
 	}
 }

@@ -53,13 +53,20 @@ type projectFilePage struct {
 	NextCursor string
 }
 
+var errProjectFileAnchorGone = errors.New("project file cursor expired")
+var errFileSourceMissing = errors.New("project file source is required")
+var errFileSourceUnsupported = errors.New("unsupported project file source")
+
 func parseProjectFilePageRequest(values url.Values, project projectFileContext) (projectFilePageRequest, error) {
 	if strings.TrimSpace(values.Get("page")) != "" || strings.TrimSpace(values.Get("offset")) != "" {
 		return projectFilePageRequest{}, errors.New("project file offset pagination is not supported")
 	}
 	source := strings.ToLower(strings.TrimSpace(values.Get("source")))
 	if source != "internal" && source != "modrinth" && source != "curseforge" {
-		return projectFilePageRequest{}, errors.New("project file source is required")
+		if source == "" {
+			return projectFilePageRequest{}, errFileSourceMissing
+		}
+		return projectFilePageRequest{}, errFileSourceUnsupported
 	}
 	limit, validLimit := parsePageLimit(values.Get("limit"), projectFileDefaultPageLimit, projectFileMaximumPageLimit)
 	if !validLimit {
@@ -192,6 +199,7 @@ type modrinthProjectFileManifest struct {
 }
 
 type modrinthProjectVersion struct {
+	Changelog     string   `json:"changelog"`
 	Status        string   `json:"status"`
 	ID            string   `json:"id"`
 	Name          string   `json:"name"`
@@ -224,7 +232,7 @@ func (s *Server) loadModrinthProjectFilePage(ctx context.Context, project projec
 		position = modrinthManifestPosition(manifest, request.Cursor.Anchor)
 		fileOffset = request.Cursor.FileOffset
 		if position < 0 {
-			return projectFilePage{}, errors.New("project file cursor anchor is no longer in the provider manifest")
+			return projectFilePage{}, errProjectFileAnchorGone
 		}
 	}
 	if position > len(manifest.Versions) {
@@ -259,9 +267,9 @@ func (s *Server) loadModrinthProjectFilePage(ctx context.Context, project projec
 				stateFileOffset = 0
 				continue
 			}
-			files := modrinthVersionProjectFiles(version, manifest.ID)
+			files := modrinthVersionProjectFiles(version, manifest.ID, project.ProjectType)
 			if stateFileOffset > len(files) {
-				return projectFilePage{}, errors.New("project file cursor is outside the provider version")
+				return projectFilePage{}, errProjectFileAnchorGone
 			}
 			if stateFileOffset == len(files) {
 				statePosition++
@@ -310,7 +318,7 @@ func modrinthManifestPosition(manifest modrinthProjectFileManifest, anchor strin
 
 func (s *Server) cachedModrinthProjectFileManifest(ctx context.Context, projectID string, cfg modImportConfig) (modrinthProjectFileManifest, error) {
 	key := projectFileProviderCacheKey("modrinth", "manifest", strings.TrimSpace(projectID), cfg)
-	payload, err := s.cache.GetOrLoad(ctx, key, func(loadContext context.Context) ([]byte, error) {
+	payload, err := s.providerPayload(ctx, key, func(loadContext context.Context) ([]byte, error) {
 		client, clientErr := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.Modrinth.BaseURL)
 		if clientErr != nil {
 			return nil, clientErr
@@ -366,7 +374,7 @@ func (s *Server) cachedModrinthProjectVersions(ctx context.Context, ids []string
 	}
 	material, _ := json.Marshal(ids)
 	key := projectFileProviderCacheKey("modrinth", "versions", string(material), cfg)
-	payload, err := s.cache.GetOrLoad(ctx, key, func(loadContext context.Context) ([]byte, error) {
+	payload, err := s.providerPayload(ctx, key, func(loadContext context.Context) ([]byte, error) {
 		client, clientErr := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.Modrinth.BaseURL)
 		if clientErr != nil {
 			return nil, clientErr
@@ -435,7 +443,7 @@ func canonicalProjectFileDigest(value string, length int) string {
 	return strings.ToLower(value)
 }
 
-func modrinthVersionProjectFiles(version modrinthProjectVersion, providerProjectID string) []providerProjectFile {
+func modrinthVersionProjectFiles(version modrinthProjectVersion, providerProjectID string, kind ...string) []providerProjectFile {
 	publishedAt, _ := time.Parse(time.RFC3339, version.DatePublished)
 	result := make([]providerProjectFile, 0, len(version.Files))
 	for index, file := range version.Files {
@@ -458,7 +466,7 @@ func modrinthVersionProjectFiles(version modrinthProjectVersion, providerProject
 		result = append(result, providerProjectFile{
 			ID: id, Source: "modrinth", DisplayName: displayName, FileName: file.FileName,
 			VersionName: version.VersionNumber, ReleaseChannel: normalizeReleaseChannel(version.VersionType),
-			GameVersions: uniqueTrimmed(version.GameVersions, 100), Loaders: normalizeLoaders(version.Loaders),
+			GameVersions: uniqueTrimmed(version.GameVersions, 100), Loaders: projectLoaders(firstNonEmpty(append(kind, "mod")...), version.Loaders),
 			PublishedAt: publishedAt, SizeBytes: file.Size, DownloadCount: version.Downloads,
 			SHA1: sha1, SHA512: sha512, DirectURL: file.URL,
 			ProviderProjectID: firstNonEmpty(version.ProjectID, providerProjectID), ProviderVersionID: version.ID,
@@ -514,6 +522,7 @@ func (s *Server) loadModrinthProjectFileByHash(ctx context.Context, projectID, f
 }
 
 type curseForgeProjectFile struct {
+	Modified      string   `json:"dateModified"`
 	ID            int64    `json:"id"`
 	ModID         int64    `json:"modId"`
 	DisplayName   string   `json:"displayName"`
@@ -583,7 +592,7 @@ func (s *Server) loadCurseForgeProjectFilePage(ctx context.Context, project proj
 			return projectFilePage{}, errors.New("CurseForge returned duplicate files")
 		}
 		seen[file.ID] = struct{}{}
-		items = append(items, providerFileItem(project, curseForgeProviderProjectFile(file)))
+		items = append(items, providerFileItem(project, curseForgeProviderProjectFile(file, project.ProjectType)))
 	}
 	hasMore := len(items) > request.Limit
 	if hasMore {
@@ -600,9 +609,9 @@ func (s *Server) loadCurseForgeProjectFilePage(ctx context.Context, project proj
 	return projectFilePage{Items: items, HasMore: hasMore, NextCursor: nextCursor}, nil
 }
 
-func curseForgeProviderProjectFile(file curseForgeProjectFile) providerProjectFile {
+func curseForgeProviderProjectFile(file curseForgeProjectFile, kind ...string) providerProjectFile {
 	publishedAt, _ := time.Parse(time.RFC3339, file.FileDate)
-	loaders, versions := curseForgeFileCompatibility(file.GameVersions)
+	loaders, versions := curseForgeFileCompatibility(file.GameVersions, kind...)
 	sha1 := ""
 	for _, hash := range file.Hashes {
 		if hash.Algo == 1 {
@@ -610,7 +619,7 @@ func curseForgeProviderProjectFile(file curseForgeProjectFile) providerProjectFi
 		}
 	}
 	return providerProjectFile{
-		ID: strconv.FormatInt(file.ID, 10), Source: "curseforge", DisplayName: file.DisplayName,
+		ProviderProjectID: strconv.FormatInt(file.ModID, 10), ProviderVersionID: file.Modified, ID: strconv.FormatInt(file.ID, 10), Source: "curseforge", DisplayName: file.DisplayName,
 		FileName: file.FileName, VersionName: file.DisplayName, ReleaseChannel: curseForgeReleaseChannel(file.ReleaseType),
 		GameVersions: versions, Loaders: loaders, PublishedAt: publishedAt, SizeBytes: file.FileLength,
 		DownloadCount: file.DownloadCount, SHA1: sha1, DirectURL: file.DownloadURL,
@@ -681,8 +690,11 @@ func (s *Server) cachedModrinthExportFiles(ctx context.Context, id, game, loader
 	}
 	identity, _ := json.Marshal([]string{id, game, loader})
 	key := projectFileProviderCacheKey("modrinth", "export", string(identity), cfg)
-	payload, err := s.cache.GetOrLoad(ctx, key, func(ctx context.Context) ([]byte, error) {
+	payload, err := s.providerPayload(ctx, key, func(ctx context.Context) ([]byte, error) {
 		files, err := loadFilteredModrinthFiles(ctx, id, game, loader, cfg)
+		if errors.Is(err, errModrinthBulkLimit) || errors.Is(err, errProviderResponseTooLarge) {
+			files, err = s.findModrinthExportFiles(ctx, id, game, loader, cfg)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -699,10 +711,6 @@ func (s *Server) cachedModrinthExportFiles(ctx context.Context, id, game, loader
 		return nil, errModrinthBulkLimit
 	}
 	return files, nil
-}
-
-func loadModrinthProjectFiles(ctx context.Context, projectID string, cfg modImportConfig) ([]providerProjectFile, error) {
-	return loadFilteredModrinthFiles(ctx, projectID, "", "", cfg)
 }
 
 func loadFilteredModrinthFiles(ctx context.Context, projectID, game, loader string, cfg modImportConfig) ([]providerProjectFile, error) {
@@ -740,60 +748,6 @@ func loadFilteredModrinthFiles(ctx context.Context, projectID, game, loader stri
 			return nil, errModrinthBulkLimit
 		}
 		result = append(result, modrinthVersionProjectFiles(version, projectID)...)
-	}
-	return result, nil
-}
-
-func loadCurseForgeProjectFiles(ctx context.Context, projectID string, cfg modImportConfig) ([]providerProjectFile, error) {
-	if cfg.CurseForge.APIKey == "" {
-		return nil, errors.New("CurseForge is not configured")
-	}
-	client, err := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.CurseForge.BaseURL)
-	if err != nil {
-		return nil, err
-	}
-	headers := providerCredentialHeaders(cfg.UserAgent, "curseforge", cfg.CurseForge.BaseURL, "", cfg.CurseForge.APIKey)
-	numericID, err := resolveCurseForgeProjectID(ctx, client, projectID, cfg, headers)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]providerProjectFile, 0, 100)
-	for page, index := 0, 0; page != 10; page++ {
-		endpoint, _ := url.Parse(cfg.CurseForge.BaseURL + "/mods/" + numericID + "/files")
-		query := endpoint.Query()
-		query.Set("index", strconv.Itoa(index))
-		query.Set("pageSize", "50")
-		endpoint.RawQuery = query.Encode()
-		var response struct {
-			Data       []curseForgeProjectFile `json:"data"`
-			Pagination struct {
-				ResultCount int `json:"resultCount"`
-				TotalCount  int `json:"totalCount"`
-			} `json:"pagination"`
-		}
-		if err = getProviderJSONLimited(ctx, client, endpoint.String(), headers, projectFileProviderJSONLimit, &response); err != nil {
-			return nil, err
-		}
-		if len(response.Data) > 50 || len(result)+len(response.Data) > 500 {
-			return nil, errors.New("CurseForge project contains too many files for bulk automation")
-		}
-		for _, file := range response.Data {
-			if file.ID <= 0 || strconv.FormatInt(file.ModID, 10) != numericID {
-				return nil, errors.New("CurseForge file does not belong to the project")
-			}
-			result = append(result, curseForgeProviderProjectFile(file))
-		}
-		count := response.Pagination.ResultCount
-		if count == 0 {
-			count = len(response.Data)
-		}
-		index += count
-		if count == 0 || response.Pagination.TotalCount > 0 && index >= response.Pagination.TotalCount {
-			return result, nil
-		}
-		if page == 9 {
-			return nil, errors.New("CurseForge project contains more than 500 files for bulk automation")
-		}
 	}
 	return result, nil
 }

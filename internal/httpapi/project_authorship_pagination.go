@@ -1,15 +1,12 @@
 package httpapi
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/url"
 	"strings"
-	"time"
 )
 
 const projectAuthorshipCursorVersion = 1
@@ -21,12 +18,7 @@ type projectAuthorshipPageRequest struct {
 	Cursor *projectAuthorshipPageCursor
 }
 
-type projectAuthorshipPageCursor struct {
-	Version   int       `json:"v"`
-	Scope     string    `json:"s"`
-	CreatedAt time.Time `json:"createdAt"`
-	ID        int64     `json:"id"`
-}
+type projectAuthorshipPageCursor = createdTimeCursor
 
 func parseProjectAuthorshipPageRequest(values url.Values, userID int64, canManageAuthors, canManageTeams bool) (projectAuthorshipPageRequest, error) {
 	status := strings.ToLower(strings.TrimSpace(values.Get("status")))
@@ -62,32 +54,8 @@ func projectAuthorshipPageScope(status string, limit int, userID int64, canManag
 }
 
 func encodeProjectAuthorshipPageCursor(cursor projectAuthorshipPageCursor) string {
-	raw, _ := json.Marshal(cursor)
-	return base64.RawURLEncoding.EncodeToString(raw)
+	return encodeTimeCursor(cursor)
 }
-
 func decodeProjectAuthorshipPageCursor(raw, scope string) (*projectAuthorshipPageCursor, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	if len(raw) > 2048 {
-		return nil, errors.New("invalid project authorship cursor")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return nil, errors.New("invalid project authorship cursor")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(decoded))
-	decoder.DisallowUnknownFields()
-	var cursor projectAuthorshipPageCursor
-	if err = decoder.Decode(&cursor); err != nil {
-		return nil, errors.New("invalid project authorship cursor")
-	}
-	if ensureJSONEOF(decoder) != nil || cursor.Version != projectAuthorshipCursorVersion ||
-		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
-		return nil, errors.New("invalid project authorship cursor")
-	}
-	cursor.CreatedAt = cursor.CreatedAt.UTC()
-	return &cursor, nil
+	return decodeCreatedCursor(raw, scope, projectAuthorshipCursorVersion, "invalid project authorship cursor")
 }
