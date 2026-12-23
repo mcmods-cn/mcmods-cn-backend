@@ -217,24 +217,24 @@ func TestAuditGR006DifferentPendingRevisionsSerializeIndependentApprovalsHTTPPos
 		t.Fatal(err)
 	}
 	left, right := <-approveFirst, <-approveSecond
-	if left.err != nil || right.err != nil || left.status != 200 || right.status != 200 {
+	if left.err != nil || right.err != nil || left.status != 200 || right.status != 409 {
 		t.Fatalf("serialized independent reviews first=%d/%v second=%d/%v", left.status, left.err, right.status, right.err)
 	}
 	if f.number(t, `select count(*) from catalog_import_revisions where target_version_id=$1 and is_active and status='ready'`, f.versionID) != 1 ||
-		f.number(t, `select count(*) from catalog_import_revisions where id=$1 and is_active and status='ready'`, second) != 1 ||
-		f.number(t, `select count(*) from catalog_import_revisions where id=$1 and not is_active and status='superseded'`, first) != 1 ||
-		f.number(t, `select count(*) from audit_events where aggregate_key=any($1::text[]) and action='review_approved'`, []string{first, second}) != 2 ||
-		f.number(t, `select count(*) from mod_resource_version_details where import_revision_id=$1 and status='active'`, first) != 0 ||
-		f.number(t, `select count(*) from mod_resource_version_details where import_revision_id=$1 and status='active'`, second) == 0 {
+		f.number(t, `select count(*) from catalog_import_revisions where id=$1 and is_active and status='ready'`, first) != 1 ||
+		f.number(t, `select count(*) from catalog_import_revisions where id=$1 and not is_active and status='ready'`, second) != 1 ||
+		f.number(t, `select count(*) from audit_events where aggregate_key=any($1::text[]) and action='review_approved'`, []string{first, second}) != 1 ||
+		f.number(t, `select count(*) from mod_resource_version_details where import_revision_id=$1 and status='active'`, first) == 0 ||
+		f.number(t, `select count(*) from mod_resource_version_details where import_revision_id=$1 and status='active'`, second) != 0 {
 		t.Fatal("serialized decisions disagree with effective source, audit or resource projection")
 	}
 	var recipeType string
-	if err := f.db.QueryRow(f.ctx, `select entity.public_id from recipe_type_import_snapshots snapshot join catalog_entities entity on entity.id=snapshot.recipe_type_id where snapshot.revision_id=$1`, second).Scan(&recipeType); err != nil {
+	if err := f.db.QueryRow(f.ctx, `select entity.public_id from recipe_type_import_snapshots snapshot join catalog_entities entity on entity.id=snapshot.recipe_type_id where snapshot.revision_id=$1`, first).Scan(&recipeType); err != nil {
 		t.Fatal(err)
 	}
 	data := decodeTEST022Data[map[string]any](t, f.require(t, "", http.MethodGet, "/api/v1/recipe-types/"+recipeType+"/catalog", nil, 200))
 	if data["total"] != float64(1) || len(data["recipes"].([]any)) != 1 {
-		t.Fatal("two approved attempts produced duplicate public recipes")
+		t.Fatal("concurrent approval attempts produced duplicate public recipes")
 	}
-	t.Log("two real database waiters -> ordered200/200 -> second active/first superseded ->2 decision audits ->one public recipe, no500; no NATS/browser transport claim")
+	t.Log("two real database waiters -> ordered200/409 -> first active/second stale ->1 decision audit ->one public recipe, no500; no NATS/browser transport claim")
 }

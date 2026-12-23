@@ -14,7 +14,7 @@ func TestAuditGR003ActualHTTPWorkerOverwritePreservesHumanAndMissingEntriesInteg
 	for _, overwrite := range []bool{false, true} {
 		t.Run(fmt.Sprintf("overwrite=%v", overwrite), func(t *testing.T) {
 			f := newAuditFixGRFixture(t)
-			initial := auditFixGRZip(t, map[string]string{"registries/items.json": `{"registry":"items","entries":[{"id":"example:keep","namespace":"example","names":{"en-US":"Imported old"},"max_stack_size":64},{"id":"example:removed","namespace":"example","names":{"en-US":"Removed from next package"},"max_stack_size":32},{"id":"example:manual","namespace":"example","names":{"en-US":"Initial manual target"},"max_stack_size":16}]}`})
+			initial := auditFixGRZip(t, map[string]string{"registries/items.json": `{"registry":"items","count":3,"entries":[{"id":"example:keep","namespace":"example","names":{"en-US":"Imported old"},"max_stack_size":64},{"id":"example:removed","namespace":"example","names":{"en-US":"Removed from next package"},"max_stack_size":32},{"id":"example:manual","namespace":"example","names":{"en-US":"Initial manual target"},"max_stack_size":16}]}`})
 			_, first := f.imported(t, initial)
 			f.reviewGR(t, first, "approved")
 			// Historical edits are the fixture precondition, not a claim that this
@@ -29,7 +29,7 @@ func TestAuditGR003ActualHTTPWorkerOverwritePreservesHumanAndMissingEntriesInteg
 				from game_resources resource where resource.entity_id=detail.resource_id and resource.canonical_id='example:manual' and detail.version_id=$1`, f.versionID); err != nil {
 				t.Fatal(err)
 			}
-			next := auditFixGRZip(t, map[string]string{"registries/items.json": `{"registry":"items","entries":[{"id":"example:keep","namespace":"example","names":{"en-US":"Imported new"},"max_stack_size":32,"enchantment_value":7},{"id":"example:added","namespace":"example","names":{"en-US":"New entry"},"max_stack_size":8},{"id":"example:manual","namespace":"example","names":{"en-US":"Imported manual replacement"},"max_stack_size":64}]}`})
+			next := auditFixGRZip(t, map[string]string{"registries/items.json": `{"registry":"items","count":3,"entries":[{"id":"example:keep","namespace":"example","names":{"en-US":"Imported new"},"max_stack_size":32,"enchantment_value":7},{"id":"example:added","namespace":"example","names":{"en-US":"New entry"},"max_stack_size":8},{"id":"example:manual","namespace":"example","names":{"en-US":"Imported manual replacement"},"max_stack_size":64}]}`})
 			file := f.upload(t, next)
 			job := decodeTEST022Data[modExportJobResponse](t, f.require(t, f.editor, http.MethodPost, "/api/v1/mods/audit-gr-"+f.modCode+"/export-imports", map[string]any{"ossFileId": file, "targetVersionPublicId": f.versionPublic, "overwriteExistingImportData": overwrite}, 202))
 			var stored bool
@@ -48,8 +48,19 @@ func TestAuditGR003ActualHTTPWorkerOverwritePreservesHumanAndMissingEntriesInteg
 			if !ok || detail["previousRevisionId"] != first || changes["added"] != float64(1) || changes["changed"] != float64(2) || changes["removed"] != float64(1) {
 				t.Fatalf("pending source comparison does not identify exact old revision: previous=%v changes=%v", detail["previousRevisionId"], changes)
 			}
+			wantArchive := float64(0)
+			if overwrite {
+				wantArchive = 1
+			}
+			if detail["archiveCandidateCount"] != wantArchive || detail["overwriteExistingImportData"] != overwrite {
+				t.Fatalf("incorrect archive preview: %v", detail)
+			}
 			f.require(t, "", http.MethodGet, "/api/v1/export-revisions/"+second, nil, 403)
 			f.reviewGR(t, second, "approved")
+			public := decodeTEST022Data[map[string]any](t, f.require(t, "", http.MethodGet, "/api/v1/export-revisions/"+second, nil, 200))
+			if public["package"] != nil || public["previousRevisionId"] != first {
+				t.Fatal("invalid published comparison or package disclosure")
+			}
 			wantStack := float64(64)
 			wantRemoved, removedHTTP := "active", 200
 			if overwrite {

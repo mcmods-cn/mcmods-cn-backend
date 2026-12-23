@@ -14,6 +14,7 @@ func schemaInstallationStatements() []string {
 	statements = append(statements, taskAndSectionDDL()...)
 	statements = append(statements, deliveryAndJobDDL()...)
 	statements = append(statements, coreSchemaStatements()...)
+	statements = append(statements, importPipelineStatements()...)
 	return append(freshDefinitions(statements), currentForeignKeyIndexes())
 }
 

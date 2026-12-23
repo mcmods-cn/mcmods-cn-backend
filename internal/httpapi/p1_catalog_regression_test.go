@@ -302,6 +302,40 @@ func TestModExportRecipeRoleWindowsIntegration(t *testing.T) {
 	exec(`insert into recipe_import_binding_candidates(binding_id,alternative_index,resource_id,raw_resource_id,ingredient_kind,ingredient_type)
 		select id,0,$1,'window:item','item','item' from recipe_import_bindings where recipe_snapshot_id like 'window:%'`, resource)
 	server := f.origin.Config.Handler.(*Server)
+	page := exportRecipePage{limit: 100, produces: modExportPageCursor{RevisionID: rev, Scope: "recipes:window"}, uses: modExportPageCursor{RevisionID: rev, Scope: "uses:window"}}
+	seen := map[string]bool{}
+	for i, want := range []int{100, 100, 4} {
+		output, input, err := server.readExportRecipePage(f.ctx, rev, resource, "en-US", page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		more, next := page.trim(&output, page.produces)
+		other, otherNext := page.trim(&input, page.uses)
+		if more != (i < 2) || len(output) != want || len(input) != 2 || other || otherNext != "" {
+			t.Fatalf("page %d got output=%d input=%d more=%v", i, len(output), len(input), more)
+		}
+		for _, raw := range output {
+			row := raw.(map[string]any)
+			id := row["entityId"].(string)
+			if seen[id] || row["jeiLayout"] != nil || row["layout"] != nil {
+				t.Fatalf("duplicate or hydrated summary: %v", row)
+			}
+			seen[id] = true
+		}
+		if !more {
+			if next != "" || len(seen) != 204 {
+				t.Fatal("lost recipes or dangling cursor")
+			}
+			break
+		}
+		if _, err = decodeModExportPageCursor(next, rev, page.uses.Scope); err == nil {
+			t.Fatal("accepted opposite role cursor")
+		}
+		page.produces, err = decodeModExportPageCursor(next, rev, page.produces.Scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, flipped := range []bool{false, true} {
 		if flipped {
 			exec(`update recipe_template_import_slots set role=case when role='input' then 'output' else 'input' end where template_id='window-template'`)

@@ -175,7 +175,7 @@ func (s *Server) pauseCatalogImportForMODIDConfirmation(ctx context.Context, job
 	}
 	tag, err := s.db.Exec(ctx, `update catalog_import_jobs set status='confirmation_required',progress=18,current_stage='modid_confirmation',
 		detected_modids=$3::jsonb,configured_modids=$4,primary_detected_modid=$5,modid_analysis_hash=$6,
-		modid_confirmation_required=true,modid_confirmed_at=null,modid_confirmed_by=null,run_token='',heartbeat_at=now(),updated_at=now()
+		confirmation_expires_at=now()+interval '24 hours',modid_confirmation_required=true,modid_confirmed_at=null,modid_confirmed_by=null,run_token='',heartbeat_at=now(),updated_at=now()
 		where id=$1 and run_token=$2 and mod_id=$7`, jobID, runToken, string(detectedJSON), analysis.Configured, analysis.Primary, analysisHash, modID)
 	return tag.RowsAffected() == 1, err
 }
@@ -210,10 +210,10 @@ func (s *Server) confirmModExportMODIDMismatch(w http.ResponseWriter, r *http.Re
 		return
 	}
 	tag, err := tx.Exec(r.Context(), `update catalog_import_jobs set status='queued',progress=0,current_stage='confirmed',
-		modid_confirmed_at=now(),modid_confirmed_by=$4,updated_at=now()
+		confirmation_expires_at=null,modid_confirmed_at=now(),modid_confirmed_by=$4,updated_at=now()
 		where id=$1 and mod_id=$2 and status='confirmation_required' and modid_confirmation_required
 		 and modid_analysis_hash=$3 and created_by=$4
-		 and updated_at>=now()-interval '24 hours'`, jobID, identity.ID, strings.ToLower(request.AnalysisHash), actorID)
+		 and confirmation_expires_at>now()`, jobID, identity.ID, strings.ToLower(request.AnalysisHash), actorID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "无法确认导入任务")
 		return

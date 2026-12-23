@@ -89,20 +89,19 @@ func persistCatalogResources(ctx context.Context, tx pgx.Tx, rows []catalogResou
 		return fmt.Errorf("upsert resource kinds: %w", err)
 	}
 	if _, err := execImportStatement(ctx, tx, `insert into catalog_entities(identity_key,public_id,entity_type,status)
-		select distinct on (stage.identity_key) stage.identity_key,stage.public_id,'resource','active'
+		select distinct on (stage.identity_key) stage.identity_key,stage.public_id,'resource','placeholder'
 		from catalog_resource_import_stage stage
 		left join game_resources existing
 			on existing.kind_code=stage.kind_code and existing.canonical_id=stage.canonical_id
 		where existing.entity_id is null
 		order by stage.identity_key,stage.ordinal
-		on conflict(identity_key) do update set status='active',archived_at=null,updated_at=now()
-		where catalog_entities.status='placeholder'`); err != nil {
+		on conflict(identity_key) do nothing`); err != nil {
 		return fmt.Errorf("upsert resource entities: %w", err)
 	}
 	if _, err := execImportStatement(ctx, tx, `insert into game_resources(entity_id,kind_code,canonical_id,namespace,resource_path,owner_mod_id,created_from_revision_id,resolved)
 		select distinct on (stage.kind_code,stage.canonical_id)
 			coalesce(existing.entity_id,entity.id),stage.kind_code,stage.canonical_id,stage.namespace,stage.resource_path,
-			revision.mod_id,stage.revision_id,true
+			null::bigint,null::text,false
 		from catalog_resource_import_stage stage
 		left join game_resources existing
 			on existing.kind_code=stage.kind_code and existing.canonical_id=stage.canonical_id
@@ -110,39 +109,8 @@ func persistCatalogResources(ctx context.Context, tx pgx.Tx, rows []catalogResou
 		join catalog_import_revisions revision on revision.id=stage.revision_id
 		where existing.entity_id is not null or entity.id is not null
 		order by stage.kind_code,stage.canonical_id,stage.ordinal
-		on conflict(kind_code,canonical_id) do update set namespace=excluded.namespace,resource_path=excluded.resource_path,
-			owner_mod_id=coalesce(game_resources.owner_mod_id,excluded.owner_mod_id),
-			created_from_revision_id=coalesce(game_resources.created_from_revision_id,excluded.created_from_revision_id),
-			resolved=true,updated_at=now()`); err != nil {
+		on conflict(kind_code,canonical_id) do nothing`); err != nil {
 		return fmt.Errorf("upsert game resources: %w", err)
-	}
-	if _, err := execImportStatement(ctx, tx, `update catalog_entities entity
-		set status='active',updated_at=now()
-		from game_resources resource
-		join catalog_resource_import_stage stage
-			on stage.kind_code=resource.kind_code and stage.canonical_id=resource.canonical_id
-		where entity.id=resource.entity_id and entity.status='placeholder'`); err != nil {
-		return fmt.Errorf("activate resource entities: %w", err)
-	}
-	if _, err := execImportStatement(ctx, tx, `insert into game_resource_aliases(kind_code,alias_id,resource_id,source)
-		select distinct on (stage.kind_code,stage.raw_id) stage.kind_code,stage.raw_id,resource.entity_id,'mod_id'
-		from catalog_resource_import_stage stage
-		join game_resources resource
-			on resource.kind_code=stage.kind_code and resource.canonical_id=stage.canonical_id
-		where stage.raw_id<>''
-		order by stage.kind_code,stage.raw_id,stage.ordinal
-		on conflict(kind_code,alias_id) do update set resource_id=excluded.resource_id,source=excluded.source,updated_at=now()`); err != nil {
-		return fmt.Errorf("upsert resource aliases: %w", err)
-	}
-	if _, err := execImportStatement(ctx, tx, `insert into game_resource_aliases(kind_code,alias_id,resource_id,source)
-		select distinct on (stage.kind_code,stage.canonical_id) stage.kind_code,stage.canonical_id,resource.entity_id,'canonical'
-		from catalog_resource_import_stage stage
-		join game_resources resource
-			on resource.kind_code=stage.kind_code and resource.canonical_id=stage.canonical_id
-		where stage.canonical_id<>''
-		order by stage.kind_code,stage.canonical_id,stage.ordinal
-		on conflict(kind_code,alias_id) do update set resource_id=excluded.resource_id,source=excluded.source,updated_at=now()`); err != nil {
-		return fmt.Errorf("upsert canonical resource aliases: %w", err)
 	}
 	if _, err := execImportStatement(ctx, tx, `with snapshot_fields as materialized (
 			select identity_key,revision_id,
@@ -192,71 +160,20 @@ func persistCatalogResources(ctx context.Context, tx pgx.Tx, rows []catalogResou
 			preview_path=case when excluded.preview_path<>'' then excluded.preview_path else resource_import_snapshots.preview_path end`); err != nil {
 		return fmt.Errorf("upsert resource snapshots: %w", err)
 	}
-	// Resolve only aliases represented by this import batch. The previous query
-	// joined every pending reference to the complete alias/resource catalog and
-	// filtered the imported entities afterwards. On large exporter packages that
-	// allowed PostgreSQL to choose a very expensive global join plan.
-	if _, err := execImportStatement(ctx, tx, `with imported_aliases as materialized (
-			select distinct source.kind_code,source.alias_id,resource.entity_id as resource_id
-			from (
-				select kind_code,raw_id as alias_id,canonical_id
-				from catalog_resource_import_stage
-				union
-				select kind_code,canonical_id as alias_id,canonical_id
-				from catalog_resource_import_stage
-			) source
-			join game_resources resource
-				on resource.kind_code=source.kind_code and resource.canonical_id=source.canonical_id
-			where source.alias_id<>''
-		), matches as materialized (
-			select unresolved.id,unresolved.source_entity_id,
-				unresolved.resolved_resource_id old_resource_id,imported.resource_id new_resource_id
-			from unresolved_resource_references unresolved
-			join imported_aliases imported
-			  on unresolved.kind_code=imported.kind_code and unresolved.raw_resource_id=imported.alias_id
-			where unresolved.status='pending'
-		), updated as (
-		update unresolved_resource_references unresolved
-		set resolved_resource_id=imported.resource_id,status='resolved',resolved_at=now()
-		from imported_aliases imported
-		where unresolved.status='pending'
-			and unresolved.kind_code=imported.kind_code
-			and unresolved.raw_resource_id=imported.alias_id
-		returning unresolved.id
-		)
-		update recipe_binding_candidates candidate
-		set resource_id=matches.new_resource_id
-		from recipe_bindings binding,matches
-		where candidate.binding_id=binding.id
-		  and binding.recipe_id=matches.source_entity_id
-		  and candidate.resource_id=matches.old_resource_id
-		  and matches.old_resource_id is distinct from matches.new_resource_id`); err != nil {
-		return fmt.Errorf("resolve resource references: %w", err)
+	// Only an already published revision may materialize public aliases.
+	if _, err := tx.Exec(ctx, `insert into catalog_import_resource_aliases(revision_id,resource_id,raw_id)
+ select distinct s.revision_id,g.entity_id,s.raw_id from catalog_resource_import_stage s
+ join game_resources g using(kind_code,canonical_id) on conflict do nothing`); err != nil {
+		return err
 	}
-	if _, err := execImportStatement(ctx, tx, `with imported_aliases as materialized (
-		select distinct source.kind_code,lower(source.alias_id) alias_id,resource.entity_id resource_id
-		from (
-			select kind_code,raw_id alias_id,canonical_id from catalog_resource_import_stage
-			union select kind_code,canonical_id alias_id,canonical_id from catalog_resource_import_stage
-		) source join game_resources resource
-		  on resource.kind_code=source.kind_code and resource.canonical_id=source.canonical_id
-		where source.alias_id<>''
-	), matches as materialized (
-		select unresolved.id,unresolved.source_id,imported.resource_id
-		from unresolved_references unresolved join imported_aliases imported
-		  on unresolved.reference_type=imported.kind_code and unresolved.normalized_identifier=imported.alias_id
-		where unresolved.source_type='community_post_resource' and unresolved.status='pending'
-	), references_updated as (
-		update community_post_resource_refs reference set resource_id=matches.resource_id,raw_resource_id=''
-		from matches where reference.id=matches.source_id and reference.resource_id is null
-		returning matches.id,matches.resource_id
-	)
-	update unresolved_references unresolved
-	set status='resolved',resolved_type='resource',resolved_id=references_updated.resource_id,
-		resolved_at=now(),updated_at=now()
-	from references_updated where unresolved.id=references_updated.id and unresolved.status='pending'`); err != nil {
-		return fmt.Errorf("resolve community post resource references: %w", err)
+	var published []string
+	if err := tx.QueryRow(ctx, `select array_agg(distinct r.id) from catalog_resource_import_stage s join catalog_import_revisions r on r.id=s.revision_id where r.is_active`).Scan(&published); err != nil {
+		return err
 	}
+	if len(published) > 0 {
+		return promoteImportResources(ctx, tx, published)
+	}
+
 	return nil
 }
 

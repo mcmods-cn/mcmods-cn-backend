@@ -21,6 +21,9 @@ import (
 const maxExportRecipeParseConcurrency = 6
 
 type exportJEICategoryDocument struct {
+	CategoryCount *int                      `json:"category_count,omitempty"`
+	RecipeCount   *int                      `json:"recipe_count,omitempty"`
+	LayoutCount   *int                      `json:"layout_sample_count,omitempty"`
 	SchemaVersion string                    `json:"schema_version"`
 	Categories    []exportJEICategory       `json:"categories"`
 	Recipes       []exportJEIRecipeIndexRow `json:"recipes"`
@@ -47,6 +50,7 @@ type exportJEICategory struct {
 }
 
 type exportJEIRecipeIndexRow struct {
+	Background                 string `json:"background,omitempty"`
 	RecipeTypeID               string `json:"recipe_type_id"`
 	RecipeID                   string `json:"recipe_id"`
 	RecipeIDSource             string `json:"recipe_id_source"`
@@ -162,7 +166,6 @@ type exportJEIRecipeBinding struct {
 	SourceModVersion           string             `json:"source_mod_version"`
 	SourceModIDSource          string             `json:"source_mod_id_source"`
 	RenderLocale               string             `json:"render_locale"`
-	Raw                        json.RawMessage    `json:"-"`
 }
 
 type exportJEIBinding struct {
@@ -185,29 +188,6 @@ type exportJEIBinding struct {
 	ChanceRenderY        *float64         `json:"chance_render_y"`
 	Byproduct            bool             `json:"byproduct"`
 	Alternatives         []map[string]any `json:"alternatives"`
-	Raw                  json.RawMessage  `json:"-"`
-}
-
-func (binding *exportJEIRecipeBinding) UnmarshalJSON(data []byte) error {
-	type bindingAlias exportJEIRecipeBinding
-	var decoded bindingAlias
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	*binding = exportJEIRecipeBinding(decoded)
-	binding.Raw = append(binding.Raw[:0], data...)
-	return nil
-}
-
-func (binding *exportJEIBinding) UnmarshalJSON(data []byte) error {
-	type bindingAlias exportJEIBinding
-	var decoded bindingAlias
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	*binding = exportJEIBinding(decoded)
-	binding.Raw = append(binding.Raw[:0], data...)
-	return nil
 }
 
 func importExportRecipeTypes(ctx context.Context, tx pgx.Tx, packageID string, revisions map[string]string, raw []byte) error {
@@ -215,11 +195,25 @@ func importExportRecipeTypes(ctx context.Context, tx pgx.Tx, packageID string, r
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return fmt.Errorf("decode recipes/jei/categories.json: %w", err)
 	}
+	return persistRecipeIndex(ctx, tx, packageID, revisions, document)
+}
+func persistRecipeIndex(ctx context.Context, tx pgx.Tx, packageID string, revisions map[string]string, document exportJEICategoryDocument) error {
 	if document.SchemaVersion != "mcmods-jei-categories/v6" && document.SchemaVersion != "mcmods-jei-categories/v7" {
 		return fmt.Errorf("unsupported JEI category schema: %s", document.SchemaVersion)
 	}
 	batch := &pgx.Batch{}
 	queued := 0
+	flush := func() error {
+		if queued == 0 {
+			return nil
+		}
+		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+			return fmt.Errorf("persist JEI category index: %w", err)
+		}
+		batch = &pgx.Batch{}
+		queued = 0
+		return nil
+	}
 	seenCategories := make(map[string]struct{}, len(document.Categories))
 	for _, category := range document.Categories {
 		category.RecipeTypeID = strings.TrimSpace(category.RecipeTypeID)
@@ -258,9 +252,7 @@ func importExportRecipeTypes(ctx context.Context, tx pgx.Tx, packageID string, r
 		}
 		identity := recipeTypeIdentity(category.RecipeTypeID)
 		snapshotID := catalogSnapshotID("recipe-type", revisionID, identity.ID, "")
-		batch.Queue(`insert into catalog_entities(identity_key,public_id,entity_type,status) values($1,$2,'recipe_type','active')
-			on conflict(identity_key) do update set status='active',archived_at=null,updated_at=now()
-			where catalog_entities.status='placeholder'`, identity.ID, identity.PublicID)
+		batch.Queue(`insert into catalog_entities(identity_key,public_id,entity_type,status) values($1,$2,'recipe_type','placeholder') on conflict(identity_key) do nothing`, identity.ID, identity.PublicID)
 		batch.Queue(`insert into recipe_types(entity_id,canonical_id) values(catalog_entity_internal_id($1),$2) on conflict(canonical_id) do nothing`, identity.ID, category.RecipeTypeID)
 		batch.Queue(`insert into recipe_type_import_snapshots(id,recipe_type_id,revision_id,title_translation_key,title_names,width,height,
 			image_scale,canvas,catalysts,recipe_count,exported_recipe_count,template_count,background_count,
@@ -277,6 +269,11 @@ func importExportRecipeTypes(ctx context.Context, tx pgx.Tx, packageID string, r
 			nonEmptyJSON(category.Catalysts, `[]`), category.RecipeCount, category.ExportedRecipeCount,
 			category.TemplateCount, category.BackgroundCount, category.TemplateCollection, category.RecipeCollection)
 		queued += 3
+		if queued >= maxExportWriteBatchRows-2 {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
 	}
 	for _, recipeIndex := range document.Recipes {
 		if err := validateExportRecipeSource(recipeIndex.OriginKind, recipeIndex.SourceModID, recipeIndex.SourceModVersion, recipeIndex.SourceModIDSource); err != nil {
@@ -311,17 +308,15 @@ func importExportRecipeTypes(ctx context.Context, tx pgx.Tx, packageID string, r
 		if canonical {
 			canonicalSourceID = strings.TrimSpace(recipeIndex.RecipeID)
 		}
-		batch.Queue(`insert into catalog_entities(identity_key,public_id,entity_type,status) values($1,$2,'recipe','active')
-			on conflict(identity_key) do update set status='active',archived_at=null,updated_at=now()
-			where catalog_entities.status='placeholder'`, recipeIdentityValue.ID, recipeIdentityValue.PublicID)
+		batch.Queue(`insert into catalog_entities(identity_key,public_id,entity_type,status) values($1,$2,'recipe','placeholder') on conflict(identity_key) do nothing`, recipeIdentityValue.ID, recipeIdentityValue.PublicID)
 		batch.Queue(`insert into recipes(entity_id,recipe_type_id,canonical_source_id,semantic_fingerprint,owner_mod_id,identity_source)
-			select catalog_entity_internal_id($1),catalog_entity_internal_id($2),$3,$4,revision.mod_id,$5 from catalog_import_revisions revision where revision.id=$6
-			on conflict(entity_id) do update set semantic_fingerprint=excluded.semantic_fingerprint`, recipeIdentityValue.ID,
-			typeIdentity.ID, canonicalSourceID, sha256Hex(fingerprintRaw), recipeIndex.RecipeIDSource, revisionID)
-		batch.Queue(`insert into recipe_import_snapshots(id,recipe_id,revision_id,source_recipe_id,source_id_kind,source_recipe_key,
+			select catalog_entity_internal_id($1),catalog_entity_internal_id($2),$3,'',null,$4 from catalog_import_revisions revision where revision.id=$5
+			on conflict(entity_id) do nothing`, recipeIdentityValue.ID,
+			typeIdentity.ID, canonicalSourceID, recipeIndex.RecipeIDSource, revisionID)
+		batch.Queue(`insert into recipe_import_snapshots(id,recipe_id,revision_id,semantic_fingerprint,source_recipe_id,source_id_kind,source_recipe_key,
 			recipe_collection_path,origin_kind,underlying_recipe_type_id,source_mod_id,source_mod_version,source_mod_id_source,
 			render_locale,definition_schema_version,template_id,layout_available,layout_kind,ordered,layout_classification_source,width,height,parameters,binding_count)
-			values($1,catalog_entity_internal_id($2),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'',1,null,false,$13,$14,$15,$16,$17,'{}'::jsonb,0)
+			values($1,catalog_entity_internal_id($2),$3,$18,$4,$5,$6,$7,$8,$9,$10,$11,$12,'',1,null,false,$13,$14,$15,$16,$17,'{}'::jsonb,0)
 			on conflict(recipe_id,revision_id,source_recipe_key) do update set layout_available=false,layout_kind=excluded.layout_kind,
 			ordered=excluded.ordered,layout_classification_source=excluded.layout_classification_source,
 			origin_kind=excluded.origin_kind,underlying_recipe_type_id=excluded.underlying_recipe_type_id,
@@ -331,20 +326,15 @@ func importExportRecipeTypes(ctx context.Context, tx pgx.Tx, packageID string, r
 			recipeIndex.RecipeCollection, recipeIndex.OriginKind, recipeIndex.UnderlyingRecipeTypeID,
 			recipeIndex.SourceModID, recipeIndex.SourceModVersion, recipeIndex.SourceModIDSource,
 			recipeIndex.LayoutKind, recipeImportOptional(recipeIndex.Ordered),
-			recipeIndex.LayoutClassificationSource, recipeIndex.Width, recipeIndex.Height)
+			recipeIndex.LayoutClassificationSource, recipeIndex.Width, recipeIndex.Height, sha256Hex(fingerprintRaw))
 		queued += 3
-	}
-	if queued == 0 {
-		return nil
-	}
-	results := tx.SendBatch(ctx, batch)
-	for index := 0; index < queued; index++ {
-		if _, err := results.Exec(); err != nil {
-			_ = results.Close()
-			return fmt.Errorf("persist JEI category index: %w", err)
+		if queued >= maxExportWriteBatchRows-2 {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 	}
-	return results.Close()
+	return flush()
 }
 
 func decodeExportJEITemplateCollection(raw []byte) (exportJEITemplateCollection, error) {
@@ -447,22 +437,53 @@ func canonicalImportedTemplateSlotRect(slot exportJEITemplateSlot, canvas export
 	if slot.CoordinatesAvailable {
 		return rect, fmt.Errorf("JEI template slot %s has invalid canonical coordinates", slot.SlotID)
 	}
-	// Some JEI plugins expose a logical ingredient without coordinates. Keep
-	// it editable by placing a deterministic 16px placeholder inside the
-	// canvas; the unavailable source geometry is retained in definition.
-	size := math.Min(16, math.Min(float64(canvas.Width), float64(canvas.Height)))
-	if size <= 0 {
-		return rect, fmt.Errorf("JEI template slot %s has no usable canvas", slot.SlotID)
+	return exportJEIRect{}, nil
+}
+
+// Reserve known rectangles first. Overflow stays in the source slot list.
+func importedSlotLayout(slots []exportJEITemplateSlot, canvas exportJEICanvas) ([]exportJEIRect, []string, error) {
+	if len(slots) > 4096 {
+		return nil, nil, errors.New("template slot budget exceeded")
 	}
-	columns := max(1, canvas.Width/18)
-	rect = exportJEIRect{X: float64((ordinal % columns) * 18), Y: float64((ordinal / columns) * 18), Width: size, Height: size}
-	if rect.X+rect.Width > float64(canvas.Width) {
-		rect.X = float64(canvas.Width) - rect.Width
+	rects := make([]exportJEIRect, len(slots))
+	occupied := map[int]bool{}
+	cols := max(1, (canvas.Width+2)/18)
+	rows := max(1, (canvas.Height+2)/18)
+	for i, slot := range slots {
+		if !slot.CoordinatesAvailable {
+			continue
+		}
+		r, err := canonicalImportedTemplateSlotRect(slot, canvas, i)
+		if err != nil {
+			return nil, nil, err
+		}
+		rects[i] = r
+		for y := int(r.Y) / 18; y < int(math.Ceil((r.Y+r.Height)/18)); y++ {
+			for x := int(r.X) / 18; x < int(math.Ceil((r.X+r.Width)/18)); x++ {
+				occupied[y*cols+x] = true
+			}
+		}
 	}
-	if rect.Y+rect.Height > float64(canvas.Height) {
-		rect.Y = float64(canvas.Height) - rect.Height
+	next := 0
+	var unplaced []string
+	for i, slot := range slots {
+		if slot.CoordinatesAvailable {
+			continue
+		}
+		if _, ok := canonicalImportedTemplateSlotRole(slot.Role); !ok {
+			continue
+		}
+		for next < rows*cols && occupied[next] {
+			next++
+		}
+		if next == rows*cols {
+			unplaced = append(unplaced, slot.SlotID)
+			continue
+		}
+		rects[i] = exportJEIRect{X: float64(next % cols * 18), Y: float64(next / cols * 18), Width: float64(min(16, canvas.Width)), Height: float64(min(16, canvas.Height))}
+		next++
 	}
-	return rect, nil
+	return rects, unplaced, nil
 }
 
 func canonicalImportedTemplateDefinition(document exportJEITemplateCollection, template exportJEITemplate, snapshotID, revisionID, collectionPath string) string {
@@ -544,7 +565,20 @@ func queueExportJEITemplateCollection(batch *modExportWriteBatch, revisions map[
 			templateID, typeSnapshotID, revisionID, typeIdentity.ID, canonicalIdentity.ID, template.TemplateID, template.SchemaVersion, name,
 			template.Background, template.BackgroundContainsIngredients, document.CoordinateSpace, max(1, document.ImageScale),
 			nonEmptyJSON(document.Canvas, `{}`), nonEmptyJSON(document.ImagePixels, `{}`), nonEmptyJSON(document.Content, `{}`), len(template.Slots))
+		rects, unplaced, err := importedSlotLayout(template.Slots, canvas)
+		if err != nil {
+			return err
+		}
 		definition := canonicalImportedTemplateDefinition(document, template, templateID, revisionID, name)
+		if len(unplaced) > 0 {
+			var d map[string]any
+			if err = json.Unmarshal([]byte(definition), &d); err != nil {
+				return err
+			}
+			d["unplacedSlotIds"] = unplaced
+			raw, _ := json.Marshal(d)
+			definition = string(raw)
+		}
 		batch.queue(`insert into recipe_layout_templates(entity_id,recipe_type_id,template_key,import_snapshot_id,background_file_id,
 			canvas_width,canvas_height,image_scale,definition,published_revision_id,updated_by)
 			select catalog_entity_internal_id($1),catalog_entity_internal_id($2),$3,$4,null,$5,$6,$7,$8::jsonb,null,null
@@ -600,9 +634,9 @@ func queueExportJEITemplateCollection(batch *modExportWriteBatch, revisions map[
 			if !editable {
 				continue
 			}
-			rect, rectErr := canonicalImportedTemplateSlotRect(slot, canvas, ordinal)
-			if rectErr != nil {
-				return fmt.Errorf("JEI template %s: %w", template.TemplateID, rectErr)
+			rect := rects[ordinal]
+			if rect.Width == 0 {
+				continue
 			}
 			canonicalSlotID := catalogSnapshotID("canonical-template-slot", "stable", canonicalIdentity.ID, slot.SlotID)
 			slotDefinition := canonicalImportedTemplateSlotDefinition(slot, templateID)
@@ -899,7 +933,10 @@ func queueExportRecipeBindings(batch *modExportWriteBatch, resolver catalogResou
 			if resourceAliasID == "" {
 				resourceAliasID = resourceID
 			}
-			batch.recipeCandidates = append(batch.recipeCandidates, recipeImportCandidateWrite{
+			if len(batch.recipes)+len(batch.recipeBindings)+len(batch.recipeCandidates) >= maxExportBulkWriteRows {
+				return fmt.Errorf("single recipe exceeds row budget")
+			}
+			candidate := recipeImportCandidateWrite{
 				BindingID: bindingID, AlternativeIndex: alternativeIndex,
 				ResourceIdentity: resource.ID, ResourcePublicID: resource.PublicID,
 				ResourceCanonicalID: resource.CanonicalID, ResourceRawID: resourceID, ResourceAliasID: resourceAliasID,
@@ -912,8 +949,16 @@ func queueExportRecipeBindings(batch *modExportWriteBatch, resolver catalogResou
 				ChanceTexts:          minimizeExportLocaleText(binding.ChanceTexts),
 				ChanceTranslationKey: binding.ChanceTranslationKey, ChanceRenderX: binding.ChanceRenderX,
 				ChanceRenderY: binding.ChanceRenderY, Byproduct: byproduct,
-			})
-			batch.byteCount += int64(len(binding.ChanceTexts))
+			}
+			candidateBytes, marshalErr := json.Marshal(candidate)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			batch.byteCount += int64(len(candidateBytes))
+			if batch.byteCount > maxExportWriteBatchBytes {
+				return fmt.Errorf("single recipe exceeds byte budget")
+			}
+			batch.recipeCandidates = append(batch.recipeCandidates, candidate)
 		}
 	}
 	return nil
@@ -959,11 +1004,18 @@ func processExportRecipeJSONFiles[T any](ctx context.Context, files map[string]*
 		value T
 		err   error
 	}
-	workerCount := min(len(names), min(maxExportRecipeParseConcurrency, max(1, runtime.GOMAXPROCS(0))))
+	var largest uint64
+	for _, name := range names {
+		largest = max(largest, files[name].UncompressedSize64)
+	}
+	if largest > uint64(maxExportReadBatchBytes) {
+		return errors.New("JEI collection exceeds read budget")
+	}
+	workerCount := min(len(names), maxExportRecipeParseConcurrency, max(1, runtime.GOMAXPROCS(0)), max(1, int(uint64(maxExportReadBatchBytes)/(2*max(1, largest)))))
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jobs := make(chan string)
-	results := make(chan result, workerCount)
+	results := make(chan result)
 	var workers sync.WaitGroup
 	workers.Add(workerCount)
 	for workerIndex := 0; workerIndex < workerCount; workerIndex++ {

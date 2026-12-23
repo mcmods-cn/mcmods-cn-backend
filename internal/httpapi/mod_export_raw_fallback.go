@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"archive/zip"
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -22,12 +21,9 @@ func normalizedExportFallbackAssetPaths(files map[string]*zip.File) (map[string]
 		if file == nil || exportDocumentKind(name) == "" {
 			continue
 		}
-		raw, err := readExportZIPFile(file, maxExportJSONSize)
+		raw, err := readExportZIPFile(file, maxExportReadBatchBytes)
 		if err != nil {
 			return nil, fmt.Errorf("read normalized fallback catalog %s: %w", name, err)
-		}
-		if !bytes.Contains(raw, []byte(`"partial"`)) {
-			continue
 		}
 		var document any
 		if err = json.Unmarshal(raw, &document); err != nil {

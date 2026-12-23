@@ -99,6 +99,7 @@ type createModRequest struct {
 	Authors             []modAuthorPayload              `json:"authors"`
 	OfficialStatus      string                          `json:"officialStatus"`
 	SourceStatus        string                          `json:"sourceStatus"`
+	OriginalLicense     string                          `json:"originalLicense,omitempty"`
 	License             string                          `json:"license"`
 	CurseForgeProjectID string                          `json:"curseforgeProjectId"`
 	ModrinthProjectID   string                          `json:"modrinthProjectId"`

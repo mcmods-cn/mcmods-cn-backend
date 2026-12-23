@@ -34,7 +34,7 @@ func refreshModExportRevisionStats(ctx context.Context, tx pgx.Tx, revisionIDs [
 				group by registry
 			) counts),'{}'::jsonb),
 			(select count(*)::int from (
-				select asset_path from catalog_import_text_assets where revision_id=revision.id
+				select asset_path from catalog_import_text_assets where revision_id=revision.id union select 'compatibility/capabilities.json' from catalog_import_packages p where p.id=revision.package_id and p.capability_document is not null
 				union all select asset_path from catalog_import_binary_assets where revision_id=revision.id
 				union all select asset_path from catalog_import_media where revision_id=revision.id
 			) assets),

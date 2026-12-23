@@ -6,7 +6,7 @@ import "strings"
 // before any statements reach PostgreSQL. Releases 172-176 keep their exact
 // fragments for reproduction and upgrade tests.
 func freshDefinitions(source []string) []string {
-	retired := []string{
+	retired := []string{"create table catalog_import_capabilities (", "insert into catalog_package_capabilities select distinct", "drop table catalog_import_capabilities",
 		"create index idx_favorite_modpack_export_items_task_result ", "drop index idx_favorite_modpack_export_items_task_result",
 		"create table if not exists user_registration_attempts ", "create index if not exists idx_user_registration_attempts_ip",
 		"create index idx_favorite_items_entity ", "create index if not exists idx_catalog_import_jobs_running_heartbeat",

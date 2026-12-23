@@ -15,6 +15,14 @@ import (
 const maxModExportEntryMarkdownBytes = 256 * 1024
 
 type modExportEntryDetailResponse struct {
+	NameLocale              string                           `json:"nameLocale"`
+	NameProvenance          string                           `json:"nameProvenance"`
+	BodyLocale              string                           `json:"bodyLocale"`
+	BodyProvenance          string                           `json:"bodyProvenance"`
+	RecipesHasMore          bool                             `json:"recipesHasMore"`
+	RecipesNextCursor       string                           `json:"recipesNextCursor"`
+	UsesHasMore             bool                             `json:"usesHasMore"`
+	UsesNextCursor          string                           `json:"usesNextCursor"`
 	PublicID                string                           `json:"publicId"`
 	Data                    map[string]any                   `json:"data"`
 	EntryTypeCode           string                           `json:"entryTypeCode"`
@@ -51,7 +59,9 @@ type modExportBlockEntityVariantDetail struct {
 	UVOrigin        string           `json:"uvOrigin"`
 	UVComplete      bool             `json:"uvComplete"`
 	Textures        []map[string]any `json:"textures"`
-	Mesh            map[string]any   `json:"mesh"`
+	MeshURL         string           `json:"meshUrl,omitempty"`
+	MeshDigest      string           `json:"meshSha256,omitempty"`
+	MeshBytes       int64            `json:"meshByteLength"`
 }
 
 func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
@@ -141,11 +151,15 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 			response.Name = content.Name
 			response.Summary = content.Summary
 			response.ContentMarkdown = content.ContentMarkdown
-			response.ContentLocale = content.Locale
-			response.ContentProvenance = content.Provenance
+			if strings.TrimSpace(content.Name) != "" {
+				response.NameLocale, response.NameProvenance = content.Locale, content.Provenance
+			}
+			if strings.TrimSpace(content.ContentMarkdown) != "" {
+				response.BodyLocale, response.BodyProvenance = content.Locale, content.Provenance
+			}
 		}
 	}
-	if response.Name == "" {
+	if strings.TrimSpace(response.Name) == "" {
 		var translationKey string
 		var importedNames []byte
 		nameErr := s.db.QueryRow(r.Context(), `select translation_key,names
@@ -174,16 +188,17 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 			resolution := resolveContentLocale(primary, secondary, "en-US", available)
 			response.Name, _ = names[resolution.ResolvedLocale].(string)
 			if response.Name != "" {
-				response.ContentLocale = resolution.ResolvedLocale
-				response.ContentProvenance = "import"
+				response.NameLocale = resolution.ResolvedLocale
+				response.NameProvenance = "import"
 			}
 		}
 	}
-	if response.ContentMarkdown == "" {
+	if strings.TrimSpace(response.ContentMarkdown) == "" {
+		response.ContentMarkdown = ""
 		var pageLocale, pageMarkdown string
 		pageErr := s.db.QueryRow(r.Context(), `
 			select locale,content_markdown from knowledge_pages
-			where entity_id=$1 and locale=any($2::text[])
+			where entity_id=$1 and content_markdown ~ '[^[:space:]]' and locale=any($2::text[])
 			order by array_position($2::text[],locale) limit 1`,
 			resourceID, []string{primary, secondary, "zh-CN", "zh-TW", "en-US"}).Scan(&pageLocale, &pageMarkdown)
 		if pageErr != nil && !errors.Is(pageErr, pgx.ErrNoRows) {
@@ -192,7 +207,7 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		}
 		if pageErr == nil && pageMarkdown != "" {
 			response.ContentMarkdown = pageMarkdown
-			response.ContentLocale = pageLocale
+			response.BodyLocale, response.BodyProvenance = pageLocale, "knowledge"
 		}
 	}
 	versionCarrier := map[string]any{"publicId": publicID, "versions": []map[string]any{}}
@@ -245,11 +260,27 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if registry == "items" || registry == "blocks" {
-		response.Recipes, response.Uses, err = s.modExportRecipesForObject(r.Context(), revisionID, recipeResourceID, locale)
+		q := r.URL.Query()
+		page := exportRecipePage{limit: boundedLimit(q.Get("recipeLimit"), 100, 100), layouts: q.Get("includeLayouts") == "1"}
+		page.produces, err = decodeModExportPageCursor(q.Get("recipesCursor"), revisionID, "recipes:"+publicID)
+		if err == nil {
+			page.uses, err = decodeModExportPageCursor(q.Get("usesCursor"), revisionID, "uses:"+publicID)
+		}
+		if err != nil || page.produces.Second != "" || page.uses.Second != "" || page.produces.Ordinal != 0 || page.uses.Ordinal != 0 {
+			writeError(w, 400, "invalid recipe cursor")
+			return
+		}
+		response.Recipes, response.Uses, err = s.readExportRecipePage(r.Context(), revisionID, recipeResourceID, locale, page)
+		response.RecipesHasMore, response.RecipesNextCursor = page.trim(&response.Recipes, page.produces)
+		response.UsesHasMore, response.UsesNextCursor = page.trim(&response.Uses, page.uses)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to read entry recipes")
 			return
 		}
+	}
+	response.ContentLocale, response.ContentProvenance = response.BodyLocale, response.BodyProvenance
+	if response.ContentLocale == "" {
+		response.ContentLocale, response.ContentProvenance = response.NameLocale, response.NameProvenance
 	}
 	if response.ContentLocale != "" {
 		w.Header().Set("Content-Language", response.ContentLocale)
@@ -284,22 +315,23 @@ func (s *Server) loadModExportBlockEntityModel(ctx context.Context, revisionID s
 		return nil, err
 	}
 	rows, err := s.db.Query(ctx, `select variant_id,obj_path,mesh_path,vertex_count,quad_count,coordinate_space,
-		uv_space,uv_origin,uv_complete,textures,mesh_data from block_entity_model_variants
-		where model_snapshot_id=$1 order by case variant_id when 'single' then 0 when 'default' then 1 else 2 end,variant_id`, modelID)
+		uv_space,uv_origin,uv_complete,textures,coalesce(m.digest,''),coalesce(octet_length(m.payload),0) from block_entity_model_variants v
+ left join block_entity_meshes m on (m.revision_id,m.digest)=(v.mesh_revision_id,v.mesh_digest) and m.revision_id=$2
+		where model_snapshot_id=$1 order by case variant_id when 'single' then 0 when 'default' then 1 else 2 end,variant_id`, modelID, revisionID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var variant modExportBlockEntityVariantDetail
-		var texturesRaw, meshRaw []byte
+		var texturesRaw []byte
 		if err = rows.Scan(&variant.VariantID, &variant.OBJPath, &variant.MeshPath, &variant.VertexCount,
 			&variant.QuadCount, &variant.CoordinateSpace, &variant.UVSpace, &variant.UVOrigin,
-			&variant.UVComplete, &texturesRaw, &meshRaw); err != nil {
+			&variant.UVComplete, &texturesRaw, &variant.MeshDigest, &variant.MeshBytes); err != nil {
 			return nil, err
 		}
 		variant.Textures = []map[string]any{}
-		variant.Mesh = map[string]any{}
+
 		if len(texturesRaw) > 0 {
 			if err = decodeModExportJSON(texturesRaw, &variant.Textures, "block entity variant textures"); err != nil {
 				return nil, fmt.Errorf("variant %s: %w", variant.VariantID, err)
@@ -308,13 +340,8 @@ func (s *Server) loadModExportBlockEntityModel(ctx context.Context, revisionID s
 				return nil, fmt.Errorf("variant %s textures must be a JSON array", variant.VariantID)
 			}
 		}
-		if len(meshRaw) > 0 {
-			if err = decodeModExportJSON(meshRaw, &variant.Mesh, "block entity variant mesh"); err != nil {
-				return nil, fmt.Errorf("variant %s: %w", variant.VariantID, err)
-			}
-			if variant.Mesh == nil {
-				return nil, fmt.Errorf("variant %s mesh must be a JSON object", variant.VariantID)
-			}
+		if variant.MeshDigest != "" {
+			variant.MeshURL = "/api/v1/export-revisions/" + revisionID + "/meshes/" + variant.MeshDigest
 		}
 		model.Variants = append(model.Variants, variant)
 	}
@@ -336,6 +363,28 @@ func publishModExportEntryContentTx(ctx context.Context, tx pgx.Tx, revisionID, 
 }
 
 func (s *Server) modExportRecipesForObject(ctx context.Context, revisionID string, resourceID int64, locale string) ([]any, []any, error) {
+	return s.readExportRecipePage(ctx, revisionID, resourceID, locale, exportRecipePage{limit: 100, layouts: true, exact: true})
+}
+
+type exportRecipePage struct {
+	produces, uses modExportPageCursor
+	limit          int
+	layouts, exact bool
+}
+
+func (p exportRecipePage) trim(rows *[]any, cursor modExportPageCursor) (bool, string) {
+	if len(*rows) <= p.limit {
+		return false, ""
+	}
+	*rows = (*rows)[:p.limit]
+	cursor.First = (*rows)[p.limit-1].(map[string]any)["entityId"].(string)
+	return true, encodeModExportPageCursor(cursor)
+}
+func (s *Server) readExportRecipePage(ctx context.Context, revisionID string, resourceID int64, locale string, page exportRecipePage) ([]any, []any, error) {
+	n := page.limit
+	if !page.exact {
+		n++
+	}
 	produces := make([]any, 0, 8)
 	uses := make([]any, 0, 8)
 	decorations := make([]map[string]any, 0, 16)
@@ -360,10 +409,10 @@ func (s *Server) modExportRecipesForObject(ctx context.Context, revisionID strin
 			revision.activated_at,revision.created_at
 	), roles as (
 		(select recipe_snapshot_id,true produces,false uses from ranked
-		 where rank=1 and produces order by recipe_id limit 100)
+		 where rank=1 and produces and ($3='' or recipe_id>(select id from catalog_entities where public_id=$3)) order by recipe_id limit $5)
 		union all
 		(select recipe_snapshot_id,false,true from ranked
-		 where rank=1 and uses order by recipe_id limit 100)
+		 where rank=1 and uses and ($4='' or recipe_id>(select id from catalog_entities where public_id=$4)) order by recipe_id limit $5)
 	), selected as (
 		select recipe_snapshot_id,bool_or(produces) produces,bool_or(uses) uses
 		from roles group by recipe_snapshot_id
@@ -374,7 +423,7 @@ func (s *Server) modExportRecipesForObject(ctx context.Context, revisionID strin
 	join recipes recipe on recipe.entity_id=snapshot.recipe_id
 	join catalog_entities recipe_entity on recipe_entity.id=recipe.entity_id
 	join recipe_types recipe_type on recipe_type.entity_id=recipe.recipe_type_id
-	order by recipe.entity_id`, revisionID, resourceID)
+	order by recipe.entity_id`, revisionID, resourceID, page.produces.First, page.uses.First, n)
 	if err != nil {
 		return produces, uses, err
 	}
@@ -397,6 +446,9 @@ func (s *Server) modExportRecipesForObject(ctx context.Context, revisionID strin
 	}
 	if err = rows.Err(); err != nil {
 		return produces, uses, err
+	}
+	if !page.layouts {
+		return produces, uses, nil
 	}
 	if err = s.hydrateRecipeRenderLayouts(ctx, decorations); err != nil {
 		return produces, uses, err

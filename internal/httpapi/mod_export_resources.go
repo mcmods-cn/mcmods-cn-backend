@@ -299,6 +299,9 @@ func localizedExportResourceNames(names map[string]string, locales ...string) ma
 		}
 		value := names[locale]
 		if value == "" {
+			value = names[strings.ToLower(locale)]
+		}
+		if value == "" {
 			value = names[strings.ToLower(strings.ReplaceAll(locale, "-", "_"))]
 		}
 		if value != "" {
@@ -353,7 +356,7 @@ func (s *Server) decorateLootTableResourcesByRevision(ctx context.Context, revis
 				continue
 			}
 			value := exportResourceSourceValue(itemID, source, locales...)
-			sources[itemID] = value
+			putExportSource(data, sources, "item", itemID, value)
 			if len(previews) < 12 && source.IconPath != "" {
 				previews = append(previews, value)
 			}
@@ -427,7 +430,7 @@ func (s *Server) decorateCanonicalDefinitionsByRevision(ctx context.Context, sou
 		for _, itemReference := range referencesByIndex[index] {
 			key := exportResourceKey{RevisionID: sourcesByItem[index], ResourceID: itemReference.ID, Kind: normalizeExportResourceKind(itemReference.Kind)}
 			if source, exists := resolved[key]; exists && normalizeExportResourceKind(source.KindCode) == key.Kind {
-				sources[itemReference.ID] = exportResourceSourceValue(itemReference.ID, source, locales...)
+				putExportSource(data, sources, key.Kind, itemReference.ID, exportResourceSourceValue(itemReference.ID, source, locales...))
 			}
 		}
 	}
@@ -486,7 +489,7 @@ func (s *Server) decorateReferencedResources(
 			if !exists {
 				continue
 			}
-			sources[resourceID] = exportResourceSourceValue(resourceID, source, locales...)
+			putExportSource(data, sources, kind, resourceID, exportResourceSourceValue(resourceID, source, locales...))
 		}
 		data["resourceSources"] = sources
 	}
@@ -671,4 +674,26 @@ func lootTableReferenceIDs(data map[string]any) []string {
 		}
 	})
 	return result
+}
+
+// A flat lookup is safe only while a canonical ID has a single kind.
+type exportSourcesByKind map[string]resolvedExportResourceSources
+
+func putExportSource(data map[string]any, flat resolvedExportResourceSources, kind, id string, value map[string]any) {
+	byKind, _ := data["resourceSourcesByKind"].(exportSourcesByKind)
+	if byKind == nil {
+		byKind = exportSourcesByKind{}
+		data["resourceSourcesByKind"] = byKind
+	}
+	if byKind[kind] == nil {
+		byKind[kind] = resolvedExportResourceSources{}
+	}
+	byKind[kind][id] = value
+	for other, items := range byKind {
+		if other != kind && items[id] != nil {
+			delete(flat, id)
+			return
+		}
+	}
+	flat[id] = value
 }

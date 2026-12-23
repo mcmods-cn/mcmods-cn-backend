@@ -94,14 +94,20 @@ func (s *Server) modExportTagDetail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to read tag members")
 		return
 	}
+	byRevision := map[string][]map[string]any{}
 	members := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		members = append(members, map[string]any{"publicId": row.PublicID, "id": row.ID,
+		members = append(members, map[string]any{"publicId": row.PublicID, "id": row.ID, "revisionId": row.RevisionID,
 			"registry": row.Registry, "translationKey": row.TranslationKey, "names": row.Names, "iconPath": row.IconPath})
+		if row.RevisionID != "" {
+			byRevision[row.RevisionID] = append(byRevision[row.RevisionID], members[len(members)-1])
+		}
 	}
-	if err = s.decorateExportTranslationNames(r.Context(), revisionID, locale, members); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to resolve tag member translations")
-		return
+	for rev, group := range byRevision {
+		if err = s.decorateExportTranslationNames(r.Context(), rev, locale, group); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to resolve tag member translations")
+			return
+		}
 	}
 	nextCursor := ""
 	if hasMore && len(rows) > 0 {

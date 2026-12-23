@@ -29,8 +29,12 @@ func TestAutomaticCatalogImportsOnlyReactivatePlaceholders(t *testing.T) {
 			}
 		}
 	}
-	if matchCount != 7 {
-		t.Fatalf("automatic catalog activation inventory changed: got %d, want 7", matchCount)
+	promotion, err := os.ReadFile("catalog_import_publish.go")
+	if err != nil || !strings.Contains(string(promotion), "where status='placeholder'") || !strings.Contains(string(promotion), "and r.is_active") {
+		t.Fatal("unfenced import promotion", err)
+	}
+	if matchCount != 1 {
+		t.Fatalf("automatic catalog activation inventory changed: got %d, want only the active template promotion", matchCount)
 	}
 	raw, err := os.ReadFile("catalog_import.go")
 	if err != nil {

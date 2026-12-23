@@ -30,7 +30,14 @@ func queueExportDocumentEntries(batch *modExportWriteBatch, resolver catalogReso
 		return err
 	}
 	entries := exportDocumentEntries(assetPath, document)
+	_, shape := exportCatalogShape(assetPath)
+	if values, ok := document[shape.array].([]any); assetPath != "ingredients/ingredients.json" && (!ok || len(entries) != len(values)) {
+		return fmt.Errorf("invalid or missing catalog identity")
+	}
 	for _, entry := range entries {
+		if err := validateCatalogIdentity(exportDocumentKind(assetPath), entry.ID, entry.Namespace); err != nil {
+			return err
+		}
 		revisionID, revisionErr := exportRevisionForNamespace(revisions, entry.Namespace)
 		if revisionErr != nil {
 			return fmt.Errorf("document %s entry %q: %w", assetPath, entry.ID, revisionErr)
@@ -52,9 +59,7 @@ func queueExportDocumentEntries(batch *modExportWriteBatch, resolver catalogReso
 		kindCode := resourceKindForDocument(kind, entry.Data)
 		identity := resolveExportResourceIdentity(resolver, kindCode, kind, entry.ID, entry.Namespace)
 		namespace, resourcePath := identity.Namespace, identity.ResourcePath
-		if entry.Namespace != "" {
-			namespace = strings.ToLower(entry.Namespace)
-		}
+
 		queueCatalogResource(batch, catalogResourceImportRow{
 			EntityID: identity.ID, PublicID: identity.PublicID, KindCode: kindCode, CanonicalID: identity.CanonicalID, RawID: identity.RawID,
 			Namespace: namespace, ResourcePath: resourcePath, RevisionID: revisionID,
@@ -292,9 +297,8 @@ func exportDocumentEntries(assetPath string, document map[string]any) []exportDo
 			display := exportObject(value["display"])
 			entry.Names = exportObject(display["title_names"])
 			entry.TranslationKey = strings.TrimSpace(exportString(display["title_translation_key"]))
-			// The complete advancement document is retained as a text asset and
-			// title names are normalized into resource_import_snapshots.names.
-			// Avoid sending the same large locale map twice to remote PostgreSQL.
+			// Title names live in snapshots. Complete catalogs keep normalized fields
+			// only. Partial catalogs use the registered fallback projection.
 			delete(display, "title_names")
 			itemID := exportString(exportObject(display["icon"])["item"])
 			entry.IconPath = exportItemIconPath(itemID, 32)

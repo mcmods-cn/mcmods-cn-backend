@@ -58,6 +58,7 @@ type modContentSectionEdit struct {
 }
 
 type modContentResourceEdit struct {
+	BaseImportGeneration  string                    `json:"baseImportGeneration,omitempty"`
 	ResourcePublicID      string                    `json:"resourcePublicId"`
 	KindCode              string                    `json:"kindCode"`
 	CanonicalID           string                    `json:"canonicalId"`

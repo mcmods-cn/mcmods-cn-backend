@@ -17,6 +17,7 @@ func main() {
 	target := flag.String("database", "", "exact expected database name (required)")
 	revision := flag.String("revision", "", "optional revision ID scope")
 	limit := flag.Int("limit", 1000, "maximum inspected rows (1..100000); reports truncated")
+	cursor := flag.String("cursor", "", "resume in the same revision scope using nextCursor")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		flag.Usage()
@@ -48,7 +49,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer pool.Close()
-	report, err := httpapi.DiagnoseImportPrivacy(ctx, pool, *revision, *limit)
+	report, err := httpapi.DiagnoseImportPrivacy(ctx, pool, *revision, *limit, *cursor)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "read-only diagnostic query failed")
 		os.Exit(1)

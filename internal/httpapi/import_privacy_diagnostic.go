@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,20 +17,33 @@ type ImportPrivacyFinding struct {
 	ReferenceSHA256 string `json:"referenceSha256"`
 	Reason          string `json:"reason"`
 }
+type privacyPosition struct{ Scope, Source, Revision, Object, Digest string }
 type ImportPrivacyDiagnostic struct {
-	ReadOnly  bool                   `json:"readOnly"`
-	Scanned   int                    `json:"scanned"`
-	Truncated bool                   `json:"truncated"`
-	Findings  []ImportPrivacyFinding `json:"findings"`
+	NextCursor string                 `json:"nextCursor,omitempty"`
+	BySource   map[string]int         `json:"scannedBySource"`
+	ReadOnly   bool                   `json:"readOnly"`
+	Scanned    int                    `json:"scanned"`
+	Truncated  bool                   `json:"truncated"`
+	Findings   []ImportPrivacyFinding `json:"findings"`
 }
 
 // DiagnoseImportPrivacy never changes records or storage. IDs and reference
 // digests are sufficient for an authorized operator to scope reimport; raw
 // values, machine paths and asset filenames must not enter the report.
-func DiagnoseImportPrivacy(ctx context.Context, pool *pgxpool.Pool, revision string, limit int) (ImportPrivacyDiagnostic, error) {
-	result := ImportPrivacyDiagnostic{ReadOnly: true, Findings: []ImportPrivacyFinding{}}
+func DiagnoseImportPrivacy(ctx context.Context, pool *pgxpool.Pool, revision string, limit int, cursors ...string) (ImportPrivacyDiagnostic, error) {
+	result := ImportPrivacyDiagnostic{ReadOnly: true, BySource: map[string]int{}, Findings: []ImportPrivacyFinding{}}
 	if limit < 1 || limit > 100000 {
 		limit = 1000
+	}
+	pos := privacyPosition{Scope: revision}
+	if len(cursors) > 0 && cursors[0] != "" {
+		if len(cursors[0]) > 4096 {
+			return result, errors.New("oversize diagnostic cursor")
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(cursors[0])
+		if err != nil || json.Unmarshal(raw, &pos) != nil || pos.Scope != revision || pos.Source == "" || len(pos.Digest) != 64 {
+			return result, errors.New("invalid diagnostic cursor")
+		}
 	}
 	rows, err := pool.Query(ctx, `with candidates as (
  select 'text_asset'::text source,revision_id revision,revision_id object_id,asset_path reference,
@@ -37,10 +52,12 @@ func DiagnoseImportPrivacy(ctx context.Context, pool *pgxpool.Pool, revision str
  union all select 'block_entity_model',revision_id,id,'block_entity_model',data::text from block_entity_model_snapshots where ($1='' or revision_id=$1)
  union all select 'block_entity_variant',model.revision_id,variant.id,'block_entity_variant',jsonb_build_object('data',variant.data,'textures',variant.textures,'mesh',variant.mesh_data)::text
   from block_entity_model_variants variant join block_entity_model_snapshots model on model.id=variant.model_snapshot_id where ($1='' or model.revision_id=$1)
+ union all select 'mesh',revision_id,digest,'mesh',convert_from(payload,'UTF8') from block_entity_meshes where ($1='' or revision_id=$1)
  union all select 'capability',revision_id,revision_id,capability_id,data::text from catalog_import_capabilities where ($1='' or revision_id=$1)
  union all select 'package','',package.id,'manifest',package.manifest::text from catalog_import_packages package where ($1='' or exists(select 1 from catalog_import_revisions revision where revision.package_id=package.id and revision.id=$1))
  ) select source,revision,object_id,reference,case when octet_length(payload)>1048576 then null else payload end
- from candidates order by source,revision,object_id,reference limit $2`, revision, limit+1)
+ from candidates where (source,revision,object_id,encode(sha256(convert_to(reference,'UTF8')),'hex'))>($3,$4,$5,$6)
+ order by source,revision,object_id,encode(sha256(convert_to(reference,'UTF8')),'hex') limit $2`, revision, limit+1, pos.Source, pos.Revision, pos.Object, pos.Digest)
 	if err != nil {
 		return result, err
 	}
@@ -53,9 +70,13 @@ func DiagnoseImportPrivacy(ctx context.Context, pool *pgxpool.Pool, revision str
 		}
 		if result.Scanned == limit {
 			result.Truncated = true
+			raw, _ := json.Marshal(pos)
+			result.NextCursor = base64.RawURLEncoding.EncodeToString(raw)
 			break
 		}
 		result.Scanned++
+		result.BySource[source]++
+		pos = privacyPosition{revision, source, rev, id, sha256Hex([]byte(reference))}
 		reason := ""
 		if payload == nil {
 			reason = "PAYLOAD_EXCEEDS_DIAGNOSTIC_BOUND"

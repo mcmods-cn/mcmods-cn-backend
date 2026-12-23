@@ -70,28 +70,41 @@ type modExportBlockEntityModelRow struct {
 }
 
 type modExportBlockEntityVariantRow struct {
-	ID              string
-	ModelSnapshotID string
-	VariantID       string
-	OBJPath         string
-	MeshPath        string
-	VertexCount     int
-	QuadCount       int
-	CoordinateSpace string
-	UVSpace         string
-	UVOrigin        string
-	UVComplete      bool
-	Textures        string
-	MeshData        string
-	Data            string
+	ID                     string
+	ModelSnapshotID        string
+	VariantID              string
+	OBJPath                string
+	MeshPath               string
+	VertexCount            int
+	QuadCount              int
+	CoordinateSpace        string
+	UVSpace                string
+	UVOrigin               string
+	UVComplete             bool
+	Textures               string
+	RevisionID, MeshDigest string
+	MeshData               string
+	Data                   string
 }
 
 func deriveModExportBlockEntityModels(files map[string]*zip.File, resolver catalogResourceIdentityResolver, revisions map[string]string) ([]modExportBlockEntityModelRow, error) {
+	return streamBlockEntityModels(files, resolver, revisions, nil)
+}
+
+type meshObservation struct {
+	meta   exportUVQuadMesh
+	digest string
+	size   int64
+}
+
+func streamBlockEntityModels(files map[string]*zip.File, resolver catalogResourceIdentityResolver, revisions map[string]string, emit func([]modExportBlockEntityModelRow) error) ([]modExportBlockEntityModelRow, error) {
+	cache := map[[2]string]meshObservation{}
+	var expanded, batchSize int64
 	indexFile := files[modExportBlockEntityIndexPath]
 	if indexFile == nil {
 		return nil, nil
 	}
-	raw, err := readExportZIPFile(indexFile, maxExportJSONSize)
+	raw, err := readExportZIPFile(indexFile, 16<<20)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", modExportBlockEntityIndexPath, err)
 	}
@@ -118,7 +131,7 @@ func deriveModExportBlockEntityModels(files map[string]*zip.File, resolver catal
 		}
 		model.BlockID = strings.TrimSpace(model.BlockID)
 		model.BlockEntityType = strings.TrimSpace(model.BlockEntityType)
-		if model.BlockID == "" || model.BlockEntityType == "" || model.VariantCount != len(model.Variants) {
+		if model.BlockID == "" || model.BlockEntityType == "" || model.VariantCount != len(model.Variants) || model.VariantCount > 1024 || len(modelRaw) > 1<<20 {
 			return nil, fmt.Errorf("invalid block entity model %q", model.BlockID)
 		}
 		if _, duplicate := seenBlocks[model.BlockID]; duplicate {
@@ -139,9 +152,10 @@ func deriveModExportBlockEntityModels(files map[string]*zip.File, resolver catal
 			ModelAvailable: model.ModelAvailable, VariantCount: model.VariantCount, Data: string(modelRaw),
 			Variants: make([]modExportBlockEntityVariantRow, 0, len(model.Variants)),
 		}
+		batchSize += int64(len(modelRaw))
 		seenVariants := make(map[string]struct{}, len(model.Variants))
 		for _, variantRaw := range model.Variants {
-			variant, meshRaw, mesh, decodeErr := decodeExportBlockEntityVariant(files, model.BlockID, variantRaw)
+			variant, meshRaw, mesh, decodeErr := decodeExportBlockEntityVariant(files, model.BlockID, variantRaw, cache, revisionID)
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
@@ -149,21 +163,52 @@ func deriveModExportBlockEntityModels(files map[string]*zip.File, resolver catal
 				return nil, fmt.Errorf("duplicate block entity variant %s/%s", model.BlockID, variant.VariantID)
 			}
 			seenVariants[variant.VariantID] = struct{}{}
+			key := [2]string{revisionID, variant.MeshPath}
+			if meshRaw != nil {
+				cache[key] = meshObservation{mesh, sha256Hex(meshRaw), int64(len(meshRaw))}
+			}
+			observation := cache[key]
+			expanded += observation.size
+			if expanded > 512<<20 {
+				return nil, fmt.Errorf("expanded mesh budget exceeded")
+			}
+			if emit != nil && batchSize+int64(len(meshRaw)+len(variantRaw)) > maxExportWriteBatchBytes {
+				if len(row.Variants) > 0 {
+					models = append(models, row)
+					row.Variants = nil
+				}
+				if err := emit(models); err != nil {
+					return nil, err
+				}
+				models = nil
+				batchSize = int64(len(modelRaw))
+			}
+			batchSize += int64(len(meshRaw) + len(variantRaw))
 			row.Variants = append(row.Variants, modExportBlockEntityVariantRow{
 				ID:              catalogSnapshotID("block-entity-variant", modelID, variant.VariantID, ""),
 				ModelSnapshotID: modelID, VariantID: variant.VariantID, OBJPath: variant.OBJPath,
 				MeshPath: variant.MeshPath, VertexCount: mesh.VertexCount, QuadCount: mesh.QuadCount,
 				CoordinateSpace: mesh.CoordinateSpace, UVSpace: mesh.UVSpace, UVOrigin: mesh.UVOrigin,
 				UVComplete: variant.UVComplete, Textures: nonEmptyJSON(variant.Textures, `[]`),
-				MeshData: string(meshRaw), Data: string(variantRaw),
+				RevisionID: revisionID, MeshDigest: observation.digest, MeshData: string(meshRaw), Data: string(variantRaw),
 			})
 		}
 		models = append(models, row)
+		if emit != nil && (len(models) >= 250 || batchSize >= 16<<20) {
+			if err := emit(models); err != nil {
+				return nil, err
+			}
+			models = nil
+			batchSize = 0
+		}
+	}
+	if emit != nil {
+		return nil, emit(models)
 	}
 	return models, nil
 }
 
-func decodeExportBlockEntityVariant(files map[string]*zip.File, blockID string, raw json.RawMessage) (exportBlockEntityVariant, []byte, exportUVQuadMesh, error) {
+func decodeExportBlockEntityVariant(files map[string]*zip.File, blockID string, raw json.RawMessage, cache map[[2]string]meshObservation, revision string) (exportBlockEntityVariant, []byte, exportUVQuadMesh, error) {
 	var variant exportBlockEntityVariant
 	var mesh exportUVQuadMesh
 	if err := json.Unmarshal(raw, &variant); err != nil {
@@ -185,6 +230,13 @@ func decodeExportBlockEntityVariant(files map[string]*zip.File, blockID string, 
 		if !validExportPath(texture.Path, "assets/", ".png") || files[texture.Path] == nil {
 			return variant, nil, mesh, fmt.Errorf("block entity variant %s/%s references a missing texture", blockID, variant.VariantID)
 		}
+	}
+	if cached, ok := cache[[2]string{revision, variant.MeshPath}]; ok {
+		mesh = cached.meta
+		if mesh.VertexCount != variant.VertexCount || mesh.QuadCount != variant.QuadCount || mesh.UVSpace != variant.UVSpace {
+			return variant, nil, mesh, fmt.Errorf("inconsistent shared mesh metadata")
+		}
+		return variant, nil, mesh, nil
 	}
 	meshRaw, err := readExportZIPFile(files[variant.MeshPath], maxExportBlockEntityMeshBytes)
 	if err != nil {
@@ -244,26 +296,55 @@ func persistModExportBlockEntityModels(ctx context.Context, tx pgx.Tx, models []
 	}
 	if _, err = tx.Exec(ctx, `create temporary table import_block_entity_variant_stage(
 		id text,model_snapshot_id text,variant_id text,obj_path text,mesh_path text,vertex_count integer,quad_count integer,
-		coordinate_space text,uv_space text,uv_origin text,uv_complete boolean,textures jsonb,mesh_data jsonb,data jsonb
+		coordinate_space text,uv_space text,uv_origin text,uv_complete boolean,textures jsonb,mesh_revision_id text,mesh_digest text,mesh_bytes bytea,data jsonb
 	) on commit drop`); err != nil {
 		return err
 	}
 	if _, err = tx.CopyFrom(ctx, pgx.Identifier{"import_block_entity_variant_stage"},
-		[]string{"id", "model_snapshot_id", "variant_id", "obj_path", "mesh_path", "vertex_count", "quad_count", "coordinate_space", "uv_space", "uv_origin", "uv_complete", "textures", "mesh_data", "data"},
+		[]string{"id", "model_snapshot_id", "variant_id", "obj_path", "mesh_path", "vertex_count", "quad_count", "coordinate_space", "uv_space", "uv_origin", "uv_complete", "textures", "mesh_revision_id", "mesh_digest", "mesh_bytes", "data"},
 		pgx.CopyFromSlice(len(variants), func(index int) ([]any, error) {
 			row := variants[index]
 			return []any{row.ID, row.ModelSnapshotID, row.VariantID, row.OBJPath, row.MeshPath, row.VertexCount,
-				row.QuadCount, row.CoordinateSpace, row.UVSpace, row.UVOrigin, row.UVComplete, row.Textures, row.MeshData, row.Data}, nil
+				row.QuadCount, row.CoordinateSpace, row.UVSpace, row.UVOrigin, row.UVComplete, row.Textures, row.RevisionID, row.MeshDigest, []byte(row.MeshData), row.Data}, nil
 		})); err != nil {
 		return fmt.Errorf("copy block entity model variants: %w", err)
 	}
-	_, err = tx.Exec(ctx, `insert into block_entity_model_variants(id,model_snapshot_id,variant_id,obj_path,mesh_path,
-		vertex_count,quad_count,coordinate_space,uv_space,uv_origin,uv_complete,textures,mesh_data,data)
+	if _, err = tx.Exec(ctx, `insert into block_entity_meshes(revision_id,digest,payload)
+ select distinct on(mesh_revision_id,mesh_digest) mesh_revision_id,mesh_digest,mesh_bytes from import_block_entity_variant_stage
+ where octet_length(mesh_bytes)>0 order by mesh_revision_id,mesh_digest on conflict do nothing`); err != nil {
+		return err
+	}
+	tag, err = tx.Exec(ctx, `insert into block_entity_model_variants(id,model_snapshot_id,variant_id,obj_path,mesh_path,
+		vertex_count,quad_count,coordinate_space,uv_space,uv_origin,uv_complete,textures,mesh_revision_id,mesh_digest,data)
 		select id,model_snapshot_id,variant_id,obj_path,mesh_path,vertex_count,quad_count,coordinate_space,uv_space,
-		uv_origin,uv_complete,textures,mesh_data,data from import_block_entity_variant_stage
+		uv_origin,uv_complete,textures,mesh_revision_id,mesh_digest,data from import_block_entity_variant_stage
 		on conflict(model_snapshot_id,variant_id) do update set obj_path=excluded.obj_path,mesh_path=excluded.mesh_path,
 		vertex_count=excluded.vertex_count,quad_count=excluded.quad_count,coordinate_space=excluded.coordinate_space,
 		uv_space=excluded.uv_space,uv_origin=excluded.uv_origin,uv_complete=excluded.uv_complete,
-		textures=excluded.textures,mesh_data=excluded.mesh_data,data=excluded.data`)
+		textures=excluded.textures,mesh_revision_id=excluded.mesh_revision_id,mesh_digest=excluded.mesh_digest,data=excluded.data`)
+	if err == nil && tag.RowsAffected() != int64(len(variants)) {
+		return fmt.Errorf("variant staging count mismatch")
+	}
+	return err
+}
+
+func (s *Server) stageImportModels(ctx context.Context, job, token string, files map[string]*zip.File, resolver catalogResourceIdentityResolver, revisions map[string]string, graph *exportResourcePathIndex) error {
+	bindings, err := deriveModExportBlockBindings(files, resolver, revisions, graph)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < len(bindings); i += 500 {
+		if err = s.runCatalogImportStagingTransaction(ctx, job, token, func(tx pgx.Tx) error {
+			return persistModExportBlockBindings(ctx, tx, bindings[i:min(i+500, len(bindings))])
+		}); err != nil {
+			return err
+		}
+	}
+	_, err = streamBlockEntityModels(files, resolver, revisions, func(batch []modExportBlockEntityModelRow) error {
+		if len(batch) == 0 {
+			return nil
+		}
+		return s.runCatalogImportStagingTransaction(ctx, job, token, func(tx pgx.Tx) error { return persistModExportBlockEntityModels(ctx, tx, batch) })
+	})
 	return err
 }

@@ -450,7 +450,7 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 			 join mod_content_sections section on section.id=member.section_id and section.version_id=member.version_id
 			 where member.resource_id=resource.entity_id and member.version_id=version.id and section.status='active'
 			 order by section.ordinal,section.id limit 1),''),
-			'definition',detail.definition,'status',detail.status,'publishedRevisionId',
+			'definition',detail.definition,'status',detail.status,'importGeneration',detail.import_generation,'publishedRevisionId',
 			(select revision.public_id from content_revisions revision where revision.id=detail.published_revision_id),
 			'iconSmallFilePublicId',coalesce((select file.public_id from oss_files file where file.id=detail.icon_small_file_id and file.status='active'
 			 and file.scan_status in ('clean','trusted_generated')),''),
@@ -464,7 +464,7 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 			where localization.resource_id=resource.entity_id and localization.version_id=version.id),'[]'::jsonb)) order by version.updated_at desc)
 			from mod_resource_version_details detail join mod_content_versions version on version.id=detail.version_id
 			join mods source_mod on source_mod.id=version.mod_id
-			where detail.resource_id=resource.entity_id
+			where detail.resource_id=resource.entity_id and version.mod_id=$2
 			  and ((detail.status='active' and version.status='active' and source_mod.review_status='approved')
 			    or ($3 and version.mod_id=$2 and detail.status in ('active','pending')))),'[]'::jsonb)
 			from mod_resource_bindings binding join game_resources resource on resource.entity_id=binding.resource_id
@@ -505,14 +505,15 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
 		versionPublicID := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("version")))
 		var publishedRevisionID *int64
-		if err := s.db.QueryRow(r.Context(), `select detail.published_revision_id from mod_resource_version_details detail
+		var generation string
+		if err := s.db.QueryRow(r.Context(), `select detail.published_revision_id,detail.import_generation from mod_resource_version_details detail
 			join mod_content_versions version on version.id=detail.version_id and version.status='active'
 			join catalog_entities entity on entity.id=detail.resource_id
-			where entity.public_id=$1 and version.public_id=$2 and version.mod_id=$3 and detail.status='active'`, publicID, versionPublicID, identity.ID).Scan(&publishedRevisionID); err != nil {
+			where entity.public_id=$1 and version.public_id=$2 and version.mod_id=$3 and detail.status='active'`, publicID, versionPublicID, identity.ID).Scan(&publishedRevisionID, &generation); err != nil {
 			writeError(w, http.StatusNotFound, "mod resource version detail not found")
 			return
 		}
-		edit := modContentResourceEdit{ResourcePublicID: publicID, VersionPublicID: versionPublicID}
+		edit := modContentResourceEdit{ResourcePublicID: publicID, VersionPublicID: versionPublicID, BaseImportGeneration: generation}
 		s.submitExistingModContentMutation(w, r, identity, modContentSnapshot{Kind: "resource", Operation: "delete", ModID: identity.ID, ModSiteID: identity.SiteID, PublicID: publicID, Resource: &edit}, publishedRevisionID)
 		return
 	}
@@ -525,7 +526,8 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 	var resourceID int64
 	var actualKindCode, actualCanonicalID, currentIconSmallFilePublicID, currentIconFilePublicID, currentRenderFilePublicID string
 	var currentDefinition []byte
-	if err := s.db.QueryRow(r.Context(), `select detail.published_revision_id,resource.entity_id,resource.kind_code,resource.canonical_id,
+	var generation string
+	if err := s.db.QueryRow(r.Context(), `select detail.published_revision_id,detail.import_generation,resource.entity_id,resource.kind_code,resource.canonical_id,
 		coalesce(icon_small_file.public_id,''),coalesce(icon_file.public_id,''),coalesce(render_file.public_id,''),detail.definition
 		from mod_resource_version_details detail
 		join mod_content_versions version on version.id=detail.version_id and version.status='active'
@@ -538,7 +540,7 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 		left join oss_files render_file on render_file.id=detail.render_file_id and render_file.status='active'
 		 and render_file.scan_status in ('clean','trusted_generated')
 		where entity.public_id=$1 and version.public_id=$2 and version.mod_id=$3 and detail.status='active'`,
-		publicID, edit.VersionPublicID, identity.ID).Scan(&publishedRevisionID, &resourceID, &actualKindCode, &actualCanonicalID, &currentIconSmallFilePublicID, &currentIconFilePublicID, &currentRenderFilePublicID, &currentDefinition); err != nil {
+		publicID, edit.VersionPublicID, identity.ID).Scan(&publishedRevisionID, &generation, &resourceID, &actualKindCode, &actualCanonicalID, &currentIconSmallFilePublicID, &currentIconFilePublicID, &currentRenderFilePublicID, &currentDefinition); err != nil {
 		writeProjectReadError(w, err, "mod resource version detail")
 		return
 	}
@@ -547,7 +549,7 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "failed to read base revision")
 		return
 	}
-	if baseErr != nil || !sameRevision(requestedBaseRevisionID, publishedRevisionID) {
+	if generation != edit.BaseImportGeneration || baseErr != nil || !sameRevision(requestedBaseRevisionID, publishedRevisionID) {
 		writeError(w, http.StatusConflict, "mod resource version detail changed; reload the editor")
 		return
 	}
@@ -1132,9 +1134,13 @@ func publishedModContentRevisionTx(ctx context.Context, tx pgx.Tx, snapshot modC
 			return nil, errCatalogEditorInvalid
 		}
 		var revisionID *int64
-		err := tx.QueryRow(ctx, `select detail.published_revision_id from mod_resource_version_details detail
+		var generation string
+		err := tx.QueryRow(ctx, `select detail.published_revision_id,detail.import_generation from mod_resource_version_details detail
 			join catalog_entities entity on entity.id=detail.resource_id join mod_content_versions version on version.id=detail.version_id
-			where entity.public_id=$1 and version.public_id=$2 and version.mod_id=$3 for update of detail`, snapshot.PublicID, snapshot.Resource.VersionPublicID, snapshot.ModID).Scan(&revisionID)
+			where entity.public_id=$1 and version.public_id=$2 and version.mod_id=$3 for update of detail`, snapshot.PublicID, snapshot.Resource.VersionPublicID, snapshot.ModID).Scan(&revisionID, &generation)
+		if err == nil && generation != snapshot.Resource.BaseImportGeneration {
+			return nil, errCatalogEditorConflict
+		}
 		return revisionID, err
 	}
 	var revisionID *int64

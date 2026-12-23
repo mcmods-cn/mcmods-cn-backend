@@ -107,7 +107,11 @@ func TestModExportJobResponseRejectsWrongJSONShapesIntegration(t *testing.T) {
 	if _, err := db.Exec(ctx, `create temp table mods(id bigint primary key,slug text not null);
 		create temp table mod_content_versions(id bigint primary key,public_id text not null);
 		create temp table catalog_import_jobs(like public.catalog_import_jobs including all);
-		create temp table catalog_import_revisions(job_id text not null,status text not null,is_active boolean not null);
+		create temp table catalog_import_revisions(job_id text not null,status text not null,is_active boolean not null,activated_at timestamptz);
+ create temp table catalog_import_packages(id text,archive_file_id bigint);
+ create temp table oss_files(id bigint,source text);
+ insert into catalog_import_packages values('package',1);
+ insert into oss_files values(1,'mcmods_exporter');
 		insert into mods values(1,'example-mod');
 		insert into mod_content_versions values(2,'version-public');
 		insert into catalog_import_jobs(id,mod_id,package_id,target_version_id,importer_version,created_by,overwrite_existing,

@@ -44,7 +44,7 @@ latest_resource_snapshots as (
 const publicRecipeSelectionCTE = latestGlobalExportScopeCTE + `,
 latest_recipe_observations as (
 	select distinct on (recipe.entity_id)
-		recipe.entity_id,snapshot.id snapshot_id,snapshot.source_recipe_id,snapshot.source_id_kind,
+		recipe.entity_id,snapshot.id snapshot_id,snapshot.semantic_fingerprint,snapshot.source_recipe_id,snapshot.source_id_kind,
 		snapshot.revision_id,mod.slug mod_site_id
 	from latest_revisions revision
 	join recipe_import_snapshots snapshot on snapshot.revision_id=revision.id
@@ -67,7 +67,7 @@ latest_recipe_observations as (
 	union all
 	select recipe.entity_id,entity.public_id,type_entity.public_id,
 		coalesce(recipe.canonical_source_id,observation.source_recipe_id),observation.source_id_kind,
-		(recipe.canonical_source_id is not null),recipe.semantic_fingerprint,
+		(recipe.canonical_source_id is not null),observation.semantic_fingerprint,
 		observation.snapshot_id,observation.revision_id,observation.mod_site_id,
 		entity.default_locale,false
 	from latest_recipe_observations observation

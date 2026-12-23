@@ -3,15 +3,11 @@ package httpapi
 import (
 	"archive/zip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	_ "image/png"
-	"io"
 	"net/http"
-	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -62,8 +58,9 @@ type modExportManifest struct {
 		Modules       []string `json:"modules"`
 	} `json:"configuration"`
 	Stages []struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
+		ID     string         `json:"id"`
+		Status string         `json:"status"`
+		Counts map[string]int `json:"counts,omitempty"`
 	} `json:"stages"`
 	Errors     []json.RawMessage `json:"errors"`
 	ErrorCount int               `json:"error_count"`
@@ -80,6 +77,10 @@ type createModExportJobRequest struct {
 }
 
 type modExportJobResponse struct {
+	Source                      string     `json:"source"`
+	ReviewStatus                string     `json:"reviewStatus"`
+	ConfirmationExpiresAt       *time.Time `json:"confirmationExpiresAt,omitempty"`
+	Actions                     []string   `json:"actions"`
 	stalled                     bool
 	ID                          string           `json:"id"`
 	ModSiteID                   string           `json:"modSiteId"`
@@ -103,6 +104,9 @@ type modExportJobResponse struct {
 }
 
 type modExportWriteBatch struct {
+	drain             func() error
+	peakRows          int
+	peakBytes         int64
 	batch             *pgx.Batch
 	catalogRows       []catalogResourceImportRow
 	textAssets        []exportTextAssetWrite
@@ -136,6 +140,7 @@ type preparedExportNormalizedFile struct {
 }
 
 type modExportPNGMedia struct {
+	HasAlpha   bool
 	RevisionID string
 	AssetPath  string
 	ObjectKey  string
@@ -148,6 +153,7 @@ type modExportPNGMedia struct {
 }
 
 type modExportPNGUploadPool struct {
+	cancel      context.CancelCauseFunc
 	uploadGuard func(context.Context, string, func(context.Context) error) error
 	ctx         context.Context
 	client      *aliyunoss.Client
@@ -352,7 +358,7 @@ func (s *Server) createModExportJob(w http.ResponseWriter, r *http.Request) {
 	err = tx.QueryRow(
 		r.Context(),
 		`select id,original_name, object_key, sha256, size_bytes, source, category
-		 from oss_files where public_id=$1 and uploader_id=$2 and status='active' for key share`,
+		 from oss_files where public_id=$1 and uploader_id=$2 and status='active' for update`,
 		request.OSSFileID, claims.Subject,
 	).Scan(&archiveFileID, &archiveName, &objectKey, &archiveHash, &archiveSize, &source, &category)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -383,12 +389,13 @@ func (s *Server) createModExportJob(w http.ResponseWriter, r *http.Request) {
 	shouldPublish := false
 	var existingStatus, existingErrorCode string
 	var existingCreator int64
+	var oldToken string
 	var existingStalled bool
 	err = tx.QueryRow(r.Context(),
-		`select id,status,created_by,error_code,status in ('validating','importing') and coalesce(heartbeat_at,updated_at) < now() - $6::interval
+		`select id,status,created_by,error_code,run_token,status in ('validating','importing') and coalesce(heartbeat_at,updated_at) < now() - $6::interval
 		 from catalog_import_jobs where mod_id=$1 and package_id=$2 and importer_version=$3 and target_version_id=$4 and overwrite_existing=$5 for update`,
 		identity.ID, packageID, modExportImporterVersion, targetVersionID, request.OverwriteExistingImportData, pgInterval(modExportStaleAfter),
-	).Scan(&jobID, &existingStatus, &existingCreator, &existingErrorCode, &existingStalled)
+	).Scan(&jobID, &existingStatus, &existingCreator, &existingErrorCode, &oldToken, &existingStalled)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		jobID = newExportID()
@@ -404,6 +411,10 @@ func (s *Server) createModExportJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "This import was cancelled by current permissions or target state; upload a new source file.")
 		return
 	case err == nil && (shouldRestartModExportStatus(existingStatus) || existingStalled):
+		if err = deleteCatalogImportStagingTx(r.Context(), tx, jobID, oldToken); err != nil {
+			writeError(w, 500, "failed to reset import attempt")
+			return
+		}
 		_, err = tx.Exec(r.Context(),
 			`update catalog_import_jobs set status='queued',progress=0,current_stage='recovery',error_code='',error_detail='{}'::jsonb,started_at=null,finished_at=null,heartbeat_at=null,run_token='',updated_at=now() where id=$1`,
 			jobID,
@@ -507,37 +518,95 @@ func (s *Server) getActiveModExportJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid target data version")
 		return
 	}
-	jobID, err := s.activeModExportJobID(r.Context(), identity.ID, targetVersionPublicID, currentClaims(r).Subject)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeJSON(w, http.StatusOK, map[string]any{"job": nil})
+	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
+	if source != "" && source != "mcmods_exporter" {
+		source = normalizeEmbeddedIconImportSource(source)
+		if source == "" {
+			writeError(w, 400, "invalid import source")
+			return
+		}
+	}
+	scope := fmt.Sprintf("jobs:%d:%d:%s", identity.ID, currentClaims(r).Subject, source)
+	cursor, err := decodeModExportPageCursor(r.URL.Query().Get("cursor"), targetVersionPublicID, scope)
+	var after time.Time
+	if err == nil && cursor.First != "" {
+		after, err = time.Parse(time.RFC3339Nano, cursor.Second)
+	}
+	if err != nil || cursor.Ordinal > 1 {
+		writeError(w, 400, "invalid import cursor")
 		return
 	}
+	limit := boundedLimit(r.URL.Query().Get("limit"), 10, 25)
+	ids, err := s.activeImportJobs(r.Context(), identity.ID, targetVersionPublicID, currentClaims(r).Subject, source, cursor.First, after, cursor.Ordinal == 1, limit+1)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to inspect active import jobs")
+		writeError(w, 500, "Failed to inspect active import jobs")
 		return
 	}
-	job, err := s.modExportJobByIDForCreator(r.Context(), jobID, identity.ID, currentClaims(r).Subject)
+	more := len(ids) > limit
+	next := ""
+	if more {
+		ids = ids[:limit]
+		last := ids[limit-1]
+		cursor.First = last.ID
+		cursor.Second = last.CreatedAt.UTC().Format(time.RFC3339Nano)
+		cursor.Ordinal = 0
+		if last.Pending {
+			cursor.Ordinal = 1
+		}
+		next = encodeModExportPageCursor(cursor)
+	}
+	jobs := make([]modExportJobResponse, 0, len(ids))
+	for _, row := range ids {
+		job, err := s.modExportJobByIDForCreator(r.Context(), row.ID, identity.ID, currentClaims(r).Subject)
+		if err != nil {
+			writeError(w, 500, "Failed to read the active import job")
+			return
+		}
+		jobs = append(jobs, job)
+	}
+	var first any
+	// Keep the single-job ZIP field source-specific for existing clients.
+	for _, job := range jobs {
+		if source != "" || job.Source == "mcmods_exporter" || strings.Contains(r.URL.Path, "/catalog-imports/") {
+			first = job
+			break
+		}
+	}
+	writeJSON(w, 200, map[string]any{"job": first, "jobs": jobs, "hasMore": more, "nextCursor": next})
+}
+func (s *Server) activeModExportJobID(ctx context.Context, modID int64, version string, actor int64) (string, error) {
+	ids, err := s.activeImportJobs(ctx, modID, version, actor, "", "", time.Time{}, false, 1)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to read the active import job")
-		return
+		return "", err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"job": job})
+	if len(ids) == 0 {
+		return "", pgx.ErrNoRows
+	}
+	return ids[0].ID, nil
 }
 
-func (s *Server) activeModExportJobID(ctx context.Context, modID int64, targetVersionPublicID string, creatorID int64) (string, error) {
-	var jobID string
-	err := s.db.QueryRow(ctx, `select job.id
-		from catalog_import_jobs job
-		join catalog_import_packages package on package.id=job.package_id
-		join oss_files source on source.id=package.archive_file_id
-		join mod_content_versions version on version.id=job.target_version_id
-		where job.mod_id=$1 and version.public_id=$2 and version.status='active'
-		  and job.created_by=$3
-		  and source.source='mcmods_exporter'
-		  and job.status in ('queued','validating','confirmation_required','importing')
-		order by job.created_at desc,job.id desc limit 1`,
-		modID, targetVersionPublicID, creatorID).Scan(&jobID)
-	return jobID, err
+type activeImportRow struct {
+	ID        string
+	CreatedAt time.Time
+	Pending   bool
+}
+
+// Store the complete ordering key in the cursor. Finishing the last job of a
+// page before the next request must not hide the remaining older jobs.
+func (s *Server) activeImportJobs(ctx context.Context, modID int64, version string, actor int64, source, afterID string, after time.Time, pending bool, limit int) ([]activeImportRow, error) {
+	rows, err := s.db.Query(ctx, `select job.id,job.created_at,job.status='confirmation_required' pending
+        from catalog_import_jobs job join catalog_import_packages package on package.id=job.package_id
+        join oss_files source on source.id=package.archive_file_id
+        join mod_content_versions version on version.id=job.target_version_id and version.mod_id=job.mod_id
+        where job.mod_id=$1 and version.public_id=$2 and version.status='active' and job.created_by=$3
+          and ($4='' or source.source=$4)
+          and (job.status in ('queued','validating','importing') or job.status='confirmation_required' and job.confirmation_expires_at>now())
+          and ($5='' or (job.status='confirmation_required',job.created_at,job.id)<($6::boolean,$7::timestamptz,$5))
+        order by pending desc,job.created_at desc,job.id desc limit $8`, modID, version, actor, source, afterID, pending, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[activeImportRow])
 }
 
 func (s *Server) retryModExportJob(w http.ResponseWriter, r *http.Request) {
@@ -620,6 +689,9 @@ func (s *Server) cancelModExportJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "取消导入任务失败")
 		return
 	}
+	if src := takeCatalogSource(jobID); src != nil {
+		src.close()
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
 }
 
@@ -633,6 +705,7 @@ func (s *Server) modExportJobByIDForCreator(ctx context.Context, jobID string, m
 
 func (s *Server) modExportJobByIDWithCreator(ctx context.Context, jobID string, modID int64, creatorID *int64) (modExportJobResponse, error) {
 	var result modExportJobResponse
+	var expired bool
 	var detail []byte
 	var configuredMODIDs []string
 	var detectedMODIDs []byte
@@ -642,14 +715,35 @@ func (s *Server) modExportJobByIDWithCreator(ctx context.Context, jobID string, 
 		 j.configured_modids,j.detected_modids,j.primary_detected_modid,j.modid_confirmation_required,j.modid_analysis_hash,
 		 j.status in ('validating','importing') and coalesce(j.heartbeat_at,j.updated_at)<now()-$4::interval,
 		 exists(select 1 from catalog_import_revisions r where r.job_id=j.id and r.status in ('ready','partial') and not r.is_active)
-		 from catalog_import_jobs j join mods m on m.id=j.mod_id
+		 ,source.source,j.confirmation_expires_at,coalesce(j.status='confirmation_required' and j.confirmation_expires_at<=now(),false),`+importReviewStateSQL+`
+ from catalog_import_jobs j join mods m on m.id=j.mod_id
+ join catalog_import_packages package on package.id=j.package_id
+ join oss_files source on source.id=package.archive_file_id
 		 join mod_content_versions version on version.id=j.target_version_id
 		 where j.id=$1 and j.mod_id=$2 and ($3::bigint is null or j.created_by=$3)`,
 		jobID, modID, creatorID, pgInterval(modExportStaleAfter),
 	).Scan(&result.ID, &result.ModSiteID, &result.PackageID, &result.TargetVersionPublicID, &result.OverwriteExistingImportData, &result.Status, &result.Progress, &result.CurrentStage, &result.ErrorCode, &detail, &result.CreatedAt, &result.UpdatedAt,
-		&configuredMODIDs, &detectedMODIDs, &result.PrimaryDetectedModID, &result.MODIDConfirmationRequired, &result.MODIDAnalysisHash, &result.stalled, &result.ReviewRequired)
+		&configuredMODIDs, &detectedMODIDs, &result.PrimaryDetectedModID, &result.MODIDConfirmationRequired, &result.MODIDAnalysisHash, &result.stalled, &result.ReviewRequired, &result.Source, &result.ConfirmationExpiresAt, &expired, &result.ReviewStatus)
 	if err != nil {
 		return result, err
+	}
+	if expired {
+		result.Status, result.CurrentStage, result.ErrorCode = "failed", "confirmation_expired", "modid_confirmation_expired"
+		result.MODIDConfirmationRequired = false
+	}
+	result.Actions = []string{}
+	switch result.Status {
+	case "queued", "validating", "importing":
+		result.Actions = append(result.Actions, "cancel")
+		if result.stalled {
+			result.Actions = append(result.Actions, "retry")
+		}
+	case "confirmation_required":
+		result.Actions = []string{"confirm", "cancel"}
+	case "failed", "cancelled":
+		if !strings.HasSuffix(result.ErrorCode, "_reupload_required") {
+			result.Actions = []string{"retry"}
+		}
 	}
 	result.ConfiguredModIDs = configuredMODIDs
 	if result.ConfiguredModIDs == nil {
@@ -693,61 +787,27 @@ func (s *Server) requireModEditor(w http.ResponseWriter, r *http.Request) (modId
 }
 
 func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resultErr error) {
+	return s.executeCatalogImport(ctx, jobID, s.runExporter)
+}
+func (s *Server) runExporter(ctx context.Context, jobID, runToken string) error {
 	importStarted := time.Now()
-	runToken, err := s.claimModExportJob(ctx, jobID)
-	if errors.Is(err, errModExportLeaseLost) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	ctx, stopHeartbeat := s.startModExportHeartbeat(ctx, jobID, runToken)
 	var packageID string
 	var modID int64
-	defer func() {
-		stopHeartbeat()
-		if resultErr == nil {
-			return
-		}
-		cleanupContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if cleanupErr := s.cleanupModExportStaging(cleanupContext, jobID, runToken); cleanupErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("compensate catalog import artifacts: %w", cleanupErr))
-		}
-		cancel()
-		if errors.Is(resultErr, errModExportLeaseLost) || errors.Is(context.Cause(ctx), errModExportLeaseLost) {
-			return
-		}
-		policyContext, stopPolicy := context.WithTimeout(context.Background(), 30*time.Second)
-		cancelled, policyErr := s.enforceCatalogImportExecutionPolicy(policyContext, jobID, runToken)
-		stopPolicy()
-		if policyErr == nil && cancelled {
-			resultErr = nil
-			return
-		}
-		if err := s.failModExportJob(jobID, runToken, "import_failed", resultErr); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("persist failed import result: %w", err))
-		}
-	}()
-
+	var err error
 	var expectedHash, objectKey, archiveName, uniqueID, targetVersionPublicID string
 	var targetVersionID int64
 	var overwriteExistingImportData bool
-	var sourceFileID, createdBy int64
+	var sourceFileID, createdBy, archiveSize int64
 	err = s.db.QueryRow(
 		ctx,
-		`select j.package_id,j.mod_id,coalesce(j.created_by,0),j.target_version_id,version.public_id,j.overwrite_existing,p.sha256,coalesce(f.id,0),coalesce(f.object_key,''),p.archive_name,m.project_code
+		`select j.package_id,j.mod_id,coalesce(j.created_by,0),j.target_version_id,version.public_id,j.overwrite_existing,p.sha256,coalesce(f.id,0),coalesce(f.object_key,''),p.archive_name,m.project_code,f.size_bytes
 		 from catalog_import_jobs j join catalog_import_packages p on p.id=j.package_id join mods m on m.id=j.mod_id
 		 join mod_content_versions version on version.id=j.target_version_id
 		 left join oss_files f on f.id=p.archive_file_id where j.id=$1`,
 		jobID,
-	).Scan(&packageID, &modID, &createdBy, &targetVersionID, &targetVersionPublicID, &overwriteExistingImportData, &expectedHash, &sourceFileID, &objectKey, &archiveName, &uniqueID)
+	).Scan(&packageID, &modID, &createdBy, &targetVersionID, &targetVersionPublicID, &overwriteExistingImportData, &expectedHash, &sourceFileID, &objectKey, &archiveName, &uniqueID, &archiveSize)
 	if err != nil {
 		return err
-	}
-	if cancelled, policyErr := s.enforceCatalogImportExecutionPolicy(ctx, jobID, runToken); policyErr != nil {
-		return policyErr
-	} else if cancelled {
-		return nil
 	}
 	if objectKey == "" {
 		return catalogImportInputMessage("export archive is unavailable")
@@ -756,52 +816,15 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 	if err != nil {
 		return err
 	}
-	root, release, err := reserveTemp(maxOSSUploadBytes + 1)
+	archive, err := s.openCatalogSource(ctx, jobID, client, cfg.Bucket, objectKey, packageID, sourceFileID, expectedHash, archiveSize, maxOSSUploadBytes)
 	if err != nil {
 		return err
 	}
-	defer release()
-	temporary, err := os.CreateTemp(root, "mcmods-export-*.zip")
+	defer archive.close()
+	reader, err := zip.NewReader(archive.file, archive.size)
 	if err != nil {
-		return err
-	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
-	defer temporary.Close()
-	getResult, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
-	if err != nil {
-		return errors.Join(fmt.Errorf("download export archive: %w", err), temporary.Close())
-	}
-	hasher := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(temporary, hasher), io.LimitReader(getResult.Body, maxOSSUploadBytes+1))
-	bodyCloseErr := getResult.Body.Close()
-	closeErr := temporary.Close()
-	if copyErr != nil {
-		return errors.Join(copyErr, bodyCloseErr, closeErr)
-	}
-	if bodyCloseErr != nil {
-		return errors.Join(bodyCloseErr, closeErr)
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if written > maxOSSUploadBytes {
-		return catalogImportInputMessage("export archive exceeds size limit")
-	}
-	if hex.EncodeToString(hasher.Sum(nil)) != expectedHash {
-		return catalogImportInputMessage("export archive SHA-256 mismatch")
-	}
-	if err = markCatalogImportPackageContentVerified(ctx, s.db, packageID, sourceFileID, expectedHash); err != nil {
-		return err
-	}
-	reader, err := zip.OpenReader(temporaryPath)
-	if err != nil {
-		if !errors.Is(err, zip.ErrFormat) {
-			return err
-		}
 		return withCatalogImportHint(err, "Check that the uploaded file is a complete ZIP archive.")
 	}
-	defer reader.Close()
 	files, err := validateExportZIP(reader.File)
 	if err != nil {
 		return withCatalogImportHint(err, "Check the ZIP member paths, entry counts, sizes and compression limits.")
@@ -845,7 +868,7 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 		return withCatalogImportHint(err, "Check the schema, environment and capability declarations in "+modExportCapabilitiesPath+".")
 	}
 	partial := manifest.ErrorCount > 0
-	translationValuesSkipped := 0
+
 	failedStageCount := 0
 	for _, stage := range manifest.Stages {
 		if stage.Status == "failed" {
@@ -865,22 +888,26 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 	}
 	minimizeExportManifest(&manifest)
 	manifestJSON, _ := json.Marshal(manifest)
-	// Validate asset purposes before creating revisions or derived artifacts.
-	// Source ZIP ownership is independent from permission to publish its bytes.
-	assetPlan, err := buildExportAssetPlan(files)
-	if err != nil {
-		return err
-	}
 	namespaces := normalizeExportNamespaces(manifest.Configuration.Namespaces)
 	if len(namespaces) == 0 {
 		return catalogImportInputMessage("manifest contains no valid namespace")
 	}
-	paused, err := s.pauseCatalogImportForMODIDConfirmation(ctx, jobID, runToken, modID, expectedHash, importNamespaceCounts(namespaces))
+	inventory, err := archive.inventory(ctx, manifest, files)
+	if err != nil {
+		return err
+	}
+	partial = partial || inventory.partial
+	paused, err := s.pauseCatalogImportForMODIDConfirmation(ctx, jobID, runToken, modID, expectedHash, inventory.counts)
 	if err != nil {
 		return err
 	}
 	if paused {
+		archive.hold(jobID)
 		return nil
+	}
+	assetPlan, err := planExportConsumption(files, inventory.fallback, false)
+	if err != nil {
+		return err
 	}
 	if err = s.updateModExportJob(ctx, jobID, runToken, "importing", 20, "database"); err != nil {
 		return err
@@ -910,32 +937,10 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 		Manifest: manifestJSON, Namespaces: namespaces, Profile: manifest.Configuration.Profile,
 	}
 	err = s.startCatalogImportStaging(ctx, jobID, runToken, metadata, func(tx pgx.Tx) error {
-		for _, namespace := range namespaces {
-			lockKey := fmt.Sprintf("mod-export:%d:%s:%s:%s", modID, manifest.MinecraftVersion, loader, namespace)
-			if _, lockErr := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1,0))`, lockKey); lockErr != nil {
-				return lockErr
-			}
-			revisionID := newExportID()
-			var revisionNo int64
-			if queryErr := tx.QueryRow(
-				ctx,
-				`select coalesce(max(revision_no),0)+1 from catalog_import_revisions where mod_id=$1 and target_version_id=$2 and source_namespace=$3`,
-				modID, targetVersionID, namespace,
-			).Scan(&revisionNo); queryErr != nil {
-				return queryErr
-			}
-			_, insertErr := tx.Exec(
-				ctx,
-				`insert into catalog_import_revisions(id,mod_id,package_id,job_id,target_version_id,revision_no,minecraft_version,loader,exporter_version,source_namespace,source_metadata,import_run_token)
-				 values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12)`,
-				revisionID, modID, packageID, jobID, targetVersionID, revisionNo, manifest.MinecraftVersion, loader, manifest.ExporterVersion, namespace, string(manifestJSON), runToken,
-			)
-			if insertErr != nil {
-				return insertErr
-			}
-			revisions[namespace] = revisionID
+		if err := allocateImportRevisions(ctx, tx, modID, targetVersionID, packageID, jobID, runToken, "mcmods_exporter", metadata, inventory.complete, revisions); err != nil {
+			return err
 		}
-		return importExportCapabilities(ctx, tx, revisions, capabilities)
+		return importExportCapabilities(ctx, tx, packageID, capabilities, manifest)
 	})
 	if err != nil {
 		return err
@@ -948,52 +953,52 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 		return fmt.Errorf("load Mod ID aliases: %w", err)
 	}
 
-	fileNames := make([]string, 0, len(files))
-	for name := range files {
-		if name != "manifest.json" {
-			fileNames = append(fileNames, name)
-		}
-	}
-	sort.Strings(fileNames)
 	writeBatch := newModExportWriteBatch()
-	uploadContext, cancelUploads := context.WithCancel(ctx)
-	pngPool := newModExportPNGUploadPool(uploadContext, client, cfg.Bucket)
-	pngPool.uploadGuard = s.catalogImportUploadGuard(jobID, runToken)
-	defer func() {
-		cancelUploads()
-		_ = pngPool.wait()
-	}()
-	pngMedia := make([]modExportPNGMedia, 0)
-	localeBundles := make([]modExportLocaleBundleMedia, 0)
-	scheduledObjects := make(map[string]struct{})
-	artifactFileIDs := make(map[string]int64)
-	textAssetCount := 0
-	binaryAssetCount := 0
-	supportedTranslations := make(map[string]map[string]string, len(exportContentLocaleByCode))
-	flushWriteBatch := func() error {
-		if writeBatch.onStage != nil {
-			for _, pending := range []struct {
-				stage string
-				count int
-			}{
-				{"recipes", len(writeBatch.recipes)},
-				{"recipe_bindings", len(writeBatch.recipeBindings)},
-				{"recipe_candidates", len(writeBatch.recipeCandidates)},
-			} {
-				if pending.count > 0 {
-					if reportErr := writeBatch.onStage(pending.stage); reportErr != nil {
-						return reportErr
-					}
-				}
-			}
-		}
-		return s.runCatalogImportStagingTransaction(ctx, jobID, runToken, func(tx pgx.Tx) error {
-			observer := writeBatch.onStage
-			writeBatch.onStage = nil
-			defer func() { writeBatch.onStage = observer }()
-			return writeBatch.flush(ctx, tx)
-		})
+	stage := exportStage{jobID: jobID, token: runToken, files: files, revisions: revisions, plan: assetPlan, resolver: resourceResolver, batch: writeBatch}
+	if err = s.stageExportRecipes(ctx, stage, packageID, recipeScope); err != nil {
+		return err
 	}
+	var stats exportAssetStats
+	if err = s.stageExportAssets(ctx, stage, recipeScope.backgroundOwners(), cfg, client, createdBy, uniqueID, &stats); err != nil {
+		return err
+	}
+	partial = partial || stats.skipped > 0
+	if err = s.updateModExportJob(ctx, jobID, runToken, "importing", 96, "finalizing"); err != nil {
+		return err
+	}
+
+	jobStatus := "ready"
+	if partial {
+		jobStatus = "partial"
+	}
+	jobDetail, _ := json.Marshal(map[string]int{
+		"translationValuesSkipped": stats.skipped,
+		"manifestErrors":           manifest.ErrorCount,
+		"failedStages":             failedStageCount,
+		"degradedCapabilities":     degradedCapabilityCount,
+		"unavailableCapabilities":  unavailableCapabilityCount,
+	})
+	logMessage := fmt.Sprintf("files=%d text_assets=%d png_assets=%d peak_recipe_rows=%d peak_recipe_bytes=%d duration=%s", stats.files, stats.text, stats.png, writeBatch.peakRows, writeBatch.peakBytes, time.Since(importStarted).Round(time.Millisecond))
+	return s.finishCatalogImport(ctx, jobID, runToken, packageID, sourceFileID, targetVersionID, createdBy, overwriteExistingImportData, sortedExportRevisionIDs(revisions), jobStatus, jobDetail, logMessage)
+}
+
+type exportStage struct {
+	jobID, token string
+	files        map[string]*zip.File
+	revisions    map[string]string
+	plan         exportAssetPlan
+	resolver     catalogResourceIdentityResolver
+	batch        *modExportWriteBatch
+}
+type exportAssetStats struct{ files, text, png, skipped int }
+
+func (s *Server) stageExportRecipes(ctx context.Context, stage exportStage, packageID string, recipeScope *exportRecipeImportScope) error {
+	var err error
+	jobID, runToken, writeBatch, resourceResolver, files, assetPlan := stage.jobID, stage.token, stage.batch, stage.resolver, stage.files, stage.plan
+	flushWriteBatch := func() error {
+		return s.runCatalogImportStagingTransaction(ctx, jobID, runToken, func(tx pgx.Tx) error { return writeBatch.flush(ctx, tx) })
+	}
+	writeBatch.drain = flushWriteBatch
 	baseRecipeFile := files["recipes/recipes.json"]
 	if baseRecipeFile == nil {
 		return catalogImportInputMessage("export package is missing recipes/recipes.json")
@@ -1031,16 +1036,11 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 	if err = s.updateModExportJob(ctx, jobID, runToken, "importing", 36, "database_flush"); err != nil {
 		return err
 	}
-	writeBatch.onStage = func(stage string) error {
-		progress := map[string]int{
-			"recipes":           42,
-			"recipe_bindings":   54,
-			"recipe_candidates": 64,
-		}[stage]
-		if progress == 0 {
-			return nil
+	writeBatch.drain = func() error {
+		if err := flushWriteBatch(); err != nil {
+			return err
 		}
-		return s.updateModExportJob(ctx, jobID, runToken, "importing", progress, "database_flush")
+		return s.updateModExportJob(ctx, jobID, runToken, "importing", 36+min(30, 30*writeBatch.recipeCount/max(1, len(recipeScope.indexed))), "recipe_candidates")
 	}
 	if err = processExportRecipeJSONFiles(ctx, files, "recipes/jei/recipes/", decodeExportJEIRecipeCollection,
 		func(name string, document exportJEIRecipeCollection) error {
@@ -1057,15 +1057,75 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 	if err = flushWriteBatch(); err != nil {
 		return err
 	}
-	writeBatch.onStage = nil
+	if err = recipeScope.checkComplete(assetPlan); err != nil {
+		return err
+	}
+	writeBatch.drain = nil
+	return nil
+}
+
+type uploadIdentity struct {
+	digest, mime  string
+	size          int64
+	width, height int
+}
+
+func scheduleExportUpload(seen map[string]uploadIdentity, pending *[]modExportUploadAsset, item modExportUploadAsset) error {
+	identity := uploadIdentity{item.Digest, item.ContentType, item.ByteLength, item.Width, item.Height}
+	if previous, ok := seen[item.ObjectKey]; ok {
+		if previous != identity {
+			return errCatalogImportArtifactState
+		}
+		return nil
+	}
+	seen[item.ObjectKey] = identity
+	*pending = append(*pending, item)
+	return nil
+}
+func (s *Server) stageExportAssets(ctx context.Context, stage exportStage, backgrounds map[string][]string, cfg ossConfigPayload, client *aliyunoss.Client, createdBy int64, uniqueID string, stats *exportAssetStats) (resultErr error) {
+	var err error
+	jobID, runToken, writeBatch, resourceResolver, files, assetPlan, revisions := stage.jobID, stage.token, stage.batch, stage.resolver, stage.files, stage.plan, stage.revisions
+	fileNames := make([]string, 0, len(files))
+	for name := range files {
+		if name != "manifest.json" {
+			fileNames = append(fileNames, name)
+		}
+	}
+	sort.Strings(fileNames)
+
+	uploadContext, cancelUploads := context.WithCancel(ctx)
+	pngPool := newModExportPNGUploadPool(uploadContext, client, cfg.Bucket)
+	pngPool.uploadGuard = s.catalogImportUploadGuard(jobID, runToken)
+	defer func() {
+		cause := context.Cause(pngPool.ctx)
+		cancelUploads()
+		_ = pngPool.wait()
+		if cause != nil {
+			resultErr = cause
+		}
+	}()
+	pngMedia := make([]modExportPNGMedia, 0)
+	localeBundles := make([]modExportLocaleBundleMedia, 0)
+	scheduledObjects := make(map[string]uploadIdentity)
+	artifactFileIDs := make(map[string]int64)
+	textAssetCount := 0
+	supportedTranslations := make(map[string]map[string]string, len(exportContentLocaleByCode))
+	flushWriteBatch := func() error {
+		return s.runCatalogImportStagingTransaction(ctx, jobID, runToken, func(tx pgx.Tx) error { return writeBatch.flush(ctx, tx) })
+	}
+	writeBatch.drain = flushWriteBatch
 	if err = s.updateModExportJob(ctx, jobID, runToken, "importing", 70, "assets"); err != nil {
 		return err
 	}
-	assetFileNames := exportAssetFileNames(fileNames, files)
+	graph := newExportResourcePathIndex(files, revisions)
+	assetFileNames := exportAssetFileNames(fileNames, files, assetPlan)
 	processedFiles := 0
 	for start := 0; start < len(assetFileNames); {
+		if cause := context.Cause(pngPool.ctx); cause != nil {
+			return cause
+		}
 		end := exportReadBatchEnd(assetFileNames, files, start)
-		loadedFiles, readErr := readExportZIPFiles(ctx, files, assetFileNames[start:end])
+		loadedFiles, readErr := readExportZIPFiles(pngPool.ctx, files, assetFileNames[start:end])
 		if readErr != nil {
 			return readErr
 		}
@@ -1090,12 +1150,11 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 				}
 				for _, bundle := range bundles {
 					localeBundles = append(localeBundles, bundle)
-					if _, scheduled := scheduledObjects[bundle.ObjectKey]; !scheduled {
-						scheduledObjects[bundle.ObjectKey] = struct{}{}
-						pendingUploads = append(pendingUploads, modExportUploadAsset{
-							ObjectKey: bundle.ObjectKey, Original: bundle.Original, Digest: bundle.Digest,
-							ContentType: bundle.ContentType, ByteLength: bundle.ByteLength, Data: compressed,
-						})
+					if err = scheduleExportUpload(scheduledObjects, &pendingUploads, modExportUploadAsset{
+						ObjectKey: bundle.ObjectKey, Original: bundle.Original, Digest: bundle.Digest,
+						ContentType: bundle.ContentType, ByteLength: bundle.ByteLength, Data: compressed,
+					}); err != nil {
+						return err
 					}
 				}
 			case isExportRegistryFile(loaded.Name):
@@ -1139,8 +1198,8 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 			}
 		}
 		if batchSkippedTranslations > 0 {
-			partial = true
-			translationValuesSkipped += batchSkippedTranslations
+
+			stats.skipped += batchSkippedTranslations
 		}
 
 		for _, loaded := range loadedFiles {
@@ -1150,21 +1209,6 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 				continue
 			}
 			if name == "tags/tags.json" {
-				continue
-			}
-			if name == modExportCapabilitiesPath {
-				// Publish the validated capability projection, never its raw extras.
-				projected := make([]json.RawMessage, 0, len(capabilities))
-				for _, capability := range capabilities {
-					projected = append(projected, capability.Data)
-				}
-				data, _ = json.Marshal(map[string]any{"schema_version": modExportCapabilitySchema, "minecraft_version": manifest.MinecraftVersion, "loader": manifest.Loader, "format_contract": manifest.SchemaVersion, "capabilities": projected})
-				for _, revisionID := range revisions {
-					if err = queueExportTextAsset(writeBatch, revisionID, name, data); err != nil {
-						return err
-					}
-					textAssetCount++
-				}
 				continue
 			}
 			extension := strings.ToLower(path.Ext(name))
@@ -1195,8 +1239,12 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 				continue
 			}
 			revisionID := exportRevisionForPath(revisions, name)
+			owners := backgrounds[name]
+			if len(owners) > 0 {
+				revisionID = owners[0]
+			}
 			if revisionID == "" {
-				continue
+				return exportAssetRegistrationError("unowned_asset", name)
 			}
 			switch extension {
 			case ".png":
@@ -1209,12 +1257,16 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 					return err
 				}
 				pngMedia = append(pngMedia, media)
-				if _, scheduled := scheduledObjects[media.ObjectKey]; !scheduled {
-					scheduledObjects[media.ObjectKey] = struct{}{}
-					pendingUploads = append(pendingUploads, modExportUploadAsset{
-						ObjectKey: media.ObjectKey, Original: media.Original, Digest: media.Digest,
-						ContentType: "image/png", Width: media.Width, Height: media.Height, ByteLength: media.ByteLength, Data: data,
-					})
+				for i := 1; i < len(owners); i++ {
+					alias := media
+					alias.RevisionID = owners[i]
+					pngMedia = append(pngMedia, alias)
+				}
+				if err = scheduleExportUpload(scheduledObjects, &pendingUploads, modExportUploadAsset{
+					ObjectKey: media.ObjectKey, Original: media.Original, Digest: media.Digest,
+					ContentType: "image/png", Width: media.Width, Height: media.Height, ByteLength: media.ByteLength, Data: data,
+				}); err != nil {
+					return err
 				}
 			case ".json", ".obj", ".mtl", ".snbt", ".mcmeta":
 				if int64(len(data)) > maxExportJSONSize && extension == ".json" {
@@ -1224,6 +1276,11 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 					data, err = projectExportAsset(name, data, assetPlan[name])
 					if err != nil {
 						return err
+					}
+					if assetPlan[name] == exportAssetModel || assetPlan[name] == exportAssetBlockstate {
+						if err = graph.record(name, data); err != nil {
+							return err
+						}
 					}
 					if err = queueExportTextAsset(writeBatch, revisionID, name, data); err != nil {
 						return err
@@ -1238,8 +1295,11 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 			}
 		}
 		if len(pendingUploads) > 0 {
+			if cause := context.Cause(pngPool.ctx); cause != nil {
+				return cause
+			}
 			registered, registerErr := s.registerCatalogImportArtifacts(
-				ctx, jobID, runToken, cfg, createdBy, "mcmods_exporter", pendingUploads,
+				pngPool.ctx, jobID, runToken, cfg, createdBy, "mcmods_exporter", pendingUploads,
 			)
 			if registerErr != nil {
 				return registerErr
@@ -1248,6 +1308,9 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 				artifactFileIDs[objectKey] = fileID
 			}
 			for _, upload := range pendingUploads {
+				if cause := context.Cause(pngPool.ctx); cause != nil {
+					return cause
+				}
 				if upload.Reused {
 					continue
 				}
@@ -1274,6 +1337,16 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 	if err = pngPool.wait(); err != nil {
 		return err
 	}
+
+	stats.files, stats.text, stats.png = len(assetFileNames), textAssetCount, len(pngMedia)
+	if err = s.persistExportMedia(ctx, stage, pngMedia, localeBundles, artifactFileIDs, supportedTranslations); err != nil {
+		return err
+	}
+	return s.stageImportModels(ctx, jobID, runToken, files, resourceResolver, revisions, graph)
+}
+func (s *Server) persistExportMedia(ctx context.Context, stage exportStage, pngMedia []modExportPNGMedia, localeBundles []modExportLocaleBundleMedia, artifactFileIDs map[string]int64, supportedTranslations map[string]map[string]string) error {
+	var err error
+	jobID, runToken, resourceResolver := stage.jobID, stage.token, stage.resolver
 	if err = bindCatalogImportArtifactFileIDs(pngMedia, localeBundles, artifactFileIDs); err != nil {
 		return err
 	}
@@ -1294,86 +1367,6 @@ func (s *Server) importMCModsExportJob(ctx context.Context, jobID string) (resul
 		return importExportIconCatalogResources(ctx, tx, resourceResolver, pngMedia, supportedTranslations)
 	}); err != nil {
 		return fmt.Errorf("import normalized icon catalogs: %w", err)
-	}
-	blockBindings, err := deriveModExportBlockBindings(files, resourceResolver, revisions)
-	if err != nil {
-		return err
-	}
-	blockEntityModels, err := deriveModExportBlockEntityModels(files, resourceResolver, revisions)
-	if err != nil {
-		return err
-	}
-	if err = s.updateModExportJob(ctx, jobID, runToken, "importing", 96, "finalizing"); err != nil {
-		return err
-	}
-
-	jobStatus := "ready"
-	if partial {
-		jobStatus = "partial"
-	}
-	jobDetail, _ := json.Marshal(map[string]int{
-		"translationValuesSkipped": translationValuesSkipped,
-		"manifestErrors":           manifest.ErrorCount,
-		"failedStages":             failedStageCount,
-		"degradedCapabilities":     degradedCapabilityCount,
-		"unavailableCapabilities":  unavailableCapabilityCount,
-	})
-	revisionIDs := make([]string, 0, len(revisions))
-	for _, revisionID := range revisions {
-		revisionIDs = append(revisionIDs, revisionID)
-	}
-	sort.Strings(revisionIDs)
-	err = s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
-		canActivate, policyErr := catalogImportEligibilityTx(ctx, tx, jobID, runToken)
-		if policyErr != nil {
-			return policyErr
-		}
-		if lockErr := lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); lockErr != nil {
-			return lockErr
-		}
-		if modelErr := persistModExportBlockEntityModels(ctx, tx, blockEntityModels); modelErr != nil {
-			return modelErr
-		}
-		if bindingErr := persistModExportBlockBindings(ctx, tx, blockBindings); bindingErr != nil {
-			return bindingErr
-		}
-		if err := finishStagedCatalogRevisionsTx(ctx, tx, jobID, runToken, jobStatus, revisionIDs); err != nil {
-			return err
-		}
-		if canActivate {
-			if err := publishCatalogRevisionsTx(ctx, tx, revisionIDs, targetVersionID, overwriteExistingImportData, createdBy); err != nil {
-				return err
-			}
-		}
-		if statsErr := refreshModExportRevisionStats(ctx, tx, revisionIDs); statsErr != nil {
-			return statsErr
-		}
-		if artifactErr := activateCatalogImportArtifactsTx(ctx, tx, jobID, runToken); artifactErr != nil {
-			return artifactErr
-		}
-		if _, logErr := tx.Exec(ctx, `insert into catalog_import_job_logs(job_id,level,stage,message) values($1,'info','performance',$2)`, jobID, fmt.Sprintf("files=%d text_assets=%d binary_assets=%d png_assets=%d duration=%s", len(fileNames), textAssetCount, binaryAssetCount, len(pngMedia), time.Since(importStarted).Round(time.Millisecond))); logErr != nil {
-			return logErr
-		}
-		tag, updateErr := tx.Exec(ctx, `update catalog_import_jobs set status=$3,progress=100,current_stage=case when $4 then 'complete' else 'review' end,error_detail=$5::jsonb,finished_at=now(),heartbeat_at=now(),updated_at=now(),run_token='' where id=$1 and run_token=$2`, jobID, runToken, jobStatus, canActivate, string(jobDetail))
-		if updateErr != nil {
-			return updateErr
-		}
-		if tag.RowsAffected() == 0 {
-			return errModExportLeaseLost
-		}
-		if _, updateErr = tx.Exec(ctx, `update catalog_import_packages set imported_at=now() where id=$1`, packageID); updateErr != nil {
-			return updateErr
-		}
-		if err := s.tombstoneOSSFileTx(ctx, tx, sourceFileID, "mod-export-import-consumed"); err != nil {
-			return err
-		}
-		return enqueueModExportResultTx(ctx, tx, jobID, jobStatus, "")
-	})
-	if errors.Is(err, errCatalogImportPolicyCancel) {
-		return s.cancelCatalogImportForPolicy(ctx, jobID, runToken, err)
-	}
-	if err != nil {
-		return err
 	}
 	return nil
 }

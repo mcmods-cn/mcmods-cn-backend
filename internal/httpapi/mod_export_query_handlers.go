@@ -227,25 +227,13 @@ func (s *Server) modExportRegistryEntries(w http.ResponseWriter, r *http.Request
 	limit := boundedLimit(r.URL.Query().Get("limit"), 80, 100)
 	offset := boundedOffset(r.URL.Query().Get("offset"))
 	summaryOnly := r.URL.Query().Get("summary") == "1"
-	var total int
-	err := s.db.QueryRow(r.Context(), `
-		select count(*)::int
-		from resource_import_snapshots snapshot
-		join game_resources resource on resource.entity_id=snapshot.resource_id
-		where snapshot.revision_id=$1 and snapshot.registry=any($2::text[])
-		  and ($3='' or resource.canonical_id ilike '%' || $3 || '%' or snapshot.names::text ilike '%' || $3 || '%')
-		  and (not $4 or snapshot.registry<>'items' or not exists(
-			select 1 from game_resource_asset_bindings binding
-			join resource_import_snapshots block_snapshot on block_snapshot.id=binding.snapshot_id
-			where binding.item_resource_id=resource.entity_id and block_snapshot.revision_id=snapshot.revision_id
-		  ))`,
-		revisionID, registries, query, canonicalItemsAndBlocks).Scan(&total)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to count registry entries")
+	if summaryOnly {
+		s.writeModExportRegistryEntrySummaries(w, r, revisionID, registries, query, locale, limit, offset, canonicalItemsAndBlocks)
 		return
 	}
-	if summaryOnly {
-		s.writeModExportRegistryEntrySummaries(w, r, revisionID, registries, query, locale, total, limit, offset, canonicalItemsAndBlocks)
+	total, err := s.countExportEntries(r.Context(), revisionID, registries, query, canonicalItemsAndBlocks)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to count registry entries")
 		return
 	}
 	rows, err := s.db.Query(r.Context(), `
@@ -304,9 +292,13 @@ func (s *Server) modExportRegistryEntries(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
 }
 
-func (s *Server) writeModExportRegistryEntrySummaries(w http.ResponseWriter, r *http.Request, revisionID string, registries []string, query, locale string, total, limit, offset int, canonicalItemsAndBlocks bool) {
-	cacheKey := fmt.Sprintf("export-registry-summary:v6:%s:%s:%s:%s:%d:%d:%t", revisionID, strings.Join(registries, ","), query, locale, limit, offset, canonicalItemsAndBlocks)
+func (s *Server) writeModExportRegistryEntrySummaries(w http.ResponseWriter, r *http.Request, revisionID string, registries []string, query, locale string, limit, offset int, canonicalItemsAndBlocks bool) {
+	cacheKey := fmt.Sprintf("export-registry-summary:v7:%s:%s:%s:%s:%d:%d:%t", revisionID, strings.Join(registries, ","), query, locale, limit, offset, canonicalItemsAndBlocks)
 	payload, err := s.cache.GetOrLoad(r.Context(), cacheKey, func(ctx context.Context) ([]byte, error) {
+		total, err := s.countExportEntries(ctx, revisionID, registries, query, canonicalItemsAndBlocks)
+		if err != nil {
+			return nil, err
+		}
 		rows, loadErr := s.db.Query(ctx, `select entity.public_id,resource.canonical_id,snapshot.registry,
 		resource.namespace,resource.resource_path,snapshot.translation_key,
 		snapshot.names,
@@ -347,17 +339,14 @@ func (s *Server) writeModExportRegistryEntrySummaries(w http.ResponseWriter, r *
 		if loadErr = rows.Err(); loadErr != nil {
 			return nil, loadErr
 		}
-		if loadErr = s.decorateExportTranslationNames(ctx, revisionID, locale, items); loadErr != nil {
-			return nil, loadErr
-		}
+
 		return json.Marshal(apiResponse{Data: map[string]any{"items": items, "total": total, "limit": limit, "offset": offset}})
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read registry entry summaries")
 		return
 	}
-	setPublicCacheControlIfAllowed(w, "public, max-age=60, stale-while-revalidate=120")
-	writeJSONBytes(w, http.StatusOK, payload)
+	s.writeTranslatedExportPage(w, r, revisionID, locale, payload)
 }
 
 func (s *Server) modExportDocumentEntries(w http.ResponseWriter, r *http.Request) {
@@ -375,7 +364,7 @@ func (s *Server) modExportDocumentEntries(w http.ResponseWriter, r *http.Request
 	limit := boundedLimit(r.URL.Query().Get("limit"), 80, 100)
 	offset := boundedOffset(r.URL.Query().Get("offset"))
 	summaryOnly := r.URL.Query().Get("summary") == "1"
-	cacheKey := fmt.Sprintf("export-document:v10:%s:%s:%s:%s:%d:%d:%t", revisionID, kind, query, locale, limit, offset, summaryOnly)
+	cacheKey := fmt.Sprintf("export-document:v11:%s:%s:%s:%s:%d:%d:%t", revisionID, kind, query, locale, limit, offset, summaryOnly)
 	payload, err := s.cache.GetOrLoad(r.Context(), cacheKey, func(ctx context.Context) ([]byte, error) {
 		var total int
 		if loadErr := s.db.QueryRow(ctx, `select count(*)::int
@@ -435,9 +424,7 @@ func (s *Server) modExportDocumentEntries(w http.ResponseWriter, r *http.Request
 		if loadErr = rows.Err(); loadErr != nil {
 			return nil, loadErr
 		}
-		if loadErr = s.decorateExportTranslationNames(ctx, revisionID, locale, items); loadErr != nil {
-			return nil, loadErr
-		}
+
 		if kind == "loot_tables" {
 			if loadErr = s.decorateLootTableResources(ctx, revisionID, items, locale); loadErr != nil {
 				return nil, loadErr
@@ -452,8 +439,7 @@ func (s *Server) modExportDocumentEntries(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "failed to read document entry index")
 		return
 	}
-	setPublicCacheControlIfAllowed(w, "public, max-age=60, stale-while-revalidate=120")
-	writeJSONBytes(w, http.StatusOK, payload)
+	s.writeTranslatedExportPage(w, r, revisionID, locale, payload)
 }
 
 func isExportDocumentKind(value string) bool {
@@ -550,10 +536,12 @@ func (s *Server) modExportAssetContent(w http.ResponseWriter, r *http.Request) {
 	}
 	var contentType, text string
 	var jsonContent, binary []byte
-	err := s.db.QueryRow(r.Context(), `select content_type,coalesce(text_content,''),json_content::text from catalog_import_text_assets where revision_id=$1 and asset_path=$2`, revisionID, assetPath).Scan(&contentType, &text, &jsonContent)
+	err := s.db.QueryRow(r.Context(), `select content_type,coalesce(text_content,''),json_content::text from catalog_import_text_assets where revision_id=$1 and asset_path=$2
+ union all select 'application/json',p.capability_document,null from catalog_import_revisions r join catalog_import_packages p on p.id=r.package_id
+ where r.id=$1 and $2='compatibility/capabilities.json' and p.capability_document is not null`, revisionID, assetPath).Scan(&contentType, &text, &jsonContent)
 	if err == nil {
 		w.Header().Set("Content-Type", contentType)
-		setPublicCacheControlIfAllowed(w, "public, max-age=31536000, immutable")
+		setPublicCacheControlIfAllowed(w, "private, no-cache, must-revalidate")
 		if len(jsonContent) > 0 && string(jsonContent) != "null" {
 			_, _ = w.Write(jsonContent)
 		} else {
@@ -568,7 +556,7 @@ func (s *Server) modExportAssetContent(w http.ResponseWriter, r *http.Request) {
 	err = s.db.QueryRow(r.Context(), `select content_type,data from catalog_import_binary_assets where revision_id=$1 and asset_path=$2`, revisionID, assetPath).Scan(&contentType, &binary)
 	if err == nil {
 		w.Header().Set("Content-Type", contentType)
-		setPublicCacheControlIfAllowed(w, "public, max-age=31536000, immutable")
+		setPublicCacheControlIfAllowed(w, "private, no-cache, must-revalidate")
 		_, _ = w.Write(binary)
 		return
 	}
@@ -633,7 +621,7 @@ func (s *Server) modExportStructureTemplate(w http.ResponseWriter, r *http.Reque
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename*=UTF-8''%s", url.PathEscape(name)))
-	setPublicCacheControlIfAllowed(w, "public, max-age=31536000, immutable")
+	setPublicCacheControlIfAllowed(w, "private, no-cache, must-revalidate")
 	_, _ = w.Write(data)
 }
 
@@ -747,7 +735,7 @@ func (s *Server) activateModExportRevision(w http.ResponseWriter, r *http.Reques
 		IP: s.requestClientLocation(r).IP, UserAgent: r.UserAgent(),
 	}
 	if request.Status == "rejected" {
-		if _, err = tx.Exec(r.Context(), `update catalog_import_revisions set status='rejected',is_active=false where id=$1`, revisionID); err != nil {
+		if _, err = tx.Exec(r.Context(), `update catalog_import_revisions set status='rejected',is_active=false,retired_at=now() where id=$1`, revisionID); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to reject export revision")
 			return
 		}
@@ -755,6 +743,10 @@ func (s *Server) activateModExportRevision(w http.ResponseWriter, r *http.Reques
 		audit.AfterActive = false
 		if err = recordModExportRevisionReviewTx(r.Context(), tx, audit); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to record export review")
+			return
+		}
+		if err = recordImportReviewResult(r.Context(), tx, revisionID); err != nil {
+			writeError(w, 500, "failed to record review outcome")
 			return
 		}
 		if err = bumpCatalogDatasetVersionTx(r.Context(), tx); err != nil {
@@ -776,6 +768,10 @@ func (s *Server) activateModExportRevision(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err = publishCatalogRevisionsTx(r.Context(), tx, []string{revisionID}, targetVersionID, overwriteExistingImportData, claims.Subject); err != nil {
+		if errors.Is(err, errImportBaseline) || errors.Is(err, errVersionImportConflict) {
+			writeError(w, http.StatusConflict, "export scope changed; compare and import again")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to publish export revision")
 		return
 	}
@@ -783,6 +779,10 @@ func (s *Server) activateModExportRevision(w http.ResponseWriter, r *http.Reques
 	audit.AfterActive = true
 	if err = recordModExportRevisionReviewTx(r.Context(), tx, audit); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record export review")
+		return
+	}
+	if err = recordImportReviewResult(r.Context(), tx, revisionID); err != nil {
+		writeError(w, 500, "failed to record review outcome")
 		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
@@ -865,22 +865,24 @@ func setPublicCacheControlIfAllowed(w http.ResponseWriter, value string) {
 }
 
 func (s *Server) redirectModExportMedia(w http.ResponseWriter, r *http.Request, revisionID, assetPath string) {
-	var objectKey, contentType string
+	var objectKey, contentType, digest, bucket, endpoint string
 	var byteLength int64
 	// A reviewer can read pending media on this same route. Only mark a
 	// redirect embeddable when the exact derived PNG is also public on its own.
 	var publicPNG bool
 	err := s.db.QueryRow(r.Context(), `select f.object_key,m.content_type,m.byte_length,
-		(m.media_kind='png' and m.content_type='image/png' and f.content_type=m.content_type
-		 and f.scan_status in ('clean','trusted_generated') and f.sha256=m.sha256 and f.size_bytes=m.byte_length
-		 and revision.is_active and revision.status in ('ready','partial')
+		m.sha256,f.bucket,f.endpoint,(m.media_kind='png'
+ and revision.is_active and revision.status in ('ready','partial')
 		 and version.status='active' and mod.review_status='approved')
 		from catalog_import_media m join oss_files f on f.id=m.oss_file_id
 		join catalog_import_revisions revision on revision.id=m.revision_id
 		join mods mod on mod.id=revision.mod_id
 		join mod_content_versions version on version.id=revision.target_version_id and version.mod_id=mod.id
-		where m.revision_id=$1 and m.asset_path=$2 and f.status='active'`, revisionID, assetPath).
-		Scan(&objectKey, &contentType, &byteLength, &publicPNG)
+		where m.revision_id=$1 and m.asset_path=$2 and f.status='active' and f.scan_status in ('clean','trusted_generated')
+ and f.content_type=m.content_type and f.sha256=m.sha256 and f.size_bytes=m.byte_length and m.byte_length>0
+ and ((m.media_kind='png' and m.content_type='image/png') or
+ (m.media_kind='translation_bundle' and m.content_type='application/gzip' and m.asset_path like '_locales/%.json.gz'))`, revisionID, assetPath).
+		Scan(&objectKey, &contentType, &byteLength, &digest, &bucket, &endpoint, &publicPNG)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "asset not found")
 		return
@@ -890,7 +892,15 @@ func (s *Server) redirectModExportMedia(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	cfg := s.ossConfigFromSettings(r.Context())
+	if bucket != cfg.Bucket || endpoint != cfg.Endpoint {
+		writeError(w, 404, "asset not found")
+		return
+	}
 	if r.URL.Query().Get("proxy") == "renderer" && isRendererTextureAsset(assetPath) {
+		if contentType != "image/png" {
+			writeError(w, 404, "asset not found")
+			return
+		}
 		if byteLength > 4*1024*1024 {
 			writeError(w, http.StatusRequestEntityTooLarge, "renderer texture exceeds proxy limit")
 			return
@@ -905,12 +915,17 @@ func (s *Server) redirectModExportMedia(w http.ResponseWriter, r *http.Request, 
 			writeError(w, http.StatusBadGateway, "failed to read renderer texture")
 			return
 		}
-		defer result.Body.Close()
-		w.Header().Set("Content-Type", contentType)
-		setPublicCacheControlIfAllowed(w, "public, max-age=31536000, immutable")
-		_, _ = io.Copy(w, io.LimitReader(result.Body, byteLength+1))
+		data, err := readVerifiedExportMedia(result.Body, byteLength, digest)
+		closeErr := result.Body.Close()
+		if err != nil || closeErr != nil {
+			w.Header().Set("Cache-Control", "private, no-store")
+			writeError(w, 502, "invalid renderer texture")
+			return
+		}
+		writeCheckedExportBytes(w, r, contentType, digest, data)
 		return
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	s.redirectOSSObjectAccess(anonymousPublicRasterRedirect(w, publicPNG), r, objectKey, ossObjectAccessOptions{})
 }
 
@@ -924,4 +939,67 @@ func jsonValue(raw []byte) any {
 		return map[string]any{}
 	}
 	return value
+}
+
+func readVerifiedExportMedia(reader io.Reader, n int64, digest string) ([]byte, error) {
+	if n <= 0 || n > 32<<20 {
+		return nil, errors.New("invalid media length")
+	}
+	raw, err := io.ReadAll(io.LimitReader(reader, n+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) != n || sha256Hex(raw) != digest {
+		return nil, errors.New("invalid media integrity")
+	}
+	return raw, nil
+}
+func writeCheckedExportBytes(w http.ResponseWriter, r *http.Request, contentType, digest string, data []byte) {
+	setPublicCacheControlIfAllowed(w, "private, no-cache, must-revalidate")
+	etag := strconv.Quote(digest)
+	w.Header().Set("ETag", etag)
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(304)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
+}
+func (s *Server) modExportMesh(w http.ResponseWriter, r *http.Request) {
+	rev, digest := r.PathValue("revisionId"), r.PathValue("digest")
+	if !s.canReadModExportRevision(w, r, rev) {
+		return
+	}
+	if len(digest) != 64 || strings.Trim(digest, "0123456789abcdef") != "" {
+		writeError(w, 400, "invalid mesh digest")
+		return
+	}
+	var data []byte
+	err := s.db.QueryRow(r.Context(), `select payload from block_entity_meshes where revision_id=$1 and digest=$2`, rev, digest).Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "mesh not found")
+		return
+	}
+	if err != nil || sha256Hex(data) != digest {
+		writeError(w, 500, "failed to read mesh")
+		return
+	}
+	writeCheckedExportBytes(w, r, "application/json", digest, data)
+}
+func (s *Server) countExportEntries(ctx context.Context, revisionID string, registries []string, query string, canonicalItemsAndBlocks bool) (int, error) {
+	var total int
+	err := s.db.QueryRow(ctx, `
+		select count(*)::int
+		from resource_import_snapshots snapshot
+		join game_resources resource on resource.entity_id=snapshot.resource_id
+		where snapshot.revision_id=$1 and snapshot.registry=any($2::text[])
+		  and ($3='' or resource.canonical_id ilike '%' || $3 || '%' or snapshot.names::text ilike '%' || $3 || '%')
+		  and (not $4 or snapshot.registry<>'items' or not exists(
+			select 1 from game_resource_asset_bindings binding
+			join resource_import_snapshots block_snapshot on block_snapshot.id=binding.snapshot_id
+			where binding.item_resource_id=resource.entity_id and block_snapshot.revision_id=snapshot.revision_id
+		  ))`,
+		revisionID, registries, query, canonicalItemsAndBlocks).Scan(&total)
+	return total, err
 }

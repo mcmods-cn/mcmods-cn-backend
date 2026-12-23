@@ -853,7 +853,7 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 		}
 	}
 	var versionBindingCount int
-	if err = tx.QueryRow(ctx, `select count(*)::int from recipe_version_bindings where recipe_id=$1`, snapshot.EntityID).Scan(&versionBindingCount); err != nil {
+	if err = tx.QueryRow(ctx, `select coalesce(jsonb_array_length(applicable.versions),0) from recipes recipe `+recipeVersionProjection+` where recipe.entity_id=$1`, snapshot.EntityID).Scan(&versionBindingCount); err != nil {
 		return err
 	}
 	if versionBindingCount == 0 {

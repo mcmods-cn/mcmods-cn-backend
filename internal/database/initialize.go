@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaGeneration = 177
+const schemaGeneration = 178
 
 const applicationSearchPath = "public, pg_temp"
 

@@ -57,8 +57,9 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		enTitle   string
 		enBody    string
 	}{
-		{"mod_import_success", []string{"name"}, "模组资料导入完成", "{name} 的资料已经导入完成。", "Mod import completed", "The data for {name} has been imported."},
-		{"mod_import_partial", []string{"name", "skipped"}, "模组资料部分导入完成", "{name} 的资料已经导入，但存在警告；共跳过 {skipped} 条非字符串翻译。", "Mod import partially completed", "The data for {name} was imported with warnings; {skipped} non-string translation values were skipped."},
+		{"mod_import_success", []string{"name", "stage", "stageEn"}, "模组资料处理完成", "{name} 的资料处理完成，当前状态为{stage}。", "Mod import processed", "{name} was processed. {stageEn}."},
+		{"mod_import_partial", []string{"name", "skipped", "stage", "stageEn"}, "模组资料处理有警告", "{name} 的资料处理跳过了 {skipped} 条翻译，当前状态为{stage}。", "Mod import warnings", "{name} skipped {skipped} translations. {stageEn}."},
+		{"mod_import_review", []string{"name", "stage", "stageEn"}, "模组资料审核完成", "{name} 的资料审核结果为{stage}。", "Mod import reviewed", "{name} review completed. {stageEn}."},
 		{"mod_import_failure", []string{"name", "error"}, "模组资料导入失败", "{name} 的资料导入失败：{error}", "Mod import failed", "The data import for {name} failed: {error}"},
 		{"blueprint_conversion_success", []string{"name"}, "蓝图处理完成", "{name} 已处理完成，可以在蓝图库中查看。", "Blueprint processing completed", "{name} is ready in the blueprint library."},
 		{"blueprint_conversion_failure", []string{"name", "error"}, "蓝图处理失败", "{name} 处理失败：{error}", "Blueprint processing failed", "{name} could not be processed: {error}"},

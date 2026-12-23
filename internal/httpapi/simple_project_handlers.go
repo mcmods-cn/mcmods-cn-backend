@@ -63,6 +63,7 @@ type simpleProjectSnapshot struct {
 	MapSize             string                      `json:"mapSize"`
 	OfficialStatus      string                      `json:"officialStatus"`
 	SourceStatus        string                      `json:"sourceStatus"`
+	OriginalLicense     string                      `json:"originalLicense,omitempty"`
 	License             string                      `json:"license"`
 	CurseForgeProjectID string                      `json:"curseforgeProjectId"`
 	ModrinthProjectID   string                      `json:"modrinthProjectId"`

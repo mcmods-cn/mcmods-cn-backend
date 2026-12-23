@@ -34,16 +34,38 @@ func finishStagedCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, jobID, runTo
 // before entering here. The caller's transaction includes its decision audit
 // or job completion. Each source replaces only its own active observations.
 func publishCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, revisionIDs []string, versionID int64, overwrite bool, actorID int64) error {
-	var incompatible bool
-	if err := tx.QueryRow(ctx, `select exists(select from catalog_import_revisions r join mod_content_versions v on v.id=r.target_version_id
- where r.id=any($1::text[]) and v.id=$2 and (v.status<>'active' or v.mod_id<>r.mod_id
- or not r.minecraft_version=any(v.minecraft_versions) or not exists(select from unnest(v.loaders) l where lower(l)=lower(r.loader))))`, revisionIDs, versionID).Scan(&incompatible); err != nil {
+	if _, err := lockImportedContentVersionTx(ctx, tx, versionID); err != nil {
+		return err
+	}
+	var incompatible, stale, partial bool
+	if err := tx.QueryRow(ctx, `select coalesce(bool_or(v.status<>'active' or v.mod_id<>r.mod_id or
+ case when r.source_kind='mcmods_exporter' then
+  (cardinality(v.minecraft_versions)>0 and not r.minecraft_version=any(v.minecraft_versions)) or
+  (cardinality(v.loaders)>0 and not exists(select from unnest(v.loaders) l where lower(l)=lower(r.loader)))
+ else array_to_string(v.minecraft_versions,', ')<>r.minecraft_version or
+  coalesce(nullif(array_to_string(v.loaders,', '),''),'unknown')<>r.loader end),true),
+ coalesce(bool_or((r.baseline_captured and r.previous_revision_id is distinct from a.id) or coalesce(a.revision_no>=r.revision_no,false)
+ or exists(select from mod_identifiers i where lower(i.identifier)=lower(r.source_namespace) and i.mod_id<>r.mod_id)),false),
+ coalesce(bool_or(r.status='partial'),true)
+ from catalog_import_revisions r join mod_content_versions v on v.id=r.target_version_id
+ left join catalog_import_revisions a on a.target_version_id=r.target_version_id and a.mod_id=r.mod_id and a.source_kind=r.source_kind
+ and a.source_namespace=r.source_namespace and a.is_active
+ where r.id=any($1) and v.id=$2`, revisionIDs, versionID).Scan(&incompatible, &stale, &partial); err != nil {
 		return err
 	}
 	if incompatible {
 		return errVersionImportConflict
 	}
-	if _, err := tx.Exec(ctx, `update catalog_import_revisions previous set status='superseded',is_active=false
+	if stale {
+		return errImportBaseline
+	}
+	overwrite = overwrite && !partial
+	if _, err := tx.Exec(ctx, `update catalog_import_revisions i set previous_revision_id=a.id,baseline_captured=true
+ from catalog_import_revisions a where i.id=any($1) and a.is_active and a.target_version_id=i.target_version_id
+ and a.mod_id=i.mod_id and a.source_kind=i.source_kind and a.source_namespace=i.source_namespace`, revisionIDs); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `update catalog_import_revisions previous set status='superseded',is_active=false,retired_at=now()
 		from catalog_import_revisions incoming
 		where incoming.id=any($1::text[]) and incoming.target_version_id=$2
 		  and incoming.status in ('ready','partial') and not incoming.is_active
@@ -61,11 +83,12 @@ func publishCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, revisionIDs []str
 	if len(revisionIDs) == 0 || tag.RowsAffected() != int64(len(revisionIDs)) {
 		return fmt.Errorf("expected %d publishable revisions, found %d", len(revisionIDs), tag.RowsAffected())
 	}
-	// Applicable versions are public even when another observation of the same
-	// recipe is being reviewed. Extend them once, for published observations,
-	// including index entries whose exporter could not capture a layout.
-	if _, err := tx.Exec(ctx, `insert into recipe_version_bindings(recipe_id,version_code,created_by,source)
-		select distinct snapshot.recipe_id,btrim(version_code),revision.submitted_by,'import'
+	if err := promoteImportResources(ctx, tx, revisionIDs); err != nil {
+		return err
+	}
+	// Retain publication history separately from editor-controlled versions.
+	if _, err := tx.Exec(ctx, `insert into recipe_import_versions(recipe_id,version_code,revision_id)
+		select distinct snapshot.recipe_id,btrim(version_code),revision.id
 		from recipe_import_snapshots snapshot
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		join mod_content_versions content_version on content_version.id=revision.target_version_id
@@ -73,7 +96,7 @@ func publishCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, revisionIDs []str
 			then content_version.minecraft_versions else array[revision.minecraft_version] end) version_code
 		where snapshot.revision_id=any($1::text[]) and btrim(version_code)<>''
 		order by snapshot.recipe_id,btrim(version_code)
-		on conflict(recipe_id,version_code) do nothing`, revisionIDs); err != nil {
+		on conflict(revision_id,recipe_id,version_code) do nothing`, revisionIDs); err != nil {
 		return fmt.Errorf("publish recipe version bindings: %w", err)
 	}
 	for _, revisionID := range revisionIDs {
@@ -108,6 +131,13 @@ func syncImportedResourcesToContentVersionTx(ctx context.Context, tx pgx.Tx, rev
 		where snapshot.revision_id=any($1::text[]) on conflict(resource_id) do nothing`, revisionIDs, modID); err != nil {
 		return fmt.Errorf("bind imported resources to mod: %w", err)
 	}
+	var foreign bool
+	if err := tx.QueryRow(ctx, `select exists(select from resource_import_snapshots s join mod_resource_bindings b using(resource_id) where s.revision_id=any($1) and b.mod_id<>$2)`, revisionIDs, modID).Scan(&foreign); err != nil {
+		return err
+	}
+	if foreign {
+		return errImportBaseline
+	}
 	if _, err := tx.Exec(ctx, `insert into mod_resource_version_details(
 		resource_id,version_id,entry_type_code,definition_schema_version,default_locale,definition,icon_file_id,render_file_id,
 		projection_source,import_source_namespace,import_source_kind,import_revision_id,status,created_by,updated_by)
@@ -123,25 +153,28 @@ func syncImportedResourcesToContentVersionTx(ctx context.Context, tx pgx.Tx, rev
 		where snapshot.revision_id=any($1::text[])
 		order by snapshot.resource_id,revision.revision_no desc,revision.id,(snapshot.icon_path<>'') desc,(snapshot.preview_path<>'') desc
 		on conflict(resource_id,version_id) do update set
-			entry_type_code=excluded.entry_type_code,
-			definition_schema_version=excluded.definition_schema_version,
-			default_locale=excluded.default_locale,
+			entry_type_code=case when $4 then excluded.entry_type_code else mod_resource_version_details.entry_type_code end,
+			definition_schema_version=case when $4 then excluded.definition_schema_version else mod_resource_version_details.definition_schema_version end,
+			default_locale=case when $4 then excluded.default_locale else mod_resource_version_details.default_locale end,
 			definition=case when $4::boolean then excluded.definition else excluded.definition || mod_resource_version_details.definition end,
 			icon_file_id=case when $4::boolean then excluded.icon_file_id else coalesce(mod_resource_version_details.icon_file_id,excluded.icon_file_id) end,
 			render_file_id=case when $4::boolean then excluded.render_file_id else coalesce(mod_resource_version_details.render_file_id,excluded.render_file_id) end,
 			projection_source='import',
 			import_source_namespace=excluded.import_source_namespace,
 			import_source_kind=excluded.import_source_kind,
-			import_revision_id=excluded.import_revision_id,
+			import_revision_id=case when $4 then excluded.import_revision_id else mod_resource_version_details.import_revision_id end,
 			status='active',published_revision_id=null,
 			updated_by=excluded.updated_by,updated_at=now()
-		where mod_resource_version_details.projection_source='import'`, revisionIDs, versionID, actorID, overwrite); err != nil {
+		where mod_resource_version_details.projection_source='import'
+ and mod_resource_version_details.import_source_kind=excluded.import_source_kind
+ and mod_resource_version_details.import_source_namespace=excluded.import_source_namespace
+ and (mod_resource_version_details.status='active' or ($4 and mod_resource_version_details.status='archived' and mod_resource_version_details.published_revision_id is null))`, revisionIDs, versionID, actorID, overwrite); err != nil {
 		return fmt.Errorf("sync imported resource version details: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `delete from mod_resource_version_detail_localizations localization
 		using mod_resource_version_details detail
 		where localization.resource_id=detail.resource_id and localization.version_id=detail.version_id
-		  and $3::boolean and detail.version_id=$2 and detail.projection_source='import' and localization.provenance='import'
+		  and $3::boolean and detail.version_id=$2 and detail.status='active' and detail.projection_source='import' and localization.provenance='import'
 		  and exists(select 1 from resource_import_snapshots snapshot
 			join catalog_import_revisions revision on revision.id=snapshot.revision_id
 			where snapshot.revision_id=any($1::text[]) and snapshot.resource_id=detail.resource_id
@@ -156,7 +189,7 @@ func syncImportedResourcesToContentVersionTx(ctx context.Context, tx pgx.Tx, rev
 		from resource_import_snapshots snapshot
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		join mod_resource_version_details detail on detail.resource_id=snapshot.resource_id and detail.version_id=$2
-		  and detail.projection_source='import' and detail.import_source_namespace=revision.source_namespace
+		  and detail.status='active' and detail.projection_source='import' and detail.import_source_namespace=revision.source_namespace
 		  and detail.import_source_kind=revision.source_kind
 		cross join lateral jsonb_each_text(snapshot.names) name(locale,value)
 		where snapshot.revision_id=any($1::text[]) and name.value<>''
@@ -174,15 +207,17 @@ func syncImportedResourcesToContentVersionTx(ctx context.Context, tx pgx.Tx, rev
 
 func archiveStaleImportedResourceDetailsTx(ctx context.Context, tx pgx.Tx, revisionIDs []string, versionID, actorID int64) error {
 	if _, err := tx.Exec(ctx, `with incoming_scopes as materialized (
-		select distinct source_kind,source_namespace from catalog_import_revisions where id=any($1::text[])
+		select source_kind,source_namespace,complete_registries from catalog_import_revisions where id=any($1::text[]) and status='ready'
 	), incoming_resources as materialized (
 		select distinct snapshot.resource_id,revision.source_kind,revision.source_namespace
 		from resource_import_snapshots snapshot join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		where snapshot.revision_id=any($1::text[])
 	)
 	update mod_resource_version_details detail set status='archived',updated_by=nullif($3::bigint,0),updated_at=now()
-	where detail.version_id=$2 and detail.projection_source='import'
-	  and exists(select 1 from incoming_scopes scope where scope.source_kind=detail.import_source_kind and scope.source_namespace=detail.import_source_namespace)
+	where detail.version_id=$2 and detail.projection_source='import' and detail.status='active'
+ and exists(select 1 from incoming_scopes scope join resource_import_snapshots old on old.revision_id=detail.import_revision_id
+ where old.resource_id=detail.resource_id and old.registry=any(scope.complete_registries)
+ and scope.source_kind=detail.import_source_kind and scope.source_namespace=detail.import_source_namespace)
 	  and not exists(select 1 from incoming_resources incoming where incoming.resource_id=detail.resource_id
 		and incoming.source_kind=detail.import_source_kind and incoming.source_namespace=detail.import_source_namespace)`,
 		revisionIDs, versionID, actorID); err != nil {
@@ -329,7 +364,11 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 	// are removed before the canonical set is materialized again.
 	if _, err := tx.Exec(ctx, `delete from mod_content_section_resources placement
 		using resource_import_snapshots snapshot
-		where placement.version_id=$2 and placement.placement_source='import'
+        join catalog_import_revisions revision on revision.id=snapshot.revision_id
+        join mod_resource_version_details detail on detail.resource_id=snapshot.resource_id and detail.version_id=$2
+          and detail.projection_source='import' and detail.import_source_namespace=revision.source_namespace
+          and detail.import_source_kind=revision.source_kind
+        where placement.version_id=$2 and placement.placement_source='import'
 		  and placement.resource_id=snapshot.resource_id
 		  and snapshot.revision_id=any($1::text[])`, revisionIDs, versionID); err != nil {
 		return fmt.Errorf("clear previous imported resource placements: %w", err)
@@ -347,6 +386,10 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 			  and block_resource.kind_code='minecraft.block'
 		)
 		delete from mod_content_section_resources placement using game_resources item_resource
+        join mod_resource_version_details detail on detail.resource_id=item_resource.entity_id and detail.version_id=$2
+          and detail.projection_source='import'
+        join catalog_import_revisions revision on revision.id=any($1::text[]) and revision.source_kind=detail.import_source_kind
+          and revision.source_namespace=detail.import_source_namespace
 		where placement.version_id=$2 and placement.placement_source='import'
 		  and item_resource.entity_id=placement.resource_id
 		  and item_resource.kind_code='minecraft.item'
@@ -390,7 +433,7 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 		from imported join mod_content_templates template on template.code=imported.template_code and template.builtin
 		join lateral (select id from mod_content_sections where version_id=$2 and template_id=template.id and parent_id is null and status='active' order by ordinal,id limit 1) section on true
 		left join mod_content_sections child on child.parent_id=section.id and child.version_id=$2 and child.status='active'
-		  and child.system_key=case imported.kind_code
+		  and child.system_key<>'' and child.system_key=case imported.kind_code
 			when 'minecraft.block' then 'blocks'
 			when 'minecraft.item' then 'items'
 			when 'minecraft.loot_table' then 'loot:'||imported.loot_category

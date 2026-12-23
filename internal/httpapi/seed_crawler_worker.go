@@ -846,8 +846,9 @@ func (worker *SeedCrawlerWorker) seedDraftImportSource(ctx context.Context, cand
 	}
 	var jobID string
 	err := worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `insert into mod_metadata_import_jobs(user_id,project_type,provider,source_url,status,progress)
-		values($1,$2,'modrinth',$3,'queued',0) returning public_id`, actorID, projectType, sourceURL).Scan(&jobID)
+		job, _, err := reserveMetadataImport(ctx, tx, actorID, projectType, "modrinth", sourceURL)
+		jobID = job.ID
+		return err
 	})
 	if err != nil {
 		return nil, err

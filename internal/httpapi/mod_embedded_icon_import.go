@@ -3,25 +3,20 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
-	"io"
 	"net/http"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 
-	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 )
@@ -165,7 +160,7 @@ func (s *Server) createEmbeddedIconImportJob(w http.ResponseWriter, r *http.Requ
 	var originalName, objectKey, digest, source, category string
 	var archiveFileID, size int64
 	err = tx.QueryRow(r.Context(), `select id,original_name,object_key,sha256,size_bytes,source,category
-		from oss_files where public_id=$1 and uploader_id=$2 and status='active' for key share`, request.OSSFileID, claims.Subject).
+		from oss_files where public_id=$1 and uploader_id=$2 and status='active' for update`, request.OSSFileID, claims.Subject).
 		Scan(&archiveFileID, &originalName, &objectKey, &digest, &size, &source, &category)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusBadRequest, "catalog import file is unavailable")
@@ -183,7 +178,7 @@ func (s *Server) createEmbeddedIconImportJob(w http.ResponseWriter, r *http.Requ
 	}
 
 	packageID, jobID := newExportID(), newExportID()
-	manifest, _ := json.Marshal(map[string]any{"source": request.Source, "format": "jsonl", "originalName": originalName})
+	manifest, _ := json.Marshal(map[string]any{"source": request.Source, "format": "unknown", "originalName": originalName})
 	packageID, err = insertCatalogImportPackage(r.Context(), tx, catalogImportPackageInput{
 		ID: packageID, SHA256: digest, ArchiveFileID: archiveFileID, ArchiveName: originalName,
 		SchemaVersion: importerVersion, ExporterVersion: request.Source, Loader: "unknown",
@@ -264,60 +259,28 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 	if source == "" {
 		return errors.New("unsupported embedded icon catalog importer")
 	}
-	runToken, err := s.claimModExportJob(ctx, jobID)
-	if errors.Is(err, errModExportLeaseLost) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	ctx, stopHeartbeat := s.startModExportHeartbeat(ctx, jobID, runToken)
+	return s.executeCatalogImport(ctx, jobID, func(ctx context.Context, jobID, runToken string) error {
+		return s.runEmbeddedCatalog(ctx, jobID, runToken, source, importerVersion)
+	})
+}
+func (s *Server) runEmbeddedCatalog(ctx context.Context, jobID, runToken, source, importerVersion string) error {
 	var packageID string
-	var modID int64
-	defer func() {
-		stopHeartbeat()
-		if resultErr == nil {
-			return
-		}
-		cleanupContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if cleanupErr := s.cleanupModExportStaging(cleanupContext, jobID, runToken); cleanupErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("compensate catalog import artifacts: %w", cleanupErr))
-		}
-		cancel()
-		if errors.Is(resultErr, errModExportLeaseLost) || errors.Is(context.Cause(ctx), errModExportLeaseLost) {
-			return
-		}
-		policyContext, stopPolicy := context.WithTimeout(context.Background(), 30*time.Second)
-		cancelled, policyErr := s.enforceCatalogImportExecutionPolicy(policyContext, jobID, runToken)
-		stopPolicy()
-		if policyErr == nil && cancelled {
-			resultErr = nil
-			return
-		}
-		if err := s.failModExportJob(jobID, runToken, "import_failed", resultErr); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("persist failed import result: %w", err))
-		}
-	}()
-
+	var modID, archiveSize int64
+	var err error
 	var createdBy, sourceFileID, targetVersionID int64
 	var targetVersionPublicID, expectedHash, objectKey, uniqueID string
 	var overwrite bool
 	var minecraftVersions, loaders []string
 	err = s.db.QueryRow(ctx, `select job.package_id,job.mod_id,coalesce(job.created_by,0),job.target_version_id,version.public_id,
 		job.overwrite_existing,package.sha256,coalesce(file.id,0),coalesce(file.object_key,''),mod.project_code,
-		version.minecraft_versions,version.loaders
+		version.minecraft_versions,version.loaders,file.size_bytes
 		from catalog_import_jobs job join catalog_import_packages package on package.id=job.package_id
 		join mods mod on mod.id=job.mod_id join mod_content_versions version on version.id=job.target_version_id and version.mod_id=job.mod_id
 		left join oss_files file on file.id=package.archive_file_id where job.id=$1`, jobID).
 		Scan(&packageID, &modID, &createdBy, &targetVersionID, &targetVersionPublicID, &overwrite, &expectedHash, &sourceFileID,
-			&objectKey, &uniqueID, &minecraftVersions, &loaders)
+			&objectKey, &uniqueID, &minecraftVersions, &loaders, &archiveSize)
 	if err != nil {
 		return err
-	}
-	if cancelled, policyErr := s.enforceCatalogImportExecutionPolicy(ctx, jobID, runToken); policyErr != nil {
-		return policyErr
-	} else if cancelled {
-		return nil
 	}
 	if objectKey == "" {
 		return catalogImportInputMessage("catalog import source file is unavailable")
@@ -326,33 +289,29 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 	if err != nil {
 		return err
 	}
-	raw, err := downloadEmbeddedIconCatalog(ctx, client, cfg.Bucket, objectKey, expectedHash)
+	archive, err := s.openCatalogSource(ctx, jobID, client, cfg.Bucket, objectKey, packageID, sourceFileID, expectedHash, archiveSize, embeddedIconImportMaxBytes)
 	if err != nil {
 		return err
 	}
-	if err = markCatalogImportPackageContentVerified(ctx, s.db, packageID, sourceFileID, expectedHash); err != nil {
-		return err
-	}
-	if err = s.updateModExportJob(ctx, jobID, runToken, "validating", 12, "parsing"); err != nil {
-		return err
-	}
-	entries, err := decodeEmbeddedIconCatalogForSource(raw, source)
+	defer archive.close()
+	index, err := indexEmbeddedCatalog(ctx, archive.file, source)
 	if err != nil {
 		return err
 	}
-	namespaces := embeddedIconCatalogNamespaces(entries)
+	namespaces := embeddedIconCatalogNamespaces(index.entries)
 	if len(namespaces) == 0 {
 		return catalogImportInputMessage("catalog contains no importable resources")
 	}
-	paused, err := s.pauseCatalogImportForMODIDConfirmation(ctx, jobID, runToken, modID, expectedHash, embeddedImportNamespaceCounts(entries))
+	paused, err := s.pauseCatalogImportForMODIDConfirmation(ctx, jobID, runToken, modID, expectedHash, embeddedImportNamespaceCounts(index.entries))
 	if err != nil {
 		return err
 	}
 	if paused {
+		archive.hold(jobID)
 		return nil
 	}
 	manifestJSON, _ := json.Marshal(map[string]any{
-		"source": source, "format": "jsonl", "entryCount": len(entries), "namespaces": namespaces,
+		"source": source, "format": index.format, "entryCount": len(index.entries), "namespaces": namespaces,
 		"iconSizes": []int{32, 128, 256},
 	})
 	minecraftVersion, loader := strings.Join(minecraftVersions, ", "), strings.Join(loaders, ", ")
@@ -366,29 +325,7 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 	}
 	revisions := make(map[string]string, len(namespaces))
 	if err = s.startCatalogImportStaging(ctx, jobID, runToken, metadata, func(tx pgx.Tx) error {
-		for _, namespace := range namespaces {
-			lockKey := fmt.Sprintf("catalog-json:%d:%s:%s:%s", modID, targetVersionPublicID, source, namespace)
-			if _, lockErr := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1,0))`, lockKey); lockErr != nil {
-				return lockErr
-			}
-			revisionID := newExportID()
-			var revisionNo int64
-			if queryErr := tx.QueryRow(ctx, `select coalesce(max(revision_no),0)+1 from catalog_import_revisions
-				where mod_id=$1 and target_version_id=$2 and source_kind=$3 and source_namespace=$4`,
-				modID, targetVersionID, source, namespace).Scan(&revisionNo); queryErr != nil {
-				return queryErr
-			}
-			if _, insertErr := tx.Exec(ctx, `insert into catalog_import_revisions
-				(id,mod_id,package_id,job_id,target_version_id,revision_no,minecraft_version,loader,exporter_version,
-				 source_namespace,source_kind,source_metadata,import_run_token)
-				values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13)`,
-				revisionID, modID, packageID, jobID, targetVersionID, revisionNo, minecraftVersion, loader,
-				importerVersion, namespace, source, string(manifestJSON), runToken); insertErr != nil {
-				return insertErr
-			}
-			revisions[namespace] = revisionID
-		}
-		return nil
+		return allocateImportRevisions(ctx, tx, modID, targetVersionID, packageID, jobID, runToken, source, metadata, nil, revisions)
 	}); err != nil {
 		return err
 	}
@@ -399,23 +336,27 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 	if err != nil {
 		return err
 	}
-	uploadedObjects := make(map[string]struct{})
+	uploadedObjects := make(map[string]uploadIdentity)
 	artifactFileIDs := make(map[string]int64)
 	pngAssetCount := 0
-	for start := 0; start < len(entries); start += embeddedIconImportBatch {
-		end := min(start+embeddedIconImportBatch, len(entries))
-		builds, buildErr := buildEmbeddedIconImports(ctx, cfg, uniqueID, source, resolver, revisions, entries[start:end])
+	for start := 0; start < len(index.entries); {
+		entries, err := index.batch(archive.file, start)
+		if err != nil {
+			return err
+		}
+		end := start + len(entries)
+		builds, buildErr := buildEmbeddedIconImports(ctx, cfg, uniqueID, source, resolver, revisions, entries)
 		if buildErr != nil {
 			return buildErr
 		}
 		media := make([]modExportPNGMedia, 0, len(builds)*3)
 		resources := make([]catalogResourceImportRow, 0, len(builds))
-		pngByPath := make(map[string][]byte, len(builds)*3)
+		pngByPath := make(map[[2]string][]byte, len(builds)*3)
 		for _, build := range builds {
 			resources = append(resources, build.resource)
 			media = append(media, build.media...)
 			for assetPath, data := range build.data {
-				pngByPath[assetPath] = data
+				pngByPath[[2]string{build.resource.RevisionID, assetPath}] = data
 			}
 		}
 		uploadContext, cancelUploads := context.WithCancel(ctx)
@@ -423,14 +364,13 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 		pool.uploadGuard = s.catalogImportUploadGuard(jobID, runToken)
 		pendingUploads := make([]modExportUploadAsset, 0, len(media))
 		for _, item := range media {
-			if _, exists := uploadedObjects[item.ObjectKey]; exists {
-				continue
-			}
-			uploadedObjects[item.ObjectKey] = struct{}{}
-			pendingUploads = append(pendingUploads, modExportUploadAsset{
+			if err = scheduleExportUpload(uploadedObjects, &pendingUploads, modExportUploadAsset{
 				ObjectKey: item.ObjectKey, Original: item.Original, Digest: item.Digest,
-				ContentType: "image/png", Width: item.Width, Height: item.Height, ByteLength: item.ByteLength, Data: pngByPath[item.AssetPath],
-			})
+				ContentType: "image/png", Width: item.Width, Height: item.Height, ByteLength: item.ByteLength, Data: pngByPath[[2]string{item.RevisionID, item.AssetPath}],
+			}); err != nil {
+				cancelUploads()
+				return err
+			}
 		}
 		registered, registerErr := s.registerCatalogImportArtifacts(
 			ctx, jobID, runToken, cfg, createdBy, source, pendingUploads,
@@ -443,6 +383,9 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 			artifactFileIDs[objectKey] = fileID
 		}
 		for _, upload := range pendingUploads {
+			if pool.ctx.Err() != nil {
+				break
+			}
 			if upload.Reused {
 				continue
 			}
@@ -464,185 +407,16 @@ func (s *Server) importEmbeddedIconCatalogJob(ctx context.Context, jobID, import
 		}); err != nil {
 			return err
 		}
+		start = end
 		pngAssetCount += len(media)
-		progress := 25 + int(float64(end)/float64(len(entries))*60)
+		progress := 25 + int(float64(end)/float64(len(index.entries))*60)
 		if err = s.updateModExportJob(ctx, jobID, runToken, "importing", progress, "database"); err != nil {
 			return err
 		}
 	}
 
-	revisionIDs := make([]string, 0, len(revisions))
-	for _, revisionID := range revisions {
-		revisionIDs = append(revisionIDs, revisionID)
-	}
-	sort.Strings(revisionIDs)
-	if err = s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
-		canActivate, policyErr := catalogImportEligibilityTx(ctx, tx, jobID, runToken)
-		if policyErr != nil {
-			return policyErr
-		}
-		if lockErr := lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); lockErr != nil {
-			return lockErr
-		}
-		if err := finishStagedCatalogRevisionsTx(ctx, tx, jobID, runToken, "ready", revisionIDs); err != nil {
-			return err
-		}
-		if canActivate {
-			if err := publishCatalogRevisionsTx(ctx, tx, revisionIDs, targetVersionID, overwrite, createdBy); err != nil {
-				return err
-			}
-		}
-		if statsErr := refreshModExportRevisionStats(ctx, tx, revisionIDs); statsErr != nil {
-			return statsErr
-		}
-		if artifactErr := activateCatalogImportArtifactsTx(ctx, tx, jobID, runToken); artifactErr != nil {
-			return artifactErr
-		}
-		detail, _ := json.Marshal(map[string]any{"entryCount": len(entries), "pngAssetCount": pngAssetCount, "source": source})
-		tag, updateErr := tx.Exec(ctx, `update catalog_import_jobs set status='ready',progress=100,
-			current_stage=case when $4 then 'complete' else 'review' end,error_detail=$3::jsonb,finished_at=now(),
-			heartbeat_at=now(),updated_at=now(),run_token='' where id=$1 and run_token=$2`, jobID, runToken, string(detail), canActivate)
-		if updateErr != nil {
-			return updateErr
-		}
-		if tag.RowsAffected() == 0 {
-			return errModExportLeaseLost
-		}
-		if _, updateErr = tx.Exec(ctx, `update catalog_import_packages set imported_at=now() where id=$1`, packageID); updateErr != nil {
-			return updateErr
-		}
-		if err := s.tombstoneOSSFileTx(ctx, tx, sourceFileID, "catalog-import-consumed"); err != nil {
-			return err
-		}
-		return enqueueModExportResultTx(ctx, tx, jobID, "ready", "")
-	}); err != nil {
-		if errors.Is(err, errCatalogImportPolicyCancel) {
-			return s.cancelCatalogImportForPolicy(ctx, jobID, runToken, err)
-		}
-		return err
-	}
-	return nil
-}
-
-func downloadEmbeddedIconCatalog(ctx context.Context, client *aliyunoss.Client, bucket, objectKey, expectedHash string) ([]byte, error) {
-	result, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(bucket), Key: aliyunoss.Ptr(objectKey)})
-	if err != nil {
-		return nil, fmt.Errorf("download catalog import: %w", err)
-	}
-	defer result.Body.Close()
-	var buffer bytes.Buffer
-	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(&buffer, hasher), io.LimitReader(result.Body, embeddedIconImportMaxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if written > embeddedIconImportMaxBytes {
-		return nil, catalogImportInputMessage("catalog import exceeds size limit")
-	}
-	if hex.EncodeToString(hasher.Sum(nil)) != expectedHash {
-		return nil, catalogImportInputMessage("catalog import SHA-256 mismatch")
-	}
-	return buffer.Bytes(), nil
-}
-
-func decodeEmbeddedIconCatalogForSource(raw []byte, source string) ([]embeddedIconCatalogEntry, error) {
-	source = normalizeEmbeddedIconImportSource(source)
-	if source == "" {
-		return nil, errors.New("unsupported embedded icon catalog importer")
-	}
-	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, catalogImportInputMessage("catalog import is empty")
-	}
-	validated := make([]embeddedIconCatalogEntry, 0)
-	seen := make(map[string]int)
-	count := 0
-	add := func(entry embeddedIconCatalogEntry) error {
-		count++
-		if source == irrImportSource {
-			normalizeIRRCatalogEntry(&entry)
-		}
-		entry.RegisterName = strings.ToLower(strings.TrimSpace(entry.RegisterName))
-		entry.Type = strings.ToLower(strings.TrimSpace(entry.Type))
-		if source == iconRendererImportSource {
-			normalizeIconRendererCatalogEntry(&entry)
-		}
-		if !embeddedIconResourceIDPattern.MatchString(entry.RegisterName) {
-			return withCatalogImportHint(fmt.Errorf("entry %d has invalid registerName %q", count, entry.RegisterName), fmt.Sprintf("entry %d has invalid registerName", count))
-		}
-		if entry.Type != "item" && entry.Type != "block" && entry.Type != "entity" {
-			return withCatalogImportHint(fmt.Errorf("entry %d has unsupported type %q", count, entry.Type), fmt.Sprintf("entry %d has unsupported type", count))
-		}
-		if entry.Type == "entity" && source != irrImportSource && source != iconRendererImportSource {
-			return withCatalogImportHint(fmt.Errorf("entry %d has unsupported type %q", count, entry.Type), fmt.Sprintf("entry %d has unsupported type", count))
-		}
-		key := entry.Type + "\x00" + entry.RegisterName
-		if existingIndex, duplicate := seen[key]; duplicate {
-			if source == irrImportSource {
-				validated[existingIndex].IRRVariants = append(validated[existingIndex].IRRVariants, irrCatalogVariant(entry))
-				return nil
-			}
-			return withCatalogImportHint(fmt.Errorf("entry %d duplicates %s", count, entry.RegisterName), fmt.Sprintf("entry %d duplicates an earlier resource", count))
-		}
-		seen[key] = len(validated)
-		if strings.TrimSpace(entry.SmallIcon) == "" && strings.TrimSpace(entry.LargeIcon) == "" &&
-			(entry.Type != "entity" || source != irrImportSource) {
-			return catalogImportInputMessage(fmt.Sprintf("entry %d has no icon", count))
-		}
-		if source == irrImportSource {
-			entry.IRRVariants = []embeddedIconIRRVariant{irrCatalogVariant(entry)}
-		}
-		validated = append(validated, entry)
-		return nil
-	}
-	if trimmed[0] == '[' {
-		decoder := json.NewDecoder(bytes.NewReader(trimmed))
-		if _, err := decoder.Token(); err != nil {
-			return nil, withCatalogImportHint(err, "Check the JSON catalog array.")
-		}
-		for decoder.More() {
-			if count >= maxExportFileCount {
-				return nil, catalogImportInputMessage("catalog import contains too many entries")
-			}
-			var entry embeddedIconCatalogEntry
-			if err := decoder.Decode(&entry); err != nil {
-				return nil, withCatalogImportHint(fmt.Errorf("decode catalog JSON array: %w", err), "Check the JSON catalog array.")
-			}
-			if err := add(entry); err != nil {
-				return nil, err
-			}
-		}
-		if _, err := decoder.Token(); err != nil {
-			return nil, withCatalogImportHint(err, "Check the JSON catalog array.")
-		}
-		if err := ensureJSONEOF(decoder); err != nil {
-			return nil, withCatalogImportHint(err, "Check the JSON catalog array.")
-		}
-	} else {
-		lineNumber := 0
-		for line := range bytes.Lines(raw) {
-			lineNumber++
-			line = bytes.TrimSpace(line)
-			if len(line) == 0 {
-				continue
-			}
-			if count >= maxExportFileCount {
-				return nil, catalogImportInputMessage("catalog import contains too many entries")
-			}
-			var entry embeddedIconCatalogEntry
-			if err := json.Unmarshal(line, &entry); err != nil {
-				return nil, withCatalogImportHint(fmt.Errorf("decode catalog JSON line %d: %w", lineNumber, err), fmt.Sprintf("Check the catalog JSON on line %d.", lineNumber))
-			}
-			if err := add(entry); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if len(validated) == 0 {
-		return nil, catalogImportInputMessage("catalog import contains no entries")
-	}
-	return validated, nil
+	detail, _ := json.Marshal(map[string]any{"entryCount": len(index.entries), "pngAssetCount": pngAssetCount, "source": source})
+	return s.finishCatalogImport(ctx, jobID, runToken, packageID, sourceFileID, targetVersionID, createdBy, overwrite, sortedExportRevisionIDs(revisions), "ready", detail, fmt.Sprintf("entries=%d png_assets=%d", len(index.entries), pngAssetCount))
 }
 
 func irrCatalogVariant(entry embeddedIconCatalogEntry) embeddedIconIRRVariant {
@@ -781,8 +555,8 @@ func buildEmbeddedIconImport(ctx context.Context, cfg ossConfigPayload, uniqueID
 			digest := sha256Hex(rendered)
 			iconCategory := ossProjectCategory("mod", uniqueID, "icons", registry, fmt.Sprint(size), revisionID)
 			media = append(media, modExportPNGMedia{
-				RevisionID: revisionID, AssetPath: assetPath,
-				ObjectKey: path.Join(ossObjectPrefix(cfg.Prefix, iconCategory), resolved.PublicID+".png"),
+				RevisionID: revisionID, AssetPath: assetPath, HasAlpha: pngHasAlpha(rendered),
+				ObjectKey: path.Join(ossObjectPrefix(cfg.Prefix, iconCategory), digest+".png"),
 				Digest:    digest, ByteLength: int64(len(rendered)), Width: config.Width, Height: config.Height,
 				Original: path.Base(assetPath),
 			})
@@ -822,7 +596,7 @@ func buildEmbeddedIconImport(ctx context.Context, cfg ossConfigPayload, uniqueID
 		EntityID: resolved.ID, PublicID: resolved.PublicID, KindCode: kindCode,
 		CanonicalID: resolved.CanonicalID, RawID: resolved.RawID, Namespace: resolved.Namespace, ResourcePath: resolved.ResourcePath,
 		RevisionID: revisionID, SnapshotID: catalogSnapshotID("resource", revisionID, resolved.ID, ""),
-		Registry: registry, Names: string(namesJSON), Data: string(dataJSON),
+		Registry: registry, TranslationKey: translationKey, Names: string(namesJSON), Data: string(dataJSON),
 		IconPath: assetPaths[32], PreviewPath: assetPaths[256],
 	}
 	dataByPath := make(map[string][]byte, len(iconBytes))

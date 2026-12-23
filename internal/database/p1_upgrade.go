@@ -94,6 +94,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 		statements = generation174UpgradeStatements()
 	case 174:
 		expected = generation174Definition
+	case 177:
+		expected = "f9dd6a3f66d67007922576c1ee583af3a2e59183420a370435697665faf40a56"
 	case 176:
 		expected = generation176Definition
 	case 175:
@@ -116,7 +118,7 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 			return err
 		}
 	}
-	current, err := fingerprintCatalog(ctx, tx, "public", staged, staged)
+	current, err := fingerprintCatalog(ctx, tx, "public", generation >= 177 || staged, staged)
 	if err != nil {
 		return err
 	}
@@ -145,7 +147,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 			statements = append(statements, statement)
 		}
 	}
-	statements = append(statements, `drop index if exists idx_fk_community_post_project_refs_community_post_proj_cefd4ba1,
+	if generation < 177 {
+		statements = append(statements, `drop index if exists idx_fk_community_post_project_refs_community_post_proj_cefd4ba1,
  idx_fk_community_post_resource_refs_community_post_res_f5cb87dc,idx_fk_simple_project_parent_refs_simple_project_paren_4a05d95c,
  idx_fk_user_drafts_user_drafts_user_id_fkey_283a2c58,
  idx_fk_community_post_translations_community_post_tran_82f8f1f2,
@@ -157,7 +160,11 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
  idx_fk_mod_gallery_images_mod_gallery_images_oss_file__50d61237,
  idx_fk_modpack_gallery_images_modpack_gallery_images_o_69df0ca5,
  idx_fk_game_resource_aliases_game_resource_aliases_res_ed146eec`)
-	statements = append(statements, coreSchemaStatements()...)
+		statements = append(statements, coreSchemaStatements()...)
+	}
+	// The creator/target index covers the old single-column FK index.
+	statements = append(statements, `drop index if exists idx_fk_catalog_import_jobs_catalog_import_jobs_created_ab902537`)
+	statements = append(statements, importPipelineStatements()...)
 	statements = append(statements, currentForeignKeyIndexes())
 	for index, statement := range statements {
 		if _, err = tx.Exec(ctx, statement); err != nil {

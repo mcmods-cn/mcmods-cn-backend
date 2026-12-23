@@ -16,20 +16,29 @@ func TestExportCapabilitiesDeduplicateRevisionAliasesIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.Background())
-	if _, err = tx.Exec(ctx, `create temp table catalog_import_capabilities(
-		revision_id text not null,capability_id text not null,status text not null,
-		source text not null,data jsonb not null,primary key(revision_id,capability_id)
-	) on commit drop`); err != nil {
+	if _, err = tx.Exec(ctx, `create temp table catalog_import_packages(id text primary key,capability_document text);
+ insert into catalog_import_packages(id)values('pkg');
+ create temp table catalog_package_capabilities(
+ package_id text not null,capability_id text not null,status text not null,
+		source text not null,data jsonb not null,primary key(package_id,capability_id)
+ ) on commit drop;
+ create temp view catalog_import_capabilities as select r.revision_id,c.* from (values('revision-main'),('revision-other'))r(revision_id) cross join catalog_package_capabilities c`); err != nil {
 		t.Fatal(err)
 	}
 	capabilities := []modExportCapability{
 		{ID: "registries", Status: "available", Source: "exporter", Data: json.RawMessage(`{"id":"registries","status":"available"}`)},
 		{ID: "worldgen", Status: "degraded", Source: "exporter", Data: json.RawMessage(`{"id":"worldgen","status":"degraded"}`)},
 	}
-	if err = importExportCapabilities(ctx, tx, map[string]string{"minecraft": "revision-main", "jei": "revision-main", "forge": "revision-main", "other": "revision-other"}, capabilities); err != nil {
+	if err = importExportCapabilities(ctx, tx, "pkg", capabilities, modExportManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = importExportCapabilities(ctx, tx, "pkg", capabilities, modExportManifest{}); err != nil {
 		t.Fatal(err)
 	}
 	var total int
+	if err = tx.QueryRow(ctx, "select count(*) from catalog_package_capabilities").Scan(&total); err != nil || total != 2 {
+		t.Fatalf("physical capabilities=%d: %v", total, err)
+	}
 	if err = tx.QueryRow(ctx, `select count(*)::int from catalog_import_capabilities`).Scan(&total); err != nil || total != 4 {
 		t.Fatalf("rows=%d err=%v", total, err)
 	}

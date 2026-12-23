@@ -158,7 +158,7 @@ func (s *Server) catalogRecipes(w http.ResponseWriter, r *http.Request) {
 		coalesce(effective_source_version.public_id,''),coalesce(source_mod.project_code,''),coalesce(source_mod.slug,''),
 		coalesce(source_mod.primary_name,''),coalesce(effective_source_version.label,''),
 		coalesce(effective_source_version.minecraft_versions,'{}'::text[]),coalesce(effective_source_version.loaders,'{}'::text[]),
-		coalesce(effective_source_version.mod_version,''),coalesce(applicable.versions,'[]'::jsonb)
+		coalesce(effective_source_version.mod_version,''),coalesce(applicable.versions,'[]'::jsonb),coalesce(applicable.history,'[]'::jsonb)
 		from recipes recipe join catalog_entities entity on entity.id=recipe.entity_id
 		left join recipe_definitions definition on definition.recipe_id=recipe.entity_id
 		left join catalog_entities template_entity on template_entity.id=definition.template_id
@@ -173,8 +173,7 @@ func (s *Server) catalogRecipes(w http.ResponseWriter, r *http.Request) {
 		left join mod_content_versions effective_source_version on effective_source_version.status='active' and exists(select 1 from mods public_source where public_source.id=effective_source_version.mod_id and public_source.review_status='approved') and effective_source_version.public_id=
 			case when definition.recipe_id is not null then canonical_source_version.public_id else observation.source_version_public_id end
 		left join mods source_mod on source_mod.id=effective_source_version.mod_id
-		left join lateral (select jsonb_agg(binding.version_code order by binding.created_at,binding.version_code) versions
-			from recipe_version_bindings binding where binding.recipe_id=recipe.entity_id) applicable on true
+		`+recipeVersionProjection+`
 		where recipe.recipe_type_id=$1 and entity.status='active' and `+publicCatalogEntitySQL("entity", "recipe")+` and ($2='' or coalesce(recipe.canonical_source_id,'') ilike '%'||$2||'%')
 		order by coalesce(recipe.canonical_source_id,''),entity.public_id limit $3 offset $4`, typeEntity.ID, query, limit, offset)
 	if err != nil {
@@ -189,13 +188,13 @@ func (s *Server) catalogRecipes(w http.ResponseWriter, r *http.Request) {
 		var sourceVersionPublicID, sourceModPublicID, sourceModSiteID, sourceModName, sourceVersionLabel, sourceModVersion string
 		var sourceMinecraftVersions, sourceLoaders []string
 		var publishedRevisionID sql.NullString
-		var definition, names, applicableVersions []byte
+		var definition, names, applicableVersions, observedVersions []byte
 		var bindingCount int
 		var canonicalDefinition bool
 		if err = rows.Scan(&publicID, &canonicalID, &identitySource, &publishedRevisionID, &templatePublicID, &definition,
 			&observationID, &importRevisionID, &bindingCount, &names, &canonicalDefinition,
 			&sourceVersionPublicID, &sourceModPublicID, &sourceModSiteID, &sourceModName, &sourceVersionLabel,
-			&sourceMinecraftVersions, &sourceLoaders, &sourceModVersion, &applicableVersions); err != nil {
+			&sourceMinecraftVersions, &sourceLoaders, &sourceModVersion, &applicableVersions, &observedVersions); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to decode recipes")
 			return
 		}
@@ -214,8 +213,8 @@ func (s *Server) catalogRecipes(w http.ResponseWriter, r *http.Request) {
 			"identitySource": identitySource, "templatePublicId": templatePublicID, "publishedRevisionId": nullableCatalogString(publishedRevisionID),
 			"definition": json.RawMessage(definition), "bindingCount": bindingCount, "source": source,
 			"sourceVersionPublicId": sourceVersionPublicID, "sourceVersion": sourceVersion,
-			"applicableVersions": catalogApplicableVersions(applicableVersions, versionOrder),
-			"importRevisionId":   importRevisionID, "locale": locale, "name": name, "names": json.RawMessage(names)})
+			"applicableVersions": catalogApplicableVersions(applicableVersions, versionOrder), "observedVersions": catalogApplicableVersions(observedVersions, versionOrder),
+			"importRevisionId": importRevisionID, "locale": locale, "name": name, "names": json.RawMessage(names)})
 	}
 	if err = rows.Err(); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read recipes")
@@ -365,14 +364,14 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 	var sourceVersionPublicID, sourceModPublicID, sourceModSiteID, sourceModName, sourceVersionLabel, sourceModVersion string
 	var sourceMinecraftVersions, sourceLoaders []string
 	var canonicalDefinition bool
-	var definition, applicableVersions []byte
+	var definition, applicableVersions, observedVersions []byte
 	if err = s.db.QueryRow(r.Context(), `select type_entity.public_id,coalesce(template_entity.public_id,imported_template_entity.public_id,''),coalesce(recipe.canonical_source_id,''),
 		coalesce(definition.definition,'{}'::jsonb),coalesce(observation.id,''),coalesce(observation.revision_id,''),
 		coalesce(import_template.source_template_id,''),definition.recipe_id is not null,
 		coalesce(effective_source_version.public_id,''),coalesce(source_mod.project_code,''),coalesce(source_mod.slug,''),
 		coalesce(source_mod.primary_name,''),coalesce(effective_source_version.label,''),
 		coalesce(effective_source_version.minecraft_versions,'{}'::text[]),coalesce(effective_source_version.loaders,'{}'::text[]),
-		coalesce(effective_source_version.mod_version,''),coalesce(applicable.versions,'[]'::jsonb)
+		coalesce(effective_source_version.mod_version,''),coalesce(applicable.versions,'[]'::jsonb),coalesce(applicable.history,'[]'::jsonb)
 		from recipes recipe join catalog_entities type_entity on type_entity.id=recipe.recipe_type_id
 		left join recipe_definitions definition on definition.recipe_id=recipe.entity_id
 		left join catalog_entities template_entity on template_entity.id=definition.template_id
@@ -387,12 +386,11 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 		left join mod_content_versions effective_source_version on effective_source_version.status='active' and exists(select 1 from mods public_source where public_source.id=effective_source_version.mod_id and public_source.review_status='approved') and effective_source_version.public_id=
 			case when definition.recipe_id is not null then canonical_source_version.public_id else observation.source_version_public_id end
 		left join mods source_mod on source_mod.id=effective_source_version.mod_id
-		left join lateral (select jsonb_agg(binding.version_code order by binding.created_at,binding.version_code) versions
-			from recipe_version_bindings binding where binding.recipe_id=recipe.entity_id) applicable on true
+		`+recipeVersionProjection+`
 		where recipe.entity_id=$1`, entity.ID).
 		Scan(&typePublicID, &templatePublicID, &canonicalID, &definition, &observationID, &importRevisionID, &importTemplateKey, &canonicalDefinition,
 			&sourceVersionPublicID, &sourceModPublicID, &sourceModSiteID, &sourceModName, &sourceVersionLabel,
-			&sourceMinecraftVersions, &sourceLoaders, &sourceModVersion, &applicableVersions); errors.Is(err, pgx.ErrNoRows) {
+			&sourceMinecraftVersions, &sourceLoaders, &sourceModVersion, &applicableVersions, &observedVersions); errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "recipe not found")
 		return
 	}
@@ -457,8 +455,8 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 		"canonicalSourceId": canonicalID, "definition": json.RawMessage(definition), "bindings": bindings,
 		"defaultLocale": defaultLocale, "localizations": localizations, "publishedRevisionId": publishedRevisionPublicID,
 		"reviewStatus": reviewStatus, "source": source,
-		"applicableVersions": catalogApplicableVersions(applicableVersions, minecraftVersionOrder(versionConfig)),
-		"importRevisionId":   importRevisionID, "importTemplateKey": importTemplateKey})
+		"applicableVersions": catalogApplicableVersions(applicableVersions, minecraftVersionOrder(versionConfig)), "observedVersions": catalogApplicableVersions(observedVersions, minecraftVersionOrder(versionConfig)),
+		"importRevisionId": importRevisionID, "importTemplateKey": importTemplateKey})
 }
 
 func minecraftVersionOrder(config minecraftVersionConfig) map[string]int {
@@ -968,3 +966,21 @@ func catalogUnresolvedRawID(resolved bool, canonicalID string) string {
 	}
 	return canonicalID
 }
+
+const recipeVersionProjection = `left join lateral (
+    with imported as materialized (
+        select h.revision_id,h.version_code,r.is_active and v.status='active' and r.status in ('ready','partial') active,
+               case when cardinality(v.minecraft_versions)>0 then v.minecraft_versions else array[r.minecraft_version] end current_versions
+        from recipe_import_versions h join catalog_import_revisions r on r.id=h.revision_id
+        join mod_content_versions v on v.id=r.target_version_id and v.mod_id=r.mod_id
+        join mods m on m.id=r.mod_id
+        where h.recipe_id=recipe.entity_id and m.review_status='approved' and r.activated_at is not null
+    )
+    select jsonb_agg(distinct code order by code) filter(where active) versions,
+           jsonb_agg(distinct code order by code) filter(where observed) history
+    from (
+        select version_code code,true active,false observed from recipe_version_bindings where recipe_id=recipe.entity_id and source='editor'
+        union all select version_code,false,true from imported
+        union all select unnest(current_versions),true,false from (select distinct current_versions from imported where active) live
+    ) bindings where btrim(code)<>''
+) applicable on true`

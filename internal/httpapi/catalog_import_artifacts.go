@@ -43,8 +43,11 @@ func (s *Server) registerCatalogImportArtifacts(
 	}
 	byObjectKey := make(map[string]modExportUploadAsset, len(assets))
 	for _, asset := range assets {
+		if len(asset.Data) > 0 && (int64(len(asset.Data)) != asset.ByteLength || sha256Hex(asset.Data) != asset.Digest) {
+			return nil, errCatalogImportArtifactState
+		}
 		if asset.Width > 0 || asset.Height > 0 {
-			if asset.ContentType != "image/png" || asset.Width < 1 || asset.Height < 1 || asset.ByteLength != int64(len(asset.Data)) || sha256Hex(asset.Data) != asset.Digest {
+			if asset.ContentType != "image/png" || asset.Width < 1 || asset.Height < 1 || asset.ByteLength != int64(len(asset.Data)) {
 				return nil, errors.New("catalog media digest or dimensions invalid")
 			}
 		}
@@ -71,56 +74,79 @@ func (s *Server) registerCatalogImportArtifacts(
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	// COPY and validate before taking the lease row. All writes below are
+	// ordered sets and the reconciliation query fences retries and collisions.
+	if _, err = tx.Exec(ctx, `create temp table import_objects(k text primary key,category text,original text,mime text,n bigint,digest text,w int,h int,reused bigint) on commit drop`); err != nil {
+		return nil, err
+	}
+	if err = copyImportRows(ctx, tx, "import_objects", []string{"k", "category", "original", "mime", "n", "digest", "w", "h"}, len(objectKeys), func(i int) ([]any, error) {
+		k := objectKeys[i]
+		a := byObjectKey[k]
+		return []any{k, ossCategoryFromObjectKey(k, cfg.Prefix), a.Original, a.ContentType, a.ByteLength, a.Digest, a.Width, a.Height}, nil
+	}); err != nil {
+		return nil, err
+	}
 	if err = lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
 		return nil, err
 	}
-	for _, objectKey := range objectKeys {
-		asset := byObjectKey[objectKey]
-		var fileID int64
-		if asset.Width > 0 && uploaderID > 0 {
-			fileID, err = reuseCatalogMedia(ctx, tx, cfg, jobID, runToken, uploaderID, source, asset)
-			if err != nil {
-				return nil, err
-			}
-			if fileID > 0 {
-				asset.Reused = true
-				byObjectKey[objectKey] = asset
-				result[objectKey] = fileID
-				continue
-			}
-		}
-		err = tx.QueryRow(ctx, `insert into oss_files(
-			bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-			content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
-			values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','clean',$12,$13)
-			on conflict(object_key) do nothing returning id`,
-			cfg.Bucket, cfg.Endpoint, cfg.Region, objectKey,
-			ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, asset.Original,
-			asset.ContentType, asset.ByteLength, asset.Digest, nullableUserID(uploaderID), cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&fileID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			err = tx.QueryRow(ctx, `select file.id from catalog_import_job_artifacts artifact
-				join oss_files file on file.id=artifact.oss_file_id
-				where artifact.job_id=$1 and artifact.run_token=$2 and artifact.object_key=$3
-				  and artifact.status='planned' and file.status='pending'
-				  and file.sha256=$4 and file.size_bytes=$5 and file.content_type=$6 and file.bucket=$7 and file.endpoint=$8 and file.uploader_id is not distinct from $9`,
-				jobID, runToken, objectKey, asset.Digest, asset.ByteLength, asset.ContentType, cfg.Bucket, cfg.Endpoint, nullableUserID(uploaderID)).Scan(&fileID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, fmt.Errorf("catalog import artifact object key is already owned: %s", objectKey)
-			}
-		}
-		if err != nil {
+	if uploaderID > 0 {
+		if _, err = tx.Exec(ctx, `with matches as materialized(
+ select o.k,match.id from import_objects o cross join lateral(
+ select f.id from oss_files f
+ join catalog_import_media m on m.oss_file_id=f.id join catalog_import_revisions r on r.id=m.revision_id
+ join catalog_import_jobs j on j.mod_id=r.mod_id
+ left join catalog_media_keys mk on mk.file_id=f.id
+ where j.id=$1 and j.run_token=$2 and j.created_by=$3 and f.uploader_id=$3 and r.status in ('ready','partial','superseded')
+ and f.bucket=$4 and f.endpoint=$5 and f.source=$6 and f.status='active' and f.scan_status='clean'
+ and f.sha256=o.digest and f.size_bytes=o.n and f.content_type=o.mime
+ and m.content_type=o.mime and m.sha256=o.digest and m.byte_length=o.n
+ and ((o.w>0 and m.media_kind='png' and m.width=o.w and m.height=o.h and mk.encoder=$7 and mk.width=o.w and mk.height=o.h and mk.digest=o.digest)
+ or (o.mime='application/gzip' and m.media_kind='translation_bundle' and lower(m.asset_path)='_locales/' || o.original))
+ order by f.id limit 1 for share of f
+ ) match
+ ), held as (insert into catalog_media_holds(job_id,run_token,file_id) select distinct $1,$2,id from matches order by id on conflict do nothing)
+ update import_objects o set reused=m.id from matches m where m.k=o.k`, jobID, runToken, uploaderID, cfg.Bucket, cfg.Endpoint, source, catalogPNGEncoder); err != nil {
 			return nil, err
 		}
-		if _, err = tx.Exec(ctx, `insert into catalog_import_job_artifacts(job_id,run_token,object_key,oss_file_id)
-			values($1,$2,$3,$4) on conflict(job_id,run_token,object_key) do nothing`, jobID, runToken, objectKey, fileID); err != nil {
+	}
+	if _, err = tx.Exec(ctx, `with files as (
+ insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
+ select $1,$2,$3,k,category,$4,original,original,mime,n,n,digest,$5,'pending','clean',$2,$6 from import_objects where reused is null order by k
+ on conflict(object_key) do nothing returning id,object_key
+ ), artifacts as(
+ insert into catalog_import_job_artifacts(job_id,run_token,object_key,oss_file_id)
+ select $7,$8,object_key,id from files order by object_key)
+ insert into catalog_media_keys(file_id,encoder,width,height,digest)
+ select f.id,$9,o.w,o.h,o.digest from files f join import_objects o on o.k=f.object_key where o.w>0`,
+		cfg.Bucket, cfg.Endpoint, cfg.Region, source, nullableUserID(uploaderID), cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), jobID, runToken, catalogPNGEncoder); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `select o.k,coalesce(o.reused,f.id),o.reused is not null from import_objects o
+ left join catalog_import_job_artifacts a on a.job_id=$1 and a.run_token=$2 and a.object_key=o.k and a.status='planned'
+ left join oss_files f on f.id=a.oss_file_id and f.object_key=o.k and f.status='pending' and f.sha256=o.digest and f.size_bytes=o.n
+ and f.content_type=o.mime and f.bucket=$3 and f.endpoint=$4 and f.uploader_id is not distinct from $5 and f.source=$6
+ where o.reused is not null or f.id is not null`, jobID, runToken, cfg.Bucket, cfg.Endpoint, nullableUserID(uploaderID), source)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var key string
+		var id int64
+		var reused bool
+		if err = rows.Scan(&key, &id, &reused); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if asset.Width > 0 {
-			if _, err = tx.Exec(ctx, `insert into catalog_media_keys(file_id,encoder,width,height,digest) values($1,$2,$3,$4,$5) on conflict(file_id) do nothing`, fileID, catalogPNGEncoder, asset.Width, asset.Height, asset.Digest); err != nil {
-				return nil, err
-			}
-		}
-		result[objectKey] = fileID
+		result[key] = id
+		item := byObjectKey[key]
+		item.Reused = reused
+		byObjectKey[key] = item
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(result) != len(objectKeys) {
+		return nil, fmt.Errorf("%w: object key is already owned", errCatalogImportArtifactState)
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err

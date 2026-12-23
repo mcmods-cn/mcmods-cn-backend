@@ -132,7 +132,7 @@ func TestMODIDConfirmationProtocolIsBoundSingleUseAndTransactionalIntegration(t 
 		t.Fatalf("prepare expired confirmation: paused=%t err=%v", paused, err)
 	}
 	var expiredHash string
-	if err = pool.QueryRow(ctx, `update catalog_import_jobs set updated_at=now()-interval '25 hours'
+	if err = pool.QueryRow(ctx, `update catalog_import_jobs set updated_at=now(),confirmation_expires_at=now()-interval '1 hour'
 		where id=$1 returning modid_analysis_hash`, expiredJob).Scan(&expiredHash); err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +140,16 @@ func TestMODIDConfirmationProtocolIsBoundSingleUseAndTransactionalIntegration(t 
 		t.Fatalf("expired confirmation status=%d body=%s", response.Code, response.Body.String())
 	}
 	assertMODIDJobState(t, ctx, pool, expiredJob, "confirmation_required", "", expiredHash, true)
+	if before, err := server.modExportJobByID(ctx, expiredJob, modID); err != nil || before.Status != "failed" || before.MODIDConfirmationRequired || len(before.Actions) != 1 || before.Actions[0] != "retry" {
+		t.Fatalf("stale confirmation surfaced before recovery: %+v %v", before, err)
+	}
+	if err = server.recoverStaleModExportJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := server.modExportJobByID(ctx, expiredJob, modID)
+	if err != nil || expired.Status != "failed" || expired.ErrorCode != "modid_confirmation_expired" || len(expired.Actions) != 1 || expired.Actions[0] != "retry" {
+		t.Fatalf("expired %+v %v", expired, err)
+	}
 
 	response := invokeMODIDConfirmation(t, ctx, server, modSiteID, happyJob, strings.ToUpper(analysisHash), claims)
 	if response.Code != http.StatusAccepted {

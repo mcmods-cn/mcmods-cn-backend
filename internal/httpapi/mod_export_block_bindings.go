@@ -38,14 +38,15 @@ type exportRegistryLinkDocument struct {
 }
 
 type exportResourcePathIndex struct {
-	files      map[string]*zip.File
-	models     map[string]map[string]string
-	textures   map[string]map[string]string
-	jsonCache  map[string]map[string]any
-	jsonErrors map[string]error
+	files    map[string]*zip.File
+	models   map[string]map[string]string
+	textures map[string]map[string]string
+	refs     map[string][]string
+	edges    int
+	expanded int
 }
 
-func deriveModExportBlockBindings(files map[string]*zip.File, resolver catalogResourceIdentityResolver, revisions map[string]string) ([]modExportBlockBinding, error) {
+func deriveModExportBlockBindings(files map[string]*zip.File, resolver catalogResourceIdentityResolver, revisions map[string]string, graphs ...*exportResourcePathIndex) ([]modExportBlockBinding, error) {
 	blocks, err := readExportRegistryLinks(files["registries/blocks.json"])
 	if err != nil {
 		return nil, fmt.Errorf("derive block bindings: %w", err)
@@ -60,7 +61,12 @@ func deriveModExportBlockBindings(files map[string]*zip.File, resolver catalogRe
 			itemsByBlock[item.Block] = item.ID
 		}
 	}
-	index := newExportResourcePathIndex(files, revisions)
+	var index *exportResourcePathIndex
+	if len(graphs) > 0 {
+		index = graphs[0]
+	} else {
+		index = newExportResourcePathIndex(files, revisions)
+	}
 	result := make([]modExportBlockBinding, 0, len(blocks))
 	for _, block := range blocks {
 		revisionID, revisionErr := exportRevisionForNamespace(revisions, block.Namespace)
@@ -124,9 +130,22 @@ func readExportRegistryLinks(file *zip.File) ([]exportRegistryLinkEntry, error) 
 func newExportResourcePathIndex(files map[string]*zip.File, revisions map[string]string) *exportResourcePathIndex {
 	index := &exportResourcePathIndex{
 		files: files, models: make(map[string]map[string]string), textures: make(map[string]map[string]string),
-		jsonCache: make(map[string]map[string]any), jsonErrors: make(map[string]error),
+		refs: map[string][]string{},
 	}
-	for assetPath := range files {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	// Later entries win the extensionless name. JSON precedes OBJ then MTL.
+	priority := func(n string) int { return map[string]int{".json": 3, ".obj": 2, ".mtl": 1, ".png": 2}[path.Ext(n)] }
+	sort.Slice(names, func(i, j int) bool {
+		a, b := priority(names[i]), priority(names[j])
+		if a == b {
+			return names[i] < names[j]
+		}
+		return a < b
+	})
+	for _, assetPath := range names {
 		revisionID := exportRevisionForPath(revisions, assetPath)
 		if revisionID == "" {
 			continue
@@ -135,6 +154,7 @@ func newExportResourcePathIndex(files map[string]*zip.File, revisions map[string
 			if index.models[revisionID] == nil {
 				index.models[revisionID] = make(map[string]string)
 			}
+			index.models[revisionID][assetPath] = assetPath
 			index.models[revisionID][resourceID] = assetPath
 			for _, alias := range aliases {
 				index.models[revisionID][alias] = assetPath
@@ -144,6 +164,7 @@ func newExportResourcePathIndex(files map[string]*zip.File, revisions map[string
 			if index.textures[revisionID] == nil {
 				index.textures[revisionID] = make(map[string]string)
 			}
+			index.textures[revisionID][assetPath] = assetPath
 			index.textures[revisionID][resourceID] = assetPath
 			for _, alias := range aliases {
 				index.textures[revisionID][alias] = assetPath
@@ -176,85 +197,100 @@ func (index *exportResourcePathIndex) collect(revisionID, defaultNamespace strin
 		if !strings.HasSuffix(strings.ToLower(assetPath), ".json") {
 			continue
 		}
-		document, err := index.json(assetPath)
-		if err != nil {
-			return nil, nil, err
+		refs, ok := index.refs[assetPath]
+		if !ok {
+			raw, err := readExportZIPFile(index.files[assetPath], exportMemberLimit(assetPath))
+			if err != nil {
+				return nil, nil, err
+			}
+			projected, err := projectExportAsset(assetPath, raw, registeredExportAssetPurpose(assetPath))
+			if err != nil {
+				return nil, nil, err
+			}
+			if err = index.record(assetPath, projected); err != nil {
+				return nil, nil, err
+			}
+			refs = index.refs[assetPath]
 		}
-		namespace := exportAssetNamespace(assetPath)
-		if namespace == "" {
-			namespace = defaultNamespace
+		index.expanded += len(refs)
+		if len(visited) > 4096 || index.expanded > 2_000_000 {
+			return nil, nil, fmt.Errorf("model reference budget exceeded")
 		}
-		visitExportStrings(document, func(value string) {
-			for _, candidate := range exportResourceReferenceCandidates(value, namespace) {
-				if modelPath := index.models[revisionID][candidate]; modelPath != "" {
-					queue = append(queue, modelPath)
+		ns := defaultString(exportAssetNamespace(assetPath), defaultNamespace)
+		for _, value := range refs {
+			for _, candidate := range exportResourceReferenceCandidates(value, ns) {
+				if p := index.models[revisionID][candidate]; p != "" {
+					queue = append(queue, p)
+					break
 				}
-				if texturePath := index.textures[revisionID][candidate]; texturePath != "" {
-					textures[texturePath] = struct{}{}
+				if p := index.textures[revisionID][candidate]; p != "" {
+					textures[p] = struct{}{}
+					break
 				}
 			}
-		})
+		}
 	}
 	return sortedExportPaths(models), sortedExportPaths(textures), nil
 }
 
-func (index *exportResourcePathIndex) json(assetPath string) (map[string]any, error) {
-	if cached, exists := index.jsonCache[assetPath]; exists {
-		return cached, nil
+func (index *exportResourcePathIndex) record(name string, raw []byte) error {
+	var data any
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return err
 	}
-	if err, exists := index.jsonErrors[assetPath]; exists {
-		return nil, err
-	}
-	file := index.files[assetPath]
-	if file == nil {
-		return nil, fmt.Errorf("asset is missing: %s", assetPath)
-	}
-	raw, err := readExportZIPFile(file, maxExportSingleFileSize)
-	if err == nil {
-		var document map[string]any
-		err = json.Unmarshal(raw, &document)
-		if err == nil {
-			index.jsonCache[assetPath] = document
-			return document, nil
+	seen := map[string]struct{}{}
+	var walk func(any, string)
+	walk = func(v any, k string) {
+		switch x := v.(type) {
+		case map[string]any:
+			for key, value := range x {
+				if k == "textures" {
+					key = "texture"
+				}
+				walk(value, key)
+			}
+		case []any:
+			for _, item := range x {
+				walk(item, k)
+			}
+		case string:
+			if k == "model" || k == "parent" || k == "texture" || k == "loader_model" {
+				seen[x] = struct{}{}
+			}
 		}
 	}
-	index.jsonErrors[assetPath] = err
-	return nil, err
+	walk(data, "")
+	index.edges += len(seen)
+	if index.edges > 500000 || len(seen) > 4096 {
+		return fmt.Errorf("model dependency graph exceeds budget")
+	}
+	index.refs[name] = sortedExportPaths(seen)
+	return nil
 }
 
 func persistModExportBlockBindings(ctx context.Context, tx pgx.Tx, bindings []modExportBlockBinding) error {
 	if len(bindings) == 0 {
 		return nil
 	}
-	batch := &pgx.Batch{}
-	for _, binding := range bindings {
-		var itemSnapshotID any
-		if binding.ItemResourceSnapshotID != "" {
-			itemSnapshotID = binding.ItemResourceSnapshotID
-		}
-		batch.Queue(`insert into game_resource_asset_bindings(snapshot_id,item_resource_id,block_resource_id,blockstate_path,item_model_path,model_paths,texture_paths)
-			select snapshot.id,item_snapshot.resource_id,snapshot.resource_id,$3,$4,$5,$6
-			from resource_import_snapshots snapshot
-			left join resource_import_snapshots item_snapshot
-				on item_snapshot.id=$1 and item_snapshot.revision_id=snapshot.revision_id
-			where snapshot.id=$2 and snapshot.revision_id=$7
-			on conflict(snapshot_id) do update set item_resource_id=excluded.item_resource_id,block_resource_id=excluded.block_resource_id,
-			blockstate_path=excluded.blockstate_path,item_model_path=excluded.item_model_path,
-			model_paths=excluded.model_paths,texture_paths=excluded.texture_paths`, itemSnapshotID, binding.BlockResourceSnapshotID,
-			binding.Blockstate, binding.ItemModel, binding.ModelPaths, binding.TexturePaths, binding.RevisionID)
+	if _, err := tx.Exec(ctx, `create temp table import_block_links(revision text,block_id text,item_id text,state text,model text,models text[],textures text[]) on commit drop`); err != nil {
+		return err
 	}
-	results := tx.SendBatch(ctx, batch)
-	defer results.Close()
-	for index := range bindings {
-		tag, err := results.Exec()
-		if err != nil {
-			return fmt.Errorf("persist block asset binding: %w", err)
-		}
-		if tag.RowsAffected() != 1 {
-			return fmt.Errorf("persist block asset binding %s: matching resource snapshot not found", bindings[index].BlockID)
-		}
+	if err := copyImportRows(ctx, tx, "import_block_links", []string{"revision", "block_id", "item_id", "state", "model", "models", "textures"}, len(bindings), func(i int) ([]any, error) {
+		b := bindings[i]
+		return []any{b.RevisionID, b.BlockResourceSnapshotID, b.ItemResourceSnapshotID, b.Blockstate, b.ItemModel, b.ModelPaths, b.TexturePaths}, nil
+	}); err != nil {
+		return err
 	}
-	return results.Close()
+	tag, err := tx.Exec(ctx, `insert into game_resource_asset_bindings(snapshot_id,item_resource_id,block_resource_id,blockstate_path,item_model_path,model_paths,texture_paths)
+ select b.id,i.resource_id,b.resource_id,l.state,l.model,l.models,l.textures from import_block_links l
+ join resource_import_snapshots b on b.id=l.block_id and b.revision_id=l.revision
+ left join resource_import_snapshots i on i.id=l.item_id and i.revision_id=l.revision
+ on conflict(snapshot_id) do update set item_resource_id=excluded.item_resource_id,block_resource_id=excluded.block_resource_id,
+ blockstate_path=excluded.blockstate_path,item_model_path=excluded.item_model_path,model_paths=excluded.model_paths,texture_paths=excluded.texture_paths`)
+	if err == nil && tag.RowsAffected() != int64(len(bindings)) {
+		return fmt.Errorf("missing block snapshot")
+	}
+	return err
 }
 
 func exportBlockstatePath(entry exportRegistryLinkEntry) string {
@@ -313,21 +349,6 @@ func exportResourceReferenceCandidates(value, defaultNamespace string) []string 
 		return []string{value}
 	}
 	return []string{value, withoutExtension}
-}
-
-func visitExportStrings(value any, visit func(string)) {
-	switch typed := value.(type) {
-	case string:
-		visit(typed)
-	case []any:
-		for _, item := range typed {
-			visitExportStrings(item, visit)
-		}
-	case map[string]any:
-		for _, item := range typed {
-			visitExportStrings(item, visit)
-		}
-	}
 }
 
 func sortedExportPaths(values map[string]struct{}) []string {

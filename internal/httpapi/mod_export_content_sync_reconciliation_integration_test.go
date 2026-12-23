@@ -17,10 +17,10 @@ func testImportedContentSyncReconcilesOnlyItsSourceScope(t *testing.T, overwrite
 	db := openGlobalCatalogTestDB(t)
 	ctx := context.Background()
 	if _, err := db.Exec(ctx, `create temp table mod_content_versions(id bigint primary key,mod_id bigint not null,status text not null);
-		create temp table catalog_import_revisions(id text primary key,source_namespace text not null,source_kind text not null,revision_no bigint not null);
+		create temp table catalog_import_revisions(id text primary key,source_namespace text not null,source_kind text not null,revision_no bigint not null,status text default 'ready',complete_registries text[] default array['items']);
 		create temp table game_resources(entity_id bigint primary key,kind_code text not null,canonical_id text not null);
 		create temp table resource_import_snapshots(
-			id text primary key,resource_id bigint not null,revision_id text not null,entry_type_code text not null default 'default',
+			id text primary key,resource_id bigint not null,revision_id text not null,registry text default 'items',entry_type_code text not null default 'default',
 			definition_schema_version smallint not null default 1,names jsonb not null default '{}'::jsonb,data jsonb not null default '{}'::jsonb,
 			icon_path text not null default '',preview_path text not null default '');
 		create temp table catalog_import_media(revision_id text not null,asset_path text not null,oss_file_id bigint not null,primary key(revision_id,asset_path));
@@ -65,7 +65,12 @@ func testImportedContentSyncReconcilesOnlyItsSourceScope(t *testing.T, overwrite
 			('a2-new',4,'a2','{"en_US":"New name"}','{"new":true}',''),
 			('a2-manual',5,'a2','{"en_US":"Imported manual"}','{"manual":false,"incoming":true}','');
 		insert into catalog_import_media values('a1','old.png',700);
-		insert into mod_content_templates values(10,'item_block',true,'en-US','compact')`); err != nil {
+		insert into mod_content_templates values(10,'item_block',true,'en-US','compact'),(11,'fluid',true,'en-US','compact');
+ insert into game_resources values(7,'minecraft.fluid','alpha:fluid');
+ insert into resource_import_snapshots(id,resource_id,revision_id,registry) values('a2-fluid',7,'a2','fluids');
+ insert into mod_content_sections(id,mod_id,version_id,template_id,parent_id,default_locale,display_mode,ordinal,status)
+ values(1000,500,100,11,null,'en-US','compact',0,'active'),
+ (1001,500,100,11,1000,'en-US','compact',0,'active'),(1002,500,100,11,1000,'en-US','compact',1,'active')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -98,6 +103,10 @@ func testImportedContentSyncReconcilesOnlyItsSourceScope(t *testing.T, overwrite
 		t.Fatal(err)
 	}
 
+	var root int64
+	if err = db.QueryRow(ctx, `select section_id from mod_content_section_resources where resource_id=7`).Scan(&root); err != nil || root != 1000 {
+		t.Fatalf("normal children captured system placement: %d %v", root, err)
+	}
 	var status, source, namespace, revision string
 	var definitionRaw []byte
 	var iconFileID *int64
@@ -114,7 +123,11 @@ func testImportedContentSyncReconcilesOnlyItsSourceScope(t *testing.T, overwrite
 	if !overwrite {
 		wantKeep = 1
 	}
-	if status != "active" || source != "import" || namespace != "alpha" || revision != "a2" || (overwrite && iconFileID != nil) || (!overwrite && (iconFileID == nil || *iconFileID != 700)) || definition["keep"] != wantKeep || definition["added"] != float64(3) {
+	wantRevision := "a2"
+	if !overwrite {
+		wantRevision = "a1"
+	}
+	if status != "active" || source != "import" || namespace != "alpha" || revision != wantRevision || (overwrite && iconFileID != nil) || (!overwrite && (iconFileID == nil || *iconFileID != 700)) || definition["keep"] != wantKeep || definition["added"] != float64(3) {
 		t.Fatalf("replacement projection mismatch: status=%s source=%s namespace=%s revision=%s icon=%v definition=%#v", status, source, namespace, revision, iconFileID, definition)
 	}
 	if _, exists := definition["removed"]; exists == overwrite {

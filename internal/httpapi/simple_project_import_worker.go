@@ -99,7 +99,7 @@ func simpleProjectDraftFromExternal(data simpleProjectImportData) simpleProjectS
 		Localizations:     []simpleProjectLocalization{{Locale: "en-US", Name: strings.TrimSpace(data.Name), Summary: strings.TrimSpace(data.Summary), BodyMarkdown: strings.TrimSpace(data.BodyMarkdown)}},
 		MinecraftVersions: uniqueMinecraftVersions(data.MinecraftVersions), Loaders: loaders, Categories: categories, Features: features,
 		OfficialStatus: statusFromExternal(data.Status, data.Archived), SourceStatus: sourceStatusFromLicense(data.License),
-		License: normalizeExternalLicense(data.License), IconURL: strings.TrimSpace(data.IconURL), SearchKeywords: uniqueTrimmed([]string{data.Slug}, 80),
+		OriginalLicense: originalExternalLicense(data.License), License: normalizeExternalLicense(data.License), IconURL: strings.TrimSpace(data.IconURL), SearchKeywords: uniqueTrimmed([]string{data.Slug}, 80),
 		SubmissionMethod: data.Provider, Authors: append([]modAuthorPayload{}, data.Authors...),
 		GalleryImages: []modGalleryImagePayload{}, ParentProjects: []simpleProjectParent{},
 		Links: compactLinks([]modLinkPayload{{Type: data.Provider, URL: data.ProviderURL}, externalSourceLink(data.SourceCodeURL),

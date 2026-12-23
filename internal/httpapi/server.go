@@ -27,6 +27,7 @@ type Server struct {
 	db                             *pgxpool.Pool
 	queue                          *queue.Client
 	cache                          *querycache.Cache
+	localeBundles                  exportLocaleCache
 	activity                       *activity.Monitor
 	antiAbuse                      *antiabuse.Service
 	search                         *searchindex.Client
@@ -453,6 +454,7 @@ func (s *Server) catalogImportsRoutes() {
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/{jobId}/cancel", s.requireAuth(s.cancelModExportJob))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/uploads/presign", s.requiresStorage(s.requireAuth(s.createEmbeddedIconImportUpload)))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/uploads/complete", s.requiresStorage(s.requireAuth(s.completeEmbeddedIconImportUpload)))
+	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/catalog-imports/active", s.requireAuth(s.getActiveModExportJob))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports", s.requireAuth(s.createEmbeddedIconImportJob))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/catalog-imports/{jobId}", s.requireAuth(s.getModExportJob))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/{jobId}/retry", s.requireAuth(s.retryModExportJob))
@@ -467,6 +469,7 @@ func (s *Server) catalogImportsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/tags", s.optionalAuth(s.modExportTags))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/tag-detail", s.optionalAuth(s.modExportTagDetail))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/entry-detail", s.optionalAuth(s.modExportEntryDetail))
+	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/meshes/{digest}", s.optionalAuth(s.modExportMesh))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/assets", s.optionalAuth(s.modExportAssetIndex))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/assets/content", s.optionalAuth(s.modExportAssetContent))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/structures", s.optionalAuth(s.modExportStructures))

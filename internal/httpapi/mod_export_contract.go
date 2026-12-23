@@ -100,26 +100,37 @@ func decodeModExportCapabilities(raw []byte, manifest modExportManifest) ([]modE
 	return result, nil
 }
 
-func importExportCapabilities(ctx context.Context, tx pgx.Tx, revisions map[string]string, capabilities []modExportCapability) error {
-	if len(revisions) == 0 || len(capabilities) == 0 {
-		return nil
+func importExportCapabilities(ctx context.Context, tx pgx.Tx, pkg string, caps []modExportCapability, manifest modExportManifest) error {
+	if len(caps) > 4096 {
+		return fmt.Errorf("capability count exceeds budget")
 	}
-	// Namespace aliases can share a revision. Capabilities belong to the
-	// revision, not to each alias; COPY must receive each primary key once.
-	revisionIDs := sortedExportRevisionIDs(revisions)
-	rows := len(revisionIDs) * len(capabilities)
-	copied, err := tx.CopyFrom(ctx, pgx.Identifier{"catalog_import_capabilities"}, []string{
-		"revision_id", "capability_id", "status", "source", "data",
-	}, pgx.CopyFromSlice(rows, func(index int) ([]any, error) {
-		revisionID := revisionIDs[index/len(capabilities)]
-		capability := capabilities[index%len(capabilities)]
-		return []any{revisionID, capability.ID, capability.Status, capability.Source, string(capability.Data)}, nil
-	}))
+	doc := modExportCapabilityDocument{SchemaVersion: modExportCapabilitySchema, MinecraftVersion: manifest.MinecraftVersion, Loader: manifest.Loader, FormatContract: manifest.SchemaVersion, Capabilities: []json.RawMessage{}}
+	for _, c := range caps {
+		doc.Capabilities = append(doc.Capabilities, c.Data)
+	}
+	data, err := json.Marshal(doc)
 	if err != nil {
 		return err
 	}
-	if copied != int64(rows) {
-		return fmt.Errorf("copy export capabilities: copied %d of %d rows", copied, rows)
+	if len(data) > 4<<20 {
+		return fmt.Errorf("capability document exceeds budget")
 	}
-	return nil
+	tag, err := tx.Exec(ctx, `update catalog_import_packages set capability_document=$2 where id=$1 and capability_document is null`, pkg, string(data))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		var same bool
+		if err := tx.QueryRow(ctx, `select capability_document=$2 from catalog_import_packages where id=$1`, pkg, string(data)).Scan(&same); err != nil {
+			return err
+		}
+		if !same {
+			return errCatalogImportPackageSourceChanged
+		}
+		return nil
+	}
+	return copyImportRows(ctx, tx, "catalog_package_capabilities", []string{"package_id", "capability_id", "status", "source", "data"}, len(caps), func(i int) ([]any, error) {
+		c := caps[i]
+		return []any{pkg, c.ID, c.Status, c.Source, string(c.Data)}, nil
+	})
 }

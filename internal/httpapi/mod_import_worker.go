@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
+
 	"io"
 	"net"
 	"net/http"
@@ -60,6 +60,9 @@ func (worker *ModMetadataImportWorker) recoverQueued(ctx context.Context) error 
 	}
 	defer tx.Rollback(ctx)
 	if _, err = recoverModMetadataImportOutboxTx(ctx, tx, 5*time.Minute, 200); err != nil {
+		return err
+	}
+	if err = expireMetadataJobs(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -307,18 +310,18 @@ func importModrinthProject(ctx context.Context, client *http.Client, cfg modImpo
 	}
 	categoryValues := append(append([]string{}, project.Categories...), project.AdditionalCategories...)
 	return createModRequest{
-		SiteID:            modSiteIDBase(project.Slug),
-		PrimaryName:       project.Title,
-		Summary:           project.Description,
-		Environment:       environmentFromSides(project.ClientSide, project.ServerSide),
-		PrimaryCategory:   primaryCategoryFromExternal(categoryValues),
-		Compatibilities:   modrinthVersionCompatibilities(snapshot.Versions),
-		Tags:              tagsFromExternal(categoryValues),
-		SearchKeywords:    uniqueTrimmed([]string{project.Slug}, 40),
-		Authors:           snapshot.Authors,
-		OfficialStatus:    statusFromExternal(project.Status, false),
-		SourceStatus:      sourceStatusFromLicense(project.License.ID),
-		License:           normalizeExternalLicense(project.License.ID),
+		SiteID:          modSiteIDBase(project.Slug),
+		PrimaryName:     project.Title,
+		Summary:         project.Description,
+		Environment:     environmentFromSides(project.ClientSide, project.ServerSide),
+		PrimaryCategory: primaryCategoryFromExternal(categoryValues),
+		Compatibilities: modrinthVersionCompatibilities(snapshot.Versions),
+		Tags:            tagsFromExternal(categoryValues),
+		SearchKeywords:  uniqueTrimmed([]string{project.Slug}, 40),
+		Authors:         snapshot.Authors,
+		OfficialStatus:  statusFromExternal(project.Status, false),
+		SourceStatus:    sourceStatusFromLicense(project.License.ID),
+		OriginalLicense: originalExternalLicense(project.License.ID), License: normalizeExternalLicense(project.License.ID),
 		ModrinthProjectID: project.ID,
 		IconURL:           project.IconURL,
 		BodyMarkdown:      project.Body,
@@ -476,19 +479,19 @@ func importGitHubRepository(ctx context.Context, client *http.Client, cfg modImp
 		links = append(links, modLinkPayload{Type: "official", URL: repository.Homepage})
 	}
 	return createModRequest{
-		SiteID:           modSiteIDBase(repository.Name),
-		PrimaryName:      repository.Name,
-		Summary:          repository.Description,
-		ModIDs:           []modIdentifierPayload{{Identifier: normalizeExternalModID(repository.Name), Primary: true}},
-		Environment:      "bothRequired",
-		PrimaryCategory:  primaryCategoryFromExternal(repository.Topics),
-		Compatibilities:  compatibilitiesForLoaders(loaders, nil),
-		Tags:             tagsFromExternal(repository.Topics),
-		SearchKeywords:   uniqueTrimmed(append([]string{repository.Name, repository.FullName}, repository.Topics...), 40),
-		Authors:          []modAuthorPayload{{Name: repository.Owner.Login, AvatarURL: repository.Owner.AvatarURL, Role: "Repository owner"}},
-		OfficialStatus:   statusFromExternal("active", repository.Archived),
-		SourceStatus:     sourceStatusFromLicense(licenseID),
-		License:          normalizeExternalLicense(licenseID),
+		SiteID:          modSiteIDBase(repository.Name),
+		PrimaryName:     repository.Name,
+		Summary:         repository.Description,
+		ModIDs:          []modIdentifierPayload{{Identifier: normalizeExternalModID(repository.Name), Primary: true}},
+		Environment:     "bothRequired",
+		PrimaryCategory: primaryCategoryFromExternal(repository.Topics),
+		Compatibilities: compatibilitiesForLoaders(loaders, nil),
+		Tags:            tagsFromExternal(repository.Topics),
+		SearchKeywords:  uniqueTrimmed(append([]string{repository.Name, repository.FullName}, repository.Topics...), 40),
+		Authors:         []modAuthorPayload{{Name: repository.Owner.Login, AvatarURL: repository.Owner.AvatarURL, Role: "Repository owner"}},
+		OfficialStatus:  statusFromExternal("active", repository.Archived),
+		SourceStatus:    sourceStatusFromLicense(licenseID),
+		OriginalLicense: originalExternalLicense(licenseID), License: normalizeExternalLicense(licenseID),
 		BodyMarkdown:     readme,
 		SubmissionMethod: "github",
 		Links:            compactLinks(links),
@@ -554,7 +557,7 @@ func newProviderHTTPClient(timeout time.Duration, baseURL string) (*http.Client,
 				return nil, errors.New("provider host resolves to a private network")
 			}
 		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(addresses[0].String(), port))
+		return dialProviderAddresses(ctx, network, port, addresses, dialer.Timeout, dialer.DialContext)
 	}
 	return &http.Client{
 		Timeout:   timeout,
@@ -783,33 +786,64 @@ func tagsFromExternal(values []string) []string {
 	return result
 }
 
+func dialProviderAddresses(ctx context.Context, network, port string, addresses []netip.Addr, total time.Duration, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, total)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	n := min(len(addresses), 4)
+	var err error
+	for i, address := range addresses[:n] {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attempt, stop := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(n-i))
+		var c net.Conn
+		c, err = dial(attempt, network, net.JoinHostPort(address.String(), port))
+		stop()
+		if err == nil {
+			return c, nil
+		}
+	}
+	if err == nil {
+		err = errors.New("provider has no addresses")
+	}
+	return nil, err
+}
 func normalizeExternalLicense(value string) string {
-	upper := strings.ToUpper(strings.TrimSpace(value))
-	switch {
-	case strings.HasPrefix(upper, "MIT"):
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "MIT":
 		return "MIT"
-	case strings.Contains(upper, "LGPL-3"):
+	case "LGPL-3.0", "LGPL-3.0-ONLY", "LGPL-3.0-OR-LATER", "LGPL-3.0+":
 		return "LGPL-3.0"
-	case strings.Contains(upper, "GPL-3"):
+	case "GPL-3.0", "GPL-3.0-ONLY", "GPL-3.0-OR-LATER", "GPL-3.0+":
 		return "GPL-3.0"
-	case strings.Contains(upper, "APACHE-2"):
+	case "APACHE-2.0":
 		return "Apache-2.0"
-	case upper == "ARR" || strings.Contains(upper, "ALL RIGHTS RESERVED"):
+	case "ARR", "ALL RIGHTS RESERVED":
 		return "ARR"
 	default:
 		return "Custom"
 	}
 }
-
+func originalExternalLicense(value string) string {
+	if normalizeExternalLicense(value) == "Custom" {
+		return strings.TrimSpace(value)
+	}
+	return ""
+}
 func sourceStatusFromLicense(value string) string {
-	upper := strings.ToUpper(strings.TrimSpace(value))
-	if upper == "" || upper == "UNKNOWN" {
-		return "unknown"
-	}
-	if upper == "ARR" || strings.Contains(upper, "ALL RIGHTS RESERVED") {
+	switch normalizeExternalLicense(value) {
+	case "ARR":
 		return "closed"
+	case "Custom":
+		switch strings.ToUpper(strings.TrimSpace(value)) {
+		case "AGPL-3.0", "AGPL-3.0-ONLY", "AGPL-3.0-OR-LATER", "BSD-2-CLAUSE", "BSD-3-CLAUSE", "MPL-2.0", "ISC":
+			return "open"
+		}
+		return "unknown"
+	default:
+		return "open"
 	}
-	return "open"
 }
 
 func statusFromExternal(value string, archived bool) string {
@@ -872,16 +906,19 @@ func normalizeExternalModID(value string) string {
 	return strings.Trim(value, "_.-")
 }
 
-var htmlBreakPattern = regexp.MustCompile(`(?i)<br\s*/?>|</p\s*>|</div\s*>|</h[1-6]\s*>`)
-var htmlListItemPattern = regexp.MustCompile(`(?i)<li[^>]*>`)
-var htmlTagPattern = regexp.MustCompile(`<[^>]+>`)
 var repeatedBlankLinePattern = regexp.MustCompile(`\n{3,}`)
 
-func htmlToMarkdown(value string) string {
-	value = htmlBreakPattern.ReplaceAllString(value, "\n\n")
-	value = htmlListItemPattern.ReplaceAllString(value, "\n- ")
-	value = htmlTagPattern.ReplaceAllString(value, "")
-	value = html.UnescapeString(value)
-	value = strings.ReplaceAll(value, "\r", "")
-	return strings.TrimSpace(repeatedBlankLinePattern.ReplaceAllString(value, "\n\n"))
+// Active drafts may embed a job ID in their provider state. Crawler drafts
+// own a separate copy. Retain the receipt for 90 days and the draft for 30.
+func expireMetadataJobs(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `with candidates as materialized(
+ select j.id,j.finished_at<now()-interval '90 days' expired from mod_metadata_import_jobs j
+ where j.status in ('completed','failed') and j.finished_at<now()-interval '30 days'
+ and (j.result is not null or j.finished_at<now()-interval '90 days')
+ and not exists(select 1 from user_drafts d where d.user_id=j.user_id and d.submitted_at is null and d.expires_at>now()
+ and (d.draft_key=j.public_id or position(to_json(j.public_id)::text in d.payload::text)>0))
+ order by j.finished_at,j.id limit 128 for update of j skip locked
+ ), cleared as (update mod_metadata_import_jobs j set result=null from candidates c where j.id=c.id and not c.expired)
+ delete from mod_metadata_import_jobs j using candidates c where j.id=c.id and c.expired`)
+	return err
 }
