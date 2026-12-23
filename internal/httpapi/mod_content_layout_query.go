@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -75,8 +74,8 @@ func (s *Server) writeModContentLayoutQuery(
 		writeAPIError(w, http.StatusBadRequest, "MOD_CONTENT_LAYOUT_CURSOR_REQUIRED", "layout resources accept only cursor pagination", 0, nil)
 		return
 	}
-	if query != "" && (utf8.RuneCountInString(query) < 3 || utf8.RuneCountInString(query) > 100) {
-		writeAPIError(w, http.StatusBadRequest, "MOD_CONTENT_SECTION_QUERY_INVALID", "resource search must contain between 3 and 100 characters", 0, nil)
+	if !validSectionSearch(query) {
+		writeAPIError(w, http.StatusBadRequest, "MOD_CONTENT_SECTION_QUERY_INVALID", "resource search accepts 3 to 100 characters or a short exact Chinese name", 0, nil)
 		return
 	}
 	limit := boundedLimit(values.Get("limit"), 500, maxModContentLayoutPageSize)
@@ -87,26 +86,8 @@ func (s *Server) writeModContentLayoutQuery(
 	}
 	localeCandidates := []string{strings.ToLower(normalizeContentLocale(primary)), strings.ToLower(normalizeContentLocale(secondary)), "en", "en-us", "zh-cn", "zh-tw"}
 
-	var sectionID, versionID int64
-	var publicID, versionPublicID, versionLabel, templatePublicID, templateCode, templateI18nKey, parentPublicID, systemKey, defaultLocale, displayMode, status string
-	var templateBuiltin bool
-	var ordinal int
-	var revisionID *string
-	var localizations []byte
-	err := s.db.QueryRow(r.Context(), `select section.id,section.version_id,section.public_id,version.public_id,version.label,
-		template.public_id,template.code,template.builtin,template.i18n_key,coalesce(parent.public_id,''),section.system_key,section.default_locale,
-		section.display_mode,section.ordinal,section.status,
-		(select revision.public_id from content_revisions revision where revision.id=section.published_revision_id),
-		coalesce((select jsonb_agg(jsonb_build_object('locale',localization.locale,'name',localization.name,
-		 'summary',localization.description,'contentMarkdown','') order by localization.locale)
-		 from mod_content_section_localizations localization where localization.section_id=section.id),'[]'::jsonb)
-		from mod_content_sections section join mod_content_versions version on version.id=section.version_id
-		join mod_content_templates template on template.id=section.template_id
-		left join mod_content_sections parent on parent.id=section.parent_id
-		where section.mod_id=$1 and section.public_id=$2 and section.parent_id is null
-		 and section.status='active' and version.status='active'`, identity.ID, sectionPublicID).
-		Scan(&sectionID, &versionID, &publicID, &versionPublicID, &versionLabel, &templatePublicID, &templateCode,
-			&templateBuiltin, &templateI18nKey, &parentPublicID, &systemKey, &defaultLocale, &displayMode, &ordinal, &status, &revisionID, &localizations)
+	meta, err := s.readSectionMeta(r.Context(), identity.ID, sectionPublicID, true)
+	sectionID, versionID := meta.ID, meta.VersionID
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "root content section not found")
 		return
@@ -115,14 +96,11 @@ func (s *Server) writeModContentLayoutQuery(
 		writeError(w, http.StatusInternalServerError, "failed to read content section")
 		return
 	}
-	if advancementOnly && templateCode != "advancement" {
+	if advancementOnly && meta.TemplateCode != "advancement" {
 		writeAPIError(w, http.StatusUnprocessableEntity, "MOD_CONTENT_GRAPH_NOT_ADVANCEMENT", "resource graph is available only for advancement sections", 0, nil)
 		return
 	}
-	revisionScope := ""
-	if revisionID != nil {
-		revisionScope = *revisionID
-	}
+	revisionScope := meta.cursorRevision()
 	cursorScope := modContentSectionCursorScope(identity.ID, sectionID, versionID, revisionScope, query, limit, mode)
 	cursor, err := decodeModContentSectionCursor(values.Get("cursor"), cursorScope)
 	if err != nil {
@@ -138,7 +116,7 @@ func (s *Server) writeModContentLayoutQuery(
 	) select count(*)::int from subtree
 	join mod_content_section_resources placement on placement.section_id=subtree.id and placement.version_id=$2
 	join catalog_entities entity on entity.id=placement.resource_id and entity.status='active' and entity.archived_at is null
-	where ($3='' or placement.search_document@@websearch_to_tsquery('simple',$3))`, sectionID, versionID, query).Scan(&total); err != nil {
+	where `+sectionSearch("placement", "$3")+``, sectionID, versionID, query).Scan(&total); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to count layout resources")
 		return
 	}
@@ -161,7 +139,7 @@ func (s *Server) writeModContentLayoutQuery(
 			from mod_content_section_resources entry
 			join catalog_entities entity on entity.id=entry.resource_id and entity.status='active' and entity.archived_at is null
 			where entry.section_id=subtree.id and entry.version_id=$2
-			  and ($5='' or entry.search_document@@websearch_to_tsquery('simple',$5))
+			  and `+sectionSearch("entry", "$5")+`
 			  and (entry.ordinal,entry.resource_id) > (
 				case when $6 and subtree.sort_path=$7::bigint[] then $8::integer else -1 end,
 				case when $6 and subtree.sort_path=$7::bigint[] then $9::bigint else 0 end)
@@ -224,7 +202,7 @@ func (s *Server) writeModContentLayoutQuery(
 			writeError(w, http.StatusInternalServerError, "failed to decode layout resources")
 			return
 		}
-		item.VersionPublicID = versionPublicID
+		item.VersionPublicID = meta.VersionPublicID
 		if kindCode == "minecraft.advancement" {
 			defaultX, defaultY := defaultAdvancementLayoutPosition(item.Ordinal)
 			if x != nil {
@@ -249,24 +227,14 @@ func (s *Server) writeModContentLayoutQuery(
 	if hasMore {
 		items = items[:limit]
 	}
-	categories := make([]map[string]any, 0)
-	if cursor == nil {
-		categories, err = readModContentDescendantSections(r.Context(), s.db, identity.ID, sectionID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to read content categories")
-			return
-		}
-	}
 	if advancementOnly {
-		localizations = compactModContentLocalizations(localizations, localeCandidates)
-		compactModContentCategoryLocalizations(categories, localeCandidates)
+		meta.Localizations = compactModContentLocalizations(meta.Localizations, append(localeCandidates, meta.DefaultLocale))
 	}
-	section := map[string]any{"publicId": publicID, "versionPublicId": versionPublicID, "templatePublicId": templatePublicID,
-		"templateCode": templateCode, "templateBuiltin": templateBuiltin, "templateI18nKey": templateI18nKey,
-		"parentPublicId": parentPublicID, "systemKey": systemKey, "defaultLocale": defaultLocale, "displayMode": displayMode,
-		"ordinal": ordinal, "status": status, "publishedRevisionId": revisionID, "localizations": json.RawMessage(localizations), "resourceCount": total}
-	data := map[string]any{"section": section, "versionLabel": versionLabel, "categories": categories, "items": items,
+	data := map[string]any{"section": meta.response(total), "versionLabel": meta.VersionLabel, "items": items,
 		"total": total, "limit": limit, "capabilities": modContentCapabilitiesFor(currentClaims(r), identity)}
+	if !s.addCategoryPage(w, r, data, identity.ID, meta, mode, localeCandidates, cursor == nil) {
+		return
+	}
 	payload, _, encodeErr := encodeBudgetedModContentLayoutPage(data, items, hasMore, responseBudget)
 	if encodeErr != nil {
 		writeAPIError(w, http.StatusRequestEntityTooLarge, "MOD_CONTENT_LAYOUT_RESPONSE_BUDGET", "layout response exceeds its byte budget", 0, nil)

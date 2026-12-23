@@ -153,7 +153,10 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
  idx_fk_anti_abuse_restrictions_anti_abuse_restrictions_e4dc1b32,
  idx_fk_reports_reports_claimed_by_fkey_f05206f3,
  idx_fk_moderation_actions_moderation_actions_report_id_7d921b56,
- idx_fk_ban_records_ban_records_user_id_fkey_9a27bda7`)
+ idx_fk_ban_records_ban_records_user_id_fkey_9a27bda7,
+ idx_fk_mod_gallery_images_mod_gallery_images_oss_file__50d61237,
+ idx_fk_modpack_gallery_images_modpack_gallery_images_o_69df0ca5,
+ idx_fk_game_resource_aliases_game_resource_aliases_res_ed146eec`)
 	statements = append(statements, coreSchemaStatements()...)
 	statements = append(statements, currentForeignKeyIndexes())
 	for index, statement := range statements {

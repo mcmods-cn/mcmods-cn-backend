@@ -145,10 +145,7 @@ func (s *Server) loadFavoriteModpackExportOriginalPreview(ctx context.Context, t
 			file := mrpackFile{Path: "mods/" + item.SelectedFileName, Hashes: map[string]string{"sha1": item.SHA1, "sha512": item.SHA512},
 				Env:       mrpackEnvironment{Client: item.EnvironmentClient, Server: item.EnvironmentServer},
 				Downloads: []string{item.DownloadURL}, FileSize: item.FileSize}
-			if err = validateMRPackFile(&file); err != nil {
-				return preview, fmt.Errorf("%w: invalid output file: %v", errFavoriteModpackExportRebuildReportInvalid, err)
-			}
-			pathKey, pathErr := portableMRPackFilePathKey(file.Path)
+			pathKey, pathErr := validateMRPackFile(&file)
 			if pathErr != nil {
 				return preview, fmt.Errorf("%w: invalid output path: %v", errFavoriteModpackExportRebuildReportInvalid, pathErr)
 			}

@@ -28,12 +28,12 @@ type modContentReviewItem struct {
 }
 
 const contentReviewQueueCTE = `
-	with queue as materialized (
+	with queue as not materialized (
 		select revision.public_id id,'revision'::text source,'mod'::text category,
 		       case when request.base_revision_id is null then 'create' else 'edit' end operation,
 		       revision.aggregate_type,'mod'::text project_type,mod.project_code project_id,
 		       mod.slug,mod.primary_name project_name,request.submitted_by user_id,
-		       'Mod revision #' || revision.revision_no title,request.reason summary,revision.created_at,false requires_global
+		       'Mod revision #' || revision.revision_no title,request.reason summary,revision.created_at,false requires_global,revision.id revision_id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join mods mod on mod.id=revision.entity_id
@@ -41,7 +41,7 @@ const contentReviewQueueCTE = `
 		union all
 		select revision.public_id,'modpack','modpack',case when request.base_revision_id is null then 'create' else 'edit' end,
 		       revision.aggregate_type,'modpack',pack.public_id,pack.slug,pack.primary_name,request.submitted_by,
-		       'Modpack revision #' || revision.revision_no,request.reason,revision.created_at,false
+		       'Modpack revision #' || revision.revision_no,request.reason,revision.created_at,false,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join modpacks pack on pack.id=revision.entity_id
@@ -51,7 +51,7 @@ const contentReviewQueueCTE = `
 		       case when request.base_revision_id is null then 'create' else 'edit' end,
 		       revision.aggregate_type,project.project_type,project.public_id,project.slug,project.primary_name,request.submitted_by,
 		       initcap(replace(project.project_type,'_',' ')) || ' revision #' || revision.revision_no,
-		       request.reason,revision.created_at,false
+		       request.reason,revision.created_at,false,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join simple_projects project on project.id=revision.entity_id and project.project_type=revision.entity_type
@@ -72,7 +72,7 @@ const contentReviewQueueCTE = `
 		         when 'section' then 'Mod data section'
 		         when 'layout' then 'Arrange mod data'
 		         else 'Mod data entry' end || ': ' || coalesce(request.metadata->>'publicId',revision.aggregate_key),
-		       request.reason,revision.created_at,false
+		       request.reason,revision.created_at,false,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join mods mod on mod.project_code=request.metadata->>'modId'
@@ -81,7 +81,7 @@ const contentReviewQueueCTE = `
 		union all
 		select revision.public_id,'entry','mod_content_entry','edit',revision.aggregate_type,'mod',mod.project_code,
 		       mod.slug,mod.primary_name,request.submitted_by,
-		       'Entry introduction: ' || coalesce(request.metadata->>'objectId',revision.aggregate_key),request.reason,revision.created_at,false
+		       'Entry introduction: ' || coalesce(request.metadata->>'objectId',revision.aggregate_key),request.reason,revision.created_at,false,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join mods mod on mod.slug=request.metadata->>'siteId'
@@ -95,7 +95,7 @@ const contentReviewQueueCTE = `
 		         when 'catalog_editor_recipe_type' then 'Recipe type: '
 		         when 'catalog_editor_recipe_template' then 'Recipe template: '
 		         else 'Recipe: ' end || revision.aggregate_key,
-		       request.reason,revision.created_at,true
+		       request.reason,revision.created_at,true,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		where revision.aggregate_type in ('catalog_editor_resource','catalog_editor_tag','catalog_editor_recipe_type','catalog_editor_recipe_template','catalog_editor_recipe')
@@ -103,7 +103,7 @@ const contentReviewQueueCTE = `
 		union all
 		select revision.public_id,'localization','content_localization',coalesce(nullif(request.metadata->>'operation',''),'edit'),
 		       revision.aggregate_type,''::text,''::text,''::text,'Content localization'::text,request.submitted_by,
-		       'Localization: ' || revision.aggregate_key,request.reason,revision.created_at,true
+		       'Localization: ' || revision.aggregate_key,request.reason,revision.created_at,true,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		where revision.aggregate_type='catalog_localization' and request.status='pending'
@@ -111,8 +111,7 @@ const contentReviewQueueCTE = `
 		select revision.public_id,'blueprint','blueprint',coalesce(nullif(request.metadata->>'operation',''),case when request.base_revision_id is null then 'create' else 'edit' end),
 		       revision.aggregate_type,''::text,''::text,blueprint.public_id,blueprint.title,request.submitted_by,
 		       'Blueprint: ' || blueprint.title,
-		       coalesce((select left(string_agg(change.path || ': ' || coalesce(change.before_value::text,'empty') || ' -> ' || coalesce(change.after_value::text,'empty'), E'\n' order by change.id),8192)
-		                 from content_change_items change where change.revision_id=revision.id),request.reason),revision.created_at,true
+		       request.reason,revision.created_at,true,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join blueprints blueprint on blueprint.public_id=revision.aggregate_key
@@ -120,7 +119,7 @@ const contentReviewQueueCTE = `
 		union all
 		select revision.public_id,'skin','skin',coalesce(nullif(request.metadata->>'operation',''),case when request.base_revision_id is null then 'create' else 'edit' end),
 		       revision.aggregate_type,''::text,''::text,skin.public_id,skin.display_name,request.submitted_by,
-		       'Skin: ' || skin.display_name,request.reason,revision.created_at,true
+		       'Skin: ' || skin.display_name,request.reason,revision.created_at,true,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join skin_assets skin on skin.public_id=revision.aggregate_key
@@ -129,8 +128,7 @@ const contentReviewQueueCTE = `
 		select revision.public_id,'creator','creator',case when request.base_revision_id is null then 'create' else 'edit' end,
 		       revision.aggregate_type,''::text,''::text,creator.public_id,creator.name,request.submitted_by,
 		       case creator.kind when 'team' then 'Team: ' else 'Author: ' end || creator.name,
-		       coalesce((select left(string_agg(change.path || ': ' || coalesce(change.before_value::text,'empty') || ' -> ' || coalesce(change.after_value::text,'empty'), E'\n' order by change.id),8192)
-		                 from content_change_items change where change.revision_id=revision.id),request.reason),revision.created_at,true
+		       request.reason,revision.created_at,true,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join creators creator on creator.public_id=revision.aggregate_key
@@ -141,7 +139,7 @@ const contentReviewQueueCTE = `
 		       revision.aggregate_type,''::text,''::text,post.public_id,post.title,request.submitted_by,
 		       case post.kind when 'tutorial' then 'Tutorial: ' when 'issue' then 'BUG / feature: '
 		            when 'news' then 'News: ' else 'Question: ' end || post.title,
-		       request.reason,revision.created_at,true
+		       request.reason,revision.created_at,true,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join community_posts post on post.public_id=revision.aggregate_key
@@ -151,7 +149,7 @@ const contentReviewQueueCTE = `
 		       case when request.base_revision_id is null then 'create' else 'edit' end,
 		       revision.aggregate_type,target.entity_type,target.public_id,coalesce(nullif(target.canonical_path,''),entry.public_id),
 		       coalesce(mod.primary_name,pack.primary_name,project.primary_name,server.name,target.public_id),request.submitted_by,
-		       'Changelog: ' || entry.project_version,request.reason,revision.created_at,false
+		       'Changelog: ' || entry.project_version,request.reason,revision.created_at,false,revision.id
 		from content_revisions revision
 		join change_requests request on request.proposed_revision_id=revision.id
 		join project_changelogs entry on entry.public_id=revision.aggregate_key
@@ -166,38 +164,50 @@ const contentReviewQueueCTE = `
 		       mod.slug,mod.primary_name,export_revision.submitted_by,
 		       'mcmods_exporter ' || export_revision.minecraft_version || ' / ' || export_revision.loader,
 		       export_revision.source_namespace || ' revision ' || export_revision.revision_no,
-		       export_revision.created_at,false
+		       export_revision.created_at,false,null::bigint
 		from catalog_import_revisions export_revision
 		join mods mod on mod.id=export_revision.mod_id
 		where export_revision.status in ('ready','partial') and not export_revision.is_active
 	), visible as materialized (
-		select queue.id,queue.source,queue.category,queue.operation,queue.aggregate_type,
-		       queue.project_type,queue.project_id,queue.slug,queue.project_name,
-		       user_account.public_id user_public_id,coalesce(user_account.username,'') username,
-		       queue.title,queue.summary,queue.created_at,
-		       case when queue.requires_global or $3::boolean then 'global' else 'project' end reviewer_scope,
-		       case queue.source
-		         when 'revision' then '/api/v1/mods/' || queue.slug || '/revisions/' || queue.id
-		         when 'export' then '/api/v1/admin/export-revisions/' || queue.id || '/activate'
-		         else '/api/v1/content-revisions/' || queue.id end review_url
-		from queue
-		left join users user_account on user_account.id=queue.user_id
-		where ($2::boolean and queue.requires_global)
-		   or (not queue.requires_global and ($3::boolean or (
-		       (queue.project_id=any($1::text[]) or ($11::boolean and not queue.project_id=any($12::text[])))
-               and coalesce(queue.user_id,0)>0 and coalesce(queue.user_id,0)<>$4::bigint
-		   )))
-	), filtered as materialized (
-		select * from visible
-		where ($5::text='' or category=$5)
-		  and ($6::text='' or operation=$6)
-		  and ($7::text='' or project_type=$7)
-		  and ($8::text='' or strpos(lower(project_name || ' ' || title || ' ' || username || ' ' || project_id),$8)>0)
-	)`
+		select distinct on (source,id) revision_id,id,source,category,operation,project_type,created_at,
+      ($8::text='' or strpos(lower(project_name || ' ' || title || ' ' ||
+        coalesce((select username from users where users.id=queue.user_id),'') || ' ' || project_id),$8)>0) matches
+      from queue
+      where ($2::boolean and requires_global)
+        or (not requires_global and ($3::boolean or (
+         (project_id=any($1::text[]) or ($11::boolean and not project_id=any($12::text[])))
+         and user_id>0 and user_id<>$4::bigint
+        )))
+      order by source,id,created_at
+ ), filtered as materialized (
+    select revision_id,id,source,created_at from visible
+    where ($5::text='' or category=$5)
+      and ($6::text='' or operation=$6)
+      and ($7::text='' or project_type=$7)
+      and matches
+ )`
 
 const contentReviewQueueQuery = contentReviewQueueCTE + `,
-	page as materialized (
-		select * from filtered order by created_at,id,source limit $9 offset $10
+ page_keys as materialized (
+   select * from filtered order by created_at,id,source limit $9 offset $10
+ ), page as (
+    select q.id,q.source,q.category,q.operation,q.aggregate_type,q.project_type,q.project_id,
+      q.slug,q.project_name,u.public_id user_public_id,coalesce(u.username,'') username,q.title,q.created_at,
+      case when q.requires_global or $3 then 'global' else 'project' end reviewer_scope,
+      case q.source when 'revision' then '/api/v1/mods/'||q.slug||'/revisions/'||q.id
+        when 'export' then '/api/v1/admin/export-revisions/'||q.id||'/activate'
+        else '/api/v1/content-revisions/'||q.id end review_url,
+      case when q.source in ('creator','blueprint') then coalesce((
+        select left(string_agg(part.line,E'\n' order by part.id),8192) from (
+          select c.id,left(c.path,512)||': '||left(coalesce(c.before_value::text,'empty'),4096)
+            ||' -> '||left(coalesce(c.after_value::text,'empty'),4096) line
+          from content_change_items c where c.revision_id=k.revision_id
+          order by c.id limit 64
+        ) part),q.summary) else q.summary end summary
+    from page_keys k
+    cross join lateral (select * from queue where revision_id=k.revision_id and source=k.source
+      union all select * from queue where k.source='export' and source='export' and id=k.id limit 1) q
+    left join users u on u.id=q.user_id
 	), category_facets as (
 		select coalesce(jsonb_agg(jsonb_build_object('value',value,'count',item_count) order by value),'[]'::jsonb) value
 		from (select category value,count(*)::bigint item_count from visible where category<>'' group by category) facet

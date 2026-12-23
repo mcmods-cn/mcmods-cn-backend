@@ -11,9 +11,12 @@ import (
 const maxModContentLayoutPatchResources = 1000
 
 type modContentLayoutPatch struct {
+	Generation          *int64                          `json:"baseLayoutGeneration,omitempty"`
 	VersionPublicID     string                          `json:"versionPublicId"`
 	RootSectionPublicID string                          `json:"rootSectionPublicId"`
 	DisplayMode         string                          `json:"displayMode"`
+	CategoryChanges     []modContentLayoutCategoryEdit  `json:"categoryChanges,omitempty"`
+	RemovedCategories   []string                        `json:"removedCategories,omitempty"`
 	Categories          *[]modContentLayoutCategoryEdit `json:"categories,omitempty"`
 	Resources           []modContentLayoutResourceEdit  `json:"resources"`
 	Reason              string                          `json:"reason"`
@@ -39,52 +42,29 @@ func normalizeModContentLayoutPatch(patch *modContentLayoutPatch) error {
 		return errCatalogEditorInvalid
 	}
 	if patch.Categories != nil {
-		categoryIDs := make(map[string]struct{}, len(*patch.Categories))
-		for index := range *patch.Categories {
-			category := &(*patch.Categories)[index]
-			category.PublicID = strings.ToLower(strings.TrimSpace(category.PublicID))
-			category.ParentPublicID = strings.ToLower(strings.TrimSpace(category.ParentPublicID))
-			if category.PublicID == "" || len(category.PublicID) > 80 || category.ParentPublicID == "" || category.Ordinal < 0 {
-				return errCatalogEditorInvalid
-			}
-			if _, duplicate := categoryIDs[category.PublicID]; duplicate {
-				return errCatalogEditorInvalid
-			}
-			categoryIDs[category.PublicID] = struct{}{}
-			defaultLocale, localizations, err := normalizeCatalogLocalizations(category.DefaultLocale, category.Localizations)
-			if err != nil || len(localizations) == 0 || requireCatalogCreateDefaultLocalization(defaultLocale, localizations) != nil {
-				return errCatalogEditorInvalid
-			}
-			category.DefaultLocale, category.Localizations = defaultLocale, localizations
+		if patch.CategoryChanges != nil || patch.RemovedCategories != nil {
+			return errCatalogEditorInvalid
 		}
+		return normalizeLayoutEntries(*patch.Categories, patch.Resources)
 	}
-	resourceIDs := make(map[string]struct{}, len(patch.Resources))
-	for index := range patch.Resources {
-		resource := &patch.Resources[index]
-		resource.ResourcePublicID = strings.ToLower(strings.TrimSpace(resource.ResourcePublicID))
-		resource.SectionPublicID = strings.ToLower(strings.TrimSpace(resource.SectionPublicID))
-		resource.SimilarGroupID = strings.ToLower(strings.TrimSpace(resource.SimilarGroupID))
-		if !modContentPublicIDPattern.MatchString(resource.ResourcePublicID) || resource.SectionPublicID == "" ||
-			len(resource.SimilarGroupID) > 80 || resource.Ordinal < 0 {
-			return errCatalogEditorInvalid
+	if len(patch.CategoryChanges)+len(patch.RemovedCategories) > maxModContentCategories ||
+		(len(patch.CategoryChanges)+len(patch.RemovedCategories) > 0 && patch.Generation == nil) {
+		return errCatalogEditorInvalid
+	}
+	if err := normalizeLayoutEntries(patch.CategoryChanges, patch.Resources); err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	for _, c := range patch.CategoryChanges {
+		seen[c.PublicID] = true
+	}
+	for i, raw := range patch.RemovedCategories {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if !modContentPublicIDPattern.MatchString(id) || seen[id] {
+			return fieldError("removedCategories["+id+"]", "invalid or duplicate category")
 		}
-		if _, duplicate := resourceIDs[resource.ResourcePublicID]; duplicate {
-			return errCatalogEditorInvalid
-		}
-		resourceIDs[resource.ResourcePublicID] = struct{}{}
-		if resource.Advancement == nil {
-			continue
-		}
-		resource.Advancement.ParentResourcePublicID = strings.ToLower(strings.TrimSpace(resource.Advancement.ParentResourcePublicID))
-		groupID, validGroupID := normalizeAdvancementLayoutGroupID(resource.Advancement.GroupID)
-		resource.Advancement.GroupID = groupID
-		if (resource.Advancement.ParentResourcePublicID != "" && !modContentPublicIDPattern.MatchString(resource.Advancement.ParentResourcePublicID)) ||
-			resource.Advancement.ParentResourcePublicID == resource.ResourcePublicID || !validGroupID ||
-			math.IsNaN(resource.Advancement.X) || math.IsInf(resource.Advancement.X, 0) ||
-			math.IsNaN(resource.Advancement.Y) || math.IsInf(resource.Advancement.Y, 0) ||
-			math.Abs(resource.Advancement.X) > maxModContentLayoutCoordinate || math.Abs(resource.Advancement.Y) > maxModContentLayoutCoordinate {
-			return errCatalogEditorInvalid
-		}
+		seen[id] = true
+		patch.RemovedCategories[i] = id
 	}
 	return nil
 }
@@ -93,6 +73,35 @@ func applyModContentLayoutPatch(current *modContentLayoutEdit, patch modContentL
 	categories := current.Categories
 	if patch.Categories != nil {
 		categories = append([]modContentLayoutCategoryEdit(nil), (*patch.Categories)...)
+	} else if len(patch.CategoryChanges)+len(patch.RemovedCategories) > 0 {
+		removed := map[string]bool{}
+		for _, id := range patch.RemovedCategories {
+			removed[id] = true
+		}
+		updates := map[string]modContentLayoutCategoryEdit{}
+		for _, c := range patch.CategoryChanges {
+			updates[c.PublicID] = c
+		}
+		categories = make([]modContentLayoutCategoryEdit, 0, len(current.Categories))
+		for _, c := range current.Categories {
+			if removed[c.PublicID] {
+				delete(removed, c.PublicID)
+				continue
+			}
+			if updated, ok := updates[c.PublicID]; ok {
+				c = updated
+				delete(updates, c.PublicID)
+			}
+			categories = append(categories, c)
+		}
+		if len(removed) > 0 {
+			return errCatalogEditorInvalid
+		}
+		for _, c := range patch.CategoryChanges {
+			if _, ok := updates[c.PublicID]; ok {
+				categories = append(categories, c)
+			}
+		}
 	}
 	allowedSections := map[string]struct{}{current.RootSectionPublicID: {}}
 	for _, category := range categories {
@@ -138,11 +147,17 @@ func loadCurrentModContentLayout(
 	ctx context.Context,
 	db modContentQuerier,
 	modID, rootSectionID, versionID int64,
-	rootPublicID, versionPublicID, displayMode string,
+	rootPublicID, versionPublicID, displayMode string, patch modContentLayoutPatch,
 ) (modContentLayoutEdit, error) {
 	result := modContentLayoutEdit{
 		VersionPublicID: versionPublicID, RootSectionPublicID: rootPublicID, DisplayMode: displayMode,
 		Categories: []modContentLayoutCategoryEdit{}, Resources: []modContentLayoutResourceEdit{},
+	}
+	// The graph needs IDs and positions. Read translation bodies only for
+	// categories explicitly edited, to compare them against the submitted edit.
+	changed := make([]string, 0, len(patch.CategoryChanges))
+	for _, c := range patch.CategoryChanges {
+		changed = append(changed, c.PublicID)
 	}
 	categoryRows, err := db.Query(ctx, `with recursive subtree as (
 		select id from mod_content_sections where id=$1 and mod_id=$2 and status='active'
@@ -150,12 +165,12 @@ func loadCurrentModContentLayout(
 		where child.status='active'
 	)
 	select section.public_id,coalesce(parent.public_id,''),section.default_locale,section.ordinal,
-		coalesce((select jsonb_agg(jsonb_build_object('locale',localization.locale,'name',localization.name,
+		case when $3 or section.public_id=any($4::text[]) then coalesce((select jsonb_agg(jsonb_build_object('locale',localization.locale,'name',localization.name,
 		 'summary',localization.description,'contentMarkdown','') order by localization.locale)
-		 from mod_content_section_localizations localization where localization.section_id=section.id),'[]'::jsonb)
+		 from mod_content_section_localizations localization where localization.section_id=section.id),'[]'::jsonb) end
 	from subtree join mod_content_sections section on section.id=subtree.id
 	left join mod_content_sections parent on parent.id=section.parent_id
-	where section.id<>$1 order by section.id`, rootSectionID, modID)
+	where section.id<>$1 order by section.id`, rootSectionID, modID, patch.Categories != nil, changed)
 	if err != nil {
 		return result, err
 	}
@@ -166,9 +181,11 @@ func loadCurrentModContentLayout(
 			categoryRows.Close()
 			return result, err
 		}
-		if err = json.Unmarshal(localizations, &category.Localizations); err != nil {
-			categoryRows.Close()
-			return result, err
+		if len(localizations) > 0 {
+			if err = json.Unmarshal(localizations, &category.Localizations); err != nil {
+				categoryRows.Close()
+				return result, err
+			}
 		}
 		result.Categories = append(result.Categories, category)
 	}
@@ -184,11 +201,13 @@ func loadCurrentModContentLayout(
 		where child.status='active'
 	)
 	select entity.public_id,resource.kind_code,resource.canonical_id,subtree.public_id,placement.ordinal,
-		placement.similar_group_id,case when resource.kind_code='minecraft.advancement' then coalesce(effective.data,'{}'::jsonb) else '{}'::jsonb end
+		placement.similar_group_id,case when resource.kind_code='minecraft.advancement' then jsonb_build_object(
+ 'parentId',coalesce(effective.data->>'parentId',effective.data->>'parent'),
+ 'layoutGroupId',effective.data->>'layoutGroupId','display',jsonb_build_object('x',effective.data#>'{display,x}','y',effective.data#>'{display,y}')) else '{}'::jsonb end
 	from subtree join mod_content_section_resources placement on placement.section_id=subtree.id and placement.version_id=$3
 	join catalog_entities entity on entity.id=placement.resource_id and entity.status='active' and entity.archived_at is null
 	join game_resources resource on resource.entity_id=placement.resource_id
-	left join mod_resource_version_details detail on detail.resource_id=placement.resource_id and detail.version_id=$3 and detail.status='active'
+	join mod_resource_version_details detail on detail.resource_id=placement.resource_id and detail.version_id=$3 and detail.status='active'
 	left join lateral (select snapshot.data from resource_import_snapshots snapshot
 	 join catalog_import_revisions revision on revision.id=snapshot.revision_id
 	 where resource.kind_code='minecraft.advancement' and snapshot.resource_id=placement.resource_id

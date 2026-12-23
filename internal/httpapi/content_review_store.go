@@ -276,6 +276,25 @@ func withdrawPendingContentRequestsTx(ctx context.Context, tx pgx.Tx, aggregateT
 	}
 	ip, userAgent, _ := auditRequestValues(request)
 	for _, requestID := range requestIDs {
+		if aggregateType == modContentAggregateResource {
+			var snap modContentSnapshot
+			var raw []byte
+			if err = tx.QueryRow(ctx, `select r.snapshot from change_requests c join content_revisions r on r.id=c.proposed_revision_id where c.id=$1`, requestID).Scan(&raw); err != nil {
+				return err
+			}
+			if err = json.Unmarshal(raw, &snap); err != nil {
+				return err
+			}
+			if err = tx.QueryRow(ctx, `select id from mods where project_code=$1`, snap.ModPublicID).Scan(&snap.ModID); err != nil {
+				return err
+			}
+			if err = lockModContentScope(ctx, tx, snap); err != nil {
+				return err
+			}
+			if err = rejectPendingModContentCreateTx(ctx, tx, snap); err != nil {
+				return err
+			}
+		}
 		if _, err = tx.Exec(ctx, `
 			insert into review_events(change_request_id,event_type,actor_id,actor_snapshot,note,ip,user_agent)
 			values($1,'withdrawn',$2,$3,'Superseded by a newer initial submission',$4,$5)`,

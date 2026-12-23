@@ -17,6 +17,7 @@ func ensureItemBlockSystemCategoriesTx(
 	rootID, versionID, modID, templateID, actorID int64,
 	defaultLocale, displayMode string,
 ) error {
+	defaultLocale = systemCategoryLocale(defaultLocale)
 	if _, err := tx.Exec(ctx, `with requested(system_key,requested_ordinal) as (
 			values ('blocks'::text,0),('items'::text,1)
 		), missing as (
@@ -59,4 +60,11 @@ func ensureItemBlockSystemCategoriesTx(
 		return fmt.Errorf("localize item and block categories: %w", err)
 	}
 	return nil
+}
+
+func systemCategoryLocale(locale string) string {
+	if locale == "zh-CN" || locale == "zh-TW" {
+		return locale
+	}
+	return "en-US"
 }

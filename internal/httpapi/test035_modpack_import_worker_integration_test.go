@@ -26,6 +26,8 @@ func TestTEST035ModpackImportWorkerBoundariesAndFinalStatesIntegration(t *testin
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	// A small valid archive must fit a worker with less than 1 GiB free budget.
+	t.Setenv("TMP_MAX_BYTES", "67108864")
 	pool := newTEST035IsolatedDatabase(t, ctx)
 
 	successArchive := makeTEST035MRPack(t, []map[string]any{

@@ -92,6 +92,8 @@ func compareNumericVersion(left, right string) int {
 		if i < len(rightParts) {
 			r = rightParts[i]
 		}
+		l = strings.TrimLeft(l, "0")
+		r = strings.TrimLeft(r, "0")
 		if l == r {
 			continue
 		}

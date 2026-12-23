@@ -15,6 +15,9 @@ import (
 // A Worker holds the current job lease and the target version lock. Only that
 // attempt's staging rows may enter review or automatic publication.
 func finishStagedCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, jobID, runToken, status string, revisionIDs []string) error {
+	if err := finishDimensionRelations(ctx, tx, jobID, runToken, revisionIDs); err != nil {
+		return fmt.Errorf("derive staged dimension relations: %w", err)
+	}
 	tag, err := tx.Exec(ctx, `update catalog_import_revisions set status=$4
 		where id=any($1::text[]) and job_id=$2 and import_run_token=$3 and status='staging' and not is_active`,
 		revisionIDs, jobID, runToken, status)
@@ -31,6 +34,15 @@ func finishStagedCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, jobID, runTo
 // before entering here. The caller's transaction includes its decision audit
 // or job completion. Each source replaces only its own active observations.
 func publishCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, revisionIDs []string, versionID int64, overwrite bool, actorID int64) error {
+	var incompatible bool
+	if err := tx.QueryRow(ctx, `select exists(select from catalog_import_revisions r join mod_content_versions v on v.id=r.target_version_id
+ where r.id=any($1::text[]) and v.id=$2 and (v.status<>'active' or v.mod_id<>r.mod_id
+ or not r.minecraft_version=any(v.minecraft_versions) or not exists(select from unnest(v.loaders) l where lower(l)=lower(r.loader))))`, revisionIDs, versionID).Scan(&incompatible); err != nil {
+		return err
+	}
+	if incompatible {
+		return errVersionImportConflict
+	}
 	if _, err := tx.Exec(ctx, `update catalog_import_revisions previous set status='superseded',is_active=false
 		from catalog_import_revisions incoming
 		where incoming.id=any($1::text[]) and incoming.target_version_id=$2
@@ -287,7 +299,7 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 		from root left join mod_content_sections child on child.parent_id=root.id and child.status='active'
 	)
 	insert into mod_content_sections(mod_id,version_id,template_id,parent_id,system_key,default_locale,display_mode,ordinal,status,created_by,updated_by)
-	select root.mod_id,root.version_id,root.template_id,root.id,'loot:'||missing.category,root.default_locale,root.display_mode,
+	select root.mod_id,root.version_id,root.template_id,root.id,'loot:'||missing.category,case when root.default_locale in ('zh-CN','zh-TW') then root.default_locale else 'en-US' end,root.display_mode,
 		offset_value.value+missing.ordinal,'active',nullif($3::bigint,0),nullif($3::bigint,0)
 	from root cross join missing cross join offset_value`, "{{loot_category}}", importedLootCategorySQL("snapshot", "resource"))
 	if _, err := tx.Exec(ctx, lootCategorySectionSQL, versionID, revisionIDs, actorID); err != nil {
@@ -412,6 +424,9 @@ func lockImportedContentVersionTx(ctx context.Context, tx pgx.Tx, versionID int6
 	var modID int64
 	if err := tx.QueryRow(ctx, `select mod_id from mod_content_versions
 		where id=$1 and status='active' for update`, versionID).Scan(&modID); err != nil {
+		return 0, err
+	}
+	if err := lockContentRoots(ctx, tx, versionID); err != nil {
 		return 0, err
 	}
 	return modID, nil

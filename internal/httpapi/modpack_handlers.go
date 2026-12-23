@@ -41,14 +41,15 @@ type modpackModPayload struct {
 }
 
 type modpackImportSelection struct {
-	Provider    string `json:"provider"`
-	ProjectID   string `json:"projectId"`
-	VersionID   string `json:"versionId"`
-	VersionName string `json:"versionName"`
-	FileID      string `json:"fileId"`
-	FileName    string `json:"fileName"`
-	ReleaseType string `json:"releaseType"`
-	PublishedAt string `json:"publishedAt"`
+	SuggestedLoaders []string `json:"suggestedLoaders,omitempty"`
+	Provider         string   `json:"provider"`
+	ProjectID        string   `json:"projectId"`
+	VersionID        string   `json:"versionId"`
+	VersionName      string   `json:"versionName"`
+	FileID           string   `json:"fileId"`
+	FileName         string   `json:"fileName"`
+	ReleaseType      string   `json:"releaseType"`
+	PublishedAt      string   `json:"publishedAt"`
 }
 
 type createModpackRequest struct {
@@ -157,20 +158,7 @@ type modpackListResponse struct {
 var allowedModpackCategories = stringSet(catalogpolicy.ModpackCategories()...)
 
 var publicModpackCatalogFilter = `where (pack.review_status='approved' or pack.submitted_by=$1)
-	and (($3 and pack.id=any($4::bigint[])) or (not $3 and ($2='' or pack.slug ilike '%%'||$2||'%%'
-		or pack.public_id ilike '%%'||$2||'%%' or pack.primary_name ilike '%%'||$2||'%%'
-		or pack.secondary_name ilike '%%'||$2||'%%' or pack.summary ilike '%%'||$2||'%%'
-		or $2=any(pack.search_keywords)
-		or exists(select 1 from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
-			where binding.subject_type='modpack' and binding.subject_id=pack.id and binding.status='approved'
-			  and creator.name ilike '%%'||$2||'%%'))))
-	and (cardinality($5::text[])=0 or (
-		$9='all' and not exists(select 1 from unnest($5::text[]) requested(value) where not exists(
-			select 1 from modpack_loader_compatibilities compatibility where compatibility.modpack_id=pack.id and compatibility.minecraft_version=requested.value))
-		or $9<>'all' and exists(select 1 from modpack_loader_compatibilities compatibility
-			where compatibility.modpack_id=pack.id and compatibility.minecraft_version=any($5::text[]))))
-	and (cardinality($6::text[])=0 or exists(select 1 from modpack_loader_compatibilities compatibility
-		where compatibility.modpack_id=pack.id and compatibility.loader=any($6::text[])))
+	` + projectTextPredicate("modpack", "pack", "public_id") + projectCompatibilityPredicate("modpack", "pack") + `
 	and (cardinality($7::text[])=0 or pack.primary_category=any($7::text[]))
 	and (cardinality($8::text[])=0 or not exists(select 1 from unnest($8::text[]) requested(value) where not exists(
 		select 1 from modpack_tags tag where tag.modpack_id=pack.id and tag.tag=requested.value)))
@@ -186,107 +174,37 @@ var publicModpackCatalogFilter = `where (pack.review_status='approved' or pack.s
 	and ($15::integer=0 or $15>0 and pack.updated_at>=now()-make_interval(days=>$15)
 		or $15<0 and pack.updated_at<now()-make_interval(days=>abs($15)))
 	and (cardinality($16::text[])=0 or not exists(
-		select 1 from unnest($16::text[]) requested(value) where not exists(
-			select 1 from modpack_mods entry where entry.modpack_id=pack.id and (
-				lower(entry.identifier)=requested.value
-				or lower(entry.provider_project_id)=requested.value
-				or exists(select 1 from mods candidate where candidate.review_status='approved' and (
-					candidate.id=entry.mod_id
-					or entry.provider='modrinth' and entry.provider_project_id<>'' and candidate.modrinth_project_id=entry.provider_project_id
-					or entry.provider='curseforge' and entry.provider_project_id<>'' and candidate.curseforge_project_id=entry.provider_project_id
-					or entry.identifier<>'' and exists(select 1 from mod_identifiers source_identifier
-						where source_identifier.mod_id=candidate.id and lower(source_identifier.identifier)=lower(entry.identifier))
-				) and (lower(candidate.project_code)=requested.value or lower(candidate.slug)=requested.value
-					or exists(select 1 from mod_identifiers requested_identifier
-						where requested_identifier.mod_id=candidate.id and lower(requested_identifier.identifier)=requested.value)))
-			))))`
+ with refs as materialized (` + storedMemberRefs + `and e.modpack_id=pack.id)` + memberResolution + `
+ select from unnest($16::text[]) requested(value) where not exists(
+  select from modpack_mods entry left join resolved_members pending on pending.pos=entry.id
+  left join mods candidate on candidate.id=coalesce(entry.mod_id,pending.target) and candidate.review_status='approved'
+  where entry.modpack_id=pack.id and (lower(entry.identifier)=requested.value or lower(entry.provider_project_id)=requested.value
+   or lower(candidate.project_code)=requested.value or lower(candidate.slug)=requested.value
+   or exists(select from mod_identifiers i where i.mod_id=candidate.id and lower(i.identifier)=requested.value)))))`
 
 func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		s.createModpack(w, r)
 		return
 	}
-	claims := currentClaims(r)
-	query, validQuery := parseCatalogQuery(r.URL.Query().Get("q"))
-	excludeSiteID, exclusionErr := parseCatalogSlugExclusion(r.URL.Query())
-	versions, validVersions := parseCatalogList(r.URL.Query().Get("version"), 20)
-	loaders, validLoaders := parseCatalogList(r.URL.Query().Get("loader"), 20)
-	primaryCategories, validPrimary := parseCatalogList(r.URL.Query().Get("primary"), 1)
-	tags, validTags := parseCatalogList(r.URL.Query().Get("tag"), 20)
-	environments, validEnvironments := parseCatalogList(r.URL.Query().Get("environment"), 10)
-	statuses, validStatuses := parseCatalogList(r.URL.Query().Get("status"), 10)
-	sources, validSources := parseCatalogList(r.URL.Query().Get("source"), 10)
-	licenses, validLicenses := parseCatalogList(r.URL.Query().Get("license"), 20)
-	features, validFeatures := parseCatalogList(r.URL.Query().Get("feature"), 20)
-	modFilters := parseCatalogModFilters(r.URL.Query().Get("mods"))
-	updatedDays, validUpdated := parseCatalogUpdatedRange(r.URL.Query().Get("updated"))
-	if !validQuery || exclusionErr != nil || !validVersions || !validLoaders || !validPrimary || !validTags || !validEnvironments ||
-		!validStatuses || !validSources || !validLicenses || !validFeatures || !validCatalogFeatures(features) || !validUpdated ||
-		!everyCatalogValueAllowed(primaryCategories, allowedModpackCategories) || !everyCatalogValueAllowed(tags, allowedModpackCategories) ||
-		!everyCatalogValueAllowed(environments, stringSet("clientOnly", "serverOnly", "bothRequired")) ||
-		!everyCatalogValueAllowed(statuses, allowedModStatuses) || !everyCatalogValueAllowed(sources, allowedModSourceStatuses) ||
-		!everyCatalogValueAllowed(licenses, allowedModLicenses) {
-		writeError(w, http.StatusBadRequest, "invalid catalog filter")
+	page := parseProjectCatalogPage(w, r, "modpack")
+	if page == nil {
 		return
 	}
-	versionMode, validVersionMode := parseCatalogVersionMode(r.URL.Query().Get("versionMode"))
-	if !validVersionMode {
-		writeError(w, http.StatusBadRequest, "invalid version mode")
-		return
-	}
-	rawSort := r.URL.Query().Get("sort")
-	sort, validSort := parseCatalogSort(rawSort)
-	direction, validDirection := parseCatalogSortDirection(r.URL.Query().Get("order"), sort)
-	if !validSort || !validDirection {
-		writeError(w, http.StatusBadRequest, "invalid catalog sort")
-		return
-	}
-	limit := boundedLimit(r.URL.Query().Get("limit"), 24, 100)
-	offset := boundedOffset(r.URL.Query().Get("offset"))
-	indexed := indexedSearchPage{}
-	filtered := len(versions)+len(loaders)+len(primaryCategories)+len(tags)+len(environments)+len(statuses)+len(sources)+len(licenses)+len(features)+len(modFilters) > 0 || updatedDays != 0
-	if catalogSortUsesSearchIndex(sort) && !filtered && excludeSiteID == "" {
-		indexed = s.searchProjectPage(r.Context(), query, "modpack", "", "", "", claims, limit, offset)
-	}
-	if !indexed.Used && query != "" && catalogSortUsesSearchIndex(sort) {
-		bounded, release := searchSQLBudget(w, r)
-		if release == nil {
-			return
-		}
-		defer release()
-		r = bounded
-	}
-	databaseOffset := offset
-	if indexed.Used {
-		databaseOffset = 0
-	}
-	var total int
-	if indexed.Used {
-		total = indexed.Total
-	} else if err := s.db.QueryRow(r.Context(), `select count(*) from modpacks pack `+publicModpackCatalogFilter+` and ($17='' or pack.slug<>$17)`,
-		claims.Subject, query, false, []int64{}, versions, loaders, primaryCategories, tags, versionMode,
-		environments, statuses, sources, licenses, features, updatedDays, modFilters, excludeSiteID).Scan(&total); err != nil {
-		writeSearchError(w, r, "failed to count modpacks")
-		return
-	}
-	orderSQL := catalogOrderSQL(sort, direction, indexed.Used, 4,
-		"coalesce(pack.published_at,pack.created_at)", "pack.updated_at", "pack.id", "pack.primary_name")
-	rows, err := s.db.Query(r.Context(), `select pack.id,pack.public_id,pack.slug,pack.primary_name,pack.secondary_name,
+	claims, query, excludeSiteID := currentClaims(r), page.query, page.excludeSiteID
+	args := append([]any{claims.Subject, query, false, []int64{}}, page.filters...)
+	modFilters := page.modFilters
+	args = append(args, modFilters, excludeSiteID)
+	rows, total, release := s.catalogRows(w, r, page, "modpack", "pack", `pack.id,pack.public_id,pack.slug,pack.primary_name,pack.secondary_name,
 		pack.abbreviation,pack.summary,pack.default_locale,pack.environment,pack.primary_category,pack.official_status,
 		pack.source_status,pack.license,pack.curseforge_project_id,pack.modrinth_project_id,pack.icon_url,
 		pack.search_keywords,pack.review_status,pack.created_at,pack.updated_at,pack.published_at,
-		exists(select 1 from modpack_gallery_images gallery where gallery.modpack_id=pack.id),`+projectCatalogStatsSQL+`
-		from modpacks pack
-		left join public_routes popularity_route on popularity_route.entity_type='modpack' and popularity_route.internal_id=pack.id
-		left join content_popularity_stats popularity on popularity.object_route_id=popularity_route.id
-		`+publicModpackCatalogFilter+` and ($17='' or pack.slug<>$17)
-		order by `+orderSQL+`
-		limit $18 offset $19`, claims.Subject, query, indexed.Used, indexed.IDs, versions, loaders,
-		primaryCategories, tags, versionMode, environments, statuses, sources, licenses, features, updatedDays, modFilters, excludeSiteID, limit, databaseOffset)
-	if err != nil {
-		writeSearchError(w, r, "failed to load modpacks")
+		exists(select 1 from modpack_gallery_images gallery where gallery.modpack_id=pack.id),`+projectCatalogStatsSQL+``,
+		publicModpackCatalogFilter+` and ($17='' or pack.slug<>$17)`, excludeSiteID == "", args)
+	if rows == nil {
 		return
 	}
+	defer release()
 	defer rows.Close()
 	items := make([]modpackCatalogCard, 0)
 	for rows.Next() {
@@ -297,12 +215,12 @@ func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, item)
 	}
-	if err = rows.Err(); err != nil {
+	if err := rows.Err(); err != nil {
 		writeSearchError(w, r, "failed to load modpacks")
 		return
 	}
 	rows.Close()
-	if err = s.loadModpackCatalogAssociations(r.Context(), items); err != nil {
+	if err := s.loadModpackCatalogAssociations(r.Context(), items); err != nil {
 		writeSearchError(w, r, "failed to load modpack relations")
 		return
 	}
@@ -311,7 +229,7 @@ func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 	for index := range items {
 		iconURLs[index] = items[index].IconURL
 	}
-	iconURLs, err = s.resolveStoredOSSImageURLsWithConfig(r.Context(), ossCfg, iconURLs)
+	iconURLs, err := s.resolveStoredOSSImageURLsWithConfig(r.Context(), ossCfg, iconURLs)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "failed to generate modpack icon URL")
 		return
@@ -372,8 +290,12 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var snapshot createModpackRequest
-	if decodeJSON(r, &snapshot) != nil || normalizeAndValidateModpackRequest(&snapshot) != nil {
-		writeError(w, http.StatusBadRequest, "invalid modpack")
+	if decodeJSON(r, &snapshot) != nil {
+		writeAPIError(w, 400, "INVALID_JSON", "invalid modpack JSON", 0, nil)
+		return
+	}
+	if err := normalizeAndValidateModpackRequest(&snapshot); err != nil {
+		writeModpackValidation(w, err)
 		return
 	}
 	ossCfg := s.ossConfigFromSettings(r.Context())
@@ -438,6 +360,9 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 	if modpackCreationNeedsPreviewAssociations(reviewStatus) {
 		if err = replaceModpackAssociationsTx(r.Context(), tx, modpackID, 0, claims.Subject,
 			false, canManageAuthors, canManageTeams, snapshot); err != nil {
+			if writeProjectBindingConflict(w, err) {
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "failed to save modpack relations")
 			return
 		}
@@ -462,9 +387,16 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 			err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
 		}
 		if err != nil {
+			if writeProjectBindingConflict(w, err) {
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "failed to publish modpack")
 			return
 		}
+	}
+	if err = adoptExternalImages(r.Context(), tx, ossCfg, snapshot.IconURL, snapshot.Authors, claims.Subject); err != nil {
+		writeError(w, 500, "failed to adopt imported images")
+		return
 	}
 	if err = enqueueRequestActivityTx(r, tx); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to persist project activity")
@@ -504,17 +436,17 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 	var request struct {
-		Snapshot       createModpackRequest `json:"snapshot"`
-		BaseRevisionID string               `json:"baseRevisionId"`
-		ChangeReason   string               `json:"changeReason"`
+		Snapshot       json.RawMessage `json:"snapshot"`
+		BaseRevisionID string          `json:"baseRevisionId"`
+		ChangeReason   string          `json:"changeReason"`
 	}
 	if decodeJSON(r, &request) != nil {
-		writeError(w, http.StatusBadRequest, "invalid modpack revision")
+		writeAPIError(w, 400, "INVALID_JSON", "invalid modpack revision JSON", 0, nil)
 		return
 	}
-	request.Snapshot.SiteID = normalizeModSiteID(request.Snapshot.SiteID)
-	if normalizeAndValidateModpackRequest(&request.Snapshot) != nil {
-		writeError(w, http.StatusBadRequest, "invalid modpack")
+	snapshot, err := decodeModpackEdit(request.Snapshot, current.SiteID)
+	if err != nil {
+		writeModpackValidation(w, err)
 		return
 	}
 	ossCfg := s.ossConfigFromSettings(r.Context())
@@ -524,7 +456,7 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 	defer tx.Rollback(r.Context())
-	request.Snapshot.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, request.Snapshot.IconURL, current.IconURL, claims.Subject)
+	snapshot.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, snapshot.IconURL, current.IconURL, claims.Subject)
 	if err != nil {
 		if errors.Is(err, errInvalidStoredProjectIcon) {
 			writeError(w, http.StatusBadRequest, "project icon must be an accessible, scanned raster image")
@@ -533,11 +465,11 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		}
 		return
 	}
-	if err = ensureModpackSiteIDAvailable(r.Context(), tx, request.Snapshot.SiteID, current.ID); err != nil {
+	if err = ensureModpackSiteIDAvailable(r.Context(), tx, snapshot.SiteID, current.ID); err != nil {
 		writeModpackSiteIDError(w, err)
 		return
 	}
-	if err = validateModpackGalleryFilesTx(r.Context(), tx, current.ID, claims.Subject, request.Snapshot.GalleryImages); err != nil {
+	if err = validateModpackGalleryFilesTx(r.Context(), tx, current.ID, claims.Subject, snapshot.GalleryImages); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -551,23 +483,34 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		}
 		baseRevision = &value
 	}
-	raw, _ := json.Marshal(request.Snapshot)
+	raw, _ := json.Marshal(snapshot)
 	created, ok := createManualProjectEdit(w, r, tx, createContentRevisionParams{
 		EntityType: "modpack", EntityID: current.ID, AggregateType: modpackAggregate, AggregateKey: current.PublicID,
 		BaseRevision: baseRevision, Snapshot: raw, Reason: strings.TrimSpace(request.ChangeReason),
-		Source: "user", Metadata: map[string]any{"siteId": request.Snapshot.SiteID}, Request: r,
+		Source: "user", Metadata: map[string]any{"siteId": snapshot.SiteID}, Request: r,
 	})
 	if !ok {
 		return
 	}
 	claims = created.actor
 	status := created.status
+	if status != "approved" {
+		if err = validateMemberTargets(r.Context(), tx, snapshot.Mods); err != nil {
+			if !writeProjectBindingConflict(w, err) {
+				writeError(w, 500, "failed to check modpack members")
+			}
+			return
+		}
+	}
 	if status == "approved" {
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applyModpackSnapshotTx(r.Context(), tx, current.ID, created.RevisionID, claims.Subject,
-			canManageAuthors, canManageTeams, request.Snapshot); err == nil {
+			canManageAuthors, canManageTeams, snapshot); err == nil {
 			err = appendReviewResolutionTx(r.Context(), tx, created.ChangeRequestID, "approved", claims.Subject, "automatic approval", r)
 		}
+	}
+	if writeProjectBindingConflict(w, err) {
+		return
 	}
 	if errors.Is(err, errProjectModerationHidden) {
 		writeError(w, http.StatusConflict, errProjectModerationHidden.Error())
@@ -587,7 +530,34 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		s.refreshProjectACLVersion(r.Context())) {
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": created.RevisionPublicID, "status": status, "siteId": request.Snapshot.SiteID, "changeRequestId": created.ChangeRequestPublicID})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": created.RevisionPublicID, "status": status, "siteId": snapshot.SiteID, "changeRequestId": created.ChangeRequestPublicID})
+}
+
+func decodeModpackEdit(raw json.RawMessage, current string) (createModpackRequest, error) {
+	var snapshot createModpackRequest
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snapshot); err != nil {
+		return snapshot, fieldError("snapshot", "invalid modpack snapshot")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return snapshot, fieldError("snapshot", "expected object")
+	}
+	present := false
+	for k := range fields {
+		if strings.EqualFold(k, "siteId") {
+			present = true
+		}
+	}
+	if !present {
+		snapshot.SiteID = current
+	}
+	if !validModSiteID(normalizeModSiteID(snapshot.SiteID)) {
+		return snapshot, fieldError("siteId", "invalid or empty modpack address")
+	}
+	err := normalizeAndValidateModpackRequest(&snapshot)
+	return snapshot, err
 }
 
 func normalizeAndValidateModpackRequest(request *createModpackRequest) error {
@@ -628,80 +598,69 @@ func normalizeAndValidateModpackRequestMode(request *createModpackRequest, impor
 		request.PackagingMethod = "other"
 	}
 	validLocale := isEditableContentLocale(request.DefaultLocale) || importDraft && request.DefaultLocale == "und"
-	if request.PrimaryName == "" || !validLocale ||
-		request.SiteID != "" && !validModSiteID(request.SiteID) || len([]rune(request.PrimaryName)) > 160 ||
-		len([]rune(request.Summary)) > 500 || len(request.BodyMarkdown) > 1<<20 {
-		return errors.New("invalid modpack content")
-	}
-	if !stringSet("clientOnly", "serverOnly", "bothRequired")[request.Environment] ||
-		!stringSet("native", "customized")[request.PackType] ||
-		!stringSet("curseforge", "ftb", "other_launcher", "manual", "atlauncher", "modrinth", "mcbbs", "other")[request.PackagingMethod] ||
-		!allowedModStatuses[request.OfficialStatus] || !allowedModSourceStatuses[request.SourceStatus] ||
-		!allowedModLicenses[request.License] || !stringSet("manual", "modrinth", "curseforge")[request.SubmissionMethod] {
-		return errors.New("invalid modpack status")
+	for _, check := range []struct {
+		field string
+		valid bool
+	}{
+		{"primaryName", request.PrimaryName != "" && len([]rune(request.PrimaryName)) <= 160}, {"defaultLocale", validLocale}, {"siteId", request.SiteID == "" || validModSiteID(request.SiteID)}, {"summary", len([]rune(request.Summary)) <= 500}, {"bodyMarkdown", len(request.BodyMarkdown) <= 1<<20},
+		{"environment", stringSet("clientOnly", "serverOnly", "bothRequired")[request.Environment]},
+		{"packType", stringSet("native", "customized")[request.PackType]},
+		{"packagingMethod", stringSet("curseforge", "ftb", "other_launcher", "manual", "atlauncher", "modrinth", "mcbbs", "other")[request.PackagingMethod]},
+		{"officialStatus", allowedModStatuses[request.OfficialStatus]}, {"sourceStatus", allowedModSourceStatuses[request.SourceStatus]},
+		{"license", allowedModLicenses[request.License]}, {"submissionMethod", stringSet("manual", "modrinth", "curseforge")[request.SubmissionMethod]},
+	} {
+		if !check.valid {
+			return fieldError(check.field, "invalid modpack value")
+		}
 	}
 	if request.PrimaryCategory == "" {
 		request.PrimaryCategory = "adventure"
 	}
 	if !catalogpolicy.IsModpackCategory(request.PrimaryCategory) {
-		return errors.New("invalid modpack primary category")
+		return fieldError("primaryCategory", "invalid modpack primary category")
 	}
-	for _, category := range request.Tags {
+	for i, category := range request.Tags {
 		if !allowedModpackCategories[category] {
-			return errors.New("invalid modpack category")
+			return fieldError(fmt.Sprintf("tags[%d]", i), "invalid modpack category")
 		}
 	}
 	if request.IconURL != "" && !validHTTPURL(request.IconURL) {
-		return errors.New("invalid modpack icon URL")
+		return fieldError("iconUrl", "invalid modpack icon URL")
 	}
 	if importDraft && (request.ImportSelection == nil || request.ImportSelection.Provider == "" || request.ImportSelection.ProjectID == "" ||
 		request.ImportSelection.VersionID == "" || request.ImportSelection.FileName == "" || request.ImportSelection.ReleaseType != "release" || request.ImportSelection.PublishedAt == "") {
 		return errors.New("invalid modpack import selection")
 	}
-	compatibilities := make([]modLoaderCompatibilityPayload, 0, len(request.Compatibilities))
-	seenCompatibility := map[string]bool{}
-	for _, compatibility := range request.Compatibilities {
-		compatibility.Loader = strings.TrimSpace(compatibility.Loader)
-		compatibility.Versions = uniqueTrimmed(compatibility.Versions, 500)
-		if compatibility.Loader == "" || len(compatibility.Versions) == 0 || seenCompatibility[compatibility.Loader] {
-			continue
-		}
-		seenCompatibility[compatibility.Loader] = true
-		compatibilities = append(compatibilities, compatibility)
+	compatibilities, err := normalizeProjectCompatibility(request.Compatibilities)
+	if err != nil {
+		return err
 	}
-	if len(compatibilities) == 0 {
-		return errors.New("a modpack requires at least one loader and Minecraft version")
+	if len(compatibilities) == 0 && !(importDraft && request.ImportSelection != nil && len(request.ImportSelection.SuggestedLoaders) > 0) {
+		return fieldError("compatibilities", "a modpack requires at least one loader and Minecraft version")
 	}
 	request.Compatibilities = compatibilities
-	links := make([]modLinkPayload, 0, len(request.Links))
-	for _, link := range request.Links {
-		link.Type = strings.TrimSpace(link.Type)
-		link.URL = strings.TrimSpace(link.URL)
-		link.Note = strings.TrimSpace(link.Note)
-		if link.URL == "" {
-			continue
-		}
-		if !allowedModLinkTypes[link.Type] || !validHTTPURL(link.URL) {
-			return errors.New("invalid modpack link")
-		}
-		links = append(links, link)
+	request.Links, err = normalizeProjectLinks(request.Links)
+	if err != nil {
+		return err
 	}
-	request.Links = links
 	authors, err := normalizeProjectAuthors(request.Authors)
 	if err != nil {
 		return err
 	}
 	request.Authors = authors
-	if len(request.GalleryImages) > 32 || len(request.Mods) > 2000 {
-		return errors.New("modpack contains too many gallery images or mods")
+	if len(request.GalleryImages) > 32 {
+		return fieldError("galleryImages", "too many gallery images")
+	}
+	if len(request.Mods) > 2000 {
+		return fieldError("mods", "too many mods")
 	}
 	type referenceKey struct {
 		modPublicID, provider, providerProjectID, providerVersionID, fileName string
 		fallbackIdentifier                                                    string
 	}
 	mods := make([]modpackModPayload, 0, len(request.Mods))
-	seenMods := make(map[referenceKey]bool, len(request.Mods))
-	for _, item := range request.Mods {
+	seenMods := make(map[referenceKey]int, len(request.Mods))
+	for i, item := range request.Mods {
 		item.ModPublicID = strings.ToLower(strings.TrimSpace(item.ModPublicID))
 		item.Provider = strings.ToLower(strings.TrimSpace(item.Provider))
 		item.ProviderProjectID = strings.TrimSpace(item.ProviderProjectID)
@@ -712,9 +671,9 @@ func normalizeAndValidateModpackRequestMode(request *createModpackRequest, impor
 		if item.Provider == "" {
 			item.Provider = "manual"
 		}
-		if !stringSet("manual", "modrinth", "curseforge", "index")[item.Provider] ||
+		if len(item.Identifier) > 256 || len(item.FileName) > 1024 || len(item.ProviderProjectID) > 256 || len(item.ProviderVersionID) > 256 || len(item.ModName) > 512 || item.ModPublicID != "" && !validCatalogPublicID(item.ModPublicID) || !stringSet("manual", "modrinth", "curseforge", "index")[item.Provider] ||
 			item.ModPublicID == "" && item.ProviderProjectID == "" && item.Identifier == "" {
-			return errors.New("invalid modpack mod reference")
+			return fieldError(fmt.Sprintf("mods[%d]", i), "invalid modpack mod reference")
 		}
 		key := referenceKey{
 			modPublicID: item.ModPublicID, provider: item.Provider, providerProjectID: item.ProviderProjectID,
@@ -723,10 +682,16 @@ func normalizeAndValidateModpackRequestMode(request *createModpackRequest, impor
 		if item.ModPublicID == "" && item.ProviderProjectID == "" {
 			key.fallbackIdentifier = strings.ToLower(item.Identifier)
 		}
-		if seenMods[key] {
+		if prev, ok := seenMods[key]; ok {
+			other := mods[prev]
+			// Keep the first occurrence's display and requirement metadata,
+			// but never silently discard contradicting identity evidence.
+			if !strings.EqualFold(item.Identifier, other.Identifier) {
+				return fieldError(fmt.Sprintf("mods[%d]", i), "duplicate member has conflicting identifier")
+			}
 			continue
 		}
-		seenMods[key] = true
+		seenMods[key] = len(mods)
 		mods = append(mods, item)
 	}
 	request.Mods = mods
@@ -770,6 +735,12 @@ func applyModpackSnapshotTx(ctx context.Context, tx pgx.Tx, modpackID, revisionI
 	if err := checkProjectRevisionModerationTx(ctx, tx, modpackAggregate, modpackID); err != nil {
 		return err
 	}
+	if !validModSiteID(snapshot.SiteID) {
+		return errModpackSiteIDTaken
+	}
+	if err := ensureModpackSiteIDAvailable(ctx, tx, snapshot.SiteID, modpackID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `update modpacks set slug=$2,primary_name=$3,secondary_name=$4,abbreviation=$5,
 		summary=$6,default_locale=$7,environment=$8,primary_category=$9,pack_type=$10,packaging_method=$11,
 		official_status=$12,source_status=$13,license=$14,curseforge_project_id=$15,modrinth_project_id=$16,
@@ -788,87 +759,22 @@ func applyModpackSnapshotTx(ctx context.Context, tx pgx.Tx, modpackID, revisionI
 
 func replaceModpackAssociationsTx(ctx context.Context, tx pgx.Tx, modpackID, revisionID, actorID int64,
 	projectApproved, canManageAuthors, canManageTeams bool, snapshot createModpackRequest) error {
-	for _, query := range []string{
-		`delete from modpack_loader_compatibilities where modpack_id=$1`,
-		`delete from modpack_tags where modpack_id=$1`,
-		`delete from modpack_links where modpack_id=$1`,
-		`delete from modpack_mods where modpack_id=$1`,
-	} {
-		if _, err := tx.Exec(ctx, query, modpackID); err != nil {
-			return err
-		}
-	}
-	for _, compatibility := range snapshot.Compatibilities {
-		for _, version := range compatibility.Versions {
-			if _, err := tx.Exec(ctx, `insert into modpack_loader_compatibilities(modpack_id,loader,minecraft_version) values($1,$2,$3)`, modpackID, compatibility.Loader, version); err != nil {
-				return err
-			}
-		}
-	}
-	for _, tag := range snapshot.Tags {
-		if _, err := tx.Exec(ctx, `insert into modpack_tags(modpack_id,tag) values($1,$2)`, modpackID, tag); err != nil {
-			return err
-		}
-	}
-	for index, link := range snapshot.Links {
-		if _, err := tx.Exec(ctx, `insert into modpack_links(modpack_id,link_type,url,note,display_order) values($1,$2,$3,$4,$5)`, modpackID, link.Type, link.URL, link.Note, index); err != nil {
-			return err
-		}
+	if err := syncProjectMetadata(ctx, tx, "modpack", modpackID, snapshot.Links, snapshot.Tags, snapshot.Compatibilities); err != nil {
+		return err
 	}
 	if err := syncProjectCreatorBindingsTx(ctx, tx, "modpack", modpackID, snapshot.Authors, actorID,
 		projectApproved, canManageAuthors, canManageTeams, nil); err != nil {
 		return err
 	}
-	for index, item := range snapshot.Mods {
-		var modID *int64
-		if item.ModPublicID != "" {
-			var value int64
-			if err := tx.QueryRow(ctx, `select id from mods where project_code=$1`, item.ModPublicID).Scan(&value); err != nil {
-				return errors.New("selected mod does not exist")
-			}
-			modID = &value
-		} else {
-			var value int64
-			err := tx.QueryRow(ctx, `select candidate.id from mods candidate
-				where candidate.review_status='approved' and (
-					$1='modrinth' and $2<>'' and candidate.modrinth_project_id=$2 or
-					$1='curseforge' and $2<>'' and candidate.curseforge_project_id=$2 or
-					$3<>'' and exists(select 1 from mod_identifiers identifier
-						where identifier.mod_id=candidate.id and lower(identifier.identifier)=lower($3)))
-				order by candidate.id limit 1`, item.Provider, item.ProviderProjectID, item.Identifier).Scan(&value)
-			if err == nil {
-				modID = &value
-			} else if !errors.Is(err, pgx.ErrNoRows) {
-				return err
-			}
-		}
-		var entryID int64
-		if err := tx.QueryRow(ctx, `insert into modpack_mods(modpack_id,mod_id,provider,provider_project_id,
-			provider_version_id,identifier,mod_name,file_name,client_required,server_required,display_order)
-			values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`, modpackID, modID, item.Provider,
-			item.ProviderProjectID, item.ProviderVersionID, item.Identifier, item.ModName, item.FileName,
-			item.ClientRequired, item.ServerRequired, index).Scan(&entryID); err != nil {
-			return err
-		}
-		if modID == nil {
-			rawIdentifier := item.Identifier
-			if rawIdentifier == "" {
-				rawIdentifier = item.Provider + ":" + item.ProviderProjectID
-			}
-			if _, err := tx.Exec(ctx, `insert into unresolved_references(
-				source_type,source_id,field_path,reference_type,raw_identifier,normalized_identifier,metadata
-			) values('modpack_mod',$1,'mods','mod',$2,lower($2),jsonb_build_object(
-				'provider',$3::text,'projectId',$4::text,'versionId',$5::text,'fileName',$6::text,'modpackId',$7::bigint))
-			on conflict(source_type,source_id,field_path,reference_type,normalized_identifier) do update
-			set raw_identifier=excluded.raw_identifier,status='pending',resolved_type='',resolved_id=null,
-				resolved_at=null,metadata=excluded.metadata,updated_at=now()`, entryID, rawIdentifier,
-				item.Provider, item.ProviderProjectID, item.ProviderVersionID, item.FileName, modpackID); err != nil {
-				return err
-			}
-		}
+	if err := syncModpackMembers(ctx, tx, modpackID, snapshot.Mods); err != nil {
+		return err
 	}
 	if revisionID > 0 {
-		return replaceModpackGalleryImagesTx(ctx, tx, modpackID, revisionID, actorID, snapshot.GalleryImages)
+		var uploader int64
+		if err := tx.QueryRow(ctx, `select coalesce(created_by,0) from content_revisions where id=$1`, revisionID).Scan(&uploader); err != nil {
+			return err
+		}
+		return replaceModpackGalleryImagesTx(ctx, tx, modpackID, revisionID, uploader, snapshot.GalleryImages)
 	}
 	return nil
 }
@@ -891,15 +797,19 @@ func scanModpack(row scanner) (modpackResponse, error) {
 
 func scanModpackCatalogCard(row scanner) (modpackCatalogCard, error) {
 	var item modpackCatalogCard
-	err := row.Scan(&item.ID, &item.PublicID, &item.SiteID, &item.PrimaryName, &item.SecondaryName,
-		&item.Abbreviation, &item.Summary, &item.DefaultLocale, &item.Environment, &item.PrimaryCategory,
+	err := scanCatalogCard(row, &item)
+	return item, err
+}
+func scanCatalogCard(row scanner, item *modpackCatalogCard, extra ...any) error {
+	columns := []any{&item.ID, &item.PublicID, &item.SiteID, &item.PrimaryName, &item.SecondaryName, &item.Abbreviation, &item.Summary, &item.DefaultLocale, &item.Environment, &item.PrimaryCategory,
 		&item.OfficialStatus, &item.SourceStatus, &item.License, &item.CurseForgeProjectID, &item.ModrinthProjectID,
 		&item.IconURL, &item.SearchKeywords, &item.ReviewStatus, &item.CreatedAt, &item.UpdatedAt, &item.PublishedAt,
-		&item.HasGallery, &item.Stats)
+		&item.HasGallery, &item.Stats}
+	err := row.Scan(append(columns, extra...)...)
 	item.Compatibilities = []modLoaderCompatibilityPayload{}
 	item.Tags = []string{}
 	item.Authors = []catalogCardAuthorPayload{}
-	return item, err
+	return err
 }
 
 func (s *Server) loadModpackCatalogAssociations(ctx context.Context, items []modpackCatalogCard) error {
@@ -912,7 +822,15 @@ func (s *Server) loadModpackCatalogAssociations(ctx context.Context, items []mod
 		byID[items[index].ID] = &items[index]
 		ids = append(ids, items[index].ID)
 	}
-	rows, err := s.db.Query(ctx, modpackCatalogCompatibilitiesSQL, ids)
+	return s.loadCatalogCardFields(ctx, ids, byID, "modpack")
+}
+
+func (s *Server) loadCatalogCardFields(ctx context.Context, ids []int64, byID map[int64]*modpackCatalogCard, kind string) error {
+	compatibilitySQL := modpackCatalogCompatibilitiesSQL
+	if kind == "mod" {
+		compatibilitySQL = strings.ReplaceAll(compatibilitySQL, "modpack_", "mod_")
+	}
+	rows, err := s.db.Query(ctx, compatibilitySQL, ids)
 	if err != nil {
 		return err
 	}
@@ -930,10 +848,14 @@ func (s *Server) loadModpackCatalogAssociations(ctx context.Context, items []mod
 		return err
 	}
 	rows.Close()
-	rows, err = s.db.Query(ctx, `select modpack_id,tag from (
+	tagsSQL := `select modpack_id,tag from (
 		select modpack_id,tag,row_number() over(partition by modpack_id order by tag) position
 		from modpack_tags where modpack_id=any($1)
-	) ranked where position<=32 order by modpack_id,position`, ids)
+	) ranked where position<=32 order by modpack_id,position`
+	if kind == "mod" {
+		tagsSQL = strings.ReplaceAll(tagsSQL, "modpack_", "mod_")
+	}
+	rows, err = s.db.Query(ctx, tagsSQL, ids)
 	if err != nil {
 		return err
 	}
@@ -956,8 +878,8 @@ func (s *Server) loadModpackCatalogAssociations(ctx context.Context, items []mod
 			partition by binding.subject_id order by binding.display_order,binding.id) position
 		from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
 		left join creator_role_definitions role on role.id=binding.role_id
-		where binding.subject_type='modpack' and binding.subject_id=any($1) and binding.status='approved'
-	) ranked where position<=8 order by subject_id,position`, ids)
+		where binding.subject_type=$2 and binding.subject_id=any($1) and binding.status='approved'
+	) ranked where position<=8 order by subject_id,position`, ids, kind)
 	if err != nil {
 		return err
 	}
@@ -1101,17 +1023,7 @@ func loadModpackAssociations(ctx context.Context, reader projectDetailReader, it
 	if err = finishRows(rows); err != nil {
 		return err
 	}
-	rows, err = reader.Query(ctx, `select entry.modpack_id,coalesce(resolved.project_code,''),coalesce(resolved.slug,''),
-		coalesce(resolved.primary_name,nullif(entry.mod_name,''),entry.identifier,entry.provider_project_id),coalesce(resolved.icon_url,''),
-		entry.provider,entry.provider_project_id,entry.provider_version_id,entry.identifier,entry.file_name,
-		entry.client_required,entry.server_required,resolved.id is not null
-		from modpack_mods entry left join lateral (select candidate.* from mods candidate
-			where candidate.review_status='approved' and (candidate.id=entry.mod_id
-				or entry.provider='modrinth' and entry.provider_project_id<>'' and candidate.modrinth_project_id=entry.provider_project_id
-				or entry.provider='curseforge' and entry.provider_project_id<>'' and candidate.curseforge_project_id=entry.provider_project_id
-				or entry.identifier<>'' and exists(select 1 from mod_identifiers identifier where identifier.mod_id=candidate.id and lower(identifier.identifier)=lower(entry.identifier)))
-			order by (candidate.id=entry.mod_id) desc,candidate.id limit 1) resolved on true
-		where entry.modpack_id=any($1) order by entry.modpack_id,entry.display_order,entry.id`, ids)
+	rows, err = reader.Query(ctx, modpackMemberDetails, ids)
 	if err != nil {
 		return err
 	}
@@ -1159,6 +1071,9 @@ func ensureModpackSiteIDAvailable(ctx context.Context, query databaseQuery, site
 }
 
 func validateModpackGalleryFilesTx(ctx context.Context, tx pgx.Tx, modpackID, actorID int64, images []modGalleryImagePayload) error {
+	if err := lockProjectGallery(ctx, tx, "modpack", modpackID, images); err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	for _, image := range images {
 		if image.FileID == "" || seen[image.FileID] {
@@ -1188,22 +1103,7 @@ func validateModpackGalleryFilesTx(ctx context.Context, tx pgx.Tx, modpackID, ac
 }
 
 func replaceModpackGalleryImagesTx(ctx context.Context, tx pgx.Tx, modpackID, revisionID, actorID int64, images []modGalleryImagePayload) error {
-	if _, err := tx.Exec(ctx, `delete from modpack_gallery_images where modpack_id=$1`, modpackID); err != nil {
-		return err
-	}
-	for index, image := range images {
-		publicID := strings.TrimSpace(image.PublicID)
-		if publicID == "" {
-			if _, err := tx.Exec(ctx, `insert into modpack_gallery_images(modpack_id,oss_file_id,display_order,created_by,published_revision_id)
-				select $1,id,$3,$4,$5 from oss_files where public_id=$2`, modpackID, image.FileID, index, nullableActorID(actorID), revisionID); err != nil {
-				return err
-			}
-		} else if _, err := tx.Exec(ctx, `insert into modpack_gallery_images(public_id,modpack_id,oss_file_id,display_order,created_by,published_revision_id)
-			select $1,$2,id,$4,$5,$6 from oss_files where public_id=$3`, publicID, modpackID, image.FileID, index, nullableActorID(actorID), revisionID); err != nil {
-			return err
-		}
-	}
-	return nil
+	return syncProjectGalleryTx(ctx, tx, "modpack", modpackID, revisionID, actorID, images)
 }
 
 func (s *Server) modpackGalleryImage(w http.ResponseWriter, r *http.Request) {

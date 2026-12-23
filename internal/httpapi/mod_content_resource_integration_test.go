@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,7 +144,7 @@ func TestModContentResourceVersionDetailsIntegration(t *testing.T) {
 	if err = json.Unmarshal(listResponse.Body.Bytes(), &listPayload); err != nil {
 		t.Fatal(err)
 	}
-	if len(listPayload.Data.Items) != 1 || len(listPayload.Data.Items[0].Details) != 1 || listPayload.Data.Items[0].Details[0].VersionPublicID != detailedVersionPublicID || listPayload.Data.Items[0].Details[0].Definition["hardness"] != float64(3) {
+	if len(listPayload.Data.Items) != 1 || len(listPayload.Data.Items[0].Details) != 1 || listPayload.Data.Items[0].Details[0].VersionPublicID != detailedVersionPublicID || listPayload.Data.Items[0].Details[0].Definition != nil || strings.Contains(listResponse.Body.String(), `"localizations"`) {
 		t.Fatalf("unexpected resource list payload: %s", listResponse.Body.String())
 	}
 
@@ -322,6 +323,19 @@ func TestModContentResourceVersionDetailsIntegration(t *testing.T) {
 		childDisplay["x"] != float64(3.5) || childDisplay["y"] != float64(4.5) {
 		t.Fatalf("unexpected child advancement layout: %#v", childDefinition)
 	}
+	// Reimport updates upstream content while retaining only the explicit
+	// graph override. Removing that override should expose the new source.
+	var protected, reset bool
+	if err = layoutTx.QueryRow(ctx, `update mod_resource_version_details set projection_source='import', import_source_namespace='smokemod',
+	import_source_kind='minecraft.advancement',import_revision_id='reimport',definition='{"criterion":"fresh","parent":"remote","display":{"x":22,"title":"new"}}'
+	where resource_id=$1 and version_id=$2 returning definition->>'criterion'='fresh' and definition->>'parentId'=$3 and not definition?'parent'
+	and definition#>>'{display,title}'='new' and definition#>>'{display,x}'='3.5'`, advancementChildID, detailedVersionID, advancementParentCanonicalID).Scan(&protected); err != nil || !protected {
+		t.Fatal("lost advancement override", err)
+	}
+	if err = layoutTx.QueryRow(ctx, `update mod_resource_version_details set advancement_override=null,definition='{"display":{"x":22}}'
+	where resource_id=$1 and version_id=$2 returning definition#>>'{display,x}'='22' and not definition?'parentId'`, advancementChildID, detailedVersionID).Scan(&reset); err != nil || !reset {
+		t.Fatal("could not release advancement override", err)
+	}
 	if err = layoutTx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +351,8 @@ func TestModContentResourceVersionDetailsIntegration(t *testing.T) {
 	var detailPayload struct {
 		Data struct {
 			Details []struct {
-				VersionPublicID string `json:"versionPublicId"`
+				VersionPublicID string         `json:"versionPublicId"`
+				Definition      map[string]any `json:"definition"`
 			} `json:"details"`
 			Versions []struct {
 				PublicID  string `json:"publicId"`
@@ -348,7 +363,7 @@ func TestModContentResourceVersionDetailsIntegration(t *testing.T) {
 	if err = json.Unmarshal(detailResponse.Body.Bytes(), &detailPayload); err != nil {
 		t.Fatal(err)
 	}
-	if len(detailPayload.Data.Details) != 1 || detailPayload.Data.Details[0].VersionPublicID != detailedVersionPublicID || len(detailPayload.Data.Versions) != 2 {
+	if len(detailPayload.Data.Details) != 1 || detailPayload.Data.Details[0].VersionPublicID != detailedVersionPublicID || detailPayload.Data.Details[0].Definition["hardness"] != float64(3) || len(detailPayload.Data.Versions) != 2 {
 		t.Fatalf("unexpected resource detail payload: %s", detailResponse.Body.String())
 	}
 	states := map[string]bool{}

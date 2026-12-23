@@ -291,6 +291,9 @@ func normalizeModContentFieldValue(field modContentEntryTypeField, value any) (a
 		}
 		return number, true, nil
 	case "range":
+		if numbers, ok := value.([]float64); ok && len(numbers) == 2 {
+			value = []any{numbers[0], numbers[1]}
+		}
 		items, ok := value.([]any)
 		if !ok || len(items) != 2 {
 			return nil, false, errCatalogEditorInvalid
@@ -315,6 +318,13 @@ func normalizeModContentFieldValue(field modContentEntryTypeField, value any) (a
 		}
 		return boolean, true, nil
 	case "list", "reference-list":
+		if values, ok := value.([]string); ok && len(values) <= maxModContentListEntries {
+			items := make([]any, len(values))
+			for i, v := range values {
+				items[i] = v
+			}
+			value = items
+		}
 		items, ok := value.([]any)
 		if !ok {
 			if text, valid := value.(string); valid {
@@ -363,19 +373,12 @@ func canonicalizeCatalogResourceRows(ctx context.Context, tx pgx.Tx, rows []cata
 	if err != nil {
 		return err
 	}
-	dimensionBiomes, biomeDimensions := importedDimensionBiomeRelations(rows)
 	advancementGroups := importedAdvancementLayoutGroups(rows)
 	for index := range rows {
 		row := &rows[index]
 		var source map[string]any
 		if decodeErr := json.Unmarshal([]byte(nonEmptyJSONObject(row.Data)), &source); decodeErr != nil {
 			return fmt.Errorf("decode %s definition: %w", row.CanonicalID, decodeErr)
-		}
-		if strings.EqualFold(row.KindCode, "minecraft.dimension") {
-			source["biome_ids"] = mergeImportedReferenceLists(source["biome_ids"], dimensionBiomes[strings.ToLower(row.CanonicalID)])
-		}
-		if strings.EqualFold(row.KindCode, "minecraft.biome") {
-			source["dimension_ids"] = mergeImportedReferenceLists(source["dimension_ids"], biomeDimensions[strings.ToLower(row.CanonicalID)])
 		}
 		entryTypeCode, canonical, normalizeErr := canonicalResourceDefinitionFromTemplates(templates, row.KindCode, row.ResourcePath, source)
 		if normalizeErr != nil {
@@ -469,79 +472,6 @@ func normalizeAdvancementLayoutGroupID(value any) (string, bool) {
 		}
 	}
 	return groupID, true
-}
-
-func importedDimensionBiomeRelations(rows []catalogResourceImportRow) (map[string][]string, map[string][]string) {
-	dimensionBiomes := make(map[string][]string)
-	biomeDimensions := make(map[string][]string)
-	for _, row := range rows {
-		if strings.EqualFold(strings.TrimSpace(row.KindCode), "minecraft.dimension") {
-			var source map[string]any
-			if json.Unmarshal([]byte(nonEmptyJSONObject(row.Data)), &source) == nil {
-				biomes := importedStringList(source["biome_ids"])
-				dimensionID := strings.ToLower(strings.TrimSpace(row.CanonicalID))
-				dimensionBiomes[dimensionID] = append(dimensionBiomes[dimensionID], biomes...)
-				for _, biomeID := range biomes {
-					key := strings.ToLower(biomeID)
-					biomeDimensions[key] = append(biomeDimensions[key], row.CanonicalID)
-				}
-			}
-			continue
-		}
-		if !strings.EqualFold(strings.TrimSpace(row.KindCode), "minecraft.natural_generation") {
-			continue
-		}
-		var source map[string]any
-		if json.Unmarshal([]byte(nonEmptyJSONObject(row.Data)), &source) != nil {
-			continue
-		}
-		dimensions := importedStringList(source["dimension_ids"])
-		biomes := importedStringList(source["resolved_biome_ids"])
-		for _, dimensionID := range dimensions {
-			key := strings.ToLower(dimensionID)
-			dimensionBiomes[key] = append(dimensionBiomes[key], biomes...)
-		}
-		for _, biomeID := range biomes {
-			key := strings.ToLower(biomeID)
-			biomeDimensions[key] = append(biomeDimensions[key], dimensions...)
-		}
-	}
-	for key, values := range dimensionBiomes {
-		dimensionBiomes[key] = uniqueTrimmed(values, 4096)
-	}
-	for key, values := range biomeDimensions {
-		biomeDimensions[key] = uniqueTrimmed(values, 256)
-	}
-	return dimensionBiomes, biomeDimensions
-}
-
-func mergeImportedReferenceLists(current any, additional []string) []any {
-	values := append(importedStringList(current), additional...)
-	values = uniqueTrimmed(values, 4096)
-	result := make([]any, len(values))
-	for index, value := range values {
-		result[index] = value
-	}
-	return result
-}
-
-func importedStringList(value any) []string {
-	switch typed := value.(type) {
-	case []string:
-		return uniqueTrimmed(typed, 4096)
-	case []any:
-		result := make([]string, 0, len(typed))
-		for _, item := range typed {
-			if text, ok := item.(string); ok {
-				result = append(result, text)
-			}
-		}
-		return uniqueTrimmed(result, 4096)
-	case string:
-		return uniqueTrimmed([]string{typed}, 1)
-	default:
-		return nil
-	}
 }
 
 func canonicalResourceDefinitionFromTemplates(

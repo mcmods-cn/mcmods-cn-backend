@@ -676,18 +676,9 @@ func normalizeAndValidateSimpleProjectDraft(snapshot *simpleProjectSnapshot, all
 	if !seenLocales[snapshot.DefaultLocale] {
 		return errors.New("the default language content is required")
 	}
-	links := make([]modLinkPayload, 0, len(snapshot.Links))
-	for _, link := range snapshot.Links {
-		link.Type = strings.TrimSpace(link.Type)
-		link.URL = strings.TrimSpace(link.URL)
-		link.Note = strings.TrimSpace(link.Note)
-		if link.URL == "" {
-			continue
-		}
-		if !allowedModLinkTypes[link.Type] || !validHTTPURL(link.URL) || len(link.Note) > 240 {
-			return errors.New("invalid project link")
-		}
-		links = append(links, link)
+	links, linkErr := normalizeProjectLinks(snapshot.Links)
+	if linkErr != nil {
+		return linkErr
 	}
 	if len(links) == 0 {
 		return errors.New("at least one related link is required")

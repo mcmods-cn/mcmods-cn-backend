@@ -53,14 +53,13 @@ func validateModContentTemplateDeletionTx(ctx context.Context, tx pgx.Tx, templa
 }
 
 func rejectTemplateSectionReferencesTx(ctx context.Context, tx pgx.Tx, templateID int64, rootsOnly bool) error {
-	// A concurrent section insert or reparent must not change deployment
-	// between this check and the caller's template update.
-	if _, err := tx.Exec(ctx, `lock table mod_content_sections in share row exclusive mode`); err != nil {
+	// Creation and reattachment take a shared lock on this same row.
+	if _, err := tx.Exec(ctx, `select id from mod_content_templates where id=$1 for update`, templateID); err != nil {
 		return err
 	}
 	var referenced bool
 	if err := tx.QueryRow(ctx, `select exists(
-		select 1 from mod_content_sections where template_id=$1 and (not $2 or parent_id is null)
+		select 1 from mod_content_sections where template_id=$1 and status<>'archived' and (not $2 or parent_id is null)
 	)`, templateID, rootsOnly).Scan(&referenced); err != nil {
 		return err
 	}

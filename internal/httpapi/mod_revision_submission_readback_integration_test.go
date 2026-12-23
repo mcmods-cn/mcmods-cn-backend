@@ -39,6 +39,7 @@ func TestModRevisionIconFailurePreservesReceiptAndDistinguishesMissingComparison
 	s := f.origin.Config.Handler.(*Server)
 	const objectKey = "fixture-mod-revision/approved.png"
 	cfg := ossConfigPayload{Enabled: true, Bucket: "test-revisions", Endpoint: "https://oss.example.invalid", Region: "cn-test", UseCName: true}
+	cfg.PublicEndpoint = cfg.Endpoint
 	sealed, err := s.sealSystemSetting(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +79,7 @@ func TestModRevisionIconFailurePreservesReceiptAndDistinguishesMissingComparison
 	}
 	var ids []string
 	if err = f.db.QueryRow(f.ctx, `select array_agg(revision.snapshot->>'iconUrl') from content_revisions revision
-		where revision.entity_type='mod' and revision.entity_id=$1`, f.modID).Scan(&ids); err != nil || len(ids) != 1 || ids[0] != snapshot.IconURL {
+		where revision.entity_type='mod' and revision.entity_id=$1`, f.modID).Scan(&ids); err != nil || len(ids) != 1 || ids[0] != ossStoredObjectURL(cfg, objectKey) {
 		t.Fatalf("immutable revision icons: %v err=%v", ids, err)
 	}
 

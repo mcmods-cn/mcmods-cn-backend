@@ -24,8 +24,16 @@ func (s *Server) submitNewModContentSection(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusUnprocessableEntity, "mod content version not found")
 		return
 	}
+	if err = lockModContentParent(r.Context(), tx, identity.ID, true); err != nil {
+		writeModContentSubmissionError(w, err)
+		return
+	}
+	if err = lockContentVersion(r.Context(), tx, versionID); err != nil {
+		writeModContentSubmissionError(w, err)
+		return
+	}
 	var templateID int64
-	err = tx.QueryRow(r.Context(), `select id from mod_content_templates where public_id=$1 and status='active' and (builtin or owner_mod_id=$2)`, edit.TemplatePublicID, identity.ID).Scan(&templateID)
+	err = tx.QueryRow(r.Context(), `select id from mod_content_templates where public_id=$1 and status='active' and (builtin or owner_mod_id=$2) for share`, edit.TemplatePublicID, identity.ID).Scan(&templateID)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "content template not found")
 		return
@@ -93,52 +101,66 @@ func (s *Server) modContentResources(w http.ResponseWriter, r *http.Request) {
 		s.submitNewModContentResource(w, r, identity, edit)
 		return
 	}
-	rows, err := s.db.Query(r.Context(), `select entity.public_id,resource.kind_code,resource.canonical_id,
-		coalesce((select jsonb_agg(jsonb_build_object('versionPublicId',version.public_id,'entryTypeCode',detail.entry_type_code,'definitionSchemaVersion',detail.definition_schema_version,'defaultLocale',detail.default_locale,
-		'sectionPublicId',coalesce((select section.public_id from mod_content_section_resources member
-		 join mod_content_sections section on section.id=member.section_id and section.version_id=member.version_id
-		 where member.resource_id=resource.entity_id and member.version_id=version.id and section.status='active'
-		 order by section.ordinal,section.id limit 1),''),
-		'definition',detail.definition,'status',detail.status,'publishedRevisionId',
-		(select revision.public_id from content_revisions revision where revision.id=detail.published_revision_id),
-		'iconSmallFilePublicId',coalesce((select file.public_id from oss_files file where file.id=detail.icon_small_file_id and file.status='active'
-		 and file.scan_status in ('clean','trusted_generated')),''),
-		'iconFilePublicId',coalesce((select file.public_id from oss_files file where file.id=detail.icon_file_id and file.status='active'
-		 and file.scan_status in ('clean','trusted_generated')),''),
-		'renderFilePublicId',coalesce((select file.public_id from oss_files file where file.id=detail.render_file_id and file.status='active'
-		 and file.scan_status in ('clean','trusted_generated')),''),
-		'localizations',coalesce((select jsonb_agg(jsonb_build_object('locale',localization.locale,'name',localization.name,
-		'summary',localization.summary,'contentMarkdown',localization.content_markdown,'provenance',localization.provenance)
-		order by localization.locale) from mod_resource_version_detail_localizations localization
-		where localization.resource_id=resource.entity_id and localization.version_id=version.id),'[]'::jsonb)) order by version.updated_at desc)
-		from mod_resource_version_details detail join mod_content_versions version on version.id=detail.version_id and version.status='active'
-		where detail.resource_id=resource.entity_id and detail.status='active'),'[]'::jsonb)
-		from mod_resource_bindings binding join game_resources resource on resource.entity_id=binding.resource_id
-		join catalog_entities entity on entity.id=resource.entity_id where binding.mod_id=$1
-		and entity.status='active' and entity.archived_at is null
-		and exists(select 1 from mod_resource_version_details detail where detail.resource_id=binding.resource_id and detail.status='active')
-		order by resource.updated_at desc`, identity.ID)
+	if !s.allowModContentRead(w, r, "mod-content-resources", 60) {
+		return
+	}
+	q := r.URL.Query()
+	limit := boundedLimit(q.Get("limit"), 50, 100)
+	scope := modContentSectionCursorScope(identity.ID, 0, 0, "", "", limit, "resources")
+	cursor, err := decodeModContentSectionCursor(q.Get("cursor"), scope)
+	if err != nil || q.Has("all") || q.Has("offset") {
+		writeAPIError(w, 400, "MOD_CONTENT_SECTION_CURSOR_INVALID", "expected a resource cursor for this project and limit", 0, nil)
+		return
+	}
+	var after int64
+	if cursor != nil {
+		after = cursor.ResourceID
+	}
+	rows, err := s.db.Query(r.Context(), `select entity.id,entity.public_id,resource.kind_code,resource.canonical_id,summary.details,summary.more
+ from mod_resource_bindings binding join game_resources resource on resource.entity_id=binding.resource_id
+ join catalog_entities entity on entity.id=resource.entity_id and entity.status='active' and entity.archived_at is null
+ cross join lateral (
+ select jsonb_agg(d.item order by d.version_id desc) filter(where d.n<=16) details,count(*)>16 more from (
+ select version.id version_id,row_number() over(order by version.id desc) n,jsonb_build_object(
+ 'versionPublicId',version.public_id,'entryTypeCode',detail.entry_type_code,'defaultLocale',detail.default_locale,'status',detail.status,
+ 'definitionSchemaVersion',detail.definition_schema_version,'publishedRevisionId',revision.public_id,'sectionPublicId',coalesce(section.public_id,'')) item
+ from mod_resource_version_details detail join mod_content_versions version on version.id=detail.version_id and version.mod_id=binding.mod_id and version.status='active'
+ left join content_revisions revision on revision.id=detail.published_revision_id
+ left join mod_content_section_resources member on member.resource_id=detail.resource_id and member.version_id=detail.version_id
+ left join mod_content_sections section on section.id=member.section_id and section.status='active'
+ where detail.resource_id=binding.resource_id and detail.status='active' order by version.id desc limit 17
+ ) d
+ ) summary
+ where binding.mod_id=$1 and binding.resource_id>$2 and summary.details is not null
+ order by binding.resource_id limit $3`, identity.ID, after, limit+1)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read mod resource details")
+		writeError(w, 500, "failed to read mod resource details")
 		return
 	}
 	defer rows.Close()
-	items := make([]map[string]any, 0)
+	items := make([]map[string]any, 0, limit)
+	next := ""
 	for rows.Next() {
 		var publicID, kindCode, canonicalID string
+		var id int64
+		var more bool
 		var details []byte
-		if err = rows.Scan(&publicID, &kindCode, &canonicalID, &details); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode mod resource details")
+		if err = rows.Scan(&id, &publicID, &kindCode, &canonicalID, &details, &more); err != nil {
+			writeError(w, 500, "failed to decode mod resource details")
 			return
 		}
-		items = append(items, map[string]any{"publicId": publicID, "kindCode": kindCode, "canonicalId": canonicalID,
-			"details": json.RawMessage(details)})
+		if len(items) == limit {
+			next = encodeModContentSectionCursor(modContentSectionPageCursor{Version: modContentSectionCursorVersion, Scope: scope, SortPath: []int64{0, identity.ID}, ResourceID: after})
+			continue
+		}
+		after = id
+		items = append(items, map[string]any{"publicId": publicID, "kindCode": kindCode, "canonicalId": canonicalID, "details": json.RawMessage(details), "hasMoreVersions": more})
 	}
 	if err = finishRows(rows); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read mod resource details")
+		writeError(w, 500, "failed to read mod resource details")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeBoundedCatalogJSON(w, map[string]any{"items": items, "limit": limit, "hasMore": next != "", "nextCursor": next})
 }
 
 func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Request, identity modIdentityRecord, edit modContentResourceEdit) {
@@ -148,6 +170,19 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if err = lockModContentParent(r.Context(), tx, identity.ID, true); err != nil {
+		writeModContentSubmissionError(w, err)
+		return
+	}
+	var versionID int64
+	if err = tx.QueryRow(r.Context(), `select id from mod_content_versions where mod_id=$1 and status='active' and public_id=$2`, identity.ID, edit.VersionPublicID).Scan(&versionID); err != nil {
+		writeModContentInputError(w, err, "mod content version is invalid")
+		return
+	}
+	if err = lockContentVersion(r.Context(), tx, versionID); err != nil {
+		writeModContentSubmissionError(w, err)
+		return
+	}
 	var resourceID int64
 	publicID := edit.ResourcePublicID
 	createdIdentity := false
@@ -162,9 +197,23 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 			where entity.public_id=$1 and entity.status='active' and (resource.owner_mod_id=$2 or resource.owner_mod_id is null)`,
 			publicID, identity.ID).Scan(&resourceID, &edit.KindCode, &edit.CanonicalID)
 	} else {
+		ns, _ := resourceParts(edit.CanonicalID)
+		if _, reserved := excludedImportNamespaces[strings.ToLower(ns)]; reserved {
+			writeError(w, 409, "reserved resource namespace")
+			return
+		}
+		if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtextextended('mod-namespace:'||lower($1),0))`, ns); err != nil {
+			writeModContentSubmissionError(w, err)
+			return
+		}
 		resolver, resolveErr := loadCatalogResourceIdentityResolver(r.Context(), tx)
 		if resolveErr != nil {
 			writeError(w, http.StatusInternalServerError, "failed to resolve resource identity")
+			return
+		}
+
+		if owner, ok := resolver[strings.ToLower(ns)]; ok && owner.ProjectCode != identity.UniqueID {
+			writeError(w, 409, "resource namespace belongs to another mod")
 			return
 		}
 		resolved := resolver.resolve(edit.KindCode, edit.CanonicalID)
@@ -190,11 +239,6 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusUnprocessableEntity, "resource identity is unavailable for this mod")
 		return
 	}
-	var versionID int64
-	if err = tx.QueryRow(r.Context(), `select id from mod_content_versions where mod_id=$1 and status='active' and public_id=$2`, identity.ID, edit.VersionPublicID).Scan(&versionID); err != nil {
-		writeModContentInputError(w, err, "mod content version is invalid")
-		return
-	}
 	if err = validateModContentResourceSection(r.Context(), tx, identity.ID, versionID, edit.KindCode, edit.SectionPublicID); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "the selected content category cannot contain this resource")
 		return
@@ -213,7 +257,12 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	edit.Definition = canonicalDefinition
-	if _, err = tx.Exec(r.Context(), `insert into mod_resource_bindings(resource_id,mod_id) values($1,$2) on conflict(resource_id) do nothing`, resourceID, identity.ID); err != nil {
+	if err = checkCanonicalOwner(r.Context(), tx, identity.ID, resourceID); err != nil {
+		writeModContentSubmissionError(w, err)
+		return
+	}
+	bind, err := tx.Exec(r.Context(), `insert into mod_resource_bindings(resource_id,mod_id) values($1,$2) on conflict(resource_id) do nothing`, resourceID, identity.ID)
+	if err != nil {
 		writeError(w, http.StatusConflict, "resource identity cannot be bound to this mod")
 		return
 	}
@@ -249,7 +298,7 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	edit.ResourcePublicID = publicID
-	snapshot := modContentSnapshot{Kind: "resource", Operation: "create", ModID: identity.ID, ModSiteID: identity.SiteID, PublicID: publicID, Resource: &edit, CreatedIdentity: createdIdentity}
+	snapshot := modContentSnapshot{Kind: "resource", Operation: "create", ModID: identity.ID, ModSiteID: identity.SiteID, PublicID: publicID, Resource: &edit, CreatedIdentity: createdIdentity, CreatedBinding: bind.RowsAffected() == 1}
 	result, err := s.createModContentRevisionTx(r, tx, identity, snapshot, nil)
 	if err != nil {
 		log.Printf("submit new mod resource failed: site=%s public_id=%s canonical_id=%s: %v",
@@ -318,7 +367,7 @@ func (s *Server) modContentSimilarResources(w http.ResponseWriter, r *http.Reque
 		left join mod_resource_version_details detail on detail.resource_id=placement.resource_id and detail.version_id=$1 and detail.status='active'
 		left join oss_files icon_file on icon_file.id=detail.icon_file_id and icon_file.status='active'
 		 and icon_file.scan_status in ('clean','trusted_generated')
-		left join lateral (select revision.public_id revision_id,snapshot.icon_path,snapshot.names
+		left join lateral (select revision.id as revision_id,snapshot.icon_path,snapshot.names
 		 from resource_import_snapshots snapshot join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		 where snapshot.resource_id=placement.resource_id and revision.target_version_id=$1 and revision.is_active
 		 and revision.status in ('ready','partial') order by (snapshot.icon_path<>'') desc,revision.created_at desc limit 1) imported on true
@@ -393,10 +442,11 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 			) select template.definition
 				from lineage root join mod_content_templates template on template.id=root.template_id and template.status='active'
 				where root.parent_id is null order by root.id limit 1),'{}'::jsonb),
-			'sourceRevisionId',coalesce((select import_revision.id from catalog_import_revisions import_revision
-			 where import_revision.target_version_id=version.id and import_revision.is_active and import_revision.status in ('ready','partial')
-			 order by coalesce(import_revision.activated_at,import_revision.created_at) desc limit 1),''),
-			'sectionPublicId',coalesce((select section.public_id from mod_content_section_resources member
+			 'sourceRevisionId',coalesce((select r.id from catalog_import_revisions r
+ join resource_import_snapshots snap on snap.revision_id=r.id and snap.resource_id=detail.resource_id
+ where r.id=detail.import_revision_id and r.target_version_id=version.id and r.is_active and r.status in ('ready','partial') limit 1),
+ 'version:'||version.public_id),
+ 'sectionPublicId',coalesce((select section.public_id from mod_content_section_resources member
 			 join mod_content_sections section on section.id=member.section_id and section.version_id=member.version_id
 			 where member.resource_id=resource.entity_id and member.version_id=version.id and section.status='active'
 			 order by section.ordinal,section.id limit 1),''),
@@ -441,7 +491,6 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to resolve resource detail references")
 			return
 		}
-		details = decoratedDetails
 		carrier := map[string]any{"entityId": publicID, "publicId": publicID, "versions": []map[string]any{}}
 		if err := s.decorateResourceVersionRows(r.Context(), []map[string]any{carrier}, primary, secondary); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to resolve resource versions")
@@ -449,7 +498,7 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 		}
 		markModContentCapabilityResponse(w)
 		writeJSON(w, http.StatusOK, map[string]any{"entityId": publicID, "publicId": publicID, "kindCode": kindCode,
-			"canonicalId": canonicalID, "details": json.RawMessage(details), "versions": carrier["versions"],
+			"canonicalId": canonicalID, "details": decoratedDetails, "versions": carrier["versions"],
 			"capabilities": modContentCapabilitiesFor(currentClaims(r), identity)})
 		return
 	}
@@ -572,25 +621,37 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 	s.submitExistingModContentMutation(w, r, identity, modContentSnapshot{Kind: "resource", Operation: "edit", ModID: identity.ID, ModSiteID: identity.SiteID, PublicID: publicID, Resource: &edit}, publishedRevisionID)
 }
 
-func (s *Server) decorateModContentResourceDetailReferences(ctx context.Context, raw []byte, locales ...string) ([]byte, error) {
-	var details []map[string]any
-	if err := json.Unmarshal(raw, &details); err != nil {
+func (s *Server) decorateModContentResourceDetailReferences(ctx context.Context, raw []byte, locales ...string) ([]map[string]any, error) {
+	var fields []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, err
 	}
-	for _, detail := range details {
-		definition, _ := detail["definition"].(map[string]any)
-		if definition == nil {
-			continue
-		}
-		revisionID, _ := detail["sourceRevisionId"].(string)
-		items := []map[string]any{{"data": definition}}
-		if err := s.decorateCanonicalDefinitionReferences(ctx, revisionID, items, locales...); err != nil {
+	out := make([]map[string]any, len(fields))
+	items := make([]map[string]any, len(fields))
+	sources := make([]string, len(fields))
+	for i, row := range fields {
+		var definition map[string]any
+		if err := json.Unmarshal(row["sourceRevisionId"], &sources[i]); err != nil {
 			return nil, err
 		}
-		detail["definition"] = items[0]["data"]
-		delete(detail, "sourceRevisionId")
+		if err := json.Unmarshal(row["definition"], &definition); err != nil {
+			return nil, err
+		}
+		items[i] = map[string]any{"data": definition}
+		out[i] = make(map[string]any, len(row))
+		for k, v := range row {
+			if k != "sourceRevisionId" && k != "definition" {
+				out[i][k] = v
+			}
+		}
 	}
-	return json.Marshal(details)
+	if err := s.decorateCanonicalDefinitionsByRevision(ctx, sources, items, locales...); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i]["definition"] = items[i]["data"]
+	}
+	return out, nil
 }
 
 func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int64, snapshot modContentSnapshot, actorID int64) error {
@@ -612,10 +673,7 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 			if snapshot.Resource == nil {
 				return errCatalogEditorInvalid
 			}
-			_, err := tx.Exec(ctx, `update mod_resource_version_details detail set status='archived',published_revision_id=$3,updated_at=now()
-				from catalog_entities entity,mod_content_versions version where entity.public_id=$1 and detail.resource_id=entity.id
-				and version.public_id=$2 and detail.version_id=version.id and version.mod_id=$4`, snapshot.PublicID, snapshot.Resource.VersionPublicID, revisionID, snapshot.ModID)
-			return err
+			return archiveContentDetail(ctx, tx, snapshot, revisionID, actorID)
 		}
 		if snapshot.Kind == "version" {
 			var versionID int64
@@ -639,10 +697,16 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 		if snapshot.Version == nil {
 			return errCatalogEditorInvalid
 		}
+		if err := validatePublishedVersion(ctx, tx, snapshot); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `update mod_content_versions set label=$2,minecraft_versions=$3,loaders=$4,mod_version=$5,
 			status='active',published_revision_id=$6,updated_by=$7,updated_at=now() where public_id=$1 and mod_id=$8`,
 			snapshot.PublicID, snapshot.Version.Label, snapshot.Version.MinecraftVersions, snapshot.Version.Loaders, snapshot.Version.ModVersion, revisionID, actorID, snapshot.ModID)
-		return err
+		if err != nil {
+			return err
+		}
+		return bumpCatalogDatasetVersionTx(ctx, tx)
 	case "template":
 		if snapshot.Template == nil {
 			return errCatalogEditorInvalid
@@ -688,7 +752,7 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 		}
 		var templateID int64
 		var templateCode string
-		if err := tx.QueryRow(ctx, `select id,code from mod_content_templates where public_id=$1 and status='active' and (builtin or owner_mod_id=$2)`, snapshot.Section.TemplatePublicID, snapshot.ModID).Scan(&templateID, &templateCode); err != nil {
+		if err := tx.QueryRow(ctx, `select id,code from mod_content_templates where public_id=$1 and status='active' and (builtin or owner_mod_id=$2) for share`, snapshot.Section.TemplatePublicID, snapshot.ModID).Scan(&templateID, &templateCode); err != nil {
 			return err
 		}
 		var sectionID int64
@@ -787,7 +851,15 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 			revisionID, actorID); err != nil {
 			return err
 		}
+		if snapshot.Operation == "create" {
+			if err := checkCanonicalOwner(ctx, tx, snapshot.ModID, resourceID); err != nil {
+				return err
+			}
+		}
 		if snapshot.CreatedIdentity {
+			if _, err = tx.Exec(ctx, `update game_resources g set owner_mod_id=$2,resolved=true where g.entity_id=$1 and exists(select from catalog_entities where id=$1 and status='placeholder') and (owner_mod_id is null or owner_mod_id=$2)`, resourceID, snapshot.ModID); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `update catalog_entities set status='active',updated_at=now() where id=$1 and status='placeholder'`, resourceID); err != nil {
 				return err
 			}
@@ -874,16 +946,10 @@ func syncModContentResourceUnresolvedReferencesTx(
 	definition map[string]any,
 ) error {
 	fieldPrefix := fmt.Sprintf("version.%d.", versionID)
-	if _, err := tx.Exec(ctx, `delete from unresolved_resource_references
-		where source_entity_id=$1 and source_revision_id is null
-		  and field_path like $2`, resourceID, fieldPrefix+"%"); err != nil {
+	if err := clearVersionReferences(ctx, tx, resourceID, versionID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `delete from unresolved_references
-		where source_type='mod_content_resource' and source_id=$1
-		  and field_path like $2`, resourceID, fieldPrefix+"%"); err != nil {
-		return err
-	}
+
 	var rawTemplate []byte
 	var entryTypeCode string
 	if err := tx.QueryRow(ctx, `with recursive lineage as (
@@ -1053,6 +1119,9 @@ func modContentResourceLocalizationProvenance(existing string, unchanged bool) s
 }
 
 func publishedModContentRevisionTx(ctx context.Context, tx pgx.Tx, snapshot modContentSnapshot) (*int64, error) {
+	if err := lockModContentScope(ctx, tx, snapshot); err != nil {
+		return nil, err
+	}
 	table := "mod_content_versions"
 	if snapshot.Kind == "template" {
 		table = "mod_content_templates"
@@ -1086,10 +1155,20 @@ func rejectPendingModContentCreateTx(ctx context.Context, tx pgx.Tx, snapshot mo
 		if snapshot.Resource == nil {
 			return errCatalogEditorInvalid
 		}
-		_, err := tx.Exec(ctx, `update mod_resource_version_details detail set status='archived',updated_at=now()
+		var resourceID int64
+		err := tx.QueryRow(ctx, `update mod_resource_version_details detail set status='archived',updated_at=now()
 			from catalog_entities entity,mod_content_versions version where entity.public_id=$1 and detail.resource_id=entity.id
-			and version.public_id=$2 and version.mod_id=$3 and detail.version_id=version.id and detail.status='pending'`, snapshot.PublicID, snapshot.Resource.VersionPublicID, snapshot.ModID)
-		return err
+			and version.public_id=$2 and version.mod_id=$3 and detail.version_id=version.id and detail.status='pending' returning detail.resource_id`, snapshot.PublicID, snapshot.Resource.VersionPublicID, snapshot.ModID).Scan(&resourceID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !snapshot.CreatedBinding {
+			return nil
+		}
+		return releaseResourceReservation(ctx, tx, resourceID, snapshot.ModID, snapshot.CreatedIdentity)
 	}
 	_, err := tx.Exec(ctx, `update `+table+` set status='archived',updated_at=now() where public_id=$1 and status='pending'`, snapshot.PublicID)
 	return err

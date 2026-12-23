@@ -200,19 +200,23 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "mod content revision identity mismatch")
 			return
 		}
-		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to lock mod content")
+		publishedRevisionID, publishedErr := publishedModContentRevisionTx(r.Context(), tx, snapshot)
+		if retryableContentWrite(publishedErr) {
+			writeModContentSubmissionError(w, publishedErr)
 			return
 		}
-		publishedRevisionID, publishedErr := publishedModContentRevisionTx(r.Context(), tx, snapshot)
-		if publishedErr != nil {
+		if publishedErr != nil && !errors.Is(publishedErr, errCatalogEditorConflict) {
 			writeError(w, http.StatusNotFound, "mod content subject not found")
+			return
+		}
+		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to lock mod content")
 			return
 		}
 		if !authorizeAfterLock() {
 			return
 		}
-		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
+		if request.Status == "approved" && (publishedErr != nil || !sameRevision(baseRevisionID, publishedRevisionID)) {
 			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to record mod content conflict")
 				return
@@ -226,6 +230,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		if request.Status == "approved" {
 			if err = publishModContentSnapshotTx(r.Context(), tx, revisionID, snapshot, claims.Subject); err != nil {
+				if errors.Is(err, errCatalogEditorConflict) || retryableContentWrite(err) {
+					writeModContentSubmissionError(w, err)
+					return
+				}
 				writeError(w, http.StatusInternalServerError, "failed to publish mod content")
 				return
 			}
@@ -364,10 +372,16 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		if request.Status == "approved" {
 			canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
+			if !s.revalidatePublicationImages(w, r, tx, revisionID, "modpack", modpackID, &snapshot.IconURL, snapshot.GalleryImages) {
+				return
+			}
 			if err = applyModpackSnapshotTx(r.Context(), tx, modpackID, revisionID, claims.Subject,
 				canManageAuthors, canManageTeams, snapshot); err != nil {
 				if errors.Is(err, errProjectModerationHidden) {
 					writeProjectModerationConflict(w, r, tx, changeRequestID, claims.Subject)
+					return
+				}
+				if writeProjectBindingConflict(w, err) {
 					return
 				}
 				writeError(w, http.StatusInternalServerError, "failed to publish modpack")

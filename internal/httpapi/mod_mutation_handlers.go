@@ -8,7 +8,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -136,26 +135,11 @@ func normalizeAndValidateModRequest(req *createModRequest) error {
 			return errors.New("单个搜索关键词不能超过 80 个字符")
 		}
 	}
-	cleanCompatibilities := make([]modLoaderCompatibilityPayload, 0, len(req.Compatibilities))
-	seenCompatibility := map[string]bool{}
-	for _, compatibility := range req.Compatibilities {
-		compatibility.Loader = strings.TrimSpace(compatibility.Loader)
-		compatibility.Versions = uniqueTrimmed(compatibility.Versions, 500)
-		if compatibility.Loader == "" || seenCompatibility[compatibility.Loader] {
-			continue
-		}
-		if len(compatibility.Loader) > 80 {
-			return errors.New("模组加载器名称不能超过 80 个字符")
-		}
-		for _, version := range compatibility.Versions {
-			if len(version) > 80 {
-				return errors.New("关系条件的 Minecraft 版本必须来自该模组支持的版本")
-			}
-		}
-		seenCompatibility[compatibility.Loader] = true
-		cleanCompatibilities = append(cleanCompatibilities, compatibility)
+	compat, compatErr := normalizeProjectCompatibility(req.Compatibilities)
+	if compatErr != nil {
+		return compatErr
 	}
-	req.Compatibilities = cleanCompatibilities
+	req.Compatibilities = compat
 	supportedVersions := make([]string, 0)
 	for _, compatibility := range req.Compatibilities {
 		supportedVersions = append(supportedVersions, compatibility.Versions...)
@@ -172,23 +156,9 @@ func normalizeAndValidateModRequest(req *createModRequest) error {
 		return errors.New("关联资料数量过多")
 	}
 
-	cleanLinks := make([]modLinkPayload, 0, len(req.Links))
-	seenLinks := map[string]bool{}
-	for _, item := range req.Links {
-		item.Type = strings.TrimSpace(item.Type)
-		item.URL = strings.TrimSpace(item.URL)
-		item.Note = strings.TrimSpace(item.Note)
-		if item.Type == "" && item.URL == "" {
-			continue
-		}
-		if !allowedModLinkTypes[item.Type] || !validHTTPURL(item.URL) || len(item.Note) > 240 {
-			return errors.New("相关链接的类型或地址无效")
-		}
-		key := item.Type + "\x00" + item.URL
-		if !seenLinks[key] {
-			seenLinks[key] = true
-			cleanLinks = append(cleanLinks, item)
-		}
+	cleanLinks, linkErr := normalizeProjectLinks(req.Links)
+	if linkErr != nil {
+		return linkErr
 	}
 	req.GitHubProjectPath, req.Links = synchronizeGitHubProjectLink(req.GitHubProjectPath, cleanLinks)
 
@@ -220,12 +190,12 @@ func normalizeAndValidateModRequest(req *createModRequest) error {
 
 	cleanGroups := make([]modRelationshipGroupPayload, 0, len(req.RelationshipGroups))
 	relationshipCount := 0
-	supportedLoaders := make([]string, 0, len(req.Compatibilities))
-	for _, compatibility := range req.Compatibilities {
-		supportedLoaders = append(supportedLoaders, compatibility.Loader)
+	matrix := map[string]map[string]bool{}
+	for _, c := range req.Compatibilities {
+		matrix[strings.ToLower(c.Loader)] = stringSet(c.Versions...)
 	}
-	supportedLoaderSet := stringSet(supportedLoaders...)
-	for _, group := range req.RelationshipGroups {
+	for gi, group := range req.RelationshipGroups {
+		path := fmt.Sprintf("relationshipGroups[%d]", gi)
 		group.Direction = strings.ToLower(strings.TrimSpace(group.Direction))
 		if group.Direction == "" {
 			group.Direction = "outgoing"
@@ -238,21 +208,31 @@ func normalizeAndValidateModRequest(req *createModRequest) error {
 		}
 		group.Label = strings.TrimSpace(group.Label)
 		group.Loader = strings.TrimSpace(group.Loader)
-		group.MinecraftVersions = uniqueTrimmed(group.MinecraftVersions, 100)
+		group.MinecraftVersions = uniqueTrimmed(group.MinecraftVersions, 101)
+		if len(group.MinecraftVersions) > 100 {
+			return fieldError(path+".minecraftVersions", "too many versions")
+		}
 		group.ModVersion = strings.TrimSpace(group.ModVersion)
 		if len(group.Label) > 160 || len(group.Loader) > 80 || len(group.ModVersion) > 160 {
-			return errors.New("模组关系条件字段过长")
+			return fieldError(path, "模组关系条件字段过长")
 		}
-		if group.Loader != "" && len(supportedLoaderSet) > 0 && !supportedLoaderSet[group.Loader] {
-			return errors.New("关系条件的加载器必须来自该模组支持的加载器")
+		if group.Loader != "" && matrix[strings.ToLower(group.Loader)] == nil {
+			return fieldError(path+".loader", "unsupported loader")
 		}
-		for _, version := range group.MinecraftVersions {
-			if len(version) > 80 || (len(supportedVersionSet) > 0 && !supportedVersionSet[version]) {
-				return errors.New("minecraft 版本名称不能超过 80 个字符")
+		for i, v := range group.MinecraftVersions {
+			field := fmt.Sprintf("%s.minecraftVersions[%d]", path, i)
+			if len(v) > 80 {
+				return fieldError(field, "version exceeds 80 bytes")
+			}
+			if !supportedVersionSet[v] {
+				return fieldError(field, "unsupported version")
+			}
+			if group.Loader != "" && !matrix[strings.ToLower(group.Loader)][v] {
+				return fieldError(field, "unsupported loader/version pair")
 			}
 		}
 		cleanRelationships := make([]modRelationshipPayload, 0, len(group.Relationships))
-		for _, item := range group.Relationships {
+		for ri, item := range group.Relationships {
 			item.Type = strings.TrimSpace(item.Type)
 			item.RelatedModPublicID = strings.ToLower(strings.TrimSpace(item.RelatedModPublicID))
 			item.RelatedModName = strings.TrimSpace(item.RelatedModName)
@@ -260,15 +240,11 @@ func normalizeAndValidateModRequest(req *createModRequest) error {
 			if item.Type == "" && item.RelatedModName == "" && item.RelatedModPublicID == "" && item.RelatedModIdentifier == "" {
 				continue
 			}
-			if !allowedModRelationshipTypes[item.Type] ||
-				(item.RelatedModName == "" && item.RelatedModPublicID == "" && item.RelatedModIdentifier == "") {
-				return errors.New("模组关系缺少有效的关系类型或关联模组")
-			}
-			if item.RelatedModIdentifier != "" && !validModIdentifier(item.RelatedModIdentifier) {
-				return errors.New("uncollected related Mod ID is invalid")
+			if !allowedModRelationshipTypes[item.Type] || (item.RelatedModPublicID == "" && item.RelatedModIdentifier == "") || (item.RelatedModPublicID != "" && !validCatalogPublicID(item.RelatedModPublicID)) || (item.RelatedModIdentifier != "" && !validModIdentifier(item.RelatedModIdentifier)) {
+				return fieldError(fmt.Sprintf("%s.relationships[%d]", path, ri), "a valid relationship type and project ID or Mod ID are required")
 			}
 			if len(item.RelatedModName) > 160 {
-				return errors.New("模组关系字段过长")
+				return fieldError(fmt.Sprintf("%s.relationships[%d]", path, ri), "模组关系字段过长")
 			}
 			cleanRelationships = append(cleanRelationships, item)
 			relationshipCount++
@@ -297,7 +273,10 @@ func normalizeModIdentifiers(values []modIdentifierPayload) ([]modIdentifierPayl
 		value.Identifier = strings.TrimSpace(value.Identifier)
 		value.MinecraftVersionMin = strings.TrimSpace(value.MinecraftVersionMin)
 		value.MinecraftVersionMax = strings.TrimSpace(value.MinecraftVersionMax)
-		value.MinecraftVersions = uniqueTrimmed(value.MinecraftVersions, 500)
+		value.MinecraftVersions = uniqueTrimmed(value.MinecraftVersions, 501)
+		if len(value.MinecraftVersions) > 500 {
+			return nil, errors.New("too many Mod ID versions")
+		}
 		if value.Identifier == "" {
 			continue
 		}
@@ -400,26 +379,10 @@ func synchronizeGitHubProjectLink(projectPath string, links []modLinkPayload) (s
 	return projectPath, append(links, modLinkPayload{Type: "github", URL: canonicalURL})
 }
 
-func insertModIdentifiersTx(ctx context.Context, tx pgx.Tx, modID int64, values []modIdentifierPayload) error {
-	for index, item := range values {
-		if _, err := tx.Exec(ctx, `insert into mod_identifiers(
-			mod_id,identifier,is_primary,minecraft_version_min,minecraft_version_max,minecraft_versions,display_order
-		) values($1,$2,$3,$4,$5,$6,$7)`, modID, item.Identifier, item.Primary,
-			item.MinecraftVersionMin, item.MinecraftVersionMax, item.MinecraftVersions, index); err != nil {
-			return err
-		}
-	}
-	return resolvePendingModReferencesTx(ctx, tx, modID)
-}
-
-func replaceModIdentifiersTx(ctx context.Context, tx pgx.Tx, modID int64, values []modIdentifierPayload) error {
-	if _, err := tx.Exec(ctx, `delete from mod_identifiers where mod_id=$1`, modID); err != nil {
+func validateModGalleryFilesTx(ctx context.Context, tx pgx.Tx, modID, actorID int64, images []modGalleryImagePayload) error {
+	if err := lockProjectGallery(ctx, tx, "mod", modID, images); err != nil {
 		return err
 	}
-	return insertModIdentifiersTx(ctx, tx, modID, values)
-}
-
-func validateModGalleryFilesTx(ctx context.Context, tx pgx.Tx, modID, actorID int64, images []modGalleryImagePayload) error {
 	seenFileIDs := make(map[string]struct{}, len(images))
 	for _, image := range images {
 		if _, duplicate := seenFileIDs[image.FileID]; duplicate {
@@ -457,110 +420,7 @@ func validateModGalleryFilesTx(ctx context.Context, tx pgx.Tx, modID, actorID in
 }
 
 func replaceModGalleryImagesTx(ctx context.Context, tx pgx.Tx, modID, revisionID, actorID int64, images []modGalleryImagePayload) error {
-	if _, err := tx.Exec(ctx, `delete from mod_gallery_images where mod_id=$1`, modID); err != nil {
-		return err
-	}
-	for index, image := range images {
-		if image.PublicID == "" {
-			if _, err := tx.Exec(ctx, `insert into mod_gallery_images(mod_id,oss_file_id,display_order,created_by,published_revision_id)
-				select $1,file.id,$3,$4,$5 from oss_files file where file.public_id=$2`,
-				modID, image.FileID, index, nullableActorID(actorID), revisionID); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, err := tx.Exec(ctx, `insert into mod_gallery_images(public_id,mod_id,oss_file_id,display_order,created_by,published_revision_id)
-			select $1,$2,file.id,$4,$5,$6 from oss_files file where file.public_id=$3`,
-			image.PublicID, modID, image.FileID, index, nullableActorID(actorID), revisionID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func insertModRelationshipGroups(ctx context.Context, tx pgx.Tx, modID int64, groups []modRelationshipGroupPayload) error {
-	for groupIndex, group := range groups {
-		if group.Direction == "incoming" {
-			continue
-		}
-
-		var groupID int64
-		if err := tx.QueryRow(ctx, `insert into mod_relationship_groups(
-			mod_id,label,loader,minecraft_versions,mod_version,display_order
-		) values($1,$2,$3,$4,$5,$6) returning id`,
-			modID, group.Label, group.Loader, group.MinecraftVersions, group.ModVersion, groupIndex).Scan(&groupID); err != nil {
-			return err
-		}
-		for relationshipIndex, relationship := range group.Relationships {
-			var relatedModID *int64
-			if relationship.RelatedModPublicID != "" {
-				var resolvedID int64
-				if err := tx.QueryRow(ctx, `select id,primary_name from mods
-					where project_code=$1 and id<>$2 and review_status='approved'`,
-					relationship.RelatedModPublicID, modID).Scan(&resolvedID, &relationship.RelatedModName); err != nil {
-					return errors.New("selected related mod does not exist")
-				}
-				relatedModID = &resolvedID
-			} else if relationship.RelatedModIdentifier != "" {
-				var resolvedID int64
-				err := tx.QueryRow(ctx, `select mod.id,mod.primary_name
-					from mod_identifiers identifier join mods mod on mod.id=identifier.mod_id
-					where lower(identifier.identifier)=lower($1) and mod.id<>$2 and mod.review_status='approved'
-					order by identifier.is_primary desc,mod.id limit 1`,
-					relationship.RelatedModIdentifier, modID).Scan(&resolvedID, &relationship.RelatedModName)
-				if err == nil {
-					relatedModID = &resolvedID
-				} else if !errors.Is(err, pgx.ErrNoRows) {
-					return err
-				}
-			}
-			if relatedModID == nil && relationship.RelatedModIdentifier == "" {
-				return errors.New("a related mod or an uncollected Mod ID is required")
-			}
-			relationshipID, err := insertModRelationship(ctx, tx, modID, groupID, relationship.Type,
-				relatedModID, relationship.RelatedModName, relationship.RelatedModIdentifier, relationshipIndex)
-			if err != nil {
-				return err
-			}
-			if relatedModID == nil {
-				if _, err := tx.Exec(ctx, `insert into unresolved_references(
-					source_type,source_id,field_path,reference_type,raw_identifier,normalized_identifier,metadata
-				) values('mod_relationship',$1,'relatedMod','mod',$2,lower($2),jsonb_build_object('sourceModId',$3))
-				on conflict(source_type,source_id,field_path,reference_type,normalized_identifier) do update
-				set raw_identifier=excluded.raw_identifier,status='pending',resolved_type='',resolved_id=null,
-					resolved_at=null,metadata=excluded.metadata,updated_at=now()`,
-					relationshipID, relationship.RelatedModIdentifier, modID); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if _, err := tx.Exec(ctx, `delete from mod_relationship_groups relationship_group
-		where relationship_group.mod_id=$1
-		  and not exists(select 1 from mod_relationships relationship where relationship.group_id=relationship_group.id)`, modID); err != nil {
-		return err
-	}
-	return nil
-}
-
-func insertModRelationship(
-	ctx context.Context,
-	tx pgx.Tx,
-	sourceModID int64,
-	groupID int64,
-	relationshipType string,
-	targetModID *int64,
-	targetModName string,
-	targetModIdentifier string,
-	displayOrder int,
-) (int64, error) {
-	var relationshipID int64
-	err := tx.QueryRow(ctx, `insert into mod_relationships(
-		mod_id,group_id,relation_type,related_mod_id,related_mod_name,related_mod_identifier,display_order
-	) values($1,$2,$3,$4,$5,$6,$7) returning id`,
-		sourceModID, groupID, relationshipType, targetModID, targetModName,
-		targetModIdentifier, displayOrder).Scan(&relationshipID)
-	return relationshipID, err
+	return syncProjectGalleryTx(ctx, tx, "mod", modID, revisionID, actorID, images)
 }
 
 func resolvePendingModReferencesTx(ctx context.Context, tx pgx.Tx, modID int64) error {
@@ -637,35 +497,7 @@ func resolvePendingModReferencesTx(ctx context.Context, tx pgx.Tx, modID int64) 
 			  and lower(identifier.identifier)=unresolved.normalized_identifier)`, modID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `update modpack_mods entry set mod_id=$1
-		from unresolved_references unresolved,mods candidate
-		where candidate.id=$1 and unresolved.source_type='modpack_mod' and unresolved.source_id=entry.id
-		  and unresolved.status='pending' and unresolved.reference_type='mod' and entry.mod_id is null
-		  and (entry.provider='modrinth' and entry.provider_project_id<>'' and candidate.modrinth_project_id=entry.provider_project_id
-		    or entry.provider='curseforge' and entry.provider_project_id<>'' and candidate.curseforge_project_id=entry.provider_project_id
-		    or entry.identifier<>'' and exists(select 1 from mod_identifiers identifier
-		      where identifier.mod_id=$1 and lower(identifier.identifier)=lower(entry.identifier)))`, modID); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `update unresolved_references unresolved
-		set status='resolved',resolved_type='mod',resolved_id=$1,resolved_at=now(),updated_at=now()
-		where unresolved.source_type='modpack_mod' and unresolved.status='pending'
-		  and unresolved.reference_type='mod' and exists(select 1 from modpack_mods entry
-		    where entry.id=unresolved.source_id and entry.mod_id=$1)`, modID); err != nil {
-		return err
-	}
-	return nil
-}
-
-func insertModCompatibilities(ctx context.Context, tx pgx.Tx, modID int64, compatibilities []modLoaderCompatibilityPayload) error {
-	for _, compatibility := range compatibilities {
-		for _, version := range compatibility.Versions {
-			if _, err := tx.Exec(ctx, `insert into mod_loader_compatibilities (mod_id, loader, minecraft_version) values ($1,$2,$3) on conflict do nothing`, modID, compatibility.Loader, version); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return attachPendingMembers(ctx, tx, modID)
 }
 
 func validModAbbreviation(value string) bool {
@@ -796,10 +628,17 @@ func availableModSiteID(ctx context.Context, query databaseQuery, name string) (
 const maxProjectSiteIDLength = 100
 
 func availableProjectSiteID(base string, occupied error, check func(string) error) (string, error) {
-	for number := 1; number <= 1000; number++ {
+	for number := 1; number <= 6; number++ {
 		candidate := base
 		if number > 1 {
-			suffix := "_" + strconv.Itoa(number)
+			suffix := "_2"
+			if number > 2 {
+				token, err := newModUniqueID()
+				if err != nil {
+					return "", err
+				}
+				suffix = "_" + strings.ToLower(token)
+			}
 			prefix := base[:min(len(base), maxProjectSiteIDLength-len(suffix))]
 			candidate = strings.TrimRight(prefix, "_") + suffix
 		}

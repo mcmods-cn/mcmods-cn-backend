@@ -192,9 +192,11 @@ func (s *Server) resolveManualModContentResources(ctx context.Context, keys []ex
 	}
 	previewAll, previewAllowed, previewDenied := resourceReferencePreviewScope(ctx)
 	rows, err := s.db.Query(ctx, `with requested as (
-		select request.preferred_revision_id,request.resource_id,request.resource_kind,preferred.mod_id preferred_mod_id
+		select request.preferred_revision_id,request.resource_id,request.resource_kind,coalesce(preferred.mod_id,manual.mod_id) preferred_mod_id,
+ coalesce(preferred.target_version_id,manual.id) target_id,manual.minecraft_versions,manual.loaders,preferred.minecraft_version,preferred.loader
 		from unnest($1::text[],$2::text[],$3::text[]) request(preferred_revision_id,resource_id,resource_kind)
 		left join catalog_import_revisions preferred on preferred.id::text=request.preferred_revision_id
+ left join mod_content_versions manual on manual.public_id=substr(request.preferred_revision_id,9) and starts_with(request.preferred_revision_id,'version:')
 	)
 	select requested.preferred_revision_id,requested.resource_id,requested.resource_kind,
 		coalesce(source.public_id,''),coalesce(source.site_id,''),coalesce(source.version_public_id,''),
@@ -218,7 +220,10 @@ func (s *Server) resolveManualModContentResources(ctx context.Context, keys []ex
 			and (requested.resource_kind='' or lower(kind.family)=lower(requested.resource_kind)
                 or (requested.resource_kind in ('gas','infusion','pigment','slurry')
                     and resource.kind_code='mekanism.'||requested.resource_kind))
-		order by (resource.kind_code='mekanism.'||requested.resource_kind) desc,
+		and (requested.target_id is null or version.id=requested.target_id or (mod.id<>requested.preferred_mod_id
+ and version.minecraft_versions && coalesce(requested.minecraft_versions,array[requested.minecraft_version])
+ and exists(select from unnest(version.loaders) l, unnest(coalesce(requested.loaders,array[requested.loader])) t where lower(l)=lower(t))))
+ order by (version.id=requested.target_id) desc,(resource.kind_code='mekanism.'||requested.resource_kind) desc,
             (lower(resource.kind_code)=lower('minecraft.'||requested.resource_kind)) desc,
 			version.updated_at desc,resource.entity_id limit 1
 	) source on true`, revisions, resourceIDs, kinds, previewAll, previewAllowed, previewDenied)
@@ -368,6 +373,13 @@ func (s *Server) decorateCompatibleEnchantmentResources(ctx context.Context, rev
 }
 
 func (s *Server) decorateCanonicalDefinitionReferences(ctx context.Context, revisionID string, items []map[string]any, locales ...string) error {
+	sources := make([]string, len(items))
+	for i := range sources {
+		sources[i] = revisionID
+	}
+	return s.decorateCanonicalDefinitionsByRevision(ctx, sources, items, locales...)
+}
+func (s *Server) decorateCanonicalDefinitionsByRevision(ctx context.Context, sourcesByItem []string, items []map[string]any, locales ...string) error {
 	type reference struct {
 		ID   string
 		Kind string
@@ -396,7 +408,7 @@ func (s *Server) decorateCanonicalDefinitionReferences(ctx context.Context, revi
 					}
 					seen[key] = struct{}{}
 					referencesByIndex[index] = append(referencesByIndex[index], reference{ID: identifier, Kind: kind})
-					keys = append(keys, exportResourceKey{RevisionID: revisionID, ResourceID: identifier, Kind: kind})
+					keys = append(keys, exportResourceKey{RevisionID: sourcesByItem[index], ResourceID: identifier, Kind: kind})
 				}
 			}
 		}
@@ -413,7 +425,7 @@ func (s *Server) decorateCanonicalDefinitionReferences(ctx context.Context, revi
 		}
 		sources := exportResourceSourceMap(data)
 		for _, itemReference := range referencesByIndex[index] {
-			key := exportResourceKey{RevisionID: revisionID, ResourceID: itemReference.ID, Kind: normalizeExportResourceKind(itemReference.Kind)}
+			key := exportResourceKey{RevisionID: sourcesByItem[index], ResourceID: itemReference.ID, Kind: normalizeExportResourceKind(itemReference.Kind)}
 			if source, exists := resolved[key]; exists && normalizeExportResourceKind(source.KindCode) == key.Kind {
 				sources[itemReference.ID] = exportResourceSourceValue(itemReference.ID, source, locales...)
 			}

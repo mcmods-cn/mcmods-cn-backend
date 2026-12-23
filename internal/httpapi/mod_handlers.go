@@ -8,7 +8,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -154,9 +153,17 @@ type modResponse struct {
 	GalleryImages        []modGalleryImagePayload        `json:"galleryImages"`
 }
 
+type modCatalogCard struct {
+	modpackCatalogCard
+	UniqueID          string                 `json:"uniqueId"`
+	ModIDs            []modIdentifierPayload `json:"modIds"`
+	GitHubProjectPath string                 `json:"githubProjectPath"`
+	SubmissionMethod  string                 `json:"submissionMethod"`
+}
+
 type modListResponse struct {
-	Items []modResponse `json:"items"`
-	Total int           `json:"total"`
+	Items []modCatalogCard `json:"items"`
+	Total int              `json:"total"`
 }
 
 var allowedModEnvironments = stringSet("clientOnly", "serverOnly", "bothRequired", "clientOptional", "serverOptional")
@@ -272,7 +279,7 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 	if req.IconURL != "" && req.SubmissionMethod != "manual" {
 		mirroredIconURL, mirrorErr := s.mirrorExternalProjectIcon(ctx, req.IconURL, "mod", uniqueID, claims.Subject)
 		if mirrorErr != nil {
-			return projectFailure(http.StatusBadGateway, "failed to store imported mod icon", err)
+			return projectFailure(http.StatusBadGateway, "failed to store imported mod icon", mirrorErr)
 		}
 		req.IconURL = mirroredIconURL
 	}
@@ -358,6 +365,9 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 			return projectFailure(http.StatusInternalServerError, "安排资料图片迁址失败", err)
 		}
 	}
+	if err = adoptExternalImages(ctx, tx, ossCfg, req.IconURL, req.Authors, claims.Subject); err != nil {
+		return projectFailure(500, "failed to adopt imported images", err)
+	}
 	result := projectCreationTransactionResult{
 		ProjectType: "mod", ProjectID: modID, ProjectPublicID: uniqueID, SiteID: req.SiteID,
 		ProjectTitle: req.PrimaryName, TargetURL: "/mods/" + url.PathEscape(req.SiteID), ReviewStatus: reviewStatus,
@@ -383,21 +393,7 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 }
 
 var publicModCatalogFilter = `where (m.review_status='approved' or m.submitted_by=$1)
-	and (($3 and m.id=any($4::bigint[])) or (not $3 and ($2='' or m.slug ilike '%%'||$2||'%%'
-		or m.project_code ilike '%%'||$2||'%%' or m.primary_name ilike '%%'||$2||'%%'
-		or m.secondary_name ilike '%%'||$2||'%%' or m.abbreviation ilike '%%'||$2||'%%'
-		or $2=any(m.search_keywords)
-		or exists(select 1 from mod_identifiers identifier where identifier.mod_id=m.id and identifier.identifier ilike '%%'||$2||'%%')
-		or exists(select 1 from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
-			where binding.subject_id=m.id and binding.subject_type='mod' and binding.status='approved'
-			  and creator.name ilike '%%'||$2||'%%'))))
-	and (cardinality($5::text[])=0 or (
-		$9='all' and not exists(select 1 from unnest($5::text[]) requested(value) where not exists(
-			select 1 from mod_loader_compatibilities compatibility where compatibility.mod_id=m.id and compatibility.minecraft_version=requested.value))
-		or $9<>'all' and exists(select 1 from mod_loader_compatibilities compatibility
-			where compatibility.mod_id=m.id and compatibility.minecraft_version=any($5::text[]))))
-	and (cardinality($6::text[])=0 or exists(select 1 from mod_loader_compatibilities compatibility
-		where compatibility.mod_id=m.id and compatibility.loader=any($6::text[])))
+	` + projectTextPredicate("mod", "m", "project_code") + projectCompatibilityPredicate("mod", "m") + `
 	and (cardinality($7::text[])=0 or m.primary_category=any($7::text[]))
 	and (cardinality($8::text[])=0 or not exists(select 1 from unnest($8::text[]) requested(value) where not exists(
 		select 1 from mod_tags tag where tag.mod_id=m.id and tag.tag=requested.value)))
@@ -414,110 +410,44 @@ var publicModCatalogFilter = `where (m.review_status='approved' or m.submitted_b
 		or $15<0 and m.updated_at<now()-make_interval(days=>abs($15)))`
 
 func (s *Server) publicMods(w http.ResponseWriter, r *http.Request) {
-	claims := currentClaims(r)
-	query, validQuery := parseCatalogQuery(r.URL.Query().Get("q"))
-	excludeSiteID, exclusionErr := parseCatalogSlugExclusion(r.URL.Query())
-	versions, validVersions := parseCatalogList(r.URL.Query().Get("version"), 20)
-	loaders, validLoaders := parseCatalogList(r.URL.Query().Get("loader"), 20)
-	primaryCategories, validPrimary := parseCatalogList(r.URL.Query().Get("primary"), 1)
-	tags, validTags := parseCatalogList(r.URL.Query().Get("tag"), 20)
-	environments, validEnvironments := parseCatalogList(r.URL.Query().Get("environment"), 10)
-	statuses, validStatuses := parseCatalogList(r.URL.Query().Get("status"), 10)
-	sources, validSources := parseCatalogList(r.URL.Query().Get("source"), 10)
-	licenses, validLicenses := parseCatalogList(r.URL.Query().Get("license"), 20)
-	features, validFeatures := parseCatalogList(r.URL.Query().Get("feature"), 20)
-	updatedDays, validUpdated := parseCatalogUpdatedRange(r.URL.Query().Get("updated"))
-	if !validQuery || exclusionErr != nil || !validVersions || !validLoaders || !validPrimary || !validTags || !validEnvironments ||
-		!validStatuses || !validSources || !validLicenses || !validFeatures || !validCatalogFeatures(features) || !validUpdated ||
-		!everyCatalogValueAllowed(primaryCategories, allowedModCategories) || !everyCatalogValueAllowed(tags, allowedModTags) ||
-		!everyCatalogValueAllowed(environments, allowedModEnvironments) || !everyCatalogValueAllowed(statuses, allowedModStatuses) ||
-		!everyCatalogValueAllowed(sources, allowedModSourceStatuses) || !everyCatalogValueAllowed(licenses, allowedModLicenses) {
-		writeError(w, http.StatusBadRequest, "invalid catalog filter")
+	page := parseProjectCatalogPage(w, r, "mod")
+	if page == nil {
 		return
 	}
-	versionMode, validVersionMode := parseCatalogVersionMode(r.URL.Query().Get("versionMode"))
-	if !validVersionMode {
-		writeError(w, http.StatusBadRequest, "invalid version mode")
+	claims, query, excludeSiteID := currentClaims(r), page.query, page.excludeSiteID
+	args := append([]any{claims.Subject, query, false, []int64{}}, page.filters...)
+	args = append(args, excludeSiteID)
+	rows, total, release := s.catalogRows(w, r, page, "mod", "m", `m.id,m.project_code,m.slug,m.primary_name,m.secondary_name,m.abbreviation,m.summary,
+ coalesce((select default_locale from content_subjects where subject_type='mod' and subject_id=m.id),'en-US'),
+ m.environment,m.primary_category,m.official_status,m.source_status,m.license,m.curseforge_project_id,m.modrinth_project_id,
+ m.icon_url,m.search_keywords[1:40],m.review_status,m.created_at,m.updated_at,m.published_at,
+ exists(select 1 from mod_gallery_images gallery where gallery.mod_id=m.id),`+projectCatalogStatsSQL+`,
+ m.github_project_path,m.submission_method`,
+		publicModCatalogFilter+` and ($16='' or m.slug<>$16)`, excludeSiteID == "", args)
+	if rows == nil {
 		return
 	}
-	rawSort := r.URL.Query().Get("sort")
-	sort, validSort := parseCatalogSort(rawSort)
-	direction, validDirection := parseCatalogSortDirection(r.URL.Query().Get("order"), sort)
-	if !validSort || !validDirection {
-		writeError(w, http.StatusBadRequest, "invalid catalog sort")
-		return
-	}
-	limit := 100
-	if parsed, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && parsed > 0 {
-		limit = min(parsed, 100)
-	}
-	offset := boundedOffset(r.URL.Query().Get("offset"))
-	indexed := indexedSearchPage{}
-	filtered := len(versions)+len(loaders)+len(primaryCategories)+len(tags)+len(environments)+len(statuses)+len(sources)+len(licenses)+len(features) > 0 || updatedDays != 0
-	if catalogSortUsesSearchIndex(sort) && !filtered && excludeSiteID == "" {
-		indexed = s.searchProjectPage(r.Context(), query, "mod", "", "", "", claims, limit, offset)
-	}
-	if !indexed.Used && query != "" && catalogSortUsesSearchIndex(sort) {
-		bounded, release := searchSQLBudget(w, r)
-		if release == nil {
-			return
-		}
-		defer release()
-		r = bounded
-	}
-	databaseOffset := offset
-	if indexed.Used {
-		databaseOffset = 0
-	}
-	var total int
-	if indexed.Used {
-		total = indexed.Total
-	} else if err := s.db.QueryRow(r.Context(), `select count(*) from mods m `+publicModCatalogFilter+` and ($16='' or m.slug<>$16)`,
-		claims.Subject, query, false, []int64{}, versions, loaders, primaryCategories, tags, versionMode,
-		environments, statuses, sources, licenses, features, updatedDays, excludeSiteID).Scan(&total); err != nil {
-		writeSearchError(w, r, "读取模组总数失败")
-		return
-	}
-	orderSQL := catalogOrderSQL(sort, direction, indexed.Used, 4,
-		"coalesce(m.published_at,m.created_at)", "m.updated_at", "m.id", "m.primary_name")
-	rows, err := s.db.Query(
-		r.Context(),
-		`select m.id, project_code, slug, primary_name, secondary_name, abbreviation, summary, environment, primary_category,
-		        official_status, source_status, license, curseforge_project_id, modrinth_project_id, github_project_path, icon_url,
-		        body_markdown, search_keywords, submission_method, review_status, submitted_by, m.created_at, m.updated_at, published_at,
-		        (select revision.public_id from content_revisions revision where revision.id=m.published_revision_id),`+projectCatalogStatsSQL+`
-		 from mods m
-		 left join public_routes popularity_route on popularity_route.entity_type='mod' and popularity_route.internal_id=m.id
-		 left join content_popularity_stats popularity on popularity.object_route_id=popularity_route.id
-		 `+publicModCatalogFilter+` and ($16='' or m.slug<>$16)
-		 order by `+orderSQL+`
-		 limit $17 offset $18`,
-		claims.Subject, query, indexed.Used, indexed.IDs, versions, loaders, primaryCategories, tags, versionMode,
-		environments, statuses, sources, licenses, features, updatedDays, excludeSiteID, limit, databaseOffset,
-	)
-	if err != nil {
-		writeSearchError(w, r, "读取模组列表失败")
-		return
-	}
+	defer release()
 	defer rows.Close()
 
-	items := make([]modResponse, 0)
+	items := make([]modCatalogCard, 0, page.limit)
 	for rows.Next() {
-		var stats *projectCatalogStats
-		mod, err := scanMod(rows, &stats)
-		mod.Stats = stats
+		var mod modCatalogCard
+		err := scanCatalogCard(rows, &mod.modpackCatalogCard, &mod.GitHubProjectPath, &mod.SubmissionMethod)
+		mod.UniqueID = mod.PublicID
+		mod.ModIDs = []modIdentifierPayload{}
 		if err != nil {
 			writeSearchError(w, r, "解析模组列表失败")
 			return
 		}
 		items = append(items, mod)
 	}
-	if err = rows.Err(); err != nil {
+	if err := rows.Err(); err != nil {
 		writeSearchError(w, r, "读取模组列表失败")
 		return
 	}
 	rows.Close()
-	if err = s.loadModListAssociations(r.Context(), items); err != nil {
+	if err := s.loadModCatalogAssociations(r.Context(), items); err != nil {
 		writeSearchError(w, r, "读取模组关联资料失败")
 		return
 	}
@@ -525,13 +455,12 @@ func (s *Server) publicMods(w http.ResponseWriter, r *http.Request) {
 	var imageFields []*string
 	for i := range items {
 		imageFields = append(imageFields, &items[i].IconURL)
-		imageFields = appendProjectAuthorImages(imageFields, items[i].Authors)
 	}
-	if err = s.resolveProjectImageFields(r.Context(), ossCfg, imageFields); err != nil {
+	if err := s.resolveProjectImageFields(r.Context(), ossCfg, imageFields); err != nil {
 		writeError(w, http.StatusBadGateway, "failed to generate mod image URLs")
 		return
 	}
-	writeJSON(w, http.StatusOK, modListResponse{Items: items, Total: total})
+	writeBoundedCatalogJSON(w, modListResponse{Items: items, Total: total})
 }
 
 func (s *Server) publicModDetail(w http.ResponseWriter, r *http.Request) {
@@ -706,19 +635,20 @@ func scanMod(row scanner, extraColumns ...any) (modResponse, error) {
 	return mod, err
 }
 
-func (s *Server) loadModListAssociations(ctx context.Context, mods []modResponse) error {
+func (s *Server) loadModCatalogAssociations(ctx context.Context, mods []modCatalogCard) error {
 	if len(mods) == 0 {
 		return nil
 	}
-	byID := make(map[int64]*modResponse, len(mods))
+	byID := make(map[int64]*modCatalogCard, len(mods))
 	ids := make([]int64, 0, len(mods))
 	for index := range mods {
 		byID[mods[index].ID] = &mods[index]
 		ids = append(ids, mods[index].ID)
 	}
 
-	rows, err := s.db.Query(ctx, `select mod_id,identifier,is_primary,minecraft_version_min,minecraft_version_max,minecraft_versions
-		from mod_identifiers where mod_id=any($1) order by mod_id,is_primary desc,display_order,id`, ids)
+	rows, err := s.db.Query(ctx, `select mod_id,identifier,is_primary,minecraft_version_min,minecraft_version_max,minecraft_versions[1:32] from (
+ select *,row_number() over(partition by mod_id order by is_primary desc,display_order,id) pos
+ from mod_identifiers where mod_id=any($1)) ranked where pos<=16 order by mod_id,pos`, ids)
 	if err != nil {
 		return err
 	}
@@ -737,107 +667,11 @@ func (s *Server) loadModListAssociations(ctx context.Context, mods []modResponse
 	}
 	rows.Close()
 
-	rows, err = s.db.Query(ctx, `select mod_id,tag from mod_tags where mod_id=any($1) order by mod_id,tag`, ids)
-	if err != nil {
-		return err
+	cards := make(map[int64]*modpackCatalogCard, len(mods))
+	for id, mod := range byID {
+		cards[id] = &mod.modpackCatalogCard
 	}
-	for rows.Next() {
-		var modID int64
-		var tag string
-		if err = rows.Scan(&modID, &tag); err != nil {
-			rows.Close()
-			return err
-		}
-		byID[modID].Tags = append(byID[modID].Tags, tag)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	rows, err = s.db.Query(ctx, `select link.mod_id,link.link_type,link.url,link.note
-		from mod_links link where link.mod_id=any($1) order by link.mod_id,link.display_order,link.id`, ids)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var modID int64
-		var item modLinkPayload
-		if err = rows.Scan(&modID, &item.Type, &item.URL, &item.Note); err != nil {
-			rows.Close()
-			return err
-		}
-		byID[modID].Links = append(byID[modID].Links, item)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	rows, err = s.db.Query(ctx, `select compatibility.mod_id,compatibility.loader,
-		array_agg(compatibility.minecraft_version order by compatibility.minecraft_version desc)
-		from mod_loader_compatibilities compatibility where compatibility.mod_id=any($1)
-		group by compatibility.mod_id,compatibility.loader order by compatibility.mod_id,compatibility.loader`, ids)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var modID int64
-		var item modLoaderCompatibilityPayload
-		if err = rows.Scan(&modID, &item.Loader, &item.Versions); err != nil {
-			rows.Close()
-			return err
-		}
-		byID[modID].Compatibilities = append(byID[modID].Compatibilities, item)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	rows, err = s.db.Query(ctx, `select author.subject_id,creator.public_id,creator.kind,creator.name,creator.avatar_url,
-		coalesce(role.public_id,''),coalesce(role.name,author.role_snapshot)
-		from content_creator_bindings author
-		join creators creator on creator.id=author.creator_id
-		left join creator_role_definitions role on role.id=author.role_id
-		where author.subject_id=any($1) and author.subject_type='mod' and author.status='approved'
-		order by author.subject_id,author.display_order,author.id`, ids)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var modID int64
-		var item modAuthorPayload
-		if err = rows.Scan(&modID, &item.CreatorID, &item.Kind, &item.Name, &item.AvatarURL, &item.RoleID, &item.Role); err != nil {
-			rows.Close()
-			return err
-		}
-		byID[modID].Authors = append(byID[modID].Authors, item)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	rows, err = s.db.Query(ctx, `select mod.id,user_account.public_id
-		from mods mod join users user_account on user_account.id=mod.submitted_by where mod.id=any($1)`, ids)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var modID int64
-		var publicID string
-		if err = rows.Scan(&modID, &publicID); err != nil {
-			return err
-		}
-		byID[modID].SubmittedBy = publicID
-	}
-	return rows.Err()
+	return s.loadCatalogCardFields(ctx, ids, cards, "mod")
 }
 
 func modByID(ctx context.Context, reader projectDetailReader, id int64, viewerID int64) (modResponse, error) {

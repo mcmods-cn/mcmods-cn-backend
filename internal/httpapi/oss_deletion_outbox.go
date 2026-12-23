@@ -199,7 +199,7 @@ func (worker *OSSDeletionWorker) deleteObject(ctx context.Context, job ossDeleti
 	if job.RawUploadBindingID != nil {
 		return worker.deleteOriginalUpload(ctx, job, cfg)
 	}
-	if job.Reason == externalImageExpiryReason && job.FileID != nil {
+	if (job.Reason == externalImageExpiryReason || job.Reason == externalAdoptionExpiry) && job.FileID != nil {
 		remove, err := worker.retireExternalImage(ctx, job)
 		if err == nil && !remove {
 			return errOSSDeleteAdopted
@@ -278,7 +278,8 @@ func (worker *OSSDeletionWorker) retireExternalImage(ctx context.Context, job os
 	}
 	defer tx.Rollback(ctx)
 	var status, scan string
-	if err = tx.QueryRow(ctx, `select status,scan_status from oss_files where id=$1 and bucket=$2 and object_key=$3 for update`, *job.FileID, job.Bucket, job.ObjectKey).Scan(&status, &scan); err != nil {
+	var leased bool
+	if err = tx.QueryRow(ctx, `select status,scan_status,coalesce(mirror_deadline>clock_timestamp(),false) from oss_files where id=$1 and bucket=$2 and object_key=$3 for update`, *job.FileID, job.Bucket, job.ObjectKey).Scan(&status, &scan, &leased); err != nil {
 		return false, err
 	}
 	var id int64
@@ -289,10 +290,36 @@ func (worker *OSSDeletionWorker) retireExternalImage(ctx context.Context, job os
 	if err != nil {
 		return false, err
 	}
+	if leased {
+		return false, errOSSDeleteReferenced
+	}
+	if job.Reason == externalAdoptionExpiry && status == "active" {
+		var used bool
+		err = tx.QueryRow(ctx, `select exists(select from creators where avatar_file_id=$1)
+ or exists(select from mods where right(icon_url,length($2)+1)='/'||$2)
+ or exists(select from modpacks where right(icon_url,length($2)+1)='/'||$2)
+ or exists(select from simple_projects where right(icon_url,length($2)+1)='/'||$2)
+ or exists(select from users where avatar_file_id=$1 or profile_background_file_id=$1)
+ or exists(select from mod_gallery_images where oss_file_id=$1)
+ or exists(select from modpack_gallery_images where oss_file_id=$1)`, *job.FileID, job.ObjectKey).Scan(&used)
+		if err != nil || used {
+			return false, err
+		}
+		// Pending proposals can still be rejected. Keep the expiry until a durable
+		// binding exists or the final proposal no longer references these bytes.
+		if err = tx.QueryRow(ctx, `select exists(select from change_requests c join content_revisions r on r.id=c.proposed_revision_id
+ where c.status='pending' and (right(r.snapshot->>'iconUrl',length($1)+1)='/'||$1 or strpos(r.snapshot::text,$1)>0
+ or strpos(r.snapshot::text,(select public_id from oss_files where id=$2))>0))`, job.ObjectKey, *job.FileID).Scan(&used); err != nil {
+			return false, err
+		}
+		if used {
+			return false, errOSSDeleteReferenced
+		}
+	}
 	switch {
 	case status == "deleted":
 		return true, nil
-	case status == "pending" && scan == "pending":
+	case status == "pending" && scan == "pending" || job.Reason == externalAdoptionExpiry && status == "active" && trustedOSSScanStatus(scan):
 		if _, err = tx.Exec(ctx, `update oss_files set status='deleted',updated_at=now() where id=$1`, *job.FileID); err != nil {
 			return false, err
 		}

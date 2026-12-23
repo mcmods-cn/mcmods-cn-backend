@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -90,15 +89,16 @@ type curseForgePackManifest struct {
 			Primary bool   `json:"primary"`
 		} `json:"modLoaders"`
 	} `json:"minecraft"`
-	ManifestType    string `json:"manifestType"`
-	ManifestVersion int    `json:"manifestVersion"`
-	Name            string `json:"name"`
-	Version         string `json:"version"`
-	Files           []struct {
-		ProjectID int64 `json:"projectID"`
-		FileID    int64 `json:"fileID"`
-		Required  bool  `json:"required"`
-	} `json:"files"`
+	ManifestType    string                `json:"manifestType"`
+	ManifestVersion int                   `json:"manifestVersion"`
+	Name            string                `json:"name"`
+	Version         string                `json:"version"`
+	Files           []curseForgePackEntry `json:"files"`
+}
+type curseForgePackEntry struct {
+	ProjectID int64 `json:"projectID"`
+	FileID    int64 `json:"fileID"`
+	Required  bool  `json:"required"`
 }
 
 // Archive requests remain separate from credentialed metadata API requests.
@@ -123,22 +123,8 @@ func importModrinthModpackWithArchiveClientFactory(ctx context.Context, client *
 	if err != nil {
 		return createModpackRequest{}, err
 	}
-	root, release, err := reserveTemp(maxModpackArchiveBytes + 1)
-	if err != nil {
-		return createModpackRequest{}, err
-	}
-	defer release()
-	temporaryDirectory, err := os.MkdirTemp(root, "mcmods-modpack-import-*")
-	if err != nil {
-		return createModpackRequest{}, fmt.Errorf("创建整合包临时目录失败: %w", err)
-	}
-	defer os.RemoveAll(temporaryDirectory)
-	archivePath := filepath.Join(temporaryDirectory, safeTemporaryArchiveName(archive.Filename, ".mrpack"))
-	if err = downloadProviderArchiveWithClientFactory(ctx, archive.URL, archivePath, cfg.RequestTimeoutSeconds, archiveClient, cfg.Modrinth.BaseURL); err != nil {
-		return createModpackRequest{}, fmt.Errorf("下载 Modrinth 整合包失败: %w", err)
-	}
 	var index modrinthPackIndex
-	if err = readJSONFromArchive(archivePath, []string{"modrinth.index.json"}, &index); err != nil {
+	if err = readProviderPack(ctx, archive.URL, cfg.RequestTimeoutSeconds, archiveClient, cfg.Modrinth.BaseURL, "modrinth.index.json", &index); err != nil {
 		return createModpackRequest{}, fmt.Errorf("读取 modrinth.index.json 失败: %w", err)
 	}
 	if index.Game != "minecraft" || index.FormatVersion != 1 {
@@ -148,7 +134,14 @@ func importModrinthModpackWithArchiveClientFactory(ctx context.Context, client *
 		return createModpackRequest{}, fmt.Errorf("modrinth.index.json contains more than %d files", maxModpackIndexFiles)
 	}
 	categoryValues := append(append([]string{}, project.Categories...), project.AdditionalCategories...)
-	loaders, minecraftVersions := modrinthPackCompatibility(project, version, index)
+	loaders, minecraftVersions, err := modrinthPackCompatibility(version, index)
+	if err != nil {
+		return createModpackRequest{}, err
+	}
+	var suggested []string
+	if len(loaders) == 0 {
+		suggested = normalizeLoaders(project.Loaders)
+	}
 	return createModpackRequest{
 		SiteID:            modSiteIDBase(project.Slug),
 		PrimaryName:       project.Title,
@@ -171,7 +164,7 @@ func importModrinthModpackWithArchiveClientFactory(ctx context.Context, client *
 		SubmissionMethod:  "modrinth",
 		Mods:              modrinthIndexMods(index),
 		ImportSelection: &modpackImportSelection{
-			Provider: "modrinth", ProjectID: project.ID, VersionID: version.ID, VersionName: firstNonEmpty(version.Name, version.VersionNumber),
+			SuggestedLoaders: suggested, Provider: "modrinth", ProjectID: project.ID, VersionID: version.ID, VersionName: firstNonEmpty(version.Name, version.VersionNumber),
 			FileName: archive.Filename, ReleaseType: "release", PublishedAt: version.DatePublished.UTC().Format(time.RFC3339),
 		},
 		Links: compactLinks([]modLinkPayload{
@@ -219,27 +212,31 @@ func selectModrinthPackArchive(versions []modrinthVersion) (modrinthVersion, mod
 	return candidates[0].version, candidates[0].file, nil
 }
 
-func modrinthPackCompatibility(project modrinthProject, version modrinthVersion, index modrinthPackIndex) ([]string, []string) {
-	loaders := normalizeLoaders(version.Loaders)
-	if len(loaders) == 0 {
-		loaders = normalizeLoaders(project.Loaders)
-	}
-	if len(loaders) == 0 {
-		for _, dependency := range slices.Sorted(maps.Keys(index.Dependencies)) {
-			if dependency == "fabric-loader" || dependency == "quilt-loader" {
-				dependency = strings.TrimSuffix(dependency, "-loader")
+func modrinthPackCompatibility(version modrinthVersion, index modrinthPackIndex) ([]string, []string, error) {
+	var loaders []string
+	metadata := normalizeLoaders(version.Loaders)
+	for _, dep := range slices.Sorted(maps.Keys(index.Dependencies)) {
+		if strings.TrimSpace(index.Dependencies[dep]) == "" {
+			continue
+		}
+		for _, loader := range normalizeLoaders([]string{strings.TrimSuffix(dep, "-loader")}) {
+			if len(metadata) > 0 && !slices.Contains(metadata, loader) {
+				return nil, nil, fmt.Errorf("archive loader %s conflicts with version loaders %v", loader, metadata)
 			}
-			loaders = append(loaders, normalizeLoaders([]string{dependency})...)
+			loaders = append(loaders, loader)
 		}
 	}
+	if len(loaders) == 0 {
+		loaders = metadata
+	}
 	versions := uniqueTrimmed(version.GameVersions, 500)
-	if len(versions) == 0 && index.Dependencies["minecraft"] != "" {
-		versions = []string{index.Dependencies["minecraft"]}
+	if mc := strings.TrimSpace(index.Dependencies["minecraft"]); mc != "" {
+		if len(versions) > 0 && !slices.Contains(versions, mc) {
+			return nil, nil, fmt.Errorf("archive Minecraft %s conflicts with version metadata", mc)
+		}
+		versions = []string{mc}
 	}
-	if len(versions) == 0 {
-		versions = uniqueTrimmed(project.GameVersions, 500)
-	}
-	return uniqueTrimmed(loaders, 30), versions
+	return uniqueTrimmed(loaders, 30), versions, nil
 }
 
 func modrinthIndexMods(index modrinthPackIndex) []modpackModPayload {
@@ -294,22 +291,8 @@ func importCurseForgeModpackWithArchiveClientFactory(ctx context.Context, client
 	if !validProviderDownloadURL(selected.DownloadURL) {
 		return createModpackRequest{}, errors.New("CurseForge 未返回安全的整合包下载地址")
 	}
-	root, release, err := reserveTemp(maxModpackArchiveBytes + 1)
-	if err != nil {
-		return createModpackRequest{}, err
-	}
-	defer release()
-	temporaryDirectory, err := os.MkdirTemp(root, "mcmods-modpack-import-*")
-	if err != nil {
-		return createModpackRequest{}, fmt.Errorf("创建整合包临时目录失败: %w", err)
-	}
-	defer os.RemoveAll(temporaryDirectory)
-	archivePath := filepath.Join(temporaryDirectory, safeTemporaryArchiveName(selected.FileName, ".zip"))
-	if err = downloadProviderArchiveWithClientFactory(ctx, selected.DownloadURL, archivePath, cfg.RequestTimeoutSeconds, archiveClient, cfg.CurseForge.BaseURL); err != nil {
-		return createModpackRequest{}, fmt.Errorf("下载 CurseForge 整合包失败: %w", err)
-	}
 	var manifest curseForgePackManifest
-	if err = readJSONFromArchive(archivePath, []string{"manifest.json"}, &manifest); err != nil {
+	if err = readProviderPack(ctx, selected.DownloadURL, cfg.RequestTimeoutSeconds, archiveClient, cfg.CurseForge.BaseURL, "manifest.json", &manifest); err != nil {
 		return createModpackRequest{}, fmt.Errorf("读取 CurseForge manifest.json 失败: %w", err)
 	}
 	if err = validateCurseForgePackManifest(manifest); err != nil {
@@ -438,10 +421,57 @@ func curseForgePackCompatibilities(manifest curseForgePackManifest, fallbackVers
 }
 
 func downloadProviderArchive(ctx context.Context, rawURL, destination string, timeoutSeconds int, trustedBaseURLs ...string) error {
-	return downloadProviderArchiveWithClientFactory(ctx, rawURL, destination, timeoutSeconds, newProviderDownloadHTTPClient, trustedBaseURLs...)
+	var budget packDiskBudget
+	defer budget.release()
+	return budget.download(ctx, rawURL, destination, timeoutSeconds, newProviderDownloadHTTPClient, trustedBaseURLs...)
 }
 
-func downloadProviderArchiveWithClientFactory(ctx context.Context, rawURL, destination string, timeoutSeconds int, newClient modpackArchiveHTTPClientFactory, trustedBaseURLs ...string) error {
+func readProviderPack(ctx context.Context, url string, timeout int, client modpackArchiveHTTPClientFactory, base, name string, target any) error {
+	var budget packDiskBudget
+	defer budget.release()
+	root, err := budget.reserve(1)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(root, "mcmods-modpack-import-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	archive := filepath.Join(dir, "download.zip")
+	if err = budget.download(ctx, url, archive, timeout, client, base); err != nil {
+		return fmt.Errorf("下载整合包失败: %w", err)
+	}
+	return readJSONFromArchive(archive, []string{name}, target)
+}
+
+type packDiskBudget struct {
+	reserved int64
+	releases []func()
+}
+
+func (b *packDiskBudget) reserve(total int64) (string, error) {
+	if total <= b.reserved {
+		return "", nil
+	}
+	if total > maxModpackArchiveBytes {
+		return "", errors.New("modpack archive is too large")
+	}
+	root, release, err := reserveTemp(total - b.reserved)
+	if err != nil {
+		return "", err
+	}
+	b.releases = append(b.releases, release)
+	b.reserved = total
+	return root, nil
+}
+func (b *packDiskBudget) release() {
+	for _, release := range b.releases {
+		release()
+	}
+}
+
+func (b *packDiskBudget) download(ctx context.Context, rawURL, destination string, timeoutSeconds int, newClient modpackArchiveHTTPClientFactory, trustedBaseURLs ...string) error {
 	if !validProviderDownloadURL(rawURL) {
 		return errors.New("provider archive URL is not allowed")
 	}
@@ -467,22 +497,59 @@ func downloadProviderArchiveWithClientFactory(ctx context.Context, rawURL, desti
 	if response.ContentLength > maxModpackArchiveBytes {
 		return errors.New("modpack archive is too large")
 	}
-	output, err := os.Create(destination)
+	if response.ContentLength > 0 {
+		if _, err = b.reserve(response.ContentLength); err != nil {
+			return err
+		}
+	}
+	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			output.Close()
+			os.Remove(destination)
+		}
+	}()
+	buf := make([]byte, 128<<10)
+	var written int64
 	limited := io.LimitReader(response.Body, maxModpackArchiveBytes+1)
-	written, copyErr := io.Copy(output, limited)
-	closeErr := output.Close()
-	if copyErr != nil {
-		return copyErr
+	for {
+		n, readErr := limited.Read(buf)
+		if n > 0 {
+			written += int64(n)
+			if written > maxModpackArchiveBytes {
+				return errors.New("modpack archive is too large")
+			}
+			if written > b.reserved {
+				// Reserve before writing and bound bookkeeping even for chunked,
+				// one-byte reads. Avoid rounding a known small file up.
+				chunk := int64(len(buf))
+				target := min((written+chunk-1)/chunk*chunk, int64(maxModpackArchiveBytes))
+				if _, err = b.reserve(target); err != nil {
+					return err
+				}
+			}
+			if _, err = output.Write(buf[:n]); err != nil {
+				return err
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
 	}
-	if closeErr != nil {
-		return closeErr
+	if response.ContentLength > 0 && written != response.ContentLength {
+		return io.ErrUnexpectedEOF
 	}
-	if written > maxModpackArchiveBytes {
-		return errors.New("modpack archive is too large")
+	if err = output.Close(); err != nil {
+		return err
 	}
+	ok = true
 	return nil
 }
 
@@ -525,18 +592,16 @@ func readJSONFromArchive(archivePath string, candidateNames []string, target any
 		if openErr != nil {
 			return openErr
 		}
-		body, readErr := io.ReadAll(io.LimitReader(reader, maxModpackIndexBytes+1))
+		limited := &io.LimitedReader{R: reader, N: maxModpackIndexBytes + 1}
+		readErr := decodePackIndex(limited, target)
 		closeErr := reader.Close()
+		if limited.N <= 0 {
+			return errors.New("modpack index is too large")
+		}
 		if readErr != nil {
 			return readErr
 		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if int64(len(body)) > maxModpackIndexBytes {
-			return errors.New("modpack index is too large")
-		}
-		return json.Unmarshal(body, target)
+		return closeErr
 	}
 	return errors.New("modpack index file is missing")
 }

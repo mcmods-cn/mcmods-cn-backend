@@ -20,7 +20,8 @@ func TestBug027LiveRowStreamsCheckEveryTerminalError(t *testing.T) {
 		file      string
 		functions []string
 	}{
-		{"mod_content_handlers.go", []string{"modContentVersions", "modContentTemplates", "modContentSections"}},
+		{"mod_content_handlers.go", []string{"modContentVersions", "modContentTemplates"}},
+		{"mod_content_section_queries.go", []string{"modContentSections"}},
 		{"mod_content_resource_handlers.go", []string{"modContentResources"}},
 		{"simple_project_handlers.go", []string{"loadSimpleProjectAssociations"}},
 		{"modpack_handlers.go", []string{"loadModpackAssociations"}},
@@ -71,7 +72,7 @@ func TestBug027PreviouslyRemediatedStreamsRemainStrict(t *testing.T) {
 		{"seed_crawler_handlers.go", "adminSeedCrawlerRuns"},
 		{"seed_crawler_handlers.go", "adminSeedCrawlerCandidates"},
 		{"project_automation_worker.go", "scheduleDue"},
-		{"mod_content_handlers.go", "modContentSectionResources"},
+		{"mod_content_section_queries.go", "modContentSectionResources"},
 	}
 	for _, test := range tests {
 		raw, err := os.ReadFile(test.file)

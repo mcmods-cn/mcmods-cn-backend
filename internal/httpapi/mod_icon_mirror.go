@@ -17,6 +17,7 @@ import (
 )
 
 const maxExternalModIconBytes = int64(8 << 20)
+const externalAdoptionExpiry = "unclaimed_external_image"
 const externalImageExpiryReason = "abandoned_external_image_import"
 
 var errUnsupportedExternalModIcon = errors.New("unsupported external mod icon URL")
@@ -28,6 +29,11 @@ type mirroredExternalImage struct {
 }
 
 func (s *Server) mirrorExternalProjectIcon(ctx context.Context, sourceURL, projectType, projectUniqueID string, uploaderID int64) (string, error) {
+	// New project IDs change on retries. Scope imports to their purpose and
+	// uploader, with the content digest in the immutable object key.
+	if projectType == "mod" || projectType == "modpack" {
+		projectUniqueID = fmt.Sprintf("import-%d", uploaderID)
+	}
 	projectUniqueID = normalizeProjectObjectSegment(projectUniqueID)
 	result, err := s.mirrorExternalImage(ctx, sourceURL, uploaderID, externalImageMirrorOptions{
 		category:  ossProjectCategory(projectType, projectUniqueID, "icons", "project", "original"),
@@ -72,7 +78,7 @@ func (s *Server) mirrorExternalImage(ctx context.Context, sourceURL string, uplo
 		if err != nil {
 			return mirroredExternalImage{}, err
 		}
-		if err = record.verify(ctx, ossClient, ossCfg, objectKey); err != nil {
+		if err = s.verifyActiveImage(ctx, &record, ossClient, ossCfg, objectKey); err != nil {
 			return mirroredExternalImage{}, err
 		}
 		return record.result, nil
@@ -131,8 +137,7 @@ func (s *Server) storeExternalImage(ctx context.Context, client *aliyunoss.Clien
 	if err != nil {
 		return mirroredExternalImage{}, err
 	}
-	// Serialize only an upload to this exact key and its lifecycle changes. A
-	// bounded transaction prevents deletion or a rescan from crossing activation.
+	// Only the receipt claim and final compare-and-set need database locks.
 	ioCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	tx, err := s.db.Begin(ioCtx)
@@ -151,12 +156,29 @@ func (s *Server) storeExternalImage(ctx context.Context, client *aliyunoss.Clien
 		if err = tx.Rollback(ioCtx); err != nil {
 			return mirroredExternalImage{}, err
 		}
-		if err = record.verify(ioCtx, client, cfg, objectKey); err != nil {
+		if err = s.verifyActiveImage(ioCtx, &record, client, cfg, objectKey); err != nil {
 			return mirroredExternalImage{}, err
 		}
 		return record.result, nil
 	}
-	_, err = client.PutObject(ioCtx, &aliyunoss.PutObjectRequest{
+	var token string
+	err = tx.QueryRow(ioCtx, `update oss_files set mirror_lease=gen_random_uuid(),mirror_deadline=clock_timestamp()+interval '45 seconds'
+ where id=$1 and (mirror_deadline is null or mirror_deadline<=clock_timestamp()) returning mirror_lease::text`, record.result.FileInternalID).Scan(&token)
+	if err != nil {
+		return mirroredExternalImage{}, err
+	}
+	if err = tx.Commit(ioCtx); err != nil {
+		return mirroredExternalImage{}, err
+	}
+	defer func() {
+		if token == "" {
+			return
+		}
+		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, _ = s.db.Exec(clean, `update oss_files set mirror_lease=null,mirror_deadline=null where id=$1 and mirror_lease=$2::uuid`, record.result.FileInternalID, token)
+	}()
+	put, err := client.PutObject(ioCtx, &aliyunoss.PutObjectRequest{
 		Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey),
 		ContentType: aliyunoss.Ptr(contentType), ContentLength: aliyunoss.Ptr(int64(len(data))),
 		ForbidOverwrite: aliyunoss.Ptr("true"), Body: bytes.NewReader(data),
@@ -170,19 +192,35 @@ func (s *Server) storeExternalImage(ctx context.Context, client *aliyunoss.Clien
 		if err = record.verify(ioCtx, client, cfg, objectKey); err != nil {
 			return mirroredExternalImage{}, err
 		}
+	} else if put != nil && put.VersionId != nil {
+		record.version = *put.VersionId
 	}
-	_, err = tx.Exec(ioCtx, `update oss_files set status='active',scan_status='clean',updated_at=now() where id=$1`, record.result.FileInternalID)
+	final, err := s.db.Begin(ioCtx)
 	if err != nil {
 		return mirroredExternalImage{}, err
 	}
-	// The same file→outbox order is used by expiry and administrative deletion.
-	// A successful write no longer needs its delayed cleanup intent.
-	if _, err = tx.Exec(ioCtx, `delete from oss_object_deletion_outbox where oss_file_id=$1 and reason=$2`, record.result.FileInternalID, externalImageExpiryReason); err != nil {
+	defer final.Rollback(ioCtx)
+	tag, err := final.Exec(ioCtx, `update oss_files set status='active',scan_status='clean',mirror_version=$3,mirror_lease=null,mirror_deadline=null,updated_at=now()
+ where id=$1 and mirror_lease=$2::uuid and mirror_deadline>clock_timestamp() and status='pending' and scan_status='pending'
+ and uploader_id=$4 and sha256=$5 and object_key=$6 and bucket=$7 and size_bytes=$8 and content_type=$9`, record.result.FileInternalID, token, record.version, uploaderID, digest, objectKey, cfg.Bucket, record.size, contentType)
+	if err != nil {
 		return mirroredExternalImage{}, err
 	}
-	if err = tx.Commit(ioCtx); err != nil {
+	if tag.RowsAffected() != 1 {
+		return mirroredExternalImage{}, errUnsupportedExternalModIcon
+	}
+	tag, err = final.Exec(ioCtx, `update oss_object_deletion_outbox set reason=$3,next_attempt_at=clock_timestamp()+interval '1 day'
+ where oss_file_id=$1 and reason=$2 and status='pending' and attempts=0`, record.result.FileInternalID, externalImageExpiryReason, externalAdoptionExpiry)
+	if err != nil {
 		return mirroredExternalImage{}, err
 	}
+	if tag.RowsAffected() != 1 {
+		return mirroredExternalImage{}, errOSSDeletionLeaseLost
+	}
+	if err = final.Commit(ioCtx); err != nil {
+		return mirroredExternalImage{}, err
+	}
+	token = ""
 	record.result.URL = ossStoredObjectURL(cfg, objectKey)
 	return record.result, nil
 }
@@ -197,9 +235,9 @@ func (s *Server) reserveExternalImage(ctx context.Context, cfg ossConfigPayload,
 	var expired bool
 	err = tx.QueryRow(ctx, `select file.object_key,file.public_id,file.status='deleted' and exists(
         select 1 from oss_object_deletion_outbox where bucket=file.bucket and endpoint=file.endpoint and object_key=file.object_key
-        and oss_file_id=file.id and reason=$7)
+        and oss_file_id=file.id and reason in ($7,$8))
         from oss_files file where file.bucket=$1 and file.category=$2 and file.source=$3 and file.uploader_id=$4
-        and file.sha256=$5 and file.size_bytes=$6 order by file.id desc limit 1`, cfg.Bucket, options.category, options.source, uploaderID, digest, size, externalImageExpiryReason).
+        and file.sha256=$5 and file.size_bytes=$6 order by file.id desc limit 1`, cfg.Bucket, options.category, options.source, uploaderID, digest, size, externalImageExpiryReason, externalAdoptionExpiry).
 		Scan(&key, &previousID, &expired)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -262,6 +300,7 @@ func externalModIconFormat(data []byte) (string, string, error) {
 
 type reusableExternalImageRecord struct {
 	pending      bool
+	version      string
 	result       mirroredExternalImage
 	contentType  string
 	storedSHA256 string
@@ -272,7 +311,7 @@ func loadExternalImageRecord(ctx context.Context, query revisionQuery, bucket, o
 	if uploaderID <= 0 || options.source == "" || options.category == "" {
 		return reusableExternalImageRecord{}, errUnsupportedExternalModIcon
 	}
-	statement := `select id,public_id,content_type,sha256,size_bytes,(status='pending') from oss_files
+	statement := `select id,public_id,content_type,sha256,size_bytes,(status='pending'),mirror_version from oss_files
         where object_key=$1 and category=$2 and source=$3 and uploader_id=$4 and bucket=$5
           and (status='active' and scan_status in ('clean','trusted_generated')
                or $6 and status='pending' and scan_status='pending')
@@ -282,7 +321,7 @@ func loadExternalImageRecord(ctx context.Context, query revisionQuery, bucket, o
 	}
 	var record reusableExternalImageRecord
 	err := query.QueryRow(ctx, statement, objectKey, options.category, options.source, uploaderID, bucket, forImport).
-		Scan(&record.result.FileInternalID, &record.result.FilePublicID, &record.contentType, &record.storedSHA256, &record.size, &record.pending)
+		Scan(&record.result.FileInternalID, &record.result.FilePublicID, &record.contentType, &record.storedSHA256, &record.size, &record.pending, &record.version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return reusableExternalImageRecord{}, errUnsupportedExternalModIcon
 	}
@@ -296,6 +335,13 @@ func loadExternalImageRecord(ctx context.Context, query revisionQuery, bucket, o
 }
 
 func (record *reusableExternalImageRecord) verify(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string) error {
+	if !record.pending && record.version != "" && record.version != "null" {
+		head, err := client.HeadObject(ctx, &aliyunoss.HeadObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
+		if err == nil && head.VersionId != nil && *head.VersionId == record.version && head.ContentLength == record.size {
+			record.result.URL = ossStoredObjectURL(cfg, objectKey)
+			return nil
+		}
+	}
 	result, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
 	if err != nil {
 		return err
@@ -310,6 +356,10 @@ func (record *reusableExternalImageRecord) verify(ctx context.Context, client *a
 	}
 	if _, err = validateRasterImageBytes(data, record.contentType); err != nil {
 		return err
+	}
+	record.version = ""
+	if result.VersionId != nil {
+		record.version = *result.VersionId
 	}
 	record.result.URL = ossStoredObjectURL(cfg, objectKey)
 	return nil
@@ -347,4 +397,48 @@ func ossObjectKeyUnderEndpoint(rawURL, endpoint string) (string, bool) {
 func isAllowedExternalModIconHost(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	return host == "cdn.modrinth.com" || host == "avatars.githubusercontent.com" || host == "raw.githubusercontent.com" || host == "user-images.githubusercontent.com" || host == "forgecdn.net" || strings.HasSuffix(host, ".forgecdn.net")
+}
+
+// A successful parent transaction adopts its references. If the caller rolls
+// back, expiry remains durable even when the response to COMMIT is lost.
+func adoptExternalImages(ctx context.Context, tx pgx.Tx, cfg ossConfigPayload, icon string, authors []modAuthorPayload, uploader int64) error {
+	ids := []int64{}
+	for _, a := range authors {
+		if a.AvatarInternalID != nil {
+			ids = append(ids, *a.AvatarInternalID)
+		}
+	}
+	prefix := ossStoredObjectURL(cfg, "")
+	key := strings.TrimPrefix(icon, prefix)
+	if prefix == "" || key == icon || key == "" {
+		key = ""
+	}
+	if key == "" && len(ids) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `delete from oss_object_deletion_outbox o using oss_files f
+ where o.oss_file_id=f.id and o.reason=$1 and o.status='pending' and o.attempts=0
+ and f.status='active' and f.uploader_id=$2 and f.bucket=$3 and (
+ (f.object_key=$4 and $4<>'' and (exists(select from mods where icon_url=$5) or exists(select from modpacks where icon_url=$5)))
+ or (f.id=any($6) and exists(select from creators where avatar_file_id=f.id)))`, externalAdoptionExpiry, uploader, cfg.Bucket, key, icon, ids)
+	return err
+}
+
+func (s *Server) verifyActiveImage(ctx context.Context, record *reusableExternalImageRecord, client *aliyunoss.Client, cfg ossConfigPayload, key string) error {
+	previous := record.version
+	if err := record.verify(ctx, client, cfg, key); err != nil {
+		return err
+	}
+	if record.version == previous {
+		return nil
+	}
+	tag, err := s.db.Exec(ctx, `update oss_files set mirror_version=$3 where id=$1 and mirror_version=$2 and status='active'
+ and scan_status in ('clean','trusted_generated') and bucket=$4 and object_key=$5 and sha256=$6`, record.result.FileInternalID, previous, record.version, cfg.Bucket, key, record.storedSHA256)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errUnsupportedExternalModIcon
+	}
+	return nil
 }
