@@ -60,7 +60,13 @@ func TestActivityRetentionRespectsRemovedViewOverrideIntegration(t *testing.T) {
 	cfg := defaultActivityRetentionConfig()
 	cfg.Enabled = true
 	delete(cfg.Actions, "view")
-	f.require(t, f.editor, http.MethodPut, path, cfg, http.StatusOK)
+	body := struct {
+		activityRetentionConfig
+		Expected int64 `json:"expectedVersion"`
+	}{cfg, 0}
+	f.require(t, f.editor, http.MethodPut, path, cfg, 400)
+	f.require(t, f.editor, http.MethodPut, path, body, 200)
+	f.require(t, f.editor, http.MethodPut, path, body, 409)
 	stored := decodeTEST022Data[struct{ Config activityRetentionConfig }](t, f.require(t, f.editor, http.MethodGet, path, nil, http.StatusOK))
 	if _, restored := stored.Config.Actions["view"]; restored {
 		t.Error("reading the saved policy restored the removed view override")

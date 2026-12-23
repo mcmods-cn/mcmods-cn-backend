@@ -30,7 +30,7 @@ func TestInfrastructureDurableMetricsFailInsteadOfReportingZeroIntegration(t *te
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if _, err = pool.Exec(ctx, `create temp table nats_outbox(published_at timestamptz,status text not null,created_at timestamptz not null);
+	if _, err = pool.Exec(ctx, `create temp table expired_ban_publications(attempts int);create temp table nats_outbox(published_at timestamptz,status text not null,created_at timestamptz not null);
 		create temp table dead_letter_events(replayed_at timestamptz);
 		create temp table oss_object_deletion_outbox(status text not null);
 		create temp table oss_rehome_jobs(status text not null);

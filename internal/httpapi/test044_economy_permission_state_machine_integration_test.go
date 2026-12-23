@@ -235,7 +235,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 
 	adjustHandler := server.requirePermission("economy.balance.write", server.adjustAdminUserBalance)
 	pathValues := map[string]string{"id": recipientPublicID}
-	adjustBody := `{"currencyCode":"diamond","mode":"adjust","amount":30,"reason":"TEST-044 adjustment"}`
+	adjustBody := `{"idempotencyKey":"test044-adjust","currencyCode":"diamond","mode":"adjust","amount":30,"reason":"TEST-044 adjustment"}`
 	if response := performTEST044Request(ctx, adjustHandler, adminToken, http.MethodPost,
 		"/api/v1/admin/users/recipient/balances", adjustBody, pathValues); response.Code != http.StatusForbidden {
 		t.Fatalf("admin adjustment without permission status=%d body=%s", response.Code, response.Body.String())

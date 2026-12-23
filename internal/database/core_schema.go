@@ -28,6 +28,7 @@ func coreSchemaStatements() []string {
 		`alter table comment_log_attachment_jobs drop constraint comment_log_attachment_jobs_status_check,
             add check(status in ('queued','processing','completed','failed','paused'))`,
 	)
+	statements = append(statements, adminOperationsStatements()...)
 	statements = append(statements, communitySettlementStatements()...)
 	statements = append(statements, notificationDeliveryStatements()...)
 	return append(statements, notificationIncarnationStatements()...)

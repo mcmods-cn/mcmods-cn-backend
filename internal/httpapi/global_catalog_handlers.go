@@ -15,14 +15,20 @@ import (
 const latestGlobalExportScopeCTE = `
 latest_packages as (
 	select distinct on (revision.mod_id) revision.mod_id,revision.package_id
-	from catalog_import_revisions revision join mods public_mod on public_mod.id=revision.mod_id
-	where revision.is_active and revision.status in ('ready','partial') and public_mod.review_status='approved'
+	from catalog_import_revisions revision
+ where ` + publicImportRevisionSQL + `
 	order by revision.mod_id,coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc,revision.package_id desc
 ), latest_revisions as (
 	select revision.* from catalog_import_revisions revision
 	join latest_packages package on package.mod_id=revision.mod_id and package.package_id=revision.package_id
-	where revision.is_active and revision.status in ('ready','partial')
+	where ` + publicImportRevisionSQL + `
 )`
+
+const latestRecipeTitlesCTE = `, imported as (
+			select distinct on (snapshot.recipe_type_id) snapshot.recipe_type_id,snapshot.title_names
+			from latest_revisions revision join recipe_type_import_snapshots snapshot on snapshot.revision_id=revision.id
+			order by snapshot.recipe_type_id,coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc,revision.id desc,snapshot.id desc
+		)`
 
 const latestGlobalResourceSnapshotCTE = `
 latest_resource_snapshots as (
@@ -108,11 +114,7 @@ func (s *Server) globalRecipeTypes(w http.ResponseWriter, r *http.Request) {
 	key := fmt.Sprintf("recipe-types:v7:list:%s:%s:%s:%d:%d:exact:%s", query, primary, secondary, limit, offset, canonicalID)
 	s.writeCachedCatalog(w, r, key, func(ctx context.Context) (any, error) {
 		var total int
-		if err := s.db.QueryRow(ctx, `with `+latestGlobalExportScopeCTE+`, imported as (
-			select distinct on (snapshot.recipe_type_id) snapshot.recipe_type_id,snapshot.title_names
-			from latest_revisions revision join recipe_type_import_snapshots snapshot on snapshot.revision_id=revision.id
-			order by snapshot.recipe_type_id,coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc
-		)
+		if err := s.db.QueryRow(ctx, `with `+latestGlobalExportScopeCTE+latestRecipeTitlesCTE+`
 			select count(*)::int from recipe_types recipe_type
 			join catalog_entities entity on entity.id=recipe_type.entity_id
 			left join imported on imported.recipe_type_id=recipe_type.entity_id
@@ -122,11 +124,7 @@ func (s *Server) globalRecipeTypes(w http.ResponseWriter, r *http.Request) {
 			query, canonicalID).Scan(&total); err != nil {
 			return nil, err
 		}
-		rows, err := s.db.Query(ctx, `with `+publicRecipeSelectionCTE+`, imported as (
-			select distinct on (snapshot.recipe_type_id) snapshot.recipe_type_id,snapshot.title_names
-			from latest_revisions revision join recipe_type_import_snapshots snapshot on snapshot.revision_id=revision.id
-			order by snapshot.recipe_type_id,coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc
-		)
+		rows, err := s.db.Query(ctx, `with `+publicRecipeSelectionCTE+latestRecipeTitlesCTE+`
 		select recipe_type.entity_id,entity.public_id,recipe_type.canonical_id,
 			display.names,
 			(select count(*)::int from public_recipes public_recipe join recipes recipe on recipe.entity_id=public_recipe.entity_id
@@ -201,11 +199,7 @@ func (s *Server) globalRecipeTypeCatalog(w http.ResponseWriter, r *http.Request)
 		var entityID int64
 		var canonicalID string
 		var names []byte
-		err := s.db.QueryRow(ctx, `with `+latestGlobalExportScopeCTE+`, imported as (
-			select distinct on (snapshot.recipe_type_id) snapshot.recipe_type_id,snapshot.title_names
-			from latest_revisions revision join recipe_type_import_snapshots snapshot on snapshot.revision_id=revision.id
-			order by snapshot.recipe_type_id,coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc
-		)
+		err := s.db.QueryRow(ctx, `with `+latestGlobalExportScopeCTE+latestRecipeTitlesCTE+`
 			select recipe_type.entity_id,entity.public_id,recipe_type.canonical_id,
 				display.names
 			from recipe_types recipe_type
@@ -321,56 +315,86 @@ func (s *Server) globalRecipeRender(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) decorateRecipeResources(ctx context.Context, recipes []map[string]any, locales ...string) error {
-	keys := make([]exportResourceKey, 0, len(recipes)*8)
-	for _, recipe := range recipes {
-		layout, _ := recipe["layout"].(map[string]any)
-		slots, _ := layout["slots"].([]any)
-		for _, rawSlot := range slots {
-			slot, _ := rawSlot.(map[string]any)
-			alternatives, _ := slot["alternatives"].([]any)
-			for _, rawAlternative := range alternatives {
-				alternative, _ := rawAlternative.(map[string]any)
-				keys = append(keys, recipeRenderResourceKey(recipe, slot, alternative))
+type recipeCandidate struct {
+	key  exportResourceKey
+	item map[string]any
+}
+
+func recipeCandidates(recipes []map[string]any) ([]recipeCandidate, error) {
+	var result []recipeCandidate
+	for i, recipe := range recipes {
+		if recipe["layout"] == nil {
+			continue
+		}
+		layout, ok := recipe["layout"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("recipe %d: invalid layout", i)
+		}
+		if layout["slots"] == nil {
+			continue
+		}
+		slots, ok := layout["slots"].([]any)
+		if !ok {
+			return nil, fmt.Errorf("recipe %d: invalid slots", i)
+		}
+		for j, raw := range slots {
+			slot, ok := raw.(map[string]any)
+			if !ok || slot == nil {
+				return nil, fmt.Errorf("recipe %d: invalid slot %d", i, j)
+			}
+			if slot["alternatives"] == nil {
+				continue
+			}
+			items, ok := slot["alternatives"].([]any)
+			if !ok {
+				return nil, fmt.Errorf("recipe %d slot %d: invalid alternatives", i, j)
+			}
+			for k, value := range items {
+				item, ok := value.(map[string]any)
+				if !ok || item == nil {
+					return nil, fmt.Errorf("recipe %d slot %d: invalid alternative %d", i, j, k)
+				}
+				result = append(result, recipeCandidate{recipeRenderResourceKey(recipe, slot, item), item})
 			}
 		}
+	}
+	return result, nil
+}
+
+func presentRecipeResource(item map[string]any, id, kind string, source exportResourceSource, found bool) {
+	clearImportedResourcePresentation(item)
+	item["id"], item["kind"], item["namespace"], item["registry"] = id, kind, resourceNamespace(id), catalogResourceRegistry(kind, "")
+	if !found {
+		return
+	}
+	item["publicId"], item["id"], item["kind"] = source.PublicID, source.ObjectID, source.KindCode
+	item["registry"] = catalogResourceRegistry(source.KindCode, source.Registry)
+	item["namespace"] = resourceNamespace(source.ObjectID)
+	item["detailUrl"], item["iconPath"] = canonicalResourceDetailURL(source), source.IconPath
+}
+func (s *Server) decorateRecipeResources(ctx context.Context, recipes []map[string]any, locales ...string) error {
+	candidates, err := recipeCandidates(recipes)
+	if err != nil {
+		return err
+	}
+	keys := make([]exportResourceKey, len(candidates))
+	for i, c := range candidates {
+		keys[i] = c.key
 	}
 	resolved, err := s.resolveExportResources(publicCatalogContext(ctx), keys)
 	if err != nil {
 		return err
 	}
-	for _, recipe := range recipes {
-		layout, _ := recipe["layout"].(map[string]any)
-		slots, _ := layout["slots"].([]any)
-		for _, rawSlot := range slots {
-			slot, _ := rawSlot.(map[string]any)
-			alternatives, _ := slot["alternatives"].([]any)
-			for _, rawAlternative := range alternatives {
-				alternative, _ := rawAlternative.(map[string]any)
-				key := recipeRenderResourceKey(recipe, slot, alternative)
-				alternative["id"] = key.ResourceID
-				alternative["kind"] = key.Kind
-				alternative["namespace"] = resourceNamespace(key.ResourceID)
-				alternative["registry"] = catalogResourceRegistry(key.Kind, "")
-				clearImportedResourcePresentation(alternative)
-				source, exists := resolved[key]
-				if !exists {
-					continue
-				}
-				alternative["publicId"] = source.PublicID
-				alternative["id"] = source.ObjectID
-				alternative["kind"] = source.KindCode
-				alternative["registry"] = catalogResourceRegistry(source.KindCode, source.Registry)
-				alternative["namespace"] = resourceNamespace(source.ObjectID)
-				alternative["sourceRevisionId"] = source.RevisionID
-				alternative["sourceModSiteId"] = source.ModSiteID
-				alternative["sourceVersionPublicId"] = source.VersionPublicID
-				alternative["detailUrl"] = canonicalResourceDetailURL(source)
-				alternative["names"] = localizedExportResourceNames(source.Names, locales...)
-				alternative["iconPath"] = source.IconPath
-				alternative["previewPath"] = source.PreviewPath
-			}
+	for _, c := range candidates {
+		source, ok := resolved[c.key]
+		presentRecipeResource(c.item, c.key.ResourceID, c.key.Kind, source, ok)
+		if !ok {
+			continue
 		}
+		item := c.item
+		item["sourceRevisionId"], item["sourceModSiteId"], item["sourceVersionPublicId"] = source.RevisionID, source.ModSiteID, source.VersionPublicID
+		item["names"] = localizedExportResourceNames(source.Names, locales...)
+		item["previewPath"] = source.PreviewPath
 	}
 	return nil
 }
@@ -534,26 +558,16 @@ func (s *Server) decorateCatalystBatches(ctx context.Context, batches []catalogC
 	for _, batch := range batches {
 		for _, catalyst := range result[batch.TypeID] {
 			key, kindCode := importedCatalystIdentity(catalyst, batch.RevisionID)
-			clearImportedResourcePresentation(catalyst)
-			catalyst["id"] = key.ResourceID
-			catalyst["kind"] = kindCode
-			catalyst["registry"] = catalogResourceRegistry(kindCode, "")
-			catalyst["namespace"] = resourceNamespace(key.ResourceID)
 			source, exists := resolved[key]
+			presentRecipeResource(catalyst, key.ResourceID, kindCode, source, exists)
 			if !exists {
 				continue
 			}
-			catalyst["publicId"] = source.PublicID
-			catalyst["id"] = source.ObjectID
-			catalyst["kind"] = source.KindCode
-			catalyst["registry"] = catalogResourceRegistry(source.KindCode, source.Registry)
-			catalyst["namespace"] = resourceNamespace(source.ObjectID)
 			catalyst["names"] = source.Names
 			catalyst["revisionId"] = source.RevisionID
 			catalyst["modSiteId"] = source.ModSiteID
 			catalyst["versionPublicId"] = source.VersionPublicID
-			catalyst["detailUrl"] = canonicalResourceDetailURL(source)
-			catalyst["iconPath"] = source.IconPath
+
 		}
 	}
 	return result, nil

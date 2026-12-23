@@ -5,7 +5,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestGovernanceReadsDoNotReturnUncheckedOrPartialData(t *testing.T) {
@@ -24,7 +23,7 @@ func TestGovernanceReadsDoNotReturnUncheckedOrPartialData(t *testing.T) {
 	for _, required := range []string{
 		"collectOwnReportRows(rows, request.Limit+1)",
 		"collectAdminReportRows(rows, request.Limit+1)",
-		"collectPublicBlackroomRows(rows, request.Limit+1, now)",
+		"collectPublicBlackroomRows(rows, request.Limit+1)",
 		"decodeReportSnapshot",
 		"logGovernanceReadFailure",
 	} {
@@ -46,7 +45,7 @@ func TestGovernanceCollectorsRejectScanAndTerminalFailures(t *testing.T) {
 			return err
 		},
 		"blackroom": func(rows *arch027Rows) error {
-			_, err := collectPublicBlackroomRows(rows, 1, time.Date(2026, 8, 23, 0, 0, 0, 0, time.UTC))
+			_, err := collectPublicBlackroomRows(rows, 1)
 			return err
 		},
 	} {

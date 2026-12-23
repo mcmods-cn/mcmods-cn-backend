@@ -28,6 +28,10 @@ statementLoop:
 			}
 		}
 		switch {
+		case strings.HasPrefix(stmt, "alter table moderation_actions drop constraint "):
+			continue
+		case strings.HasPrefix(stmt, "create table moderation_actions "):
+			stmt = strings.Replace(stmt, "unique(action_type,target_type,target_public_id,idempotency_key)", "unique(report_id,action_type,idempotency_key)", 1)
 		case strings.HasPrefix(stmt, "create table if not exists users ("):
 			stmt = strings.NewReplacer("username text not null unique", "username text not null", "email text not null unique", "email text not null").Replace(stmt)
 		case strings.HasPrefix(stmt, "create table if not exists dead_letter_events ("):

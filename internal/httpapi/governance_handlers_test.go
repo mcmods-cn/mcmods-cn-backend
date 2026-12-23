@@ -96,7 +96,11 @@ func TestUnifiedReportSnapshotUsesOneRepeatableReadVisibilityBoundary(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := string(raw)
+	snapshots, err := os.ReadFile("report_snapshots.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(raw) + string(snapshots)
 	for _, required := range []string{
 		"BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})",
 		"reportTargetSnapshot(r.Context(), tx, request.TargetType, request.TargetID, claims)",

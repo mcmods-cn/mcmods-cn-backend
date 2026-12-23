@@ -51,7 +51,10 @@ func applyHeatTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, request shop
 		return false
 	}
 	routeID, internalID := target.RouteID, target.InternalID
-	if !canEditReviewTarget(r.Context(), tx, currentClaims(r), targetType, internalID, request.TargetID) {
+	if allowed, lookupErr := canEditReviewTarget(r.Context(), tx, currentClaims(r), targetType, internalID, request.TargetID); lookupErr != nil {
+		writeReviewLookupError(w, lookupErr)
+		return false
+	} else if !allowed {
 		writeError(w, http.StatusForbidden, "only a project editor can apply a heat boost")
 		return false
 	}

@@ -10,6 +10,34 @@ import (
 	"mcmods-cn-backend/internal/security"
 )
 
+func inspectAntiAbuseBody(r *http.Request) ([]byte, string) {
+	body, content, err := readAntiAbuseContent(r)
+	if err != nil {
+		panic(err)
+	}
+	return body, content
+}
+func antiAbuseAction(r *http.Request, c *commentSubmission) string {
+	return antiAbusePolicy(r, c).action
+}
+func antiAbuseRateScope(r *http.Request) string { return antiAbusePolicy(r, nil).scope }
+
+func TestAntiAbusePatternsIgnorePathValues(t *testing.T) {
+	for pattern, want := range versionPolicies {
+		method, _, _ := strings.Cut(pattern, " ")
+		r := httptest.NewRequest(method, "/api/v1/mods/admin/content-versions", nil)
+		r.Pattern = pattern
+		if got := antiAbusePolicy(r, nil); got != want || got.scope == "" {
+			t.Fatalf("%s: %v", pattern, got)
+		}
+	}
+	r := httptest.NewRequest("POST", "/api/v1/mods/uploads/content-sections", nil)
+	r.Pattern = "POST /api/v1/mods/{siteId}/content-sections"
+	if got := antiAbusePolicy(r, nil); got.action != "review.submit" || got.scope != "" {
+		t.Fatal(got)
+	}
+}
+
 func TestAntiAbuseActionClassification(t *testing.T) {
 	tests := []struct{ method, path, body, want string }{
 		{http.MethodGet, "/api/v1/mods", "", ""},

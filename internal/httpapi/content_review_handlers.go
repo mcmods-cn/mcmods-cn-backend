@@ -64,11 +64,18 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	canReview := func(claims security.Claims) bool {
-		return canReviewContentSubmission(r.Context(), tx, claims, submittedBy,
+		allowed, lookupErr := canReviewContentSubmission(r.Context(), tx, claims, submittedBy,
 			revisionEntityType, revisionEntityID, aggregateType, aggregateKey, snapshotRaw, metadataRaw)
+		if lookupErr != nil {
+			writeReviewLookupError(w, lookupErr)
+			return false
+		}
+		if !allowed {
+			writeError(w, 403, "permission denied")
+		}
+		return allowed
 	}
 	if !canReview(currentClaims(r)) {
-		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
 	var claims security.Claims
@@ -78,11 +85,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		if !active {
 			return false
 		}
-		if !canReview(claims) {
-			writeError(w, http.StatusForbidden, "permission denied")
-			return false
-		}
-		return true
+		return canReview(claims)
 	}
 	if aggregateType == projectChangelogAggregate {
 		var snapshot projectChangelogSnapshot

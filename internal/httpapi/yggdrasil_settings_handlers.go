@@ -221,6 +221,9 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) readYggdrasilRuntime(ctx context.Context, reader databaseQuery) (*yggdrasilRuntime, error) {
 	var stored []byte
 	err := reader.QueryRow(ctx, `select value from system_settings where key=$1`, yggdrasilSettingKey).Scan(&stored)
+	return s.decodeYggdrasilRuntime(stored, err)
+}
+func (s *Server) decodeYggdrasilRuntime(stored []byte, err error) (*yggdrasilRuntime, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		cfg, service := s.yggdrasilRuntimeSnapshot()
 		return &yggdrasilRuntime{config: cfg, service: service, revision: encryptedSettingRevision(nil), deploymentKey: cfg.PrivateKeyBase64 != ""}, nil

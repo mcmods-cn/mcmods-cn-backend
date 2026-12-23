@@ -3,7 +3,7 @@ package httpapi
 import (
 	"context"
 	"net/http"
-	"time"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -12,17 +12,12 @@ import (
 )
 
 type adminUserDetailsResponse struct {
-	User                    domain.User               `json:"user"`
-	Country                 string                    `json:"country"`
-	Timezone                string                    `json:"timezone"`
-	PrimaryLanguage         string                    `json:"primaryLanguage"`
-	SecondaryLanguage       string                    `json:"secondaryLanguage"`
-	RegistrationIP          string                    `json:"registrationIp"`
-	RegistrationCountryCode string                    `json:"registrationCountryCode"`
-	RegistrationCity        string                    `json:"registrationCity"`
-	OAuthProviders          []string                  `json:"oauthProviders"`
-	LastLogin               *adminUserLoginDetails    `json:"lastLogin,omitempty"`
-	RootPermissions         []security.PermissionRule `json:"rootPermissions"`
+	User              domain.User               `json:"user"`
+	Timezone          string                    `json:"timezone"`
+	PrimaryLanguage   string                    `json:"primaryLanguage"`
+	SecondaryLanguage string                    `json:"secondaryLanguage"`
+	OAuthProviders    []string                  `json:"oauthProviders"`
+	RootPermissions   []security.PermissionRule `json:"rootPermissions,omitempty"`
 }
 
 type adminUserLoginDetails struct {
@@ -48,6 +43,10 @@ func (s *Server) adminUserDetails(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取用户详情失败")
 		return
 	}
+	if !claimsAllow(currentClaims(r), "permission.read") {
+		details.RootPermissions = nil
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, details)
 }
 
@@ -56,10 +55,9 @@ func (s *Server) loadAdminUserDetails(ctx context.Context, userID int64) (adminU
 	result.OAuthProviders = []string{}
 	err := s.db.QueryRow(
 		ctx,
-		`select id, public_id, username, email, email_verified, status, created_at, last_login_at,
-		        country, timezone, preferred_content_language, secondary_content_language,
-		        registration_ip, registration_country_code, registration_city
-		 from users where id = $1`,
+		`select id, public_id, username, case when email='' then '' else left(email,1)||'***' end,email_verified,status,created_at,last_login_at,
+ timezone,preferred_content_language,secondary_content_language
+  from users where id = $1`,
 		userID,
 	).Scan(
 		&result.User.ID,
@@ -70,13 +68,9 @@ func (s *Server) loadAdminUserDetails(ctx context.Context, userID int64) (adminU
 		&result.User.Status,
 		&result.User.CreatedAt,
 		&result.User.LastLoginAt,
-		&result.Country,
 		&result.Timezone,
 		&result.PrimaryLanguage,
 		&result.SecondaryLanguage,
-		&result.RegistrationIP,
-		&result.RegistrationCountryCode,
-		&result.RegistrationCity,
 	)
 	if err != nil {
 		return result, err
@@ -107,22 +101,41 @@ func (s *Server) loadAdminUserDetails(ctx context.Context, userID int64) (adminU
 	}
 	providerRows.Close()
 
-	var login adminUserLoginDetails
-	var loginAt time.Time
-	err = s.db.QueryRow(
-		ctx,
-		`select created_at, ip, country_code, city, user_agent
-		 from user_login_logs
-		 where user_id = $1 and success = true
-		 order by created_at desc
-		 limit 1`,
-		userID,
-	).Scan(&loginAt, &login.IP, &login.CountryCode, &login.City, &login.UserAgent)
-	if err == nil {
-		login.At = loginAt.Format(time.RFC3339)
-		result.LastLogin = &login
-	} else if err != pgx.ErrNoRows {
-		return result, err
-	}
 	return result, nil
+}
+
+func (s *Server) adminUserDiagnostics(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.pathUserIdentity(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Purpose string `json:"purpose"`
+	}
+	if decodeJSON(r, &req) != nil || len(strings.TrimSpace(req.Purpose)) < 3 || len(req.Purpose) > 500 {
+		writeError(w, 400, "请填写查询用途")
+		return
+	}
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		writeError(w, 503, "诊断不可用")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if !requireGovernancePermissions(w, r, tx, "user.read", "user.diagnostics.read") {
+		return
+	}
+	var email, country, ip, cc, city string
+	var last *adminUserLoginDetails
+	err = tx.QueryRow(r.Context(), `select email,country,registration_ip,registration_country_code,registration_city,
+ (select jsonb_build_object('at',created_at,'ip',ip,'countryCode',country_code,'city',city,'userAgent',user_agent)
+ from user_login_logs where user_id=u.id and success order by created_at desc,id desc limit 1)
+ from users u where id=$1`, identity.InternalID).Scan(&email, &country, &ip, &cc, &city, &last)
+	if err != nil || recordAdminOperation(r, tx, "read_user_diagnostics", identity.PublicID, http.StatusOK, map[string]any{"purpose": strings.TrimSpace(req.Purpose)}) != nil || tx.Commit(r.Context()) != nil {
+		writeError(w, 503, "诊断不可用")
+		return
+	}
+	skipRequestActivity(r)
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, 200, map[string]any{"email": email, "country": country, "registrationIp": ip, "registrationCountryCode": cc, "registrationCity": city, "lastLogin": last})
 }

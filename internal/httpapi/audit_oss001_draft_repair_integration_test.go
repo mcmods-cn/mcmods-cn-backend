@@ -161,6 +161,9 @@ func TestAuditOSS001DraftRepairDryRunApplyIdempotenceCASAndRollbackOnActualHTTPP
 	if err != nil || !applied.Committed || applied.Changed != 2 || applied.Held != 4 || len(recovery.Entries) != 2 {
 		t.Fatal("exact eligible two-row batch was not committed with recovery", err)
 	}
+	if _, stable, err := tool.Plan(f.ctx, scope); err != nil || stable.Already != 2 || stable.Held != 4 || stable.Eligible != 0 || stable.Requested != stable.Already+stable.Held+stable.Eligible {
+		t.Fatalf("stable dry-run: %+v %v", stable, err)
+	}
 	for _, profile := range profiles {
 		payload := auditOSS001DraftToolPayload(t, f, profile.draft)
 		if payload["avatarUrl"] != profile.reference || payload["avatarFileId"] != profile.file || payload["name"] != "Original private input "+profile.kind || payload["businessExtension"].(map[string]any)["probability"] != 0.25 {

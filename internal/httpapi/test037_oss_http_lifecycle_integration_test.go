@@ -36,6 +36,7 @@ type test037Multipart struct {
 
 type test037Store struct {
 	mu                                       sync.Mutex
+	rawFailureKey, rawShortKey               string
 	objects                                  map[string]test036Object
 	uploads                                  map[string]*test037Multipart
 	aborts                                   map[string]int
@@ -283,6 +284,10 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 				return
 			}
 		case http.MethodGet, http.MethodHead:
+			if r.Method == http.MethodGet && key != "" && key == f.store.rawFailureKey {
+				providerError(503, "ServiceUnavailable")
+				return
+			}
 			object, ok := f.store.objects[key]
 			if !ok {
 				providerError(404, "NoSuchKey")
@@ -302,7 +307,7 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 			w.Header().Set("x-oss-meta-sha256", object.hash)
 			w.Header().Set("Last-Modified", time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat))
 			if r.Method == http.MethodGet {
-				if f.store.shortReads.Load() && len(object.data) > 0 {
+				if (f.store.shortReads.Load() || key == f.store.rawShortKey) && len(object.data) > 0 {
 					_, _ = w.Write(object.data[:len(object.data)-1])
 					return
 				}

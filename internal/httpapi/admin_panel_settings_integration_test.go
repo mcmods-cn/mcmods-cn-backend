@@ -74,7 +74,7 @@ func TestAdminSettingsPanelsReadIndependentlyAndPreserveUnreadableSettingsIntegr
 	if after := snapshot(); after != before {
 		t.Fatal("a failed read allowed default settings to replace the stored values")
 	}
-	f.require(t, f.editor, http.MethodGet, root, nil, http.StatusServiceUnavailable)
+	assertUnavailableModules(t, f.require(t, f.editor, http.MethodGet, root, nil, 200), "markdown", "profile")
 	f.require(t, f.editor, http.MethodGet, root+"/auth", nil, http.StatusOK)
 	mail := f.require(t, f.editor, http.MethodGet, root+"/mail", nil, http.StatusOK)
 	if bytes.Contains(mail, []byte(`"password":`)) {
@@ -212,9 +212,23 @@ func TestAdminAggregateIncludesOnlyAuthorizedServiceConfigurationIntegration(t *
 	grantTEST044Permissions(t, f.ctx, f.db, actor, "oss.read")
 	check(false, true)
 	grantTEST044Permissions(t, f.ctx, f.db, actor, "ai.read")
-	f.require(t, f.editor, http.MethodGet, path, nil, http.StatusServiceUnavailable)
+	assertUnavailableModules(t, f.require(t, f.editor, http.MethodGet, path, nil, 200), "ai")
 	if _, err := f.db.Exec(f.ctx, "delete from system_settings where key='ai.config'"); err != nil {
 		t.Fatal(err)
 	}
 	check(true, true)
+}
+
+func assertUnavailableModules(t *testing.T, raw []byte, modules ...string) {
+	t.Helper()
+	data := decodeTEST022Data[map[string]json.RawMessage](t, raw)
+	var status map[string]string
+	if json.Unmarshal(data["moduleStatus"], &status) != nil || data["auth"] == nil {
+		t.Fatalf("missing module status or independent configuration")
+	}
+	for _, k := range modules {
+		if status[k] != "unavailable" || data[k] != nil {
+			t.Fatalf("unsafe fallback for %s", k)
+		}
+	}
 }

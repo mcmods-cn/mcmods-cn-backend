@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -18,6 +19,37 @@ func TestInvalidImportedCatalystsAreNotSilentlyEmpty(t *testing.T) {
 	}
 }
 
+func TestGlobalRecipeScopeRejectsStaleVersionsAndBreaksTitleTies(t *testing.T) {
+	db := openGlobalCatalogTestDB(t)
+	ctx := t.Context()
+	createGlobalRecipeAuthorityTestTables(t, ctx, db)
+	if _, err := db.Exec(ctx, `insert into mods(id,slug,review_status) values(1,'one','approved');
+ insert into mod_content_versions(id,mod_id,status) values(1,1,'active'),(2,1,'archived'),(3,2,'active');
+ insert into catalog_import_revisions(id,mod_id,target_version_id,package_id,is_active,status,activated_at,created_at) values
+ ('a',1,1,'ok',true,'ready',now(),now()),('b',1,1,'ok',true,'ready',now(),now()),
+ ('c',1,2,'newer',true,'ready',now()+interval '1 hour',now()),
+ ('d',1,3,'ok',true,'ready',now()+interval '2 hours',now());
+ insert into recipe_type_import_snapshots(id,recipe_type_id,revision_id,catalysts,title_names) select id,1,id,'[]',jsonb_build_object('en-US',id) from catalog_import_revisions`); err != nil {
+		t.Fatal(err)
+	}
+	var name string
+	if err := db.QueryRow(ctx, `with `+latestGlobalExportScopeCTE+latestRecipeTitlesCTE+` select title_names->>'en-US' from imported`).Scan(&name); err != nil || name != "b" {
+		t.Fatalf("title=%q err=%v", name, err)
+	}
+}
+func TestRecipeResourceStructureAndUnresolvedIdentity(t *testing.T) {
+	if out, err := recipeCandidates([]map[string]any{{}}); err != nil || len(out) > 0 {
+		t.Fatal(out, err)
+	}
+	if _, err := recipeCandidates([]map[string]any{{"layout": map[string]any{"slots": []any{"bad"}}}}); err == nil {
+		t.Fatal("invalid slot silently lost")
+	}
+	item := map[string]any{"iconPath": "untrusted", "detailUrl": "private"}
+	presentRecipeResource(item, "minecraft:stone", "item", exportResourceSource{}, false)
+	if item["id"] != "minecraft:stone" || item["iconPath"] != nil || item["detailUrl"] != nil {
+		t.Fatal(item)
+	}
+}
 func TestGlobalRecipeTypeListUsesBatchedCatalystQueries(t *testing.T) {
 	globalSource, err := os.ReadFile("global_catalog_handlers.go")
 	if err != nil {
@@ -189,7 +221,45 @@ func createGlobalRecipeAuthorityTestTables(t *testing.T, ctx context.Context, db
 		create temp table oss_files(id bigint primary key,public_id text not null);
 		create temp table catalog_resource_definitions(resource_id bigint primary key,icon_file_id bigint);
 		create temp table recipe_type_catalysts(recipe_type_id bigint not null,resource_id bigint not null,ordinal integer not null);
-		create temp table recipe_type_import_snapshots(id text primary key,recipe_type_id bigint not null,revision_id text not null,catalysts jsonb not null)`); err != nil {
+		create temp table recipe_type_import_snapshots(id text primary key,recipe_type_id bigint not null,revision_id text not null,catalysts jsonb not null,title_names jsonb)`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAdminResourceBindingLocaleOrder(t *testing.T) {
+	db := openGlobalCatalogTestDB(t)
+	ctx := t.Context()
+	if _, err := db.Exec(ctx, `
+        create temp table catalog_entities as select 1 id, 'resource1'::text public_id, 'resource'::text entity_type;
+        create temp table game_resources as select 1 entity_id;
+        create temp table mods as select 1 id,'project01'::text project_code, 'one'::text slug,'One'::text primary_name;
+        create temp table mod_content_versions as select 1 id,'version01'::text public_id,'version'::text label, array['1.21'] minecraft_versions,1 mod_id;
+        create temp table mod_resource_version_details as select 1 resource_id,1 version_id,now() created_at,now() updated_at,'active'::text status,'fr-FR'::text default_locale;
+        create temp table mod_resource_version_detail_localizations as select 1 resource_id,1 version_id,locale,locale||' name' as name from unnest(array['de-DE','fr-FR','en-US','zh-CN']) locale`); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: db}
+	for _, tc := range []struct{ primary, remove, want string }{
+		{"zh-CN", "", "zh-CN"}, {"zh-CN", "zh-CN", "en-US"}, {"zh-CN", "en-US", "fr-FR"}, {"zh-CN", "fr-FR", "de-DE"},
+	} {
+		if tc.remove != "" {
+			if _, err := db.Exec(ctx, `delete from mod_resource_version_detail_localizations where locale=$1`, tc.remove); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := httptest.NewRequestWithContext(ctx, "GET", "/api/v1/admin/global-resources/resource1/bindings", nil)
+		r.SetPathValue("publicId", "resource1")
+		r.Header.Set("Accept-Language", tc.primary)
+		w := httptest.NewRecorder()
+		s.adminGlobalResourceBindings(w, r)
+		if w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		page := decodeTEST022Data[struct {
+			Items []struct{ ResourceName, ResourceNameLocale string }
+		}](t, w.Body.Bytes())
+		if len(page.Items) != 1 || page.Items[0].ResourceNameLocale != tc.want || page.Items[0].ResourceName != tc.want+" name" {
+			t.Fatal(page)
+		}
 	}
 }

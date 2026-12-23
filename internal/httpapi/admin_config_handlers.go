@@ -16,6 +16,7 @@ import (
 )
 
 type mailConfigPayload struct {
+	revision int64
 	Enabled  bool   `json:"enabled"`
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
@@ -26,7 +27,8 @@ type mailConfigPayload struct {
 }
 
 type testMailRequest struct {
-	To string `json:"to"`
+	Draft *mailSettingsChange `json:"draft,omitempty"`
+	To    string              `json:"to"`
 }
 
 func (s *Server) adminFeatures() map[string]bool {
@@ -79,44 +81,42 @@ func (s *Server) adminMailConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminConfig(w http.ResponseWriter, r *http.Request) {
-	mailCfg, err := s.mailConfigFromSettings(r.Context())
+	claims := currentClaims(r)
+	keys := []string{siteGeneralSettingKey, "mail.smtp", "auth.oauth", markdownConfigSettingKey, profileConfigSettingKey, yggdrasilSettingKey}
+	if claimsAllow(claims, "ai.read") {
+		keys = append(keys, "ai.config")
+	}
+	if claimsAllow(claims, "oss.read") {
+		keys = append(keys, "oss.aliyun")
+	}
+	rows, err := s.db.Query(r.Context(), `select key,value,revision from system_settings where key=any($1)`, keys)
 	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "MAIL_SETTINGS_UNAVAILABLE", "mail settings are temporarily unavailable", 0, nil)
+		writeError(w, 503, "configuration unavailable")
 		return
 	}
-	general, err := s.readSiteGeneralConfig(r.Context())
+	type setting struct {
+		Key      string
+		Raw      []byte
+		Revision int64
+	}
+	entries, err := pgx.CollectRows(rows, pgx.RowToStructByPos[setting])
 	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "SITE_SETTINGS_UNAVAILABLE", "site settings are temporarily unavailable", 0, nil)
+		writeError(w, 503, "configuration unavailable")
 		return
 	}
-	oauthCfg, err := s.oauthConfig(r.Context())
-	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "OAUTH_SETTINGS_UNAVAILABLE", "third-party login settings are temporarily unavailable", 0, nil)
-		return
+	stored := map[string]setting{}
+	for _, v := range entries {
+		stored[v.Key] = v
 	}
-	markdown := defaultMarkdownConfig()
-	if err = s.readEditableSetting(r.Context(), markdownConfigSettingKey, &markdown); err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "MARKDOWN_SETTINGS_UNAVAILABLE", "Markdown settings are temporarily unavailable", 0, nil)
-		return
+	read := func(key string) ([]byte, error) {
+		v, ok := stored[key]
+		if !ok {
+			return nil, pgx.ErrNoRows
+		}
+		return v.Raw, nil
 	}
-	profile := defaultProfileConfig()
-	if err = s.readEditableSetting(r.Context(), profileConfigSettingKey, &profile); err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "PROFILE_SETTINGS_UNAVAILABLE", "profile settings are temporarily unavailable", 0, nil)
-		return
-	}
-	yggdrasil, err := s.readYggdrasilRuntime(r.Context(), s.db)
-	if err != nil {
-		writeYggdrasilSettingsUnavailable(w)
-		return
-	}
-	result := map[string]any{
-		"general":   general,
-		"auth":      s.adminAuthMethods(),
-		"oauth":     redactOAuthConfig(oauthCfg),
-		"mail":      redactMailConfig(mailCfg),
-		"markdown":  normalizeMarkdownConfig(markdown),
-		"profile":   normalizeProfileConfig(profile),
-		"yggdrasil": yggdrasil.redacted(),
+	status := map[string]string{}
+	result := map[string]any{"moduleStatus": status, "auth": s.adminAuthMethods(),
 		"permissions": map[string]any{
 			"mode":              "RBAC + user override",
 			"temporaryGrant":    true,
@@ -133,44 +133,72 @@ func (s *Server) adminConfig(w http.ResponseWriter, r *http.Request) {
 		},
 		"features": s.adminFeatures(),
 	}
-	claims := currentClaims(r)
-	if claimsAllow(claims, "ai.read") {
-		ai, err := readAIConfigSetting(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+	add := func(k string, value any, err error) {
 		if err != nil {
-			writeAIConfigUnavailable(w)
+			status[k] = "unavailable"
 			return
 		}
-		result["ai"] = ai.view()
+		status[k] = "available"
+		result[k] = value
+	}
+	general, err := decodeSiteGeneralSetting(read(siteGeneralSettingKey))
+	add("general", general, err)
+	raw, e := read("mail.smtp")
+	mail, err := mailSettingsValue(raw, stored["mail.smtp"].Revision, e, s.cfg.SMTP, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+	add("mail", redactMailConfig(mail), err)
+	oauth, err := s.decodeOAuthSetting(read("auth.oauth"))
+	add("oauth", redactOAuthConfig(oauth.oauthConfigPayload), err)
+	markdown := defaultMarkdownConfig()
+	raw, e = read(markdownConfigSettingKey)
+	err = decodeOptionalSetting(raw, e, markdownConfigSettingKey, &markdown)
+	if err == nil {
+		markdown = normalizeMarkdownConfig(markdown)
+	}
+	add("markdown", markdown, err)
+	profile := defaultProfileConfig()
+	raw, e = read(profileConfigSettingKey)
+	err = decodeOptionalSetting(raw, e, profileConfigSettingKey, &profile)
+	if err == nil {
+		profile = normalizeProfileConfig(profile)
+	}
+	add("profile", profile, err)
+	ygg, err := s.decodeYggdrasilRuntime(read(yggdrasilSettingKey))
+	if err != nil {
+		status["yggdrasil"] = "unavailable"
+	} else {
+		add("yggdrasil", ygg.redacted(), nil)
+	}
+	if claimsAllow(claims, "ai.read") {
+		raw, e = read("ai.config")
+		ai, err := decodeAISetting(raw, e, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+		if err != nil {
+			status["ai"] = "unavailable"
+		} else {
+			add("ai", ai.view(), nil)
+		}
 	}
 	if claimsAllow(claims, "oss.read") {
-		oss, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
-		if err != nil {
-			writeAPIError(w, http.StatusServiceUnavailable, "OSS_SETTINGS_UNAVAILABLE", "OSS settings are temporarily unavailable", 0, nil)
-			return
+		raw, e = read("oss.aliyun")
+		oss, err := decodeOSSSetting(raw, e, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+		if err == nil {
+			oss, err = s.checkOSSSetting(r.Context(), s.db, oss, nil)
 		}
-		result["oss"] = redactOSSConfig(oss)
+		if err != nil {
+			status["oss"] = "unavailable"
+		} else {
+			add("oss", redactOSSConfig(oss), nil)
+		}
 	}
 	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) updateMailConfig(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		mailConfigPayload
-		ClearPassword bool `json:"clearPassword"`
-	}
+	var request mailSettingsChange
 	if err := decodeJSON(r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	payload := request.mailConfigPayload
-	if payload.Port <= 0 {
-		payload.Port = 587
-	}
-	if payload.Enabled && !mailer.New(smtpConfigFromPayload(payload)).Enabled() {
-		writeError(w, http.StatusBadRequest, "启用邮件系统需要有效的服务器、端口和发件地址")
-		return
-	}
-	payload, err := s.saveMailConfig(r.Context(), payload, request.ClearPassword, currentClaims(r))
+	payload, err := s.saveMailConfig(r.Context(), request, currentClaims(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, pgx.ErrNoRows), errors.Is(err, errWriteAccountBanned):
@@ -179,8 +207,8 @@ func (s *Server) updateMailConfig(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, errMailWriteForbidden):
 			writeError(w, http.StatusForbidden, "permission denied")
 			return
-		case errors.Is(err, errMailPasswordDecision):
-			writeAPIError(w, http.StatusBadRequest, "MAIL_PASSWORD_DECISION_REQUIRED", errMailPasswordDecision.Error(), 0, nil)
+		case errors.Is(err, errMailInvalid), errors.Is(err, errMailChanged), errors.Is(err, errMailPasswordDecision):
+			writeMailChangeError(w, err, payload)
 			return
 		case errors.Is(err, errMailSettingsUnavailable):
 			writeAPIError(w, http.StatusServiceUnavailable, "MAIL_SETTINGS_UNAVAILABLE", "mail settings are temporarily unavailable", 0, nil)
@@ -203,9 +231,23 @@ func (s *Server) sendTestMail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "测试邮箱格式不正确")
 		return
 	}
-	active, err := s.activeMailer(r.Context())
+	current, err := s.mailConfigFromSettings(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "MAIL_SETTINGS_UNAVAILABLE", "mail settings are temporarily unavailable", 0, nil)
+		return
+	}
+	source, payload := "active", current
+	if req.Draft != nil {
+		source = "draft"
+		payload, _, err = req.Draft.prepare(current)
+		if err != nil {
+			writeMailChangeError(w, err, current)
+			return
+		}
+	}
+	active := mailer.New(smtpConfigFromPayload(payload))
+	if !active.Enabled() {
+		writeAPIError(w, 400, "MAIL_DISABLED", "SMTP is disabled", 0, nil)
 		return
 	}
 	if err := active.Send(req.To, "Mcmods-cn 邮件系统测试", "这是一封来自后台管理界面的测试邮件。"); err != nil {
@@ -213,7 +255,7 @@ func (s *Server) sendTestMail(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "MAIL_DELIVERY_FAILED", "mail delivery failed", 0, nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"sent": true})
+	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "saved": false, "source": source, "revision": current.revision})
 }
 
 func smtpConfigFromPayload(payload mailConfigPayload) config.SMTPConfig {
@@ -231,6 +273,17 @@ func redactMailConfig(payload mailConfigPayload) map[string]any {
 		"username":    payload.Username,
 		"from":        payload.From,
 		"useTLS":      payload.UseTLS,
-		"hasPassword": strings.TrimSpace(payload.Password) != "",
+		"hasPassword": strings.TrimSpace(payload.Password) != "", "revision": payload.revision,
+	}
+}
+
+func writeMailChangeError(w http.ResponseWriter, err error, current mailConfigPayload) {
+	switch {
+	case errors.Is(err, errMailChanged):
+		writeAPIError(w, 409, "MAIL_CONFIG_CHANGED", err.Error(), 0, map[string]any{"current": redactMailConfig(current)})
+	case errors.Is(err, errMailPasswordDecision):
+		writeAPIError(w, 400, "MAIL_PASSWORD_DECISION_REQUIRED", err.Error(), 0, nil)
+	default:
+		writeAPIError(w, 400, "MAIL_CONFIG_INVALID", "expectedRevision and valid SMTP settings required", 0, nil)
 	}
 }

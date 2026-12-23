@@ -2,8 +2,8 @@ package httpapi
 
 import "testing"
 
-// Old file rows can omit storage coordinates. Expiration has to complete the
-// target from the same encrypted setting as a request-time retirement.
+// An incomplete historical locator must remain quarantined even after the
+// encrypted setting recovers. Only recorded coordinates authorize retirement.
 func TestMaintenanceRetiresLegacyFileWithEncryptedSettingsIntegration(t *testing.T) {
 	f := newTEST037Fixture(t)
 	var fileID int64
@@ -27,6 +27,14 @@ func TestMaintenanceRetiresLegacyFileWithEncryptedSettingsIntegration(t *testing
 		t.Fatalf("unreadable settings left %d deletion intents: %v", pending, err)
 	}
 	if _, err := f.db.Exec(f.ctx, `update system_settings set value=$1 where key='oss.aliyun'`, saved); err != nil {
+		t.Fatal(err)
+	}
+	worker.pruneStickerUploads(f.ctx)
+	assertTemporaryStickerFileStatus(t, f.ctx, f.db, fileID, "active")
+	if err := f.db.QueryRow(f.ctx, `select count(*) from oss_object_deletion_outbox where oss_file_id=$1`, fileID).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("guessed historical locator: %d %v", pending, err)
+	}
+	if _, err := f.db.Exec(f.ctx, `update oss_files set endpoint=$2,region=$3 where id=$1`, fileID, f.cfg.Endpoint, f.cfg.Region); err != nil {
 		t.Fatal(err)
 	}
 	worker.pruneStickerUploads(f.ctx)

@@ -60,6 +60,45 @@ func TestAuditCMP005NormalUploadAdoptsVerifiedServerBytesAndReplaysOriginalIdent
 	}
 }
 
+func TestAuditCMP005RawGETUnavailableOrInterruptedRetainsTicket(t *testing.T) {
+	for _, fault := range []string{"503", "truncated"} {
+		t.Run(fault, func(t *testing.T) {
+			f := newTEST037Fixture(t)
+			raw := []byte("ordinary intact upload")
+			const complete = "/api/v1/users/me/oss/uploads/complete"
+			ticket := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "retry.zip", "application/zip", "test037-binding", raw)
+			f.put(t, ticket, raw)
+			before := f.facts(t)
+			f.store.mu.Lock()
+			if fault == "503" {
+				f.store.rawFailureKey = ticket.ObjectKey
+			} else {
+				f.store.rawShortKey = ticket.ObjectKey
+			}
+			f.store.mu.Unlock()
+			response := auditOSSRequire(t, f, f.editor, http.MethodPost, complete, ticket.completion(), 503)
+			if !bytes.Contains(response, []byte("OSS_READ_RETRY")) {
+				t.Fatalf("retry response: %s", response)
+			}
+			f.unchanged(t, before)
+			var total int
+			if err := f.db.QueryRow(f.ctx, `select count(*) from oss_upload_byte_bindings`).Scan(&total); err != nil || total != 0 {
+				t.Fatalf("premature bindings=%d %v", total, err)
+			}
+			f.store.mu.Lock()
+			f.store.rawFailureKey, f.store.rawShortKey = "", ""
+			f.store.mu.Unlock()
+			file := decodeTEST022Data[map[string]any](t, auditOSSRequire(t, f, f.editor, http.MethodPost, complete, ticket.completion(), 201))
+			again := decodeTEST022Data[map[string]any](t, auditOSSRequire(t, f, f.editor, http.MethodPost, complete, ticket.completion(), 200))
+			if file["id"] == nil || file["id"] != again["id"] || file["storedSha256"] != ticket.SHA256 {
+				t.Fatalf("recovery identity: %v %v", file, again)
+			}
+			if err := f.db.QueryRow(f.ctx, `select count(*) from oss_upload_byte_bindings where status='committed'`).Scan(&total); err != nil || total != 1 {
+				t.Fatalf("recovery bindings=%d %v", total, err)
+			}
+		})
+	}
+}
 func TestAuditCMP005SingleIncorrectDeclaredHashIsRejectedBeforeAnyBindingIntegration(t *testing.T) {
 	f := newTEST037Fixture(t)
 	raw := []byte("one ordinary declared upload")

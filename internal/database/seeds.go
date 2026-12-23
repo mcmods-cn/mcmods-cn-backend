@@ -54,6 +54,7 @@ var seedPermissions = []seedPermission{
 	{Code: "security.anti-abuse.rate_multiplier.review_submit.<num>", Module: "security", Name: "Review submission rate limit allowance", Description: "Numeric permission; replace <num> with the percentage allowance for review.submit requests.", AccessType: "security"},
 	{Code: "security.anti-abuse.rate_multiplier.review_submit.1000", Module: "security", Name: "Review submission rate limit allowance: 1000%", Description: "High review submission allowance reserved for trusted internal automation.", AccessType: "security"},
 
+	{Code: "user.diagnostics.read", Module: "user", Name: "Read account diagnostics", Description: "Read private login and registration details for an audited purpose.", AccessType: "security"},
 	{Code: "user.read", Module: "user", Name: "Read users", Description: "Allows reading user accounts and login information.", AccessType: "read"},
 	{Code: "user.write", Module: "user", Name: "Manage users", Description: "Allows modifying user accounts, status and security settings.", AccessType: "write"},
 	{Code: "user.follow.create", Module: "user", Name: "Follow users", Description: "Allows following another user.", AccessType: "write"},
@@ -239,7 +240,7 @@ var administratorSeed = seedUser{
 	Status:   "active",
 	Permissions: []string{
 		"admin.*", "admin.access", "admin.config.read", "admin.config.write",
-		"user.read", "user.write", "permission.read", "permission.write",
+		"user.read", "user.diagnostics.read", "user.write", "permission.read", "permission.write",
 		"creator.create", "creator.edit", "creator.claim", "creator.claim.review", "creator.role.write",
 		"project.editor.apply", "project.editor.review", "project.authorship.manage", "project.team_relation.manage", "team.members.manage", "team.members.review",
 		"activity.read", "economy.read", "economy.write", "economy.balance.write", "economy.checkin", "economy.transfer",

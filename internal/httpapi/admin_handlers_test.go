@@ -93,3 +93,27 @@ func TestPermissionCandidatePriority(t *testing.T) {
 		t.Fatalf("direct user permission did not override role permission: %#v", got)
 	}
 }
+
+func TestRoleTemplateVariableConsistencyAndParents(t *testing.T) {
+	for _, tc := range []struct {
+		role string
+		ok   bool
+	}{
+		{"team.alpha.alpha", true}, {"team.alpha.beta", false}, {"team.alpha.", false},
+	} {
+		vars, ok := matchRoleTemplateCode("team.[Project].<project>", tc.role)
+		if ok != tc.ok {
+			t.Fatal(tc, vars)
+		}
+		if !ok {
+			continue
+		}
+		parents := applyRoleVariablesToCodes([]string{"parent.[PROJECT]", "parent.{project}", "group.<Project>"}, vars)
+		if len(parents) != 2 || parents[0] != "parent.alpha" || parents[1] != "group.alpha" || roleTemplateSuffix(vars) != "alpha" {
+			t.Fatal(vars, parents)
+		}
+	}
+	if got := applyRoleVariables("team.[X]", map[string]string{"X": "<Y>", "Y": "wrong"}); got != "team.<Y>" {
+		t.Fatal(got)
+	}
+}

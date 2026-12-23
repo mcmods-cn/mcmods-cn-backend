@@ -25,7 +25,7 @@ func TestAuditFixCMP003AntiAbuseUserStateActivitySharesStateTransaction(t *testi
 		t.Fatal(err)
 	}
 	path := "/api/v1/admin/anti-abuse/users/" + target
-	body := map[string]any{"trustLevel": "restricted", "riskScore": 800, "manuallyTrusted": false}
+	body := map[string]any{"expectedRevision": 0, "trustLevel": "restricted", "riskScore": 800, "manuallyTrusted": false}
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.reviewer], true)
 	before := auditFixRiskStateFacts(t, f)
 	raw := f.require(t, f.reviewer, http.MethodPatch, path, body, 500)
@@ -55,6 +55,13 @@ func TestAuditFixCMP003ReviewSubscriptionActivityAndNotificationIntentAreAtomic(
 	f := newTEST017Fixture(t)
 	proposal := f.submit(t, f.editor, http.MethodPost, "/api/v1/changelogs?targetType=mod&targetId="+f.modCode, test017Snapshot("Subscription transaction fixture"), 201)
 	path := "/api/v1/review-locks/project_changelog/" + proposal.ID + "/subscribe"
+	checkLock := func(locked, subscribed, canSubscribe bool) {
+		state := decodeTEST022Data[reviewLockResponse](t, f.require(t, f.editor, http.MethodGet, path[:len(path)-len("/subscribe")], nil, 200))
+		if state.Locked != locked || state.Subscribed != subscribed || state.CanSubscribe != canSubscribe {
+			t.Fatalf("review lock=%+v", state)
+		}
+	}
+	checkLock(true, false, true)
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 	before := f.facts(t)
 	raw := f.require(t, f.editor, http.MethodPost, path, nil, 500)
@@ -62,6 +69,7 @@ func TestAuditFixCMP003ReviewSubscriptionActivityAndNotificationIntentAreAtomic(
 	f.unchanged(t, before)
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], false)
 	f.require(t, f.editor, http.MethodPost, path, nil, 200)
+	checkLock(true, true, false)
 	if got := auditFixActivityIntentCount(t, f.test013Fixture, f.editor, activity.ActionCreate, activity.ObjectReview); got != 1 {
 		t.Fatalf("first subscription intents=%d", got)
 	}
@@ -74,6 +82,7 @@ func TestAuditFixCMP003ReviewSubscriptionActivityAndNotificationIntentAreAtomic(
 	f.require(t, f.otherEditor, http.MethodPost, path, nil, 403)
 	f.unchanged(t, before)
 	f.review(t, f.denied, proposal, "approved", 200)
+	checkLock(false, false, false)
 	var subscriptions, notified, notifications int
 	if err := f.db.QueryRow(f.ctx, `select (select count(*) from review_completion_subscriptions),(select count(*) from review_completion_subscriptions where notified_at is not null),(select count(*) from nats_outbox where event_type='review.completed')`).Scan(&subscriptions, &notified, &notifications); err != nil || subscriptions != 1 || notified != 1 || notifications != 1 {
 		t.Fatalf("review subscription/notified/notification intents=%d/%d/%d err=%v", subscriptions, notified, notifications, err)

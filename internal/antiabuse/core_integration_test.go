@@ -57,7 +57,7 @@ func TestReplicaPolicyAndTokenFailuresIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	settings.TemporaryBlockMinutes++
-	if _, err = a.SaveSettings(ctx, settings, in.UserID); err != nil {
+	if _, err = a.SaveSettings(ctx, settings, in.UserID, false); err != nil {
 		t.Fatal(err)
 	}
 	if got, e := b.Settings(ctx); e != nil || got.TemporaryBlockMinutes != settings.TemporaryBlockMinutes {

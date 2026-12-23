@@ -33,7 +33,7 @@ func TestSEC004ProductionHandlersDoNotIgnoreSecurityVersionRefreshFailures(t *te
 	for file, required := range map[string][]string{
 		"auth_cache.go":                   {"DeleteShared", "SECURITY_VERSION_REFRESH_FAILED", "security version refresh failed after commit", `"committed": true`},
 		"infrastructure_metrics.go":       {`"securityVersions"`, `"refreshFailures"`},
-		"maintenance_worker.go":           {"worker.server.refreshPermissionVersion(ctx, userID)", "publish expired ban permission version"},
+		"maintenance_worker.go":           {"worker.server.refreshSharedVersionPointer(ctx, querycache.UserPermissionVersionKey(v.ID)", "banPublishFailures.Add(1)", "p.generation=sent.generation", "publish expired ban permission version"},
 		"permission_defaults_handlers.go": {"refreshAuthVersionForIdentity", "refreshPermissionVersion", "requireSecurityVersionRefresh"},
 	} {
 		source, readErr := os.ReadFile(filepath.Clean(file))

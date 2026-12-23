@@ -36,8 +36,12 @@ type aiConfigUpdate struct {
 }
 
 func readAIConfigSetting(ctx context.Context, queryer aiConfigQueryer, encryptionKey string, previous ...string) (aiConfigSetting, error) {
-	setting := aiConfigSetting{config: defaultAIConfig()}
-	err := queryer.QueryRow(ctx, `select value from system_settings where key = 'ai.config'`).Scan(&setting.encrypted)
+	var raw []byte
+	err := queryer.QueryRow(ctx, `select value from system_settings where key = 'ai.config'`).Scan(&raw)
+	return decodeAISetting(raw, err, encryptionKey, previous...)
+}
+func decodeAISetting(encrypted []byte, err error, encryptionKey string, previous ...string) (aiConfigSetting, error) {
+	setting := aiConfigSetting{config: defaultAIConfig(), encrypted: encrypted}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return setting, nil
 	}

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"path"
-	"slices"
 	"strings"
 	"time"
 
@@ -82,13 +81,19 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
-	action := antiAbuseAction(r, comment)
+	policy := antiAbusePolicy(r, comment)
+	action := policy.action
 	if action == "" {
 		next.ServeHTTP(w, r)
 		return
 	}
 	if comment == nil {
-		body, content = inspectAntiAbuseBody(r)
+		var readErr error
+		body, content, readErr = readAntiAbuseContent(r)
+		if readErr != nil {
+			writeError(w, 400, "failed to read request body")
+			return
+		}
 		if body != nil {
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
@@ -100,7 +105,7 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 	input := antiabuse.Evaluation{
 		UserID: claims.Subject, SessionID: claims.SessionID, IP: s.requestClientLocation(r).IP,
 		DeviceID: r.Header.Get("X-Client-ID"), UserAgent: r.UserAgent(), RequestID: r.Header.Get("X-Request-ID"),
-		Action: action, RateScope: antiAbuseRateScope(r), RateLimitPercent: antiAbuseRateLimitPercent(claims, action),
+		Action: action, RateScope: policy.scope, RateLimitPercent: antiAbuseRateLimitPercent(claims, action),
 		ObjectType: antiAbuseObjectType(r), ObjectKey: antiAbuseObjectKey(r), Content: content, ContentClass: contentClass,
 		FormToken: r.Header.Get("X-Anti-Abuse-Form"), Honeypot: r.Header.Get("X-Anti-Abuse-Trap"),
 		ChallengeProof: r.Header.Get("X-Anti-Abuse-Challenge"), IdempotencyKey: submissionKey, Administrator: claimsAllow(claims, "admin.*"),
@@ -206,62 +211,74 @@ func antiAbuseModerationRequired(r *http.Request) bool {
 	return value
 }
 
-func antiAbuseAction(r *http.Request, comment *commentSubmission) string {
+type mutationPolicy struct{ action, scope string }
+
+var versionPolicies = map[string]mutationPolicy{
+	"POST /api/v1/mods/{siteId}/content-versions":               {"review.submit", "mod_content_version_create"},
+	"PUT /api/v1/mods/{siteId}/content-versions/{versionId}":    {"review.submit", "mod_content_version_update"},
+	"DELETE /api/v1/mods/{siteId}/content-versions/{versionId}": {"review.submit", "mod_content_version_delete"},
+}
+var mutationFamilies = map[string]string{
+	"admin": "", "anti-abuse": "", "content-metrics": "", "review-locks": "",
+	"ratings": "reaction.write", "reports": "report.create", "community": "community.submit",
+	"mods": "review.submit", "modpacks": "review.submit", "content-projects": "review.submit", "servers": "review.submit", "blueprints": "review.submit", "skins": "review.submit", "creators": "review.submit", "catalog-editor": "review.submit", "mod-content": "review.submit",
+}
+var mutationSegments = map[string]string{
+	"presence": "", "reaction": "reaction.write", "favorites": "favorite.write", "follow": "follow.write",
+	"uploads": "upload.create", "files": "upload.create", "oss": "upload.create", "reports": "report.create", "change-requests": "review.submit", "submit": "review.submit",
+}
+
+func antiAbusePolicy(r *http.Request, comment *commentSubmission) mutationPolicy {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-		return ""
+		return mutationPolicy{}
 	}
-	requestPath := r.URL.Path
-	for _, excluded := range []string{"/api/v1/anti-abuse/", "/api/v1/admin/", "/api/v1/users/me/drafts", "/content-metrics/", "/presence", "/review-locks/", "/auth/logout"} {
-		if strings.Contains(requestPath, excluded) {
-			return ""
+	if policy, ok := versionPolicies[r.Pattern]; ok {
+		return policy
+	}
+	_, route, registered := strings.Cut(r.Pattern, " ")
+	if !registered {
+		route = r.URL.Path
+	}
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(route, "/api/v1/"), "/"), "/")
+	family := parts[0]
+	action, ok := mutationFamilies[family]
+	if ok && (action == "" || family == "reports") {
+		return mutationPolicy{action: action}
+	}
+	if !ok {
+		action = "write.generic"
+	}
+	if family == "auth" && len(parts) > 1 && parts[1] == "logout" || family == "users" && len(parts) > 2 && parts[1] == "me" && parts[2] == "drafts" {
+		return mutationPolicy{}
+	}
+	// Dispatch through the registered pattern. Direct handler tests may not
+	// pass through ServeMux, in which case match the same version templates.
+	if !registered && family == "mods" && len(parts) >= 3 && parts[2] == "content-versions" {
+		for pattern, policy := range versionPolicies {
+			if strings.HasPrefix(pattern, r.Method+" ") && strings.Count(pattern, "/") == len(parts)+2 {
+				return policy
+			}
 		}
 	}
 	switch {
-	case strings.Contains(requestPath, "/comment-targets/") && strings.HasSuffix(requestPath, "/comments"):
+	case r.Pattern == createCommentRoute || family == "comment-targets" && parts[len(parts)-1] == "comments":
+		action = "comment.create"
 		if comment != nil && comment.err == nil && strings.TrimSpace(comment.request.ParentID) != "" {
-			return "comment.reply"
+			action = "comment.reply"
 		}
-		return "comment.create"
-	case strings.Contains(requestPath, "/comments/") && r.Method == http.MethodPatch:
-		return "comment.edit"
-	case strings.HasPrefix(requestPath, "/api/v1/messages/") && r.Method == http.MethodPost:
-		return "message.send"
-	case strings.Contains(requestPath, "/ratings/") || strings.Contains(requestPath, "/reaction"):
-		return "reaction.write"
-	case strings.Contains(requestPath, "/favorites"):
-		return "favorite.write"
-	case strings.HasSuffix(requestPath, "/follow"):
-		return "follow.write"
-	case strings.Contains(requestPath, "/reports"):
-		return "report.create"
-	case strings.Contains(requestPath, "/uploads") || strings.Contains(requestPath, "/files") || strings.Contains(requestPath, "/oss/"):
-		return "upload.create"
-	case strings.HasPrefix(requestPath, "/api/v1/community/posts"):
-		return "community.submit"
-	case strings.HasPrefix(requestPath, "/api/v1/mods") || strings.HasPrefix(requestPath, "/api/v1/modpacks") ||
-		strings.HasPrefix(requestPath, "/api/v1/content-projects") || strings.HasPrefix(requestPath, "/api/v1/servers") ||
-		strings.HasPrefix(requestPath, "/api/v1/blueprints") || strings.HasPrefix(requestPath, "/api/v1/skins") ||
-		strings.HasPrefix(requestPath, "/api/v1/creators") || strings.HasPrefix(requestPath, "/api/v1/catalog-editor") ||
-		strings.HasPrefix(requestPath, "/api/v1/mod-content") || strings.Contains(requestPath, "/change-requests") || strings.Contains(requestPath, "/submit"):
-		return "review.submit"
+	case family == "comments" && r.Method == http.MethodPatch:
+		action = "comment.edit"
+	case family == "messages" && r.Method == http.MethodPost:
+		action = "message.send"
 	default:
-		return "write.generic"
-	}
-}
-
-func antiAbuseRateScope(r *http.Request) string {
-	requestPath := strings.TrimSuffix(r.URL.Path, "/")
-	if strings.HasPrefix(requestPath, "/api/v1/mods/") && strings.Contains(requestPath, "/content-versions") {
-		switch r.Method {
-		case http.MethodPost:
-			return "mod_content_version_create"
-		case http.MethodPut:
-			return "mod_content_version_update"
-		case http.MethodDelete:
-			return "mod_content_version_delete"
+		for _, segment := range parts[1:] {
+			if match, exists := mutationSegments[segment]; exists {
+				action = match
+				break
+			}
 		}
 	}
-	return ""
+	return mutationPolicy{action: action}
 }
 
 func antiAbuseRateLimitPercent(claims security.Claims, action string) int {
@@ -283,25 +300,20 @@ func antiAbusePermissionAction(action string) string {
 	}, strings.ToLower(strings.TrimSpace(action)))
 }
 
-func inspectAntiAbuseBody(r *http.Request) ([]byte, string) {
+func readAntiAbuseContent(r *http.Request) ([]byte, string, error) {
 	if r.Body == nil || !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") {
-		return nil, ""
+		return nil, "", nil
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONRequestBodyBytes+1))
 	if err != nil {
-		return body, ""
+		return body, "", err
 	}
-	var value any
-	if json.Unmarshal(body, &value) != nil {
-		return body, ""
+	if int64(len(body)) > maxJSONRequestBodyBytes || !json.Valid(body) {
+		return body, "", nil
 	}
-	parts := make([]string, 0, 8)
-	if reference := creatorMutationAvatarReference(r, body); reference != "" {
-		collectCreatorMutationContent(value, reference, &parts)
-	} else {
-		collectContentStrings(value, "", &parts)
-	}
-	return body, strings.Join(parts, "\n")
+	scan := contentProjection{data: body, creator: creatorMutation(r)}
+	parts := scan.value("", 16, true)
+	return body, strings.Join(parts, "\n"), nil
 }
 
 // A role title labels an existing relationship; restoring the same author and
@@ -342,82 +354,13 @@ func creatorTeamRoleMetadataRequest(r *http.Request, body []byte) bool {
 // Only this concrete DTO's top-level public avatar identity distinguishes a
 // real creator image edit from duplicate text. Unknown/nested fields and other
 // endpoints cannot use the same spelling as an anti-abuse nonce.
-func creatorMutationAvatarReference(r *http.Request, body []byte) string {
+func creatorMutation(r *http.Request) bool {
 	creatorWrite := r.Method == http.MethodPost && r.URL.Path == "/api/v1/creators"
 	if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/creators/") {
 		publicID := strings.TrimPrefix(r.URL.Path, "/api/v1/creators/")
 		creatorWrite = validCatalogPublicID(strings.ToLower(publicID))
 	}
-	if !creatorWrite {
-		return ""
-	}
-	var request struct {
-		Kind         string  `json:"kind"`
-		AvatarFileID *string `json:"avatarFileId"`
-	}
-	if json.Unmarshal(body, &request) != nil || request.AvatarFileID == nil {
-		return ""
-	}
-	kind := strings.ToLower(strings.TrimSpace(request.Kind))
-	reference := strings.ToLower(strings.TrimSpace(*request.AvatarFileID))
-	if (kind != "author" && kind != "team") || !validCatalogPublicID(reference) {
-		return ""
-	}
-	return reference
-}
-func collectCreatorMutationContent(value any, reference string, result *[]string) {
-	object, ok := value.(map[string]any)
-	if !ok {
-		collectContentStrings(value, "", result)
-		return
-	}
-	keys := make([]string, 0, len(object))
-	for key := range object {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	included := false
-	for _, key := range keys {
-		if strings.EqualFold(key, "avatarFileId") {
-			if !included && len(*result) < 16 {
-				*result = append(*result, "creator-avatar:"+reference)
-				included = true
-			}
-			continue
-		}
-		collectContentStrings(object[key], strings.ToLower(key), result)
-	}
-}
-
-func collectContentStrings(value any, key string, result *[]string) {
-	if len(*result) >= 16 {
-		return
-	}
-	switch typed := value.(type) {
-	case map[string]any:
-		// JSON object order carries no meaning. A stable traversal also keeps
-		// both fingerprinting and the bounded field selection independent of
-		// Go's randomized map iteration. Arrays retain their original order.
-		keys := make([]string, 0, len(typed))
-		for childKey := range typed {
-			keys = append(keys, childKey)
-		}
-		slices.Sort(keys)
-		for _, childKey := range keys {
-			collectContentStrings(typed[childKey], strings.ToLower(childKey), result)
-		}
-	case []any:
-		for _, child := range typed {
-			collectContentStrings(child, key, result)
-		}
-	case string:
-		for _, allowed := range []string{"body", "bodymarkdown", "content", "message", "title", "summary", "description", "detail", "reason", "name"} {
-			if key == allowed && typed != "" {
-				*result = append(*result, truncateRunes(typed, 20000))
-				return
-			}
-		}
-	}
+	return creatorWrite
 }
 
 func antiAbuseObjectType(r *http.Request) string {

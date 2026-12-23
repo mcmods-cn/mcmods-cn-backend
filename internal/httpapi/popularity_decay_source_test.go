@@ -13,13 +13,18 @@ func TestPopularityDecaySchedulerClaimsOnlyIndexedDueRows(t *testing.T) {
 	}
 	text := string(source)
 	for _, required := range []string{
-		"enqueueTimeDependentStats(ctx, db, true)",
-		"enqueueTimeDependentStats(ctx, db, false)",
+		"enqueueTimeDependentStats(ctx, db)",
+		"on conflict(name) do update set next_at=excluded.next_at where stats_schedules.next_at<=now()",
+		"c.heat_due_at<=now()",
+		"on conflict(comment_id) do nothing",
 		"stats.next_decay_at<=now()",
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("decay scheduler is missing %q", required)
 		}
+	}
+	if strings.Count(text, "enqueueTimeDependentStats(ctx, db)") != 2 {
+		t.Fatal("startup and ticker must both schedule decay")
 	}
 	for _, forbidden := range []string{
 		"exists(select 1 from content_popularity_events_daily",

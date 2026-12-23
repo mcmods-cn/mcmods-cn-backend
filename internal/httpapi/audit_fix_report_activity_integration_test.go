@@ -44,9 +44,9 @@ func TestAuditFixCMP003ReportOwnershipAndResolutionActivityShareWorkflowTransact
 					t.Fatalf("report %s activity=%d prior=%d", operation, count, prior)
 				}
 			}
-			recover(f.reviewer, "claim", nil, activity.ActionClaim)
-			recover(f.denied, "takeover", map[string]string{"reason": "Owned audited takeover"}, activity.ActionCreate)
-			recover(f.denied, "resolve", resolveUnifiedReportRequest{Conclusion: conclusion, Note: "Owned independent decision", DeleteTarget: conclusion == "valid", IdempotencyKey: "audit-report-decision"}, activity.ActionCreate)
+			recover(f.reviewer, "claim", map[string]int{"expectedVersion": 1}, activity.ActionClaim)
+			recover(f.denied, "takeover", map[string]any{"expectedVersion": 2, "reason": "Owned audited takeover"}, activity.ActionCreate)
+			recover(f.denied, "resolve", resolveUnifiedReportRequest{ExpectedVersion: 3, Conclusion: conclusion, Note: "Owned independent decision", DeleteTarget: conclusion == "valid", IdempotencyKey: "audit-report-decision"}, activity.ActionCreate)
 			var modState string
 			if err := f.db.QueryRow(f.ctx, `select review_status from mods where id=$1`, f.modID).Scan(&modState); err != nil {
 				t.Fatal(err)
@@ -54,14 +54,14 @@ func TestAuditFixCMP003ReportOwnershipAndResolutionActivityShareWorkflowTransact
 			if (conclusion == "invalid" && modState != "approved") || (conclusion == "valid" && modState == "approved") {
 				t.Fatalf("actual %s decision target state=%s", conclusion, modState)
 			}
-			recover(f.reviewer, "reopen", map[string]string{"reason": "Owned new evidence", "idempotencyKey": "audit-report-reopen"}, activity.ActionCreate)
+			recover(f.reviewer, "reopen", map[string]any{"expectedVersion": 4, "reason": "Owned new evidence", "idempotencyKey": "audit-report-reopen"}, activity.ActionCreate)
 			var state string
 			var reviews, assignments int
 			if err := f.db.QueryRow(f.ctx, `select status,(select count(*) from report_reviews where report_id=r.id),(select count(*) from report_assignment_events where report_id=r.id) from reports r where public_id=$1`, created.ID).Scan(&state, &reviews, &assignments); err != nil || state != "pending" || reviews != 2 || assignments != 2 {
 				t.Fatalf("report recovered state=%s reviews=%d assignments=%d err=%v", state, reviews, assignments, err)
 			}
 			before := auditFixReportActivityFacts(t, f)
-			f.require(t, f.reviewer, http.MethodPost, path+"/reopen", map[string]string{"reason": "duplicate", "idempotencyKey": "audit-report-reopen"}, 409)
+			f.require(t, f.reviewer, http.MethodPost, path+"/reopen", map[string]any{"expectedVersion": 4, "reason": "duplicate", "idempotencyKey": "audit-report-reopen"}, 409)
 			auditFixRequireProjectFactsUnchanged(t, before, auditFixReportActivityFacts(t, f))
 		})
 	}

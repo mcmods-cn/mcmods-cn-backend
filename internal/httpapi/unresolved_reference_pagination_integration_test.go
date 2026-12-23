@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -123,7 +122,7 @@ create temporary table unresolved_reference_catalog (
 		Origin:    1, SourceRowID: 1001,
 	}
 	pageSQL, pageArgs := buildUnresolvedReferencePageQuery(deepRequest)
-	deepPlan := unresolvedReferenceScalePlan(t, ctx, pool, pageSQL, pageArgs...)
+	deepPlan := paginationScalePlan(t, ctx, pool, pageSQL, pageArgs...)
 	if !strings.Contains(deepPlan, "idx_unresolved_reference_catalog_status_type_page") &&
 		!strings.Contains(deepPlan, "idx_unresolved_reference_catalog_page") ||
 		strings.Contains(deepPlan, "Seq Scan on unresolved_reference_catalog") {
@@ -146,7 +145,7 @@ create temporary table unresolved_reference_catalog (
 			counter.queries.Load()-before, len(searchPage.Items), searchPage.HasMore)
 	}
 	budgetSQL, budgetArgs := buildUnresolvedReferenceSearchBudgetQuery(searchRequest)
-	searchPlan := unresolvedReferenceScalePlan(t, ctx, pool, budgetSQL, budgetArgs...)
+	searchPlan := paginationScalePlan(t, ctx, pool, budgetSQL, budgetArgs...)
 	if !strings.Contains(searchPlan, "idx_unresolved_reference_catalog_raw_prefix") || strings.Contains(searchPlan, "Seq Scan on unresolved_reference_catalog") {
 		t.Fatalf("million-row prefix search lost its raw prefix index:\n%s", searchPlan)
 	}
@@ -227,26 +226,4 @@ create temporary table unresolved_reference_catalog (
 	if len(empty.Items) != 0 || empty.HasMore || empty.NextCursor != "" || empty.Limit != 1 {
 		t.Fatalf("empty cursor page has contradictory facts: %#v", empty)
 	}
-}
-
-func unresolvedReferenceScalePlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, args ...any) string {
-	t.Helper()
-	rows, err := pool.Query(ctx, fmt.Sprintf("explain (analyze,buffers,format text) %s", query), args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err = rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		plan.WriteString(line)
-		plan.WriteByte('\n')
-	}
-	if err = rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return plan.String()
 }

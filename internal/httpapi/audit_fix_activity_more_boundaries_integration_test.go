@@ -66,7 +66,7 @@ func TestAuditFixCMP003AdminBalanceAdjustmentActivityAndLedgerAreAtomic(t *testi
 		t.Fatal(err)
 	}
 	path := "/api/v1/admin/users/" + target + "/balances"
-	request := adminBalanceAdjustmentRequest{CurrencyCode: "diamond", Mode: "adjust", Amount: 30, Reason: "owned atomic activity fixture"}
+	request := adminBalanceAdjustmentRequest{CurrencyCode: "diamond", Mode: "adjust", Amount: new(int64(30)), IdempotencyKey: "adjust-30", Reason: "owned atomic activity fixture"}
 	facts := func() (balance, ledgers int) {
 		t.Helper()
 		if err := f.db.QueryRow(f.ctx, `select coalesce((select balance.balance from user_currency_balances balance join currencies currency on currency.id=balance.currency_id where balance.user_id=$1 and currency.code='diamond'),0),(select count(*) from currency_transactions where user_id=$1)`, f.userIDs[f.denied]).Scan(&balance, &ledgers); err != nil {
@@ -81,23 +81,43 @@ func TestAuditFixCMP003AdminBalanceAdjustmentActivityAndLedgerAreAtomic(t *testi
 		t.Fatalf("failed activity changed balance/ledger=%d/%d", b, l)
 	}
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.reviewer], false)
-	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
+	statuses := runTEST048ConcurrentRequests(t, f.ctx, f.origin.Client(), f.origin.URL, []string{f.reviewer, f.reviewer}, path, `{"currencyCode":"diamond","mode":"adjust","amount":30,"idempotencyKey":"adjust-30","reason":"owned atomic activity fixture"}`)
+	if statuses[0] != 200 || statuses[1] != 200 {
+		t.Fatalf("idempotent concurrent adjustment: %v", statuses)
+	}
 	if b, l := facts(); b != 30 || l != 1 {
 		t.Fatalf("recovered balance/ledger=%d/%d", b, l)
 	}
-	request.Mode = "set" // Preserve the legacy no-op activity semantics, with zero extra money movement.
+	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
+	request.Amount = new(int64(40))
+	f.require(t, f.reviewer, http.MethodPost, path, request, 409)
+	request.Mode, request.IdempotencyKey = "set", "set-30"
+	request.Amount = new(int64(30))
+	request.ExpectedBalance = new(int64(0))
+	f.require(t, f.reviewer, http.MethodPost, path, request, 409)
+	request.ExpectedBalance = request.Amount
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.reviewer], true)
-	raw = f.require(t, f.reviewer, http.MethodPost, path, request, 500)
-	auditFixRequireSpecificActivityError(t, raw, "failed to persist balance activity")
+	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.reviewer], false)
 	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
 	if b, l := facts(); b != 30 || l != 1 {
 		t.Fatalf("set-to-current changed financial facts=%d/%d", b, l)
 	}
 	var intents int
-	if err := f.db.QueryRow(f.ctx, `select count(*) from activity_event_outbox where user_id=$1`, f.userIDs[f.reviewer]).Scan(&intents); err != nil || intents != 2 {
-		t.Fatalf("balance activity intents=%d want2 err=%v", intents, err)
+	if err := f.db.QueryRow(f.ctx, `select count(*) from activity_event_outbox where user_id=$1`, f.userIDs[f.reviewer]).Scan(&intents); err != nil || intents != 1 {
+		t.Fatalf("balance activity intents=%d want1 err=%v", intents, err)
 	}
+	for _, fields := range []map[string]any{{"mode": "set"}, {"mode": "set", "amount": nil}, {"mode": "set", "amount": -1}, {"amount": 0}} {
+		fields["currencyCode"], fields["reason"], fields["expectedBalance"], fields["idempotencyKey"] = "diamond", "explicit zero", 30, "set-zero"
+		f.require(t, f.reviewer, http.MethodPost, path, fields, 400)
+	}
+	request.IdempotencyKey = "set-zero"
+	request.Amount = new(int64(0))
+	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
+	if b, l := facts(); b != 0 || l != 2 {
+		t.Fatalf("zero balance/ledger=%d/%d", b, l)
+	}
+
 }
 
 func TestAuditFixCMP003RatingCreateUpdateDeleteActivityIsAtomic(t *testing.T) {

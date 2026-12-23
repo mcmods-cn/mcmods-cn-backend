@@ -173,7 +173,10 @@ func TestNATSSurvivingReplicaReloadAndFleetExpiryIntegration(t *testing.T) {
 	if !after.DispatchPaused || !after.Connected || after.Generation != before.Generation {
 		t.Fatalf("candidate replaced working generation %+v", after)
 	}
-	fleet := s.natsFleet(ctx, s.natsApplied)
+	fleet, err := s.natsFleet(ctx, s.natsApplied)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if fleet == nil || fleet.Failed != 1 || fleet.Missing != 3 || fleet.Instances[0].Desired == fleet.Instances[0].Applied || fleet.Instances[0].Failure != "candidate_failed" {
 		t.Fatalf("failed fleet %+v", fleet)
 	}
@@ -193,7 +196,10 @@ func TestNATSSurvivingReplicaReloadAndFleetExpiryIntegration(t *testing.T) {
 	if err = s.ReloadNATS(ctx); err != nil {
 		t.Fatal(err)
 	}
-	fleet = s.natsFleet(ctx, s.natsApplied)
+	fleet, err = s.natsFleet(ctx, s.natsApplied)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if fleet == nil || fleet.Applied != 1 || fleet.Failed != 0 || fleet.Pending != 1 || fleet.Missing != 2 || fleet.Instances[0].LastSuccess == nil {
 		t.Fatalf("converged fleet %+v", fleet)
 	}

@@ -325,9 +325,12 @@ func (s *Server) oauthConfig(ctx context.Context) (oauthConfigPayload, error) {
 }
 
 func (s *Server) oauthConfigFromQuery(ctx context.Context, queryer oauthSettingsQueryRower) (storedOAuthConfig, error) {
-	var cfg storedOAuthConfig
 	var raw []byte
 	err := queryer.QueryRow(ctx, `select value from system_settings where key = 'auth.oauth'`).Scan(&raw)
+	return s.decodeOAuthSetting(raw, err)
+}
+func (s *Server) decodeOAuthSetting(raw []byte, err error) (storedOAuthConfig, error) {
+	var cfg storedOAuthConfig
 	if errors.Is(err, pgx.ErrNoRows) {
 		cfg = newStoredOAuthConfig()
 	} else if err != nil {
@@ -336,6 +339,9 @@ func (s *Server) oauthConfigFromQuery(ctx context.Context, queryer oauthSettings
 		if err = s.openSystemSetting(raw, &cfg); err != nil {
 			return storedOAuthConfig{}, fmt.Errorf("%w: %w", errOAuthSettingsUnavailable, err)
 		}
+	}
+	if cfg.Providers == nil {
+		return storedOAuthConfig{}, errOAuthSettingsUnavailable
 	}
 	for provider := range supportedOAuthProviders {
 		if _, ok := cfg.Providers[provider]; !ok {

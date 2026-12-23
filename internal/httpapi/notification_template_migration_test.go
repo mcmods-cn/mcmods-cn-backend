@@ -78,7 +78,7 @@ func TestSystemNotificationMigrationRemovesFixedPersistencePaths(t *testing.T) {
 	checks := map[string][]string{
 		"project_editor_application_handlers.go": {"project_editor_application_approved", "project_editor_application_rejected", "enqueueTemplatedNotificationTx"},
 		"creator_handlers.go":                    {"creator_claim_revoked", "enqueueTemplatedNotificationTx"},
-		"review_lock_handlers.go":                {"review_completed", "enqueueTemplatedNotificationTx"},
+		"review_lock_handlers.go":                {"review_completed", "queue.EnqueueBatchTx"},
 		"governance_handlers.go":                 {"account_banned", "ban_released", "report_resolved_valid", "report_resolved_invalid", "moderation_action"},
 		"notification_worker.go":                 {`renderNotificationTemplate(ctx, tx, event.RecipientID, "new_follower"`, "template_version", "enqueueUserEmailTx"},
 	}

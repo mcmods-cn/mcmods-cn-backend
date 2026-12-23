@@ -35,19 +35,22 @@ type natsJetStreamConfigDTO struct {
 }
 
 type natsConfigResponse struct {
-	Fleet         *NATSFleet              `json:"fleet,omitempty"`
-	Revision      string                  `json:"revision"`
-	Enabled       bool                    `json:"enabled"`
-	URL           string                  `json:"url"`
-	Username      string                  `json:"username"`
-	HasPassword   bool                    `json:"hasPassword"`
-	HasToken      bool                    `json:"hasToken"`
-	SubjectPrefix string                  `json:"subjectPrefix"`
-	Tasks         []config.NATSTaskConfig `json:"tasks"`
-	OutboxEnabled bool                    `json:"outboxEnabled"`
-	Realtime      bool                    `json:"realtime"`
-	JetStream     natsJetStreamConfigDTO  `json:"jetStream"`
-	Status        queue.Status            `json:"status"`
+	FleetStatus    string                  `json:"fleetStatus"`
+	FleetErrorCode string                  `json:"fleetErrorCode,omitempty"`
+	OutboxReadOnly bool                    `json:"outboxReadOnly"`
+	Fleet          *NATSFleet              `json:"fleet,omitempty"`
+	Revision       string                  `json:"revision"`
+	Enabled        bool                    `json:"enabled"`
+	URL            string                  `json:"url"`
+	Username       string                  `json:"username"`
+	HasPassword    bool                    `json:"hasPassword"`
+	HasToken       bool                    `json:"hasToken"`
+	SubjectPrefix  string                  `json:"subjectPrefix"`
+	Tasks          []config.NATSTaskConfig `json:"tasks"`
+	OutboxEnabled  bool                    `json:"outboxEnabled"`
+	Realtime       bool                    `json:"realtime"`
+	JetStream      natsJetStreamConfigDTO  `json:"jetStream"`
+	Status         queue.Status            `json:"status"`
 }
 
 type natsJetStreamUpdateRequest struct {
@@ -100,63 +103,101 @@ func natsConfigRevision(setting database.NATSConfigSetting, key string) (string,
 	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
-func (payload natsConfigUpdateRequest) config(current config.NATSConfig) (config.NATSConfig, error) {
-	if payload.Enabled == nil || payload.URL == nil || payload.Username == nil || payload.SubjectPrefix == nil ||
-		payload.Tasks == nil || payload.Realtime == nil || payload.JetStream == nil ||
-		payload.JetStream.Enabled == nil || payload.JetStream.Stream == nil || payload.JetStream.MaxDeliver == nil ||
-		payload.JetStream.AckWaitSeconds == nil || payload.JetStream.PublishTimeoutSeconds == nil {
-		return config.NATSConfig{}, errors.New("complete NATS configuration is required")
+type natsFieldError struct {
+	Field         string `json:"field"`
+	Reason        string `json:"reason"`
+	Min           int64  `json:"min,omitempty"`
+	Max           int64  `json:"max,omitempty"`
+	ConflictsWith string `json:"conflictsWith,omitempty"`
+	Allowed       []int  `json:"allowed,omitempty"`
+}
+
+func (e *natsFieldError) Error() string { return e.Field + ": " + e.Reason }
+
+func (payload natsConfigUpdateRequest) validate() error {
+	patch := payload.JetStream
+	if patch == nil {
+		return &natsFieldError{Field: "jetStream", Reason: "required"}
+	}
+	for _, field := range []struct {
+		name    string
+		missing bool
+	}{
+		{"enabled", payload.Enabled == nil}, {"url", payload.URL == nil}, {"username", payload.Username == nil}, {"subjectPrefix", payload.SubjectPrefix == nil}, {"tasks", payload.Tasks == nil}, {"realtime", payload.Realtime == nil},
+		{"jetStream.enabled", patch.Enabled == nil}, {"jetStream.stream", patch.Stream == nil}, {"jetStream.maxDeliver", patch.MaxDeliver == nil},
+		{"jetStream.ackWaitSeconds", patch.AckWaitSeconds == nil}, {"jetStream.publishTimeoutSeconds", patch.PublishTimeoutSeconds == nil},
+	} {
+		if field.missing {
+			return &natsFieldError{Field: field.name, Reason: "required"}
+		}
+	}
+	if payload.OutboxEnabled != nil && !*payload.OutboxEnabled {
+		return &natsFieldError{Field: "outboxEnabled", Reason: "read_only"}
 	}
 	if payload.ClearPassword && payload.Password != nil && *payload.Password != "" {
-		return config.NATSConfig{}, errors.New("password cannot be replaced and cleared together")
+		return &natsFieldError{Field: "password", Reason: "conflict", ConflictsWith: "clearPassword"}
 	}
 	if payload.ClearToken && payload.Token != nil && *payload.Token != "" {
-		return config.NATSConfig{}, errors.New("token cannot be replaced and cleared together")
+		return &natsFieldError{Field: "token", Reason: "conflict", ConflictsWith: "clearToken"}
 	}
-	if *payload.JetStream.MaxDeliver < 2 || *payload.JetStream.MaxDeliver > 100 ||
-		*payload.JetStream.AckWaitSeconds < 1 || *payload.JetStream.AckWaitSeconds > 86400 ||
-		*payload.JetStream.PublishTimeoutSeconds < 1 || *payload.JetStream.PublishTimeoutSeconds > 300 {
-		return config.NATSConfig{}, errors.New("JetStream delivery and timeout settings are invalid")
+	if *patch.Enabled && !*payload.Enabled {
+		return &natsFieldError{Field: "jetStream.enabled", Reason: "conflict", ConflictsWith: "enabled"}
 	}
-	if *payload.JetStream.Enabled && !*payload.Enabled {
-		return config.NATSConfig{}, errors.New("NATS must be enabled when JetStream is enabled")
+	for _, limit := range []struct {
+		name            string
+		value, min, max int
+	}{
+		{"maxDeliver", *patch.MaxDeliver, 2, 100}, {"ackWaitSeconds", *patch.AckWaitSeconds, 1, 86400}, {"publishTimeoutSeconds", *patch.PublishTimeoutSeconds, 1, 300},
+	} {
+		if limit.value < limit.min || limit.value > limit.max {
+			return &natsFieldError{Field: "jetStream." + limit.name, Reason: "range", Min: int64(limit.min), Max: int64(limit.max)}
+		}
 	}
-
+	return nil
+}
+func (payload natsConfigUpdateRequest) config(current config.NATSConfig) (config.NATSConfig, error) {
+	if err := payload.validate(); err != nil {
+		return config.NATSConfig{}, err
+	}
 	limits := queue.NormalizeConfig(current).JetStream
 	patch := payload.JetStream
 	if v := patch.Replicas; v != nil {
 		if *v != 1 && *v != 3 {
-			return config.NATSConfig{}, errors.New("replicas must be 1 or 3")
+			return config.NATSConfig{}, &natsFieldError{Field: "jetStream.replicas", Reason: "choice", Allowed: []int{1, 3}}
 		}
 		limits.Replicas = *v
 	}
 	for _, pair := range []struct {
-		in  *int64
-		out *time.Duration
-	}{{patch.MaxAgeSeconds, &limits.MaxAge}, {patch.DeadLetterMaxAgeSeconds, &limits.DeadLetterMaxAge}} {
+		name string
+		in   *int64
+		out  *time.Duration
+	}{{"maxAgeSeconds", patch.MaxAgeSeconds, &limits.MaxAge}, {"deadLetterMaxAgeSeconds", patch.DeadLetterMaxAgeSeconds, &limits.DeadLetterMaxAge}} {
 		if pair.in != nil {
 			if *pair.in < 600 || *pair.in > 31536000 {
-				return config.NATSConfig{}, errors.New("retention must be 600..31536000 seconds")
+				return config.NATSConfig{}, &natsFieldError{Field: "jetStream." + pair.name, Reason: "range", Min: 600, Max: 31536000}
 			}
 			*pair.out = time.Duration(*pair.in) * time.Second
 		}
 	}
 	if v := patch.DeadLetterMaxBytes; v != nil {
 		if *v <= 0 {
-			return config.NATSConfig{}, errors.New("invalid dead letter capacity")
+			return config.NATSConfig{}, &natsFieldError{Field: "jetStream.deadLetterMaxBytes", Reason: "range", Min: 1}
 		}
 		limits.DeadLetterMaxBytes = *v
 	}
 	streamBudget := limits.MaxBytes
 	if v := patch.MaxBytes; v != nil {
-		if *v <= 0 || patch.NewStreamMaxBytes != nil && *patch.NewStreamMaxBytes != *v {
-			return config.NATSConfig{}, errors.New("invalid or conflicting stream capacity")
+		if *v <= 0 {
+			return config.NATSConfig{}, &natsFieldError{Field: "jetStream.maxBytes", Reason: "range", Min: 1}
+		}
+		if patch.NewStreamMaxBytes != nil && *patch.NewStreamMaxBytes != *v {
+			return config.NATSConfig{}, &natsFieldError{Field: "jetStream.maxBytes", Reason: "conflict", ConflictsWith: "jetStream.newStreamMaxBytes"}
 		}
 		streamBudget = *v
 	}
 	if value := payload.JetStream.NewStreamMaxBytes; value != nil {
 		if *value < 1 {
-			return config.NATSConfig{}, errors.New("new stream byte limit must be positive")
+			return config.NATSConfig{}, &natsFieldError{Field: "jetStream.newStreamMaxBytes", Reason: "range", Min: 1}
 		}
 		streamBudget = *value
 	}
@@ -179,7 +220,7 @@ func (payload natsConfigUpdateRequest) config(current config.NATSConfig) (config
 	if err := validateNATSCredentialTarget(current, internalURL, payload); err != nil {
 		return config.NATSConfig{}, err
 	}
-	return config.NATSConfig{
+	return queue.NormalizeConfig(config.NATSConfig{
 		Enabled:       *payload.Enabled,
 		URL:           internalURL,
 		Username:      *payload.Username,
@@ -187,7 +228,6 @@ func (payload natsConfigUpdateRequest) config(current config.NATSConfig) (config
 		Token:         token,
 		SubjectPrefix: *payload.SubjectPrefix,
 		Tasks:         append([]config.NATSTaskConfig(nil), (*payload.Tasks)...),
-		OutboxEnabled: true,
 		Realtime:      *payload.Realtime,
 		JetStream: config.JetStreamConfig{
 			Enabled:           *payload.JetStream.Enabled,
@@ -197,7 +237,7 @@ func (payload natsConfigUpdateRequest) config(current config.NATSConfig) (config
 			AckWait:        time.Duration(*payload.JetStream.AckWaitSeconds) * time.Second,
 			PublishTimeout: time.Duration(*payload.JetStream.PublishTimeoutSeconds) * time.Second,
 		},
-	}, nil
+	}), nil
 }
 
 func validateNATSCredentialTarget(current config.NATSConfig, nextURL string, payload natsConfigUpdateRequest) error {
@@ -304,7 +344,7 @@ func mergeNATSURLCredentialUpdates(current config.NATSConfig, payload natsConfig
 		}
 		address, err := url.Parse(server)
 		if err != nil || address.Hostname() == "" {
-			return "", errors.New("invalid NATS endpoint")
+			return "", &natsFieldError{Field: "url", Reason: "invalid"}
 		}
 		if !unchanged && address.User == nil {
 			previous := byEndpoint[natsCredentialDestination(server)]
@@ -379,7 +419,7 @@ func (s *Server) getNATSConfig(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "NATS_SETTINGS_UNAVAILABLE", "NATS settings are temporarily unavailable", 0, nil)
 		return
 	}
-	view.Fleet = s.natsFleet(r.Context(), view.Revision)
+	s.populateFleet(r.Context(), &view, nil)
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -429,10 +469,12 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "NATS 配置格式不正确")
+		var detail *natsFieldError
+		errors.As(err, &detail)
+		writeAPIError(w, 400, "NATS_CONFIG_INVALID", "NATS 配置格式不正确", 0, detail)
 		return
 	}
-	payload = queue.NormalizeConfig(payload)
+
 	raw, err := s.sealSystemSetting(payload)
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "NATS_SETTINGS_UNAVAILABLE", "NATS settings are temporarily unavailable", 0, nil)
@@ -473,10 +515,10 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 	view := redactNATSConfig(payload, s.natsStatus())
 	view.Revision = encryptedSettingRevision(stored)
 	s.natsApplied = view.Revision
-	s.recordNATS(r.Context(), view.Revision, "")
+	heartbeatErr := s.recordNATS(r.Context(), view.Revision, "")
 	// A missed hint is harmless. Only the database controls activation.
 	_ = s.queue.PublishBroadcast(r.Context(), "config.nats", view.Revision)
-	view.Fleet = s.natsFleet(r.Context(), view.Revision)
+	s.populateFleet(r.Context(), &view, heartbeatErr)
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -573,7 +615,7 @@ func redactNATSConfig(cfg config.NATSConfig, status queue.Status) natsConfigResp
 	return natsConfigResponse{
 		Enabled: cfg.Enabled, URL: queue.RedactURL(cfg.URL), Username: cfg.Username,
 		HasPassword: cfg.Password != "" || urlPassword, HasToken: cfg.Token != "" || urlToken,
-		SubjectPrefix: cfg.SubjectPrefix, Tasks: cfg.Tasks, OutboxEnabled: cfg.OutboxEnabled, Realtime: cfg.Realtime,
+		SubjectPrefix: cfg.SubjectPrefix, Tasks: cfg.Tasks, OutboxReadOnly: true, OutboxEnabled: cfg.OutboxEnabled, Realtime: cfg.Realtime,
 		JetStream: natsJetStreamConfigDTO{Replicas: cfg.JetStream.Replicas, MaxBytes: cfg.JetStream.MaxBytes, MaxAgeSeconds: int64(cfg.JetStream.MaxAge / time.Second), DeadLetterMaxBytes: cfg.JetStream.DeadLetterMaxBytes, DeadLetterMaxAgeSeconds: int64(cfg.JetStream.DeadLetterMaxAge / time.Second),
 			NewStreamMaxBytes: cfg.JetStream.NewStreamMaxBytes, Enabled: cfg.JetStream.Enabled, Stream: cfg.JetStream.Stream, MaxDeliver: cfg.JetStream.MaxDeliver,
 			AckWaitSeconds: int(cfg.JetStream.AckWait / time.Second), PublishTimeoutSeconds: int(cfg.JetStream.PublishTimeout / time.Second),

@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -153,39 +152,17 @@ func TestSiteChangelogPagesStayIndexedAndReachableAtOneMillionRowsIntegration(t 
 	}
 
 	publicDate, publicID := siteChangelogPagePosition(publicDeep)
-	publicPlan := siteChangelogScalePlan(t, ctx, pool, siteChangelogPublicPageSQL,
+	publicPlan := paginationScalePlan(t, ctx, pool, siteChangelogPublicPageSQL,
 		publicDeep.Locale, publicDate, publicID, publicDeep.Limit+1)
 	if !strings.Contains(publicPlan, "idx_site_changelogs_public") || !strings.Contains(publicPlan, "idx_site_changelog_translations_published") ||
 		strings.Contains(publicPlan, "Seq Scan on site_changelogs") || strings.Contains(publicPlan, "Seq Scan on site_changelog_translations") {
 		t.Fatalf("million-row public page lost its keyset index:\n%s", publicPlan)
 	}
 	adminDate, adminID := siteChangelogPagePosition(adminRequest)
-	adminPlan := siteChangelogScalePlan(t, ctx, pool, siteChangelogAdminPageSQL,
+	adminPlan := paginationScalePlan(t, ctx, pool, siteChangelogAdminPageSQL,
 		adminDate, adminID, adminRequest.Limit+1, adminRequest.Locale)
 	if !strings.Contains(adminPlan, "idx_site_changelogs_admin") || strings.Contains(adminPlan, "Seq Scan on site_changelogs") {
 		t.Fatalf("million-row admin page lost its keyset index:\n%s", adminPlan)
 	}
 	t.Logf("public and admin million-row deep pages each used one SQL statement and their keyset indexes")
-}
-
-func siteChangelogScalePlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, args ...any) string {
-	t.Helper()
-	rows, err := pool.Query(ctx, fmt.Sprintf("explain (analyze,buffers,format text) %s", query), args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err = rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		plan.WriteString(line)
-		plan.WriteByte('\n')
-	}
-	if err = rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return plan.String()
 }

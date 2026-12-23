@@ -80,12 +80,16 @@ func TestCleanupAndReviewTargetLookupErrorsIntegration(t *testing.T) {
 		handler               http.HandlerFunc
 		method, body, message string
 	}{
-		{f.server.reviewLock, "GET", "", "failed to load review target"},
-		{f.server.subscribeReviewCompletion, "POST", "", "failed to load review target"},
+		{f.server.reviewLock, "GET", "", "review target is temporarily unavailable"},
+		{f.server.subscribeReviewCompletion, "POST", "", "review target is temporarily unavailable"},
 		{f.server.previewActivityCleanup, "POST", `{"users":["missing01"],"actions":["view"]}`, "failed to resolve activity cleanup filter"},
 	} {
 		w := request(tc.handler, tc.method, tc.body)
-		if w.Code != 500 || !strings.Contains(w.Body.String(), tc.message) || !strings.Contains(w.Body.String(), `"code":"HTTP_500"`) {
+		status, code := 503, `"code":"REVIEW_TARGET_UNAVAILABLE"`
+		if tc.body != "" {
+			status, code = 500, `"code":"HTTP_500"`
+		}
+		if w.Code != status || !strings.Contains(w.Body.String(), tc.message) || !strings.Contains(w.Body.String(), code) {
 			t.Fatalf("failed lookup: %d %s", w.Code, w.Body.String())
 		}
 	}

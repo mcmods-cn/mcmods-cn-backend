@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,7 +17,7 @@ import (
 
 const (
 	contentStatsPollInterval     = 2 * time.Second
-	popularityDecayInterval      = 15 * time.Minute
+	popularityDecayInterval      = 10 * time.Second
 	siteCounterInterval          = time.Minute
 	siteMetricsInterval          = 6 * time.Hour
 	contentStatsBatchSize        = 100
@@ -26,9 +27,16 @@ const (
 const popularityDueStatsEnqueueSQL = `insert into content_stats_refresh_queue(object_route_id,refresh_metrics,refresh_popularity)
 	select stats.object_route_id,false,true from content_popularity_stats stats
 	where stats.next_decay_at<=now()
-	on conflict(object_route_id) do update set refresh_popularity=true,
-		status='pending',attempts=case when content_stats_refresh_queue.status='failed' then 0 else content_stats_refresh_queue.attempts end,
-		available_at=least(content_stats_refresh_queue.available_at,now()),locked_at=null,updated_at=now()`
+ and (select q.object_route_id from content_stats_refresh_queue q where q.object_route_id=stats.object_route_id) is null
+ order by stats.next_decay_at,stats.object_route_id limit 500
+ on conflict(object_route_id) do nothing`
+
+// A due row remains due until a refresh actually succeeds. Concurrent
+// business mutations retain the normal enqueue semantics.
+const commentHeatDueSQL = `insert into comment_heat_refresh_queue(comment_id)
+ select c.id from comments c where c.parent_id is null and c.status='published' and c.heat_due_at<=now()
+ and not exists(select 1 from comment_heat_refresh_queue q where q.comment_id=c.id)
+ order by c.heat_due_at,c.id limit 500 on conflict(comment_id) do nothing`
 
 // A completed queue row can be recreated at attempt one. Match the claiming
 // UPDATE's PostgreSQL row version and lease timestamp until its transaction
@@ -78,7 +86,7 @@ func StartPopularityRefreshScheduler(ctx context.Context, db *pgxpool.Pool) {
 		return
 	}
 	lifecycle.Go(ctx, func() {
-		lifecycle.Run(ctx, func() { enqueueTimeDependentStats(ctx, db, true) })
+		lifecycle.Run(ctx, func() { enqueueTimeDependentStats(ctx, db) })
 		lifecycle.Run(ctx, func() { drainStatsQueues(ctx, db) })
 		lifecycle.Run(ctx, func() { refreshSiteDailyMetrics(ctx, db, true) })
 		lifecycle.Run(ctx, func() { refreshSiteCurrentCounters(ctx, db) })
@@ -97,7 +105,7 @@ func StartPopularityRefreshScheduler(ctx context.Context, db *pgxpool.Pool) {
 			case <-pollTicker.C:
 				lifecycle.Run(ctx, func() { drainStatsQueues(ctx, db) })
 			case <-decayTicker.C:
-				lifecycle.Run(ctx, func() { enqueueTimeDependentStats(ctx, db, false) })
+				lifecycle.Run(ctx, func() { enqueueTimeDependentStats(ctx, db) })
 			case <-siteCounterTicker.C:
 				lifecycle.Run(ctx, func() { refreshSiteCurrentCounters(ctx, db) })
 			case <-siteMetricsTicker.C:
@@ -128,189 +136,200 @@ func refreshSiteDailyMetrics(ctx context.Context, db *pgxpool.Pool, includeToday
 	}
 }
 
+var statsLost, statsNotStarted atomic.Uint64
+
+type statsQueue struct {
+	table, key, flags string
+	timeout           time.Duration
+}
+
+var contentQueue = statsQueue{"content_stats_refresh_queue", "object_route_id", "queue.refresh_metrics,queue.refresh_popularity", 30 * time.Second}
+var heatQueue = statsQueue{"comment_heat_refresh_queue", "comment_id", "false,false", 15 * time.Second}
+
+type statsJob struct {
+	id                  int64
+	metrics, popularity bool
+	statsRefreshClaim
+}
+
 func drainStatsQueues(ctx context.Context, db *pgxpool.Pool) {
-	for batch := 0; batch < 8 && lifecycle.CanClaim(ctx); batch++ {
-		tasks, err := claimContentStatsTasks(ctx, db, contentStatsBatchSize)
-		if err != nil {
-			log.Printf("claim content statistics refresh tasks: %v", err)
-			break
-		}
-		for _, task := range tasks {
-			if err = processContentStatsTask(ctx, db, task); err != nil {
-				log.Printf("refresh content statistics for route %d: %v", task.routeID, err)
+	// The worker executes synchronously. Never start a lease for queued work.
+	content, heat := true, true
+	for i := 0; i < 8*contentStatsBatchSize && (content || heat) && lifecycle.CanClaim(ctx); i++ {
+		if heat && i < 4*contentStatsBatchSize {
+			jobs, err := claimCommentHeatTasks(ctx, db, 1)
+			if err != nil {
+				log.Printf("claim comment heat: %v", err)
 			}
-		}
-		if len(tasks) < contentStatsBatchSize {
-			break
-		}
-	}
-	for batch := 0; batch < 4 && lifecycle.CanClaim(ctx); batch++ {
-		tasks, err := claimCommentHeatTasks(ctx, db, contentStatsBatchSize)
-		if err != nil {
-			log.Printf("claim comment heat refresh tasks: %v", err)
-			break
-		}
-		for _, task := range tasks {
-			if err = processCommentHeatTask(ctx, db, task); err != nil {
-				log.Printf("refresh comment heat for comment %d: %v", task.commentID, err)
+			heat = len(jobs) > 0
+			if heat {
+				if err = processCommentHeatTask(ctx, db, jobs[0]); err != nil {
+					log.Printf("refresh comment %d: %v", jobs[0].commentID, err)
+				}
 			}
+		} else {
+			heat = false
 		}
-		if len(tasks) < contentStatsBatchSize {
-			break
+		if content && lifecycle.CanClaim(ctx) {
+			jobs, err := claimContentStatsTasks(ctx, db, 1)
+			if err != nil {
+				log.Printf("claim content stats: %v", err)
+			}
+			content = len(jobs) > 0
+			if content {
+				if err = processContentStatsTask(ctx, db, jobs[0]); err != nil {
+					log.Printf("refresh route %d: %v", jobs[0].routeID, err)
+				}
+			}
 		}
 	}
 }
 
-func claimContentStatsTasks(ctx context.Context, db *pgxpool.Pool, limit int) ([]contentStatsRefreshTask, error) {
+func (q statsQueue) claim(ctx context.Context, db *pgxpool.Pool, limit int) ([]statsJob, error) {
+	// SQL identifiers and projections come exclusively from the two declarations above.
 	rows, err := db.Query(ctx, `with exhausted as (
-		update content_stats_refresh_queue set status='failed',locked_at=null,
-			last_error=case when last_error='' then 'processing lease expired at retry limit' else last_error end,updated_at=now()
-		where status='processing' and attempts>=$2 and locked_at<now()-`+statsLeaseIntervalSQL+`
-	), candidates as (
-		select object_route_id from content_stats_refresh_queue
-		where (status='pending' and available_at<=now())
-			or (status='processing' and attempts<$2 and locked_at<now()-`+statsLeaseIntervalSQL+`)
-		order by available_at,updated_at,object_route_id
-		for update skip locked limit $1
-	) update content_stats_refresh_queue queue set status='processing',locked_at=now(),attempts=queue.attempts+1,updated_at=now()
-	from candidates where queue.object_route_id=candidates.object_route_id
-	returning queue.object_route_id,queue.refresh_metrics,queue.refresh_popularity,queue.attempts,queue.locked_at,queue.xmin`, limit, popularityRefreshMaxAttempts)
+ update `+q.table+` set status='failed',locked_at=null,last_error=case when last_error='' then 'processing lease expired at retry limit' else last_error end,updated_at=now()
+ where `+q.key+` in (select `+q.key+` from `+q.table+` where status='processing' and attempts>=$2 and locked_at<now()-`+statsLeaseIntervalSQL+` limit 100 for update skip locked)
+ ), candidates as (
+ select `+q.key+` from `+q.table+` where (status='pending' and available_at<=now()) or (status='processing' and attempts<$2 and locked_at<now()-`+statsLeaseIntervalSQL+`)
+ order by available_at,updated_at,`+q.key+` for update skip locked limit $1
+ ) update `+q.table+` queue set status='processing',locked_at=clock_timestamp(),attempts=queue.attempts+1,updated_at=now()
+ from candidates where queue.`+q.key+`=candidates.`+q.key+` returning queue.`+q.key+`,`+q.flags+`,queue.attempts,queue.locked_at,queue.xmin`, limit, popularityRefreshMaxAttempts)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	tasks := make([]contentStatsRefreshTask, 0, limit)
-	for rows.Next() {
-		var task contentStatsRefreshTask
-		if err = rows.Scan(&task.routeID, &task.refreshMetrics, &task.refreshPopularity, &task.attempt, &task.lockedAt, &task.xid); err != nil {
-			return nil, err
-		}
-		tasks = append(tasks, task)
-	}
-	return tasks, rows.Err()
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (statsJob, error) {
+		var job statsJob
+		err := row.Scan(&job.id, &job.metrics, &job.popularity, &job.attempt, &job.lockedAt, &job.xid)
+		return job, err
+	})
 }
-
-func processContentStatsTask(ctx context.Context, db *pgxpool.Pool, task contentStatsRefreshTask) error {
-	taskCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+func claimContentStatsTasks(ctx context.Context, db *pgxpool.Pool, limit int) ([]contentStatsRefreshTask, error) {
+	jobs, err := contentQueue.claim(ctx, db, limit)
+	tasks := make([]contentStatsRefreshTask, len(jobs))
+	for i, j := range jobs {
+		tasks[i] = contentStatsRefreshTask{j.id, j.metrics, j.popularity, j.statsRefreshClaim}
+	}
+	return tasks, err
+}
+func claimCommentHeatTasks(ctx context.Context, db *pgxpool.Pool, limit int) ([]commentHeatRefreshTask, error) {
+	jobs, err := heatQueue.claim(ctx, db, limit)
+	tasks := make([]commentHeatRefreshTask, len(jobs))
+	for i, j := range jobs {
+		tasks[i] = commentHeatRefreshTask{j.id, j.statsRefreshClaim}
+	}
+	return tasks, err
+}
+func (q statsQueue) owned() string { return q.key + `=$1 and ` + currentStatsLeaseSQL }
+func (q statsQueue) run(ctx context.Context, db *pgxpool.Pool, id int64, claim statsRefreshClaim, project func(context.Context, pgx.Tx) error) error {
+	taskCtx, cancel := context.WithTimeout(ctx, q.timeout)
 	defer cancel()
 	err := pgx.BeginFunc(taskCtx, db, func(tx pgx.Tx) error {
+		var ready bool
+		err := tx.QueryRow(taskCtx, `select locked_at+`+statsLeaseIntervalSQL+`>clock_timestamp()+make_interval(secs=>$4) from `+q.table+` where `+q.owned(), id, claim.lockedAt, claim.xid, q.timeout.Seconds()).Scan(&ready)
+		if errors.Is(err, pgx.ErrNoRows) {
+			statsNotStarted.Add(1)
+			return errStatsLeaseLost
+		}
+		if err != nil {
+			return err
+		}
+		if !ready {
+			statsNotStarted.Add(1)
+			return claim.finish(taskCtx, tx, `update `+q.table+` set status='pending',attempts=attempts-1,locked_at=null,updated_at=now() where `+q.owned(), id)
+		}
+		if err = project(taskCtx, tx); err != nil {
+			return err
+		}
+		return claim.finish(taskCtx, tx, `delete from `+q.table+` where `+q.owned(), id)
+	})
+	if errors.Is(err, errStatsLeaseLost) {
+		statsLost.Add(1)
+		log.Printf("statistics lease lost queue=%s id=%d", q.table, id)
+		return nil
+	}
+	return err
+}
+func processContentStatsTask(ctx context.Context, db *pgxpool.Pool, task contentStatsRefreshTask) error {
+	err := contentQueue.run(ctx, db, task.routeID, task.statsRefreshClaim, func(ctx context.Context, tx pgx.Tx) error {
 		if task.refreshMetrics {
-			if _, err := tx.Exec(taskCtx, `select refresh_content_route_metrics($1)`, task.routeID); err != nil {
+			if _, err := tx.Exec(ctx, `select refresh_content_route_metrics($1)`, task.routeID); err != nil {
 				return err
 			}
 		}
 		if task.refreshPopularity {
-			if _, err := tx.Exec(taskCtx, `select refresh_content_popularity($1)`, task.routeID); err != nil {
+			if _, err := tx.Exec(ctx, `select refresh_content_popularity($1)`, task.routeID); err != nil {
 				return err
 			}
 		}
-		return task.finish(taskCtx, tx, `delete from content_stats_refresh_queue
-			where object_route_id=$1 and `+currentStatsLeaseSQL, task.routeID)
-	})
-	if err == nil || errors.Is(err, errStatsLeaseLost) {
 		return nil
-	}
-	return errors.Join(err, retryContentStatsTask(ctx, db, task, err))
-}
-
-func retryContentStatsTask(ctx context.Context, db *pgxpool.Pool, task contentStatsRefreshTask, cause error) error {
-	delaySeconds := 1 << min(task.attempt, 8)
-	_, err := db.Exec(ctx, `update content_stats_refresh_queue set locked_at=null,
-		status=case when attempts>=$6 then 'failed' else 'pending' end,
-		available_at=case when attempts>=$6 then available_at else now()+make_interval(secs=>$4) end,
-		last_error=$5,updated_at=now()
-		where object_route_id=$1 and `+currentStatsLeaseSQL, task.routeID, task.lockedAt, task.xid, delaySeconds,
-		truncateWorkerError(cause), popularityRefreshMaxAttempts)
+	})
 	if err != nil {
-		return fmt.Errorf("persist content statistics retry: %w", err)
+		return errors.Join(err, retryContentStatsTask(ctx, db, task, err))
 	}
 	return nil
 }
-
-func claimCommentHeatTasks(ctx context.Context, db *pgxpool.Pool, limit int) ([]commentHeatRefreshTask, error) {
-	rows, err := db.Query(ctx, `with exhausted as (
-		update comment_heat_refresh_queue set status='failed',locked_at=null,
-			last_error=case when last_error='' then 'processing lease expired at retry limit' else last_error end,updated_at=now()
-		where status='processing' and attempts>=$2 and locked_at<now()-`+statsLeaseIntervalSQL+`
-	), candidates as (
-		select comment_id from comment_heat_refresh_queue
-		where (status='pending' and available_at<=now())
-			or (status='processing' and attempts<$2 and locked_at<now()-`+statsLeaseIntervalSQL+`)
-		order by available_at,updated_at,comment_id
-		for update skip locked limit $1
-	) update comment_heat_refresh_queue queue set status='processing',locked_at=now(),attempts=queue.attempts+1,updated_at=now()
-	from candidates where queue.comment_id=candidates.comment_id
-	returning queue.comment_id,queue.attempts,queue.locked_at,queue.xmin`, limit, popularityRefreshMaxAttempts)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	tasks := make([]commentHeatRefreshTask, 0, limit)
-	for rows.Next() {
-		var task commentHeatRefreshTask
-		if err = rows.Scan(&task.commentID, &task.attempt, &task.lockedAt, &task.xid); err != nil {
-			return nil, err
-		}
-		tasks = append(tasks, task)
-	}
-	return tasks, rows.Err()
-}
-
 func processCommentHeatTask(ctx context.Context, db *pgxpool.Pool, task commentHeatRefreshTask) error {
-	taskCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	err := pgx.BeginFunc(taskCtx, db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(taskCtx, `select refresh_comment_heat($1)`, task.commentID); err != nil {
+	err := heatQueue.run(ctx, db, task.commentID, task.statsRefreshClaim, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `select refresh_comment_heat($1)`, task.commentID); err != nil {
 			return err
 		}
-		return task.finish(taskCtx, tx, `delete from comment_heat_refresh_queue
-			where comment_id=$1 and `+currentStatsLeaseSQL, task.commentID)
+		_, err := tx.Exec(ctx, `update comments set heat_due_at=case when status='published' and greatest(created_at,last_reply_at)>=now()-interval '90 days'
+ then now()+interval '15 minutes' end where id=$1 and parent_id is null`, task.commentID)
+		return err
 	})
-	if err == nil || errors.Is(err, errStatsLeaseLost) {
-		return nil
-	}
-	return errors.Join(err, retryCommentHeatTask(ctx, db, task, err))
-}
-
-func retryCommentHeatTask(ctx context.Context, db *pgxpool.Pool, task commentHeatRefreshTask, cause error) error {
-	delaySeconds := 1 << min(task.attempt, 8)
-	_, err := db.Exec(ctx, `update comment_heat_refresh_queue set locked_at=null,
-		status=case when attempts>=$6 then 'failed' else 'pending' end,
-		available_at=case when attempts>=$6 then available_at else now()+make_interval(secs=>$4) end,
-		last_error=$5,updated_at=now()
-		where comment_id=$1 and `+currentStatsLeaseSQL, task.commentID, task.lockedAt, task.xid, delaySeconds,
-		truncateWorkerError(cause), popularityRefreshMaxAttempts)
 	if err != nil {
-		return fmt.Errorf("persist comment heat retry: %w", err)
+		return errors.Join(err, retryCommentHeatTask(ctx, db, task, err))
 	}
 	return nil
 }
-
-func enqueueTimeDependentStats(ctx context.Context, db *pgxpool.Pool, includeMissing bool) {
-	refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+func retryContentStatsTask(ctx context.Context, db *pgxpool.Pool, task contentStatsRefreshTask, cause error) error {
+	return contentQueue.retry(ctx, db, task.routeID, task.statsRefreshClaim, cause)
+}
+func retryCommentHeatTask(ctx context.Context, db *pgxpool.Pool, task commentHeatRefreshTask, cause error) error {
+	return heatQueue.retry(ctx, db, task.commentID, task.statsRefreshClaim, cause)
+}
+func (q statsQueue) retry(ctx context.Context, db *pgxpool.Pool, id int64, claim statsRefreshClaim, cause error) error {
+	tag, err := db.Exec(ctx, `update `+q.table+` set locked_at=null,status=case when attempts>=$6 then 'failed' else 'pending' end,
+ available_at=case when attempts>=$6 then available_at else now()+make_interval(secs=>$4) end,last_error=$5,updated_at=now()
+ where `+q.owned(), id, claim.lockedAt, claim.xid, 1<<min(claim.attempt, 8), truncateWorkerError(cause), popularityRefreshMaxAttempts)
+	if err != nil {
+		return fmt.Errorf("persist %s retry: %w", q.table, err)
+	}
+	if tag.RowsAffected() == 0 {
+		statsLost.Add(1)
+	}
+	return nil
+}
+func enqueueTimeDependentStats(ctx context.Context, db *pgxpool.Pool) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if includeMissing {
-		if _, err := db.Exec(refreshCtx, `insert into content_stats_refresh_queue(object_route_id,refresh_metrics,refresh_popularity)
-			select route.id,true,true from public_routes route
-			left join content_popularity_stats stats on stats.object_route_id=route.id
-			where route.entity_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon','minecraft_server')
-			and stats.object_route_id is null
-			on conflict(object_route_id) do update set refresh_metrics=true,refresh_popularity=true,
-			status='pending',attempts=case when content_stats_refresh_queue.status='failed' then 0 else content_stats_refresh_queue.attempts end,
-			available_at=least(content_stats_refresh_queue.available_at,now()),locked_at=null,updated_at=now()`); err != nil {
-			log.Printf("enqueue missing project statistics: %v", err)
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `insert into stats_schedules(name,next_at) values('decay',now()+interval '9 seconds')
+ on conflict(name) do update set next_at=excluded.next_at where stats_schedules.next_at<=now()`)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
 		}
-	}
-	if _, err := db.Exec(refreshCtx, popularityDueStatsEnqueueSQL); err != nil {
-		log.Printf("enqueue due time-dependent project statistics: %v", err)
-	}
-	if _, err := db.Exec(refreshCtx, `insert into comment_heat_refresh_queue(comment_id)
-		select comment.id from comments comment where comment.parent_id is null and comment.status='published'
-		and (comment.created_at>=now()-interval '90 days' or comment.last_reply_at>=now()-interval '90 days')
-		on conflict(comment_id) do update set available_at=least(comment_heat_refresh_queue.available_at,now()),
-			status='pending',attempts=case when comment_heat_refresh_queue.status='failed' then 0 else comment_heat_refresh_queue.attempts end,
-			locked_at=null,updated_at=now()`); err != nil {
-		log.Printf("enqueue time-dependent comment heat: %v", err)
+		if _, err = tx.Exec(ctx, popularityDueStatsEnqueueSQL); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, commentHeatDueSQL); err != nil {
+			return err
+		}
+		tag, err = tx.Exec(ctx, `insert into stats_schedules(name,next_at) values('missing',now()+interval '15 minutes')
+ on conflict(name) do update set next_at=excluded.next_at where stats_schedules.next_at<=now()`)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		_, err = tx.Exec(ctx, `insert into content_stats_refresh_queue(object_route_id,refresh_metrics,refresh_popularity)
+ select route.id,true,true from public_routes route left join content_popularity_stats stats on stats.object_route_id=route.id
+ where route.entity_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon','minecraft_server')
+ and stats.object_route_id is null and not exists(select 1 from content_stats_refresh_queue q where q.object_route_id=route.id)
+ order by route.id limit 500 on conflict(object_route_id) do nothing`)
+		return err
+	})
+	if err != nil {
+		log.Printf("schedule due statistics: %v", err)
 	}
 }
 

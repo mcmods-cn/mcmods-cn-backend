@@ -58,7 +58,7 @@ func (admin *auditT002ScopeGuardAdmin) Exec(_ context.Context, statement string,
 var auditT002ScopeTestScope = auditT002DatabaseScope{Prefix: "audit_t002_httpapi_"}
 
 func auditT002ScopeGuardIdentity(scope auditT002DatabaseScope) auditT002DatabaseIdentity {
-	return auditT002DatabaseIdentity{Name: scope.Prefix + "1234567890", OID: 12345, Owner: "owned_test_role", Marker: scope.markerPrefix() + strings.Repeat("a", 32)}
+	return auditT002DatabaseIdentity{Name: scope.Prefix + "1234567890", OID: 12345, Owner: "owned_test_role", Marker: scope.MarkerPrefix() + strings.Repeat("a", 32)}
 }
 
 func TestAuditT002DatabaseCleanupIdentityMismatchHasZeroDropAndNoTermination(t *testing.T) {
@@ -82,7 +82,7 @@ func assertOwnedDatabaseRejectsWrongIdentity(t *testing.T, scope auditT002Databa
 			case "owner":
 				admin.identity.Owner = "another_task_owned_role"
 			case "nonce":
-				admin.identity.Marker = scope.markerPrefix() + strings.Repeat("b", 32)
+				admin.identity.Marker = scope.MarkerPrefix() + strings.Repeat("b", 32)
 			case "missing":
 				admin.exists = false
 			case "query-failure":
@@ -249,9 +249,9 @@ func assertOwnedDatabaseCleanupIntegration(t *testing.T, scope auditT002Database
 			case "owner":
 				wrong.Owner += "_mismatch"
 			case "nonce":
-				wrong.Marker = scope.markerPrefix() + strings.Repeat("0", 32)
+				wrong.Marker = scope.MarkerPrefix() + strings.Repeat("0", 32)
 				if wrong.Marker == identity.Marker {
-					wrong.Marker = scope.markerPrefix() + strings.Repeat("1", 32)
+					wrong.Marker = scope.MarkerPrefix() + strings.Repeat("1", 32)
 				}
 			}
 			admin.sql = nil

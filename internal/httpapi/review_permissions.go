@@ -199,18 +199,18 @@ func canReviewContentSubmission(
 	aggregateKey string,
 	snapshotRaw []byte,
 	metadataRaw []byte,
-) bool {
+) (bool, error) {
 	if canReviewAllContent(claims) {
-		return true
+		return true, nil
 	}
 	switch aggregateType {
 	case modpackAggregate, simpleProjectAggregate, projectChangelogAggregate, "catalog_resource",
 		modContentAggregateVersion, modContentAggregateTemplate, modContentAggregateSection, modContentAggregateResource:
 	default:
-		return false
+		return false, nil
 	}
-	projectID := reviewProjectID(ctx, query, entityType, entityID, aggregateType, aggregateKey, snapshotRaw, metadataRaw)
-	return projectID != "" && canReviewProjectSubmission(claims, projectID, submittedBy)
+	projectID, err := reviewProjectID(ctx, query, entityType, entityID, aggregateType, aggregateKey, snapshotRaw, metadataRaw)
+	return err == nil && projectID != "" && canReviewProjectSubmission(claims, projectID, submittedBy), err
 }
 
 func reviewProjectID(
@@ -222,52 +222,68 @@ func reviewProjectID(
 	aggregateKey string,
 	snapshotRaw []byte,
 	metadataRaw []byte,
-) string {
-	entityType = strings.ToLower(strings.TrimSpace(entityType))
-	if projectReviewEntityTypes[entityType] && entityID > 0 {
-		var projectID string
-		if query.QueryRow(ctx, `select public_id from public_routes where entity_type=$1 and internal_id=$2`, entityType, entityID).Scan(&projectID) == nil {
-			return strings.ToLower(strings.TrimSpace(projectID))
+) (string, error) {
+	normalize := func(value string) string { return strings.ToLower(strings.TrimSpace(value)) }
+	lookup := func(sql string, args ...any) (string, error) {
+		var id string
+		err := query.QueryRow(ctx, sql, args...).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
 		}
+		return normalize(id), err
 	}
-
-	aggregateType = strings.ToLower(strings.TrimSpace(aggregateType))
-	switch aggregateType {
+	entityType = normalize(entityType)
+	if projectReviewEntityTypes[entityType] && entityID > 0 {
+		return lookup(`select public_id from public_routes where entity_type=$1 and internal_id=$2`, entityType, entityID)
+	}
+	switch normalize(aggregateType) {
 	case modContentAggregateVersion, modContentAggregateTemplate, modContentAggregateSection, modContentAggregateResource:
 		var snapshot modContentSnapshot
-		if json.Unmarshal(snapshotRaw, &snapshot) == nil {
-			return strings.ToLower(strings.TrimSpace(snapshot.ModPublicID))
+		if err := json.Unmarshal(snapshotRaw, &snapshot); err != nil || normalize(snapshot.ModPublicID) == "" {
+			return "", errReviewSnapshot
 		}
+		return normalize(snapshot.ModPublicID), nil
 	case modpackAggregate, simpleProjectAggregate:
-		return strings.ToLower(strings.TrimSpace(aggregateKey))
+		return normalize(aggregateKey), nil
 	case projectChangelogAggregate:
-		var projectID string
-		_ = query.QueryRow(ctx, `select target.public_id from project_changelogs entry
-			join public_routes target on target.id=entry.object_route_id where entry.public_id=$1`, aggregateKey).Scan(&projectID)
-		return strings.ToLower(strings.TrimSpace(projectID))
+		return lookup(`select target.public_id from project_changelogs entry join public_routes target on target.id=entry.object_route_id where entry.public_id=$1`, aggregateKey)
 	case "catalog_resource":
+		// Only legacy catalog resources stored the parent in change-request metadata.
 		var snapshot modExportEntryContentSnapshot
-		if json.Unmarshal(snapshotRaw, &snapshot) == nil && strings.TrimSpace(snapshot.ModID) != "" {
-			return strings.ToLower(strings.TrimSpace(snapshot.ModID))
+		if err := json.Unmarshal(snapshotRaw, &snapshot); err != nil || strings.TrimSpace(string(snapshotRaw)) == "null" {
+			return "", errReviewSnapshot
+		}
+		if id := normalize(snapshot.ModID); id != "" {
+			return id, nil
+		}
+		var metadata struct {
+			ModID  string `json:"modId"`
+			SiteID string `json:"siteId"`
+		}
+		if err := json.Unmarshal(metadataRaw, &metadata); err != nil {
+			return "", errReviewSnapshot
+		}
+		if id := normalize(metadata.ModID); id != "" {
+			return id, nil
+		}
+		if slug := normalize(metadata.SiteID); slug != "" {
+			return lookup(`select project_code from mods where slug=$1`, slug)
 		}
 	}
+	return "", nil
+}
 
-	var metadata struct {
-		ModID  string `json:"modId"`
-		SiteID string `json:"siteId"`
+var errReviewSnapshot = errors.New("invalid review target snapshot")
+
+func writeReviewLookupError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		writeError(w, 404, "review target not found")
+	case errors.Is(err, errReviewSnapshot):
+		writeAPIError(w, 503, "REVIEW_SNAPSHOT_INVALID", "review snapshot is invalid", 0, nil)
+	default:
+		writeAPIError(w, 503, "REVIEW_TARGET_UNAVAILABLE", "review target is temporarily unavailable", 0, nil)
 	}
-	if json.Unmarshal(metadataRaw, &metadata) == nil {
-		if projectID := strings.ToLower(strings.TrimSpace(metadata.ModID)); projectID != "" {
-			return projectID
-		}
-		if siteID := strings.ToLower(strings.TrimSpace(metadata.SiteID)); siteID != "" {
-			var projectID string
-			if query.QueryRow(ctx, `select project_code from mods where slug=$1`, siteID).Scan(&projectID) == nil {
-				return strings.ToLower(strings.TrimSpace(projectID))
-			}
-		}
-	}
-	return ""
 }
 
 var projectReviewEntityTypes = stringSet(

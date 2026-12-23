@@ -818,11 +818,11 @@ func (s *Service) insertEvent(ctx context.Context, input Evaluation, decision De
 	defer cancel()
 	var id int64
 	err := s.db.QueryRow(timeout, `insert into anti_abuse_events(user_id,action,object_type,object_key,outcome,risk_score,rule_codes,
-		ip_hash,subnet_hash,device_hash,session_hash,crawler_class,content_hash,request_id,metadata)
-		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'{}'::jsonb) returning id`, nullableID(input.UserID), input.Action,
+		ip_hash,subnet_hash,device_hash,session_hash,crawler_class,content_hash,request_id,metadata,decision_source)
+		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'{}'::jsonb,nullif($15,'')) returning id`, nullableID(input.UserID), input.Action,
 		truncate(input.ObjectType, 80), ObjectKey(input.ObjectKey), decision.Outcome, decision.RiskScore, decision.Rules,
 		s.privateHash("ip", input.IP), s.privateHash("subnet", subnetForIP(input.IP)), s.privateHash("device", input.DeviceID),
-		s.privateHash("session", input.SessionID), crawler, decision.fingerprint.auditHash, truncate(input.RequestID, 128)).Scan(&id)
+		s.privateHash("session", input.SessionID), crawler, decision.fingerprint.auditHash, truncate(input.RequestID, 128), decision.restrictionSource).Scan(&id)
 	return id, err
 }
 
@@ -923,7 +923,7 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	}
 	raw, err := s.cache.GetOrLoad(ctx, key, func(loadCtx context.Context) ([]byte, error) {
 		var stored []byte
-		err := s.db.QueryRow(loadCtx, `select value from system_settings where key=$1`, settingsKey).Scan(&stored)
+		err := s.db.QueryRow(loadCtx, `select value||jsonb_build_object('revision',revision) from system_settings where key=$1`, settingsKey).Scan(&stored)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return json.Marshal(defaults)
 		}
@@ -1001,18 +1001,52 @@ func ValidateSettings(value Settings) error {
 	return nil
 }
 
-func (s *Service) SaveSettings(ctx context.Context, settings Settings, actorID int64) (Settings, error) {
+var ErrSettingsConflict = errors.New("anti-abuse settings changed")
+
+func (s *Service) SaveSettings(ctx context.Context, settings Settings, actorID int64, reset bool) (Settings, error) {
 	if err := ValidateSettings(settings); err != nil {
 		return settings, err
 	}
 	settings = NormalizeSettings(settings)
-	raw, err := json.Marshal(settings)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return settings, err
 	}
-	_, err = s.db.Exec(ctx, `insert into system_settings(key,value,updated_by,updated_at) values($1,$2::jsonb,$3,now())
-		on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`, settingsKey, raw, actorID)
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1,0))`, settingsKey); err != nil {
+		return settings, err
+	}
+	before := DefaultSettings()
+	var raw []byte
+	var version int64
+	err = tx.QueryRow(ctx, `select value,revision from system_settings where key=$1 for update`, settingsKey).Scan(&raw, &version)
 	if err == nil {
+		if err = json.Unmarshal(raw, &before); err != nil {
+			return settings, err
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return settings, err
+	}
+	before.Revision = version
+	if settings.Revision != version {
+		return before, ErrSettingsConflict
+	}
+	action, method := "update_anti_abuse_config", "PUT"
+	if reset {
+		action, method = "reset_anti_abuse_config", "POST"
+		settings = DefaultSettings()
+	}
+	settings.Revision = version + 1
+	_, err = tx.Exec(ctx, `insert into system_settings(key,value,updated_by) values($1,$2,$3)
+ on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()`, settingsKey, settings, actorID)
+	if err != nil {
+		return settings, err
+	}
+	if _, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,method,path,status,payload)
+ values('admin_operation','warn',$1,$2,$3,$4,$5,200,jsonb_build_object('before',$6::jsonb,'after',$7::jsonb))`, actorID, action, settingsKey, method, "/api/v1/admin/anti-abuse/config"+map[bool]string{true: "/reset"}[reset], before, settings); err != nil {
+		return settings, err
+	}
+	if err = tx.Commit(ctx); err == nil {
 		s.cache.Delete(ctx, settingsCacheKey)
 	}
 	return settings, err
