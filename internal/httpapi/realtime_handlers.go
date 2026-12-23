@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -58,25 +59,30 @@ type realtimeHub struct {
 	drain    context.Context
 	stop     context.CancelFunc
 	mu       sync.RWMutex
-	users    map[int64]map[chan realtimeEvent]struct{}
+	users    map[int64]map[chan realtimeEvent]*atomic.Bool
 	rejected atomic.Uint64
 	dropped  atomic.Uint64
 }
 
 func newRealtimeHub() *realtimeHub {
 	drain, stop := context.WithCancel(context.Background())
-	return &realtimeHub{drain: drain, stop: stop, users: make(map[int64]map[chan realtimeEvent]struct{})}
+	return &realtimeHub{drain: drain, stop: stop, users: make(map[int64]map[chan realtimeEvent]*atomic.Bool)}
 }
 
 func (hub *realtimeHub) subscribe(userID int64) (<-chan realtimeEvent, func()) {
+	events, _, closeStream := hub.subscribeStream(userID)
+	return events, closeStream
+}
+func (hub *realtimeHub) subscribeStream(userID int64) (<-chan realtimeEvent, *atomic.Bool, func()) {
+	overflow := new(atomic.Bool)
 	channel := make(chan realtimeEvent, 32)
 	hub.mu.Lock()
 	if hub.users[userID] == nil {
-		hub.users[userID] = make(map[chan realtimeEvent]struct{})
+		hub.users[userID] = make(map[chan realtimeEvent]*atomic.Bool)
 	}
-	hub.users[userID][channel] = struct{}{}
+	hub.users[userID][channel] = overflow
 	hub.mu.Unlock()
-	return channel, func() {
+	return channel, overflow, func() {
 		hub.mu.Lock()
 		delete(hub.users[userID], channel)
 		if len(hub.users[userID]) == 0 {
@@ -92,10 +98,11 @@ func (hub *realtimeHub) publish(userID int64, event realtimeEvent) {
 	}
 	hub.mu.RLock()
 	defer hub.mu.RUnlock()
-	for channel := range hub.users[userID] {
+	for channel, overflow := range hub.users[userID] {
 		select {
 		case channel <- event:
 		default:
+			overflow.Store(true)
 			hub.dropped.Add(1)
 		}
 	}
@@ -205,7 +212,7 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-	channel, unsubscribe := s.realtime.subscribe(claims.Subject)
+	channel, overflow, unsubscribe := s.realtime.subscribeStream(claims.Subject)
 	defer unsubscribe()
 	// The ordinary HTTP server limits an entire response to 30 seconds.
 	// Bound each frame separately so waiting between frames consumes no write budget.
@@ -231,6 +238,8 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	heartbeat := time.NewTicker(20 * time.Second)
 	defer heartbeat.Stop()
+	renewal := time.NewTimer(realtimeRenewInterval())
+	defer renewal.Stop()
 	remaining := min(maxRealtimeConnectionLifetime, time.Until(time.Unix(claims.ExpiresAt, 0)))
 	if remaining <= 0 {
 		return
@@ -245,27 +254,77 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-lifetime.C:
 			return
-		case <-heartbeat.C:
-			if !s.realtimeSessionValid(r.Context(), claims, true) || !lease.Refresh(r.Context()) || !coordinator.Refresh(r.Context(), lease.ID()) {
+		case <-renewal.C:
+			if !coordinator.Refresh(r.Context(), lease.ID()) {
 				return
 			}
-			if err := writeFrame(": heartbeat\n\n"); err != nil {
+			renewal.Reset(realtimeRenewInterval())
+		case <-heartbeat.C:
+			if !s.realtimeSessionValid(r.Context(), claims, true) || !lease.Refresh(r.Context()) {
+				return
+			}
+			frame := ": heartbeat\n\n"
+			if overflow.Swap(false) {
+				frame += realtimeResyncFrame
+			}
+			if err := writeFrame("%s", frame); err != nil {
 				return
 			}
 		case event := <-channel:
-			if !s.realtimeSessionValid(r.Context(), claims, false) {
-				return
-			}
-			raw, err := json.Marshal(event.Data)
-			if err != nil {
-				s.realtime.dropped.Add(1)
+			frames := s.realtime.collectFrames(event, channel, overflow)
+			if frames == "" {
 				continue
 			}
-			if err = writeFrame("id: %s\nevent: %s\ndata: %s\n\n", event.ID, event.Type, raw); err != nil {
+			// Validate after collecting, immediately before this single flush.
+			if !s.realtimeSessionValid(r.Context(), claims, true) || writeFrame("%s", frames) != nil {
 				return
 			}
 		}
 	}
+}
+
+const realtimeResyncFrame = "event: sync.required\ndata: {}\n\n"
+
+func realtimeRenewInterval() time.Duration {
+	return realtimeLeaseTTL/2 + rand.N(5*time.Second)
+}
+
+// Keep distinct messages and preserve order. Identical refresh hints in this
+// bounded window need only one frame and one live session check.
+func (hub *realtimeHub) collectFrames(first realtimeEvent, events <-chan realtimeEvent, overflow *atomic.Bool) string {
+	window := time.NewTimer(3 * time.Millisecond)
+	defer window.Stop()
+	var frames strings.Builder
+	seen := make(map[string]bool)
+	event := first
+batch:
+	for i := 0; i < 32; i++ {
+		raw, err := json.Marshal(event.Data)
+		if err != nil || strings.ContainsAny(event.ID+event.Type, "\r\n") {
+			hub.dropped.Add(1)
+		} else {
+			hint := event.Type == "notification.created" || event.Type == "notification.changed" || event.Type == "unread.changed"
+			key := event.Type + "\x00" + string(raw)
+			if !hint || !seen[key] {
+				fmt.Fprintf(&frames, "id: %s\nevent: %s\ndata: %s\n\n", event.ID, event.Type, raw)
+				if hint {
+					seen[key] = true
+				}
+			}
+		}
+		if i == 31 {
+			break
+		}
+		select {
+		case event = <-events:
+		case <-window.C:
+			break batch
+		}
+	}
+	if overflow.Swap(false) {
+		frames.WriteString(realtimeResyncFrame)
+	}
+	return frames.String()
 }
 
 // Events and heartbeats compare the live session with its account. Heartbeats
@@ -293,8 +352,27 @@ func (s *Server) publishRealtimeUser(userID int64, eventType string, data any) {
 	}
 	event := realtimeEvent{ID: broadcastID, Type: eventType, Data: data, Origin: s.realtimeOriginID()}
 	s.realtime.publish(userID, event)
-	if s.queue != nil {
-		_ = s.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), event)
+	publishUserBroadcast(s.queue, userID, event)
+}
+
+var broadcastDisabled, broadcastTimedOut, broadcastFailed atomic.Uint64
+
+func publishUserBroadcast(client *queue.Client, userID int64, event realtimeEvent) {
+	if client == nil {
+		broadcastDisabled.Add(1)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	err := client.PublishBroadcast(ctx, "user."+strconv.FormatInt(userID, 10), event)
+	switch {
+	case err == nil:
+	case errors.Is(err, context.DeadlineExceeded):
+		broadcastTimedOut.Add(1)
+	case errors.Is(err, queue.ErrTaskDisabled), errors.Is(err, queue.ErrUnavailable) && !client.Status().Realtime:
+		broadcastDisabled.Add(1)
+	default:
+		broadcastFailed.Add(1)
 	}
 }
 

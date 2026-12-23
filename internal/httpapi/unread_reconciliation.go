@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -55,17 +57,25 @@ func reconcileUnreadUsers(ctx context.Context, db *pgxpool.Pool, cache *querycac
 		return 0, 0, err
 	}
 	processed, drifts := 0, 0
-	for _, item := range items {
-		drifted, reconcileErr := cache.ReconcileUnread(ctx, item.UserID, item.Summary)
-		if reconcileErr != nil {
-			return processed, drifts, reconcileErr
+	for _, result := range reconcileUnreadItems(ctx, cache, items) {
+		if result.Err != nil {
+			err = errors.Join(err, result.Err)
+			continue
 		}
 		processed++
-		if drifted {
+		if result.Drifted {
 			drifts++
 		}
 	}
-	return processed, drifts, nil
+	return processed, drifts, err
+}
+
+func reconcileUnreadItems(ctx context.Context, cache *querycache.Cache, items []unreadTruthItem) map[int64]querycache.UnreadReconciliation {
+	facts := make(map[int64]querycache.UnreadSummary, len(items))
+	for _, item := range items {
+		facts[item.UserID] = item.Summary
+	}
+	return cache.ReconcileUnreadBatch(ctx, facts)
 }
 
 func (s *Server) adminReconcileUnread(w http.ResponseWriter, r *http.Request) {
@@ -73,6 +83,9 @@ func (s *Server) adminReconcileUnread(w http.ResponseWriter, r *http.Request) {
 	if decodeJSON(r, &request) != nil || len(request.UserIDs) == 0 || len(request.UserIDs) > 100 {
 		writeError(w, http.StatusBadRequest, "between one and 100 user IDs are required")
 		return
+	}
+	for i, v := range request.UserIDs {
+		request.UserIDs[i] = strings.ToLower(strings.TrimSpace(v))
 	}
 	rows, err := s.db.Query(r.Context(), `select id from users where public_id=any($1::text[]) order by id`, request.UserIDs)
 	if err != nil {
@@ -101,13 +114,31 @@ func (s *Server) adminReconcileUnread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := make([]map[string]any, 0, len(request.UserIDs))
+	results := reconcileUnreadItems(r.Context(), s.cache, truthItems)
+	byID := make(map[string]unreadTruthItem, len(truthItems))
 	for _, truth := range truthItems {
-		drifted, reconcileErr := s.cache.ReconcileUnread(r.Context(), truth.UserID, truth.Summary)
-		if reconcileErr != nil {
-			writeError(w, http.StatusServiceUnavailable, "failed to reconcile unread cache")
-			return
+		byID[truth.PublicID] = truth
+	}
+	for index, id := range request.UserIDs {
+		truth, found := byID[id]
+		result, executed := results[truth.UserID]
+		state := "found"
+		switch {
+		case !found:
+			state = "missing"
+		case !executed:
+			state = "not_executed"
+		case result.Err != nil:
+			state = "failed"
+		case result.Drifted:
+			state = "drifted"
 		}
-		items = append(items, map[string]any{"userId": truth.PublicID, "drifted": drifted, "notifications": truth.Summary.Notifications, "messages": truth.Summary.Messages})
+		item := map[string]any{"index": index, "userId": id, "status": state, "found": found, "drifted": result.Drifted, "failed": result.Err != nil}
+		if found {
+			item["notifications"] = truth.Summary.Notifications
+			item["messages"] = truth.Summary.Messages
+		}
+		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }

@@ -76,7 +76,16 @@ func TestTaskIntegersPreserveExactWireValues(t *testing.T) {
 		}
 		return nil
 	}
-	if err := input(large, large, large); err != nil {
+	// Keep testing exact integers above 2^53 even when the policy must
+	// subsequently refuse payouts of this size.
+	var high taskPayload
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"rewards":{"experience":%s,"currencies":{"gold":%s}}}`, large, large)), &high); err != nil || fmt.Sprint(high.Rewards["experience"]) != large || fmt.Sprint(high.Rewards["currencies"].(map[string]any)["gold"]) != large {
+		t.Fatal(high, err)
+	}
+	if input("1", large, "1") == nil || input("1", "1", large) == nil {
+		t.Fatal("accepted unpayable rewards")
+	}
+	if err := input(large, "1000000000000", "100000000000000"); err != nil {
 		t.Fatal(err)
 	}
 	for _, invalid := range []string{"1.9", "9223372036854775808", "null", `"8"`, "1e4"} {

@@ -115,7 +115,11 @@ func TestEconomyHandlersUseTransactionalConfigurationInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := string(raw)
+	effects, err := os.ReadFile("shop_item_effects.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(raw) + string(effects)
 	for _, required := range []string{
 		"nextHeatPromotionSequenceTx(r.Context(), tx, routeID)",
 		"validateActiveEconomyCurrencyCodesTx(r.Context(), tx, referencedEconomyCurrencyCodes(payload))",

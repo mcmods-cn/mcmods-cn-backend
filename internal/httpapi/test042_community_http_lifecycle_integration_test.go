@@ -88,7 +88,7 @@ func (f test042Fixture) snapshot(kind, title string) communityPostSnapshot {
 
 func (f test042Fixture) create(t *testing.T, token string, snapshot communityPostSnapshot) test042Mutation {
 	t.Helper()
-	item := decodeTEST022Data[test042Mutation](t, f.require(t, token, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snapshot}, 201))
+	item := decodeTEST022Data[test042Mutation](t, f.require(t, token, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snapshot, IdempotencyKey: newExportID()}, 201))
 	if item.ID == "" || item.RevisionID == "" || item.ChangeRequestID == "" {
 		t.Fatal("actual community creation omitted durable revision identity")
 	}
@@ -291,6 +291,9 @@ func TestTEST042BountyAwardLedgerAndNotificationFailureAreAtomicFullHTTPIntegrat
 			snapshot.BountyCurrency = "test042"
 			snapshot.BountyAmount = 100
 			item := f.create(t, f.editor, snapshot)
+			if _, err := f.db.Exec(f.ctx, "update currencies set transfer_tax_bps=5000 where id=$1", currency); err != nil {
+				t.Fatal(err)
+			}
 			answer := f.comment(t, f.otherEditor, item.ID, "atomic-"+failure)
 			route := "/api/v1/community/posts/" + item.ID + "/answers/" + answer.ID
 			before := f.facts(t)
@@ -301,7 +304,7 @@ func TestTEST042BountyAwardLedgerAndNotificationFailureAreAtomicFullHTTPIntegrat
 					t.Fatal(err)
 				}
 			} else {
-				if _, err := f.db.Exec(f.ctx, "alter table nats_outbox add constraint test042_fail_award_notice check(coalesce(payload->>'templateKey','') <> 'question_answer_accepted')"); err != nil {
+				if _, err := f.db.Exec(f.ctx, "alter table nats_outbox add constraint test042_fail_award_notice check(coalesce(payload->>'templateKey','') <> 'question_bounty_awarded')"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -333,7 +336,7 @@ func TestTEST042BountyAwardLedgerAndNotificationFailureAreAtomicFullHTTPIntegrat
 			f.balance(t, f.editor, currency, 900)
 			f.balance(t, f.otherEditor, currency, 1090)
 			var awards, intents int
-			if err := f.db.QueryRow(f.ctx, "select (select count(*) from currency_transactions where reference_key=$1 and transaction_type='question_bounty_award'),(select count(*) from nats_outbox where payload->'data'->>'communityPostId'=$1 and payload->>'templateKey'='question_answer_accepted')", item.ID).Scan(&awards, &intents); err != nil {
+			if err := f.db.QueryRow(f.ctx, "select (select count(*) from currency_transactions where reference_key=$1 and transaction_type='question_bounty_award'),(select count(*) from nats_outbox where payload->'data'->>'communityPostId'=$1 and payload->>'templateKey'='question_bounty_awarded')", item.ID).Scan(&awards, &intents); err != nil {
 				t.Fatal(err)
 			}
 			if awards != 1 || intents != 1 {
@@ -449,7 +452,7 @@ func TestTEST042FullHTTPEditCASLanguageAndPendingReviewConflictPreservePublicati
 		t.Fatal("manual edit review bypassed")
 	}
 	public := f.detail(t, "", item.ID)
-	if public.Title != current.Title || public.SourceLocale != "en-US" {
+	if !public.UpdatedAt.Equal(current.UpdatedAt) || public.Title != current.Title || public.SourceLocale != "en-US" {
 		t.Fatal("pending edit changed current public title/language")
 	}
 	before := f.facts(t)
@@ -459,6 +462,12 @@ func TestTEST042FullHTTPEditCASLanguageAndPendingReviewConflictPreservePublicati
 	public = f.detail(t, "", item.ID)
 	if public.Title != edit.Title || public.SourceLocale != "zh-CN" || public.PublishedRevisionID != pending.RevisionID {
 		t.Fatal("approved edit lost author-selected source language")
+	}
+	edit.Title = "Reject this change"
+	rejected := decodeTEST022Data[test042Mutation](t, f.require(t, f.editor, "PUT", "/api/v1/community/posts/"+item.ID, communityPostMutationRequest{communityPostSnapshot: edit, BaseRevisionID: &public.PublishedRevisionID}, 200))
+	f.review(t, rejected, "rejected")
+	if after := f.detail(t, "", item.ID); !after.UpdatedAt.Equal(public.UpdatedAt) || after.Title != public.Title {
+		t.Fatal("rejecting an edit reordered the public post")
 	}
 }
 
@@ -485,7 +494,7 @@ func TestTEST042ReferencesRevalidateHiddenProjectsForEveryFullHTTPViewerIntegrat
 	if owner.Projects[1].PublicID != f.otherModCode || owner.Projects[1].Unavailable {
 		t.Fatal("actual target owner lost private project reference")
 	}
-	f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snapshot}, 400)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: snapshot}, 400)
 	f.unchanged(t, before)
 	// Publication must revalidate the submitter, not use reviewer visibility as a bypass.
 	if _, err := f.db.Exec(f.ctx, "update mods set review_status='approved' where id=$1", f.otherModID); err != nil {
@@ -532,11 +541,11 @@ func TestTEST042ReferenceAndBodyBudgetsHavePositiveAndNegativeFullHTTPBoundaries
 	long := f.snapshot("tutorial", "Long reference")
 	long.Projects = []communityPostReference{{Type: "mod", Identifier: strings.Repeat("a", 129)}}
 	for _, snapshot := range []communityPostSnapshot{tooManyProjects, tooManyResources, duplicate, long} {
-		f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snapshot}, 400)
+		f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: snapshot}, 400)
 	}
 	oversized := f.snapshot("tutorial", "Over body")
 	oversized.BodyMarkdown = strings.Repeat("a", (1<<20)+1)
-	f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: oversized}, 400)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: oversized}, 400)
 	f.unchanged(t, before)
 	bounded := f.snapshot("tutorial", "Exact body budget")
 	bounded.BodyMarkdown = strings.Repeat("a", 1<<20)
@@ -634,6 +643,14 @@ func TestTEST042TranslationQuotaPermissionConcurrentIdempotencyAndResultFailures
 	before = f.facts(t)
 	f.require(t, f.otherEditor, http.MethodGet, "/api/v1/community/translations/"+uid, nil, 404)
 	f.require(t, f.editor, http.MethodGet, "/api/v1/community/translations/"+uid, nil, 200)
+	shared := decodeTEST022Data[struct {
+		ID      string `json:"taskId"`
+		Charged bool   `json:"countsTowardDailyTokenQuota"`
+	}](t, f.require(t, f.otherEditor, http.MethodPost, route, map[string]any{"targetLocale": "fr-FR"}, 202))
+	if shared.ID != uid || shared.Charged {
+		t.Fatal("shared translation billed twice or lost its identity")
+	}
+	f.require(t, f.otherEditor, http.MethodGet, "/api/v1/community/translations/"+uid, nil, 200)
 	f.unchanged(t, before)
 	if _, err = f.db.Exec(f.ctx, "alter table nats_outbox add constraint test042_fail_translation_intent check(event_type <> 'ai.community_post_translation.requested') not valid"); err != nil {
 		t.Fatal(err)
@@ -667,6 +684,31 @@ func TestTEST042TranslationQuotaPermissionConcurrentIdempotencyAndResultFailures
 	}
 	f.require(t, f.editor, http.MethodPost, route, map[string]any{"targetLocale": "fr-FR"}, 200)
 	f.unchanged(t, before)
+	cfg.Translation.Glossary = "mod = module"
+	sealed, err = f.server.sealSystemSetting(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.db.Exec(f.ctx, `update system_settings set value=$1 where key='ai.config'`, sealed); err != nil {
+		t.Fatal(err)
+	}
+	regenerated := decodeTEST022Data[struct{ TaskID string }](t, f.require(t, f.otherEditor, "POST", route, map[string]any{"targetLocale": "fr-FR"}, 202))
+	if regenerated.TaskID == uid || regenerated.TaskID == "" {
+		t.Fatal("changed glossary reused old result")
+	}
+	var secondID int64
+	var secondPayload []byte
+	if err = f.db.QueryRow(f.ctx, `select id,payload from ai_tasks where task_uid=$1`, regenerated.TaskID).Scan(&secondID, &secondPayload); err != nil {
+		t.Fatal(err)
+	}
+	if err = worker.persistCommunityPostTranslation(f.ctx, secondID, secondPayload, map[string]any{"items": []any{map[string]any{"key": "title", "text": "Titre module"}, map[string]any{"key": "bodyMarkdown", "text": "Corps module"}}}); err != nil {
+		t.Fatal(err)
+	}
+	old := f.require(t, f.otherEditor, "GET", "/api/v1/community/translations/"+uid, nil, 200)
+	latest := f.require(t, f.editor, "POST", route, map[string]any{"targetLocale": "fr-FR"}, 200)
+	if !strings.Contains(string(old), "Titre traduit") || !strings.Contains(string(latest), "Titre module") {
+		t.Fatal(string(old), string(latest))
+	}
 	current := f.detail(t, f.editor, item.ID)
 	edit := f.snapshot("tutorial", "Changed translation source")
 	f.require(t, f.editor, http.MethodPut, "/api/v1/community/posts/"+item.ID, communityPostMutationRequest{communityPostSnapshot: edit, BaseRevisionID: &current.PublishedRevisionID}, 200)
@@ -721,18 +763,18 @@ func TestTEST042HoldDatabaseFailureAndInsufficientBalanceDoNotBecomeClientSucces
 	snapshot.BountyCurrency = "test042"
 	snapshot.BountyAmount = 1001
 	before := f.facts(t)
-	f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snapshot}, 409)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: snapshot}, 409)
 	f.unchanged(t, before)
 	snapshot.BountyAmount = 100
 	snapshot.BountyCurrency = "not_available"
-	f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snapshot}, 400)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: snapshot}, 400)
 	f.unchanged(t, before)
 	snapshot.BountyCurrency = "test042"
 	if _, err := f.db.Exec(f.ctx, "alter table currency_transactions add constraint test042_fail_hold check(transaction_type <> 'question_bounty_hold')"); err != nil {
 		t.Fatal(err)
 	}
 	before = f.facts(t)
-	row := f.parallel(t, f.editor, []test038Operation{{http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snapshot}}})[0]
+	row := f.parallel(t, f.editor, []test038Operation{{http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: snapshot}}})[0]
 	if row.status != 500 || !reflect.DeepEqual(before, f.facts(t)) {
 		t.Fatalf("actual hold ledger failure status=%d factsUnchanged=%v body=%s", row.status, reflect.DeepEqual(before, f.facts(t)), row.raw)
 	}

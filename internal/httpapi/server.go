@@ -80,7 +80,7 @@ func NewServer(ctx context.Context, cfg config.Config, db *pgxpool.Pool, queueCl
 	server.mux = http.NewServeMux()
 	server.trustedProxies = parseTrustedProxyNetworks(cfg.TrustedProxyCIDRs)
 	server.realtime = newRealtimeHub()
-	server.realtimeAdmission = postgresRealtimeLeaseCoordinator{db: db}
+	server.realtimeAdmission = &postgresRealtimeLeaseCoordinator{db: db}
 	server.accessLogs = newDefaultAccessLogIngestor(db)
 	server.antiAbuse = antiabuse.New(ctx, cfg.AntiAbuse, db, server.cache)
 	permissions := server.routes()
@@ -575,6 +575,7 @@ func (s *Server) socialRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/users/{id}/block", s.requireAuth(s.userBlock))
 	s.mux.HandleFunc("GET /api/v1/messages/conversations", s.requireAuth(s.conversations))
 	s.mux.HandleFunc("POST /api/v1/messages/conversations", s.requirePermission("user.message.send", s.startConversation))
+	s.mux.HandleFunc("POST /api/v1/messages/conversations/{id}/read", s.requireAuth(s.acknowledgeMessages))
 	s.mux.HandleFunc("GET /api/v1/messages/conversations/{id}", s.requireAuth(s.conversationMessages))
 	s.mux.HandleFunc("POST /api/v1/messages/conversations/{id}", s.requirePermission("user.message.send", s.sendConversationMessage))
 	s.mux.HandleFunc("PUT /api/v1/messages/conversations/{id}/presence", s.requireAuth(s.updateConversationPresence))

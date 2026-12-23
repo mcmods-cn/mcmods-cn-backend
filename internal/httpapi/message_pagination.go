@@ -253,7 +253,7 @@ func conversationPageSQL(userID int64, request conversationPageRequest) (string,
 		not exists(select 1 from user_blocks block where
 			(block.blocker_id=$1 and block.blocked_id=partner.id) or
 			(block.blocker_id=partner.id and block.blocked_id=$1)),
-		coalesce(last_message.body,''),last_message.created_at,coalesce(unread.unread_count,0),c.updated_at
+		coalesce(left(last_message.body,160),''),last_message.created_at,coalesce(unread.unread_count,0),c.updated_at
 	from selected c
 	join users partner on partner.id=case when c.user_low_id=$1 then c.user_high_id else c.user_low_id end
 	left join direct_messages last_message on last_message.id=c.last_message_id
@@ -305,7 +305,7 @@ func directMessagePageSQL(conversationID, userID int64, request directMessagePag
 		messagePredicate += " and message.id<$3"
 		args = append(args, request.Cursor.ID)
 	} else if request.AfterID != "" {
-		messagePredicate += " and message.id>(select id from direct_messages where public_id=$3 and conversation_id=$1)"
+		messagePredicate += " and message.id>anchor.id"
 		messageOrder = "message.id"
 		args = append(args, request.AfterID)
 	}
@@ -320,6 +320,11 @@ func directMessagePageSQL(conversationID, userID int64, request directMessagePag
 	join users sender on sender.id=recent.sender_id
 	join users recipient on recipient.id=recent.recipient_id
 	order by recent.id`
+	if request.AfterID != "" {
+		// No row means an invalid anchor. A null extension means no new messages.
+		query = `with anchor as (select id from direct_messages where public_id=$3 and conversation_id=$1)
+ select page.* from anchor left join lateral (` + query + `) page on true order by page.id`
+	}
 	return query, args
 }
 
@@ -333,6 +338,10 @@ func (s *Server) loadDirectMessagePage(ctx context.Context, conversationID int64
 	items := make([]directMessageItem, 0, request.Limit+1)
 	for rows.Next() {
 		var item directMessageItem
+		if request.AfterID != "" && rows.RawValues()[0] == nil {
+			rows.Close()
+			return directMessagePage{Items: items}, rows.Err()
+		}
 		item.ConversationID = conversationPublicID
 		if err = rows.Scan(&item.internalID, &item.ID, &item.SenderID, &item.RecipientID, &item.Body, &item.ReadAt, &item.CreatedAt); err != nil {
 			return directMessagePage{}, err
@@ -343,14 +352,7 @@ func (s *Server) loadDirectMessagePage(ctx context.Context, conversationID int64
 		return directMessagePage{}, err
 	}
 	if request.AfterID != "" && len(items) == 0 {
-		var anchorBelongs bool
-		if err = s.db.QueryRow(ctx, `select exists(select 1 from direct_messages where public_id=$1 and conversation_id=$2)`,
-			request.AfterID, conversationID).Scan(&anchorBelongs); err != nil {
-			return directMessagePage{}, err
-		}
-		if !anchorBelongs {
-			return directMessagePage{}, errInvalidDirectMessageAfterAnchor
-		}
+		return directMessagePage{}, errInvalidDirectMessageAfterAnchor
 	}
 	hasMore := len(items) > request.Limit
 	if hasMore {
@@ -358,6 +360,21 @@ func (s *Server) loadDirectMessagePage(ctx context.Context, conversationID int64
 			items = items[1:]
 		} else {
 			items = items[:request.Limit]
+		}
+	}
+	sizes, err := jsonArrayPrefixSizes(items)
+	if err != nil {
+		return directMessagePage{}, err
+	}
+	const budget = maxCatalogResponseBytes - messageMaximumCursorBytes - 128
+	if request.AfterID != "" {
+		n := largestJSONPrefix(sizes, budget)
+		hasMore = hasMore || n < len(items)
+		items = items[:n]
+	} else {
+		for len(items) > 0 && sizes.bytes(len(sizes)-1-len(items), len(sizes)-1) > budget {
+			items = items[1:]
+			hasMore = true
 		}
 	}
 	nextCursor := ""

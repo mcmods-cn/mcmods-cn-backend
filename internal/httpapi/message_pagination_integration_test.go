@@ -173,8 +173,8 @@ func TestDirectMessagePagesStayBoundedAtOneMillionMessagesIntegration(t *testing
 	if err != nil || len(latest.Items) != 0 || latest.HasMore {
 		t.Fatalf("valid latest anchor page=%+v err=%v", latest, err)
 	}
-	if queries := counter.queries.Load(); queries != 2 {
-		t.Fatalf("empty valid incremental page executed %d SQL statements, want page plus anchor validation", queries)
+	if queries := counter.queries.Load(); queries != 1 {
+		t.Fatalf("empty valid incremental page executed %d SQL statements, want exactly one page with anchor validation", queries)
 	}
 	otherConversationRequest, err := parseDirectMessagePageRequest(url.Values{"limit": {"25"}, "after": {"m00050000"}}, 1, 1)
 	if err != nil {
@@ -184,8 +184,8 @@ func TestDirectMessagePagesStayBoundedAtOneMillionMessagesIntegration(t *testing
 	if _, err = server.loadDirectMessagePage(ctx, 1, "c00000001", 1, otherConversationRequest); !errors.Is(err, errInvalidDirectMessageAfterAnchor) {
 		t.Fatalf("cross-conversation anchor error=%v", err)
 	}
-	if queries := counter.queries.Load(); queries != 2 {
-		t.Fatalf("invalid incremental anchor executed %d SQL statements, want page plus anchor validation", queries)
+	if queries := counter.queries.Load(); queries != 1 {
+		t.Fatalf("invalid incremental anchor executed %d SQL statements, want exactly one page with anchor validation", queries)
 	}
 
 	conversationRequest, err := parseConversationPageRequest(url.Values{"limit": {"30"}}, 1)

@@ -391,11 +391,23 @@ func TestWavePublicAndAdminIntegration(t *testing.T) {
              insert into user_inventory(user_id,shop_item_id,quantity) select $1,id,1 from item`, f.userIDs[f.editor]); e != nil {
 				t.Fatal(e)
 			}
-			f.require(t, f.editor, "POST", "/api/v1/users/me/shop/use", map[string]any{"itemCode": "wave-bg", "fileId": id}, 200)
+			const use = "/api/v1/users/me/shop/use"
+			body := map[string]any{"itemCode": "wave-bg", "fileId": id}
+			f.require(t, f.editor, "POST", use, body, 400)
+			body["idempotencyKey"] = newExportID()
+			for range 2 {
+				receipt := decodeTEST022Data[struct {
+					Remaining int
+					Effect    struct{ FileID string }
+				}](t, f.require(t, f.editor, "POST", use, body, 200))
+				if receipt.Effect.FileID != id || receipt.Remaining != 0 {
+					t.Fatal(receipt)
+				}
+			}
 		case 2:
 			snap := (test042Fixture{}).snapshot("discussion", "Cover test")
 			snap.CoverFileID = id
-			f.require(t, f.editor, "POST", "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snap}, 201)
+			f.require(t, f.editor, "POST", "/api/v1/community/posts", communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: snap}, 201)
 			inline(302)
 		}
 		if i == 3 {

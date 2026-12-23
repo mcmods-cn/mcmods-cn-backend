@@ -39,7 +39,7 @@ func TestUnreadReconciliationQueryIntegration(t *testing.T) {
 		create temporary table notification_receipts(notification_id bigint not null,user_id bigint not null,read_at timestamptz,primary key(notification_id,user_id),
             read_revision_xid xid8);
 		create temporary table notification_read_watermarks(user_id bigint primary key,max_notification_id bigint not null,read_at timestamptz not null,
-            visibility_snapshot pg_snapshot);
+            visibility_snapshot pg_snapshot,broadcast_count bigint);
 		create temporary table notification_broadcast_state(singleton boolean primary key,live_count bigint not null,max_notification_id bigint not null);
 		create temporary table direct_messages(id bigint primary key,recipient_id bigint not null,read_at timestamptz);
 		create index idx_direct_messages_recipient_read on direct_messages(recipient_id,read_at);

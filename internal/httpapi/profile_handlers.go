@@ -229,36 +229,32 @@ func (s *Server) followUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "对方没有允许被关注的权限")
 		return
 	}
-	tag, err := tx.Exec(
-		r.Context(),
-		`insert into user_follows (follower_id, followed_id)
-		 values($1,$2)
-		 on conflict do nothing`,
-		claims.Subject,
-		targetID,
-	)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "关注用户失败")
+	var generation string
+	err = tx.QueryRow(r.Context(), `insert into user_follows(follower_id,followed_id) values($1,$2)
+ on conflict do nothing returning generation::text`, claims.Subject, targetID).Scan(&generation)
+	created := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 500, "关注用户失败")
 		return
 	}
-	if tag.RowsAffected() > 0 {
+	if created {
 		if err = enqueueNotificationTaskTx(r.Context(), tx, "user.followed", "user", identity.PublicID, r.Header.Get("X-Request-ID"),
-			notificationEvent{Action: "follow", RecipientID: targetID, ActorID: claims.Subject}); err != nil {
-			writeError(w, http.StatusInternalServerError, "关注通知入队失败")
+			notificationEvent{Action: "follow", RecipientID: targetID, ActorID: claims.Subject, Generation: generation}); err != nil {
+			writeError(w, 500, "关注通知入队失败")
 			return
 		}
-	}
-	if tag.RowsAffected() == 0 {
+		if err = enqueueRequestActivityTx(r, tx); err != nil {
+			writeError(w, 500, "failed to persist user activity")
+			return
+		}
+	} else {
 		skipRequestActivity(r)
-	} else if err = enqueueRequestActivityTx(r, tx); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist user activity")
-		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "关注用户失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"following": true, "created": tag.RowsAffected() > 0})
+	writeJSON(w, http.StatusOK, map[string]any{"following": true, "created": created})
 }
 
 func (s *Server) unfollowUser(w http.ResponseWriter, r *http.Request) {

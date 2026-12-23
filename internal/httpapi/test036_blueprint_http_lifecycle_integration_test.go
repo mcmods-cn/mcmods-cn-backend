@@ -451,7 +451,7 @@ func TestTEST036GoldenUploadNormalizeReviewConvertAndDownloadFullHTTPIntegration
 			if err != nil || converted.Size != document.Size || !reflect.DeepEqual(converted.Blocks, document.Blocks) {
 				t.Fatalf("conversion lost bytes: document=%#v err=%v", converted, err)
 			}
-			download := f.require(t, "", http.MethodPost, path+"/variants/"+variantID+"/download", nil, 200)
+			download := f.requireWithKey(t, "", http.MethodPost, path+"/variants/"+variantID+"/download", nil, 200, newExportID())
 			access := decodeTEST022Data[map[string]any](t, download)
 			accessURL, _ := access["url"].(string)
 			if !strings.HasPrefix(accessURL, f.provider.URL+"/") {

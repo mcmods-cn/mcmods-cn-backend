@@ -331,7 +331,7 @@ func auditCMP004DefaultPolicyScenario(t *testing.T, duration time.Duration) audi
 		t.Fatal(err)
 	}
 	snapshot := communityPostSnapshot{Kind: "discussion", Title: "Owned moderation bounty " + f.modCode, SourceLocale: "en-US", BodyMarkdown: "Synthetic public question for comment recovery.", MinecraftVersions: []string{}, Projects: []communityPostReference{}, Resources: []communityPostReference{}, BountyCurrency: "cmp004", BountyAmount: 100}
-	post := decodeTEST022Data[test042Mutation](t, f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{communityPostSnapshot: snapshot}, 201))
+	post := decodeTEST022Data[test042Mutation](t, f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: snapshot}, 201))
 	if post.ReviewStatus == "pending" {
 		f.require(t, f.reviewer, http.MethodPatch, "/api/v1/content-revisions/"+post.RevisionID, map[string]string{"status": "approved", "note": "Independent owned question prerequisite"}, 200)
 	}

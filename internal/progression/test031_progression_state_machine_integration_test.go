@@ -338,3 +338,40 @@ func newTEST031IsolatedDatabase(t *testing.T, ctx context.Context) *pgxpool.Pool
 	}
 	return pool
 }
+
+func TestWave7RewardCapacityAndRetryIntegration(t *testing.T) {
+	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
+		t.Skip("requires isolated PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	pool := newTEST031IsolatedDatabase(t, ctx)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var uid int64
+	if err = tx.QueryRow(ctx, `insert into users(username,email,password_hash) values('reward_test','wallet@example.invalid','unused') returning id`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `insert into user_currency_balances(user_id,currency_id,balance) select $1,id,99999999999999 from currencies where code='diamond'`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `insert into user_experience(user_id,experience,level) values($1,9223372036854775805,0)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = grantCurrency(ctx, tx, uid, "diamond", 30, "task_reward", "task", "123:period"); err != nil {
+			t.Fatal(err)
+		}
+		if err = (&Service{}).grantExperience(ctx, tx, uid, 30, "task_reward", "123:period", map[int64]bool{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pending, paid, exp int64
+	if err = tx.QueryRow(ctx, `select (select sum(remaining) from currency_reward_claims where user_id=$1),
+    (select sum(amount_delta) from currency_transactions where user_id=$1),(select sum(amount) from pending_experience_rewards where user_id=$1)`, uid).Scan(&pending, &paid, &exp); err != nil || pending != 29 || paid != 1 || exp != 30 {
+		t.Fatal(pending, paid, exp, err)
+	}
+}

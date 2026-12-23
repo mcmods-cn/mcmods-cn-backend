@@ -840,11 +840,17 @@ func boundedSearchArraySQL(source string) string {
 	) trimmed where value<>'' group by value order by min(ordinal),value limit $2)`
 }
 
+// Index a single completed translation per locale of the live revision.
+// An earlier glossary task finishing late cannot displace a newer task.
+const currentCommunityTranslationsSQL = `(select distinct on(locale) locale,title,body_markdown
+    from community_post_translations where post_id=post.id and source_revision_id=post.published_revision_id
+    order by locale,ai_task_id desc nulls last) current_translation`
+
 var communityDocumentsSQL = `select post.id,post.kind,` +
 	boundedSearchArraySQL(`select post.title,0 union all
-		select title,row_number() over(order by locale collate "C") from community_post_translations where post_id=post.id`) + `,` +
+		select title,row_number() over(order by locale collate "C") from `+currentCommunityTranslationsSQL) + `,` +
 	boundedSearchArraySQL(`select post.body_markdown,0 union all
-		select body_markdown,row_number() over(order by locale collate "C") from community_post_translations where post_id=post.id`) + `,` +
+		select body_markdown,row_number() over(order by locale collate "C") from `+currentCommunityTranslationsSQL) + `,` +
 	boundedSearchArraySQL(`select value,ordinal from unnest(post.minecraft_versions) with ordinality version(value,ordinal)`) + `,
 	post.review_status,post.status,post.author_id,coalesce(post.published_at,post.created_at),` +
 	boundedSearchArraySQL(`select route.public_id,row_number() over(order by ref.display_order,ref.id)

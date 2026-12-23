@@ -19,7 +19,7 @@ func TestAuditMsgReviewLateCommitSummaryMatchesVisibleRevisionIntegration(t *tes
 			user := f.userIDs[f.editor]
 			event := notificationEvent{Action: "direct", Kind: "review", RecipientID: user, Title: "Audit summary late", Body: "Late commit"}
 			if aggregate {
-				event = notificationEvent{Action: "comment_watch", RecipientID: user, ActorID: f.userIDs[f.otherEditor], Title: "Audit summary watch", Body: "Visible first reply", Data: map[string]any{"watchId": "audit-msg-review-watch", "replyCount": 1}}
+				event = notificationEvent{Action: "comment_watch", RecipientID: user, ActorID: f.userIDs[f.otherEditor], Title: "Audit summary watch", Body: "Visible first reply", Data: map[string]any{"watchId": int64(9007199254741099), "replyCount": 1}}
 				if err := auditDeliver(worker, f.ctx, "audit-msg-summary-first", event); err != nil {
 					t.Fatal(err)
 				}

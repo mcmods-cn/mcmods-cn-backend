@@ -9,6 +9,9 @@ import (
 	"mcmods-cn-backend/internal/activitycatalog"
 )
 
+const MaxCurrencyBalance int64 = 100_000_000_000_000
+const MaxExperienceReward int64 = 1_000_000_000_000
+
 // ValidateTaskConfiguration checks the persisted condition and reward
 // documents with the same strict semantics used by the activity projector.
 // It is exported so HTTP read paths cannot present corrupt task definitions as
@@ -43,11 +46,11 @@ func decodeTaskConfiguration(conditionRaw, rewardsRaw []byte) (taskCondition, ta
 	if err := json.Unmarshal(rewardsRaw, &rewards); err != nil {
 		return taskCondition{}, taskRewards{}, fmt.Errorf("decode task rewards: %w", err)
 	}
-	if rewards.Experience < 0 {
-		return taskCondition{}, taskRewards{}, errors.New("task reward experience cannot be negative")
+	if rewards.Experience < 0 || rewards.Experience > MaxExperienceReward {
+		return taskCondition{}, taskRewards{}, errors.New("task reward experience is outside the supported range")
 	}
 	for code, amount := range rewards.Currencies {
-		if code == "" || code != normalizedTaskCode(code) || amount <= 0 {
+		if code == "" || code != normalizedTaskCode(code) || amount <= 0 || amount > MaxCurrencyBalance {
 			return taskCondition{}, taskRewards{}, fmt.Errorf("task currency reward %q is invalid", code)
 		}
 	}

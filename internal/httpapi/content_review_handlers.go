@@ -298,7 +298,8 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if _, err = tx.Exec(r.Context(), `update community_posts set
-				review_status=case when published_revision_id is null then 'rejected' else 'approved' end,updated_at=now() where id=$1`, postID); err != nil {
+				review_status=case when published_revision_id is null then 'rejected' else 'approved' end,
+ updated_at=case when published_revision_id is null then now() else updated_at end where id=$1`, postID); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to reject community post")
 				return
 			}

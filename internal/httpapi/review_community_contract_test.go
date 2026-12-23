@@ -25,7 +25,7 @@ func TestCommunityTranslationRejectsMalformedLocalesBeforeStorage(t *testing.T) 
 		if w.Code != 400 || !strings.Contains(w.Body.String(), `"code":"HTTP_400"`) {
 			t.Fatalf("locale %q: %d %s", locale, w.Code, w.Body.String())
 		}
-		if _, err := s.enqueueCommunityPostTranslation(t.Context(), "post00001", 1, 2, "zh-CN", locale, "title", "body", 5, 10); err == nil {
+		if _, err := s.enqueueCommunityPostTranslation(t.Context(), "post00001", 1, 2, "zh-CN", locale, "title", "body", 5, 10, aiConfigPayload{}, nil); err == nil {
 			t.Fatalf("internal task admitted locale %q", locale)
 		}
 	}

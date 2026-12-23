@@ -489,15 +489,21 @@ func (s *Server) loadMetricDevelopers(ctx context.Context, target metricTarget) 
 }
 
 func (s *Server) loadMetricReferences(ctx context.Context, target metricTarget, locale string) ([]contentMetricReference, error) {
+	// If the active glossary cannot be established, use original titles.
+	var glossary *string
+	if cfg, e := readAIConfigFromSettings(ctx, s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious); e == nil {
+		hash := glossaryFingerprint(cfg.Translation.Glossary)
+		glossary = &hash
+	}
 	rows, err := s.db.Query(ctx, `select post.public_id,post.kind,coalesce(nullif(translation.title,''),post.title),post.published_at
 		from community_posts post
-		left join community_post_translations translation on translation.post_id=post.id and translation.locale=$3
+		left join community_post_translations translation on translation.post_id=post.id and translation.locale=$3 and translation.source_revision_id=post.published_revision_id and translation.glossary_hash=$4
 		where post.status='active' and post.review_status='approved' and post.published_at is not null and (
 			($1='resource' and exists(select 1 from community_post_resource_refs reference
 				where reference.post_id=post.id and reference.resource_id=$2))
 			or ($1<>'resource' and exists(select 1 from community_post_project_refs reference
 				where reference.post_id=post.id and reference.target_type=$1 and reference.target_id=$2))
-		) order by post.published_at desc,post.id desc limit 32`, target.Type, target.InternalID, locale)
+		) order by post.published_at desc,post.id desc limit 32`, target.Type, target.InternalID, locale, glossary)
 	if err != nil {
 		return nil, err
 	}

@@ -51,6 +51,13 @@ func auditMsgReviewLateReceipt(t *testing.T, newerSingleRead bool) {
 	worker := auditNotifyWorker(f)
 	user := f.userIDs[f.editor]
 	first := notificationEvent{Action: "follow", RecipientID: user, ActorID: f.userIDs[f.otherEditor]}
+	bind := func(event *notificationEvent) {
+		t.Helper()
+		if err := f.db.QueryRow(f.ctx, `insert into user_follows(follower_id,followed_id) values($1,$2) returning generation::text`, event.ActorID, user).Scan(&event.Generation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bind(&first)
 	if err := auditDeliver(worker, f.ctx, "audit-msg-follower-first", first); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +68,7 @@ func auditMsgReviewLateReceipt(t *testing.T, newerSingleRead bool) {
 	workerRelease := auditNotificationBarrier(t, f, "new.kind='new_follower'", "update", 92233404)
 	second := first
 	second.ActorID = f.userIDs[f.reviewer]
+	bind(&second)
 	workerDone := make(chan error, 1)
 	go func() { workerDone <- auditDeliver(worker, f.ctx, "audit-msg-follower-late", second) }()
 	auditWaitNotificationBlocked(t, f.db, f.ctx, 92233404)

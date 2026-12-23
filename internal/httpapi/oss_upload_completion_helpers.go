@@ -258,6 +258,10 @@ func (s *Server) commitOSSDownloadTicket(r *http.Request, objectKey string) erro
 	}
 	defer tx.Rollback(r.Context())
 	if err = runOSSDownloadTransactionHook(r.Context(), tx); err != nil {
+		if err == errTicketReplayed {
+			skipRequestActivity(r)
+			return nil
+		}
 		return err
 	}
 	if err = enqueueRequestActivityTx(r, tx); err != nil {

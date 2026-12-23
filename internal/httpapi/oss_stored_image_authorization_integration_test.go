@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/querycache"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -116,6 +117,22 @@ func TestStoredOSSImagesDoNotSignUnboundPrivateFilesIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAccess(ownerCtx, image, true)
+	t.Run("conversation avatars share one viewer-scoped lookup", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `insert into users(id,username,email,password_hash,avatar_url)
+            select 99300000+i,'wave7-'||i,'avatar'||i||'@example.invalid','test',case when i=1 then 'https://images.example.invalid/external.png' else 'https://oss.example.invalid/private/evidence.png' end from generate_series(1,15) i;
+            insert into direct_conversations(user_low_id,user_high_id) select 99280002,99300000+i from generate_series(1,15) i`); err != nil {
+			t.Fatal(err)
+		}
+		viewer := &Server{db: pool, cfg: server.cfg, cache: querycache.New(config.RedisConfig{})}
+		defer viewer.cache.Close()
+		req := httptest.NewRequest("GET", "/api/v1/messages/conversations?limit=20", nil)
+		w := httptest.NewRecorder()
+		prior := counter.queries.Load()
+		viewer.conversations(w, req.WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: 99280002})))
+		if n := counter.queries.Load() - prior; w.Code != 200 || n != 1 || strings.Contains(w.Body.String(), "evidence.png") || !strings.Contains(w.Body.String(), "external.png") {
+			t.Fatalf("avatar lookups=%d status=%d body=%s", n, w.Code, w.Body)
+		}
+	})
 	t.Run("author and team avatars share a lookup", func(t *testing.T) {
 		const external = "https://images.example.invalid/team.png"
 		authors := make([]modAuthorPayload, 32)

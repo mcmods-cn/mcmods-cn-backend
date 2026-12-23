@@ -108,6 +108,11 @@ func newTEST013Fixture(t *testing.T) test013Fixture {
 
 func (f test013Fixture) require(t *testing.T, token, method, path string, body any, want int) []byte {
 	t.Helper()
+	return f.requireWithKey(t, token, method, path, body, want, "")
+}
+
+func (f test013Fixture) requireWithKey(t *testing.T, token, method, path string, body any, want int, key string) []byte {
+	t.Helper()
 	raw, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +122,9 @@ func (f test013Fixture) require(t *testing.T, token, method, path string, body a
 		t.Fatal(err)
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		request.Header.Set("Idempotency-Key", key)
+	}
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}

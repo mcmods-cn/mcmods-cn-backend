@@ -70,7 +70,7 @@ func TestAuditMsgReviewSnapshotWatermarkUnreadSampleScaleIntegration(t *testing.
  create index idx_notifications_broadcast_page on notifications(updated_at desc,id desc) where recipient_id is null;
  create index idx_notifications_broadcast_revision on notifications(revision_xid,id) include(updated_at) where recipient_id is null;
  create temporary table notification_receipts(notification_id bigint not null,user_id bigint not null,read_at timestamptz,read_revision_xid xid8,primary key(notification_id,user_id));
- create temporary table notification_read_watermarks(user_id bigint primary key,max_notification_id bigint not null,read_at timestamptz not null,updated_at timestamptz not null,visibility_snapshot pg_snapshot);
+ create temporary table notification_read_watermarks(user_id bigint primary key,max_notification_id bigint not null,read_at timestamptz not null,updated_at timestamptz not null,visibility_snapshot pg_snapshot,broadcast_count bigint);
  create temporary table notification_broadcast_state(singleton boolean primary key,live_count bigint not null,max_notification_id bigint not null);
  create temporary table direct_messages(id bigint primary key,recipient_id bigint not null,read_at timestamptz);
  create index idx_direct_messages_recipient_read on direct_messages(recipient_id,read_at);

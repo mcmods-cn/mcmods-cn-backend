@@ -65,12 +65,15 @@ func TestAuditFixCMP003BlueprintDownloadRewardSharesCapabilityTransaction(t *tes
 		t.Fatal(err)
 	}
 	path := "/api/v1/blueprints/" + upload.publicID + "/variants/" + variant + "/download"
+	ticket := newExportID()
 	invoke := func(actor string, want int) map[string]any {
 		t.Helper()
 		request, err := http.NewRequestWithContext(f.ctx, http.MethodPost, f.origin.URL+path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
+		request.Header.Set("Idempotency-Key", ticket)
+		ticket = newExportID()
 		if actor != "" {
 			request.Header.Set("Authorization", "Bearer "+actor)
 		}
@@ -98,6 +101,9 @@ func TestAuditFixCMP003BlueprintDownloadRewardSharesCapabilityTransaction(t *tes
 		}
 		return decodeTEST022Data[map[string]any](t, body)
 	}
+	firstKey := ticket
+	invoke(f.otherEditor, 200)
+	ticket = firstKey
 	invoke(f.otherEditor, 200) // First legitimate download stays below the configured reward step.
 	if _, err = f.db.Exec(f.ctx, `alter table currency_transactions add constraint audit_reject_owned_download_reward check(transaction_type<>'content_download_reward') not valid`); err != nil {
 		t.Fatal(err)
@@ -153,4 +159,31 @@ func TestAuditFixCMP003BlueprintDownloadRewardSharesCapabilityTransaction(t *tes
 	assertReward(4, 2, 6, 2) // Preserve the existing self-download exclusion.
 	invoke("", 200)
 	assertReward(5, 2, 6, 2) // Anonymous public downloads retain their existing counter policy.
+
+	// Reconfiguration resets the baseline. A full creator wallet must
+	// never deny a ticket or lose the reward that becomes due.
+	cfg.DownloadRewards[0].DownloadsPerReward = 3
+	cfg.DownloadRewards[0].Version = 71
+	encoded, err = json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.db.Exec(f.ctx, `update system_settings set value=$2::jsonb where key=$1`, economyConfigSettingKey, encoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.db.Exec(f.ctx, `update user_currency_balances set balance=100000000000000 where user_id=$1 and currency_id=(select id from currencies where code='diamond')`, f.userIDs[f.editor]); err != nil {
+		t.Fatal(err)
+	}
+	invoke(f.otherEditor, 200)
+	invoke(f.otherEditor, 200)
+	assertReward(7, 2, 100000000000000, 2)
+	last := ticket
+	invoke(f.otherEditor, 200)
+	ticket = last
+	invoke(f.otherEditor, 200)
+	assertReward(8, 3, 100000000000000, 2)
+	var pending int64
+	if err = f.db.QueryRow(f.ctx, `select sum(remaining) from currency_reward_claims where user_id=$1 and transaction_type='content_download_reward'`, f.userIDs[f.editor]).Scan(&pending); err != nil || pending != 3 {
+		t.Fatal(pending, err)
+	}
 }

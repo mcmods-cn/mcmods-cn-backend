@@ -57,6 +57,7 @@ func (s *Server) infrastructureMetrics(w http.ResponseWriter, r *http.Request) {
 			"localReady": realtimeHealth.LocalReady, "broadcastEnabled": realtimeHealth.BroadcastEnabled,
 			"broadcastReady": realtimeHealth.BroadcastReady, "broadcastRecovering": realtimeHealth.BroadcastRecovering,
 			"connections": connections, "users": realtimeUsers, "rejected": realtimeRejected, "dropped": realtimeDropped,
+			"broadcastDisabled": broadcastDisabled.Load(), "broadcastFailed": broadcastFailed.Load(), "broadcastTimedOut": broadcastTimedOut.Load(),
 			"limits": map[string]any{"total": maxRealtimeConnections, "perUser": maxRealtimeConnectionsPerUser, "perSession": maxRealtimeConnectionsPerSession, "lifetimeSeconds": int(maxRealtimeConnectionLifetime / time.Second)},
 		},
 		"sampledAt": time.Now().UTC(),

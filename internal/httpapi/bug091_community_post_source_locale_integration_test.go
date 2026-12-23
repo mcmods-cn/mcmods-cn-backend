@@ -95,6 +95,7 @@ func invokeBUG091CommunityPostMutation(t *testing.T, ctx context.Context, server
 	request = request.WithContext(context.WithValue(ctx, claimsContextKey, claims))
 	response := httptest.NewRecorder()
 	if method == http.MethodPost {
+		request.Header.Set("Idempotency-Key", newExportID())
 		server.createCommunityPost(response, request)
 	} else {
 		server.updateCommunityPost(response, request, publicID)

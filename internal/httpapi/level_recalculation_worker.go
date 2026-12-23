@@ -29,14 +29,10 @@ const liveLevelRecalculationSQL = `with locked_job as materialized (
 	select * from locked_job where lease_expires_at>clock_timestamp()
 )`
 
-const levelRecalculationBatchSQL = liveLevelRecalculationSQL + `, candidates as materialized (
-	select experience.user_id,experience.experience
-	from user_experience experience join job on experience.user_id>job.cursor_user_id
-	order by experience.user_id
-	limit $3
-	for update of experience
-), batch as materialized (
-	select user_id,experience from candidates order by user_id limit ($3-1)
+const levelRecalculationBatchSQL = liveLevelRecalculationSQL + `, batch as materialized (
+ select experience.user_id,experience.experience
+ from user_experience experience join job on experience.user_id>job.cursor_user_id
+ order by experience.user_id limit $3 for update of experience
 ), calculated as materialized (
 	select batch.user_id,
 		(select count(*)::integer from unnest(job.level_thresholds) threshold(value)
@@ -68,7 +64,7 @@ const levelRecalculationBatchSQL = liveLevelRecalculationSQL + `, candidates as 
 ), summary as (
 	select count(batch.user_id)::bigint batch_count,
 		coalesce(max(batch.user_id),job.cursor_user_id)::bigint next_cursor,
-		(select count(*) from candidates)<=($3-1) done,
+		not exists(select from user_experience where user_id>coalesce((select max(user_id) from batch),job.cursor_user_id)) done,
 		(select count(*) from updated_levels) updated_level_count,
 		(select count(*) from removed_roles) removed_role_count,
 		(select count(*) from inserted_roles) inserted_role_count
@@ -183,6 +179,14 @@ func (worker *LevelRecalculationWorker) claim(ctx context.Context) (claimedLevel
 
 func (worker *LevelRecalculationWorker) process(ctx context.Context, job claimedLevelRecalculationJob) error {
 	for ctx.Err() == nil {
+		if !lifecycle.CanClaim(ctx) {
+			release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, err := worker.db.Exec(release, liveLevelRecalculationSQL+`update level_recalculation_jobs state set
+ status='queued',attempts=greatest(attempts-1,0),next_attempt_at=now(),locked_by='',lease_expires_at=null,updated_at=now()
+ from job where state.id=job.id`, job.id, job.lockToken)
+			return err
+		}
 		result, err := worker.processBatch(ctx, job)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -202,7 +206,7 @@ func (worker *LevelRecalculationWorker) process(ctx context.Context, job claimed
 func (worker *LevelRecalculationWorker) processBatch(ctx context.Context, job claimedLevelRecalculationJob) (levelRecalculationBatchResult, error) {
 	var result levelRecalculationBatchResult
 	err := worker.db.QueryRow(ctx, levelRecalculationBatchSQL, job.id, job.lockToken,
-		levelRecalculationBatchSize+1, int(levelRecalculationLeaseTTL/time.Second)).Scan(
+		levelRecalculationBatchSize, int(levelRecalculationLeaseTTL/time.Second)).Scan(
 		&result.processed, &result.done, &result.cursor, &result.processedTotal,
 		&result.updatedLevels, &result.removedRoles, &result.insertedRoles)
 	return result, err

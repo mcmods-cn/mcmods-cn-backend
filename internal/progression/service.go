@@ -384,8 +384,12 @@ func (s *Service) grantExperience(ctx context.Context, tx pgx.Tx, userID, amount
 	err := tx.QueryRow(ctx, `insert into user_experience(user_id,experience,level,updated_at)
 		values($1,$2,0,now())
 		on conflict(user_id) do update
-		set experience=user_experience.experience+excluded.experience,updated_at=now()
+		set experience=user_experience.experience+excluded.experience,updated_at=now() where user_experience.experience<=9223372036854775807-excluded.experience
 		returning experience`, userID, amount).Scan(&experience)
+	if errors.Is(err, pgx.ErrNoRows) {
+		_, err = tx.Exec(ctx, `insert into pending_experience_rewards(user_id,reference_key,amount) values($1,$2,$3) on conflict do nothing`, userID, referenceKey, amount)
+		return err
+	}
 	if err != nil {
 		return err
 	}
@@ -475,23 +479,13 @@ func syncTrackRole(ctx context.Context, tx pgx.Tx, userID int64, trackCode strin
 }
 
 func grantCurrency(ctx context.Context, tx pgx.Tx, userID int64, currencyCode string, amount int64, transactionType, referenceType, referenceKey string) error {
-	var currencyID, balance int64
-	err := tx.QueryRow(ctx, `select id from currencies where code=$1 and status='active'`, currencyCode).Scan(&currencyID)
-	if err != nil {
+	if amount <= 0 || amount > MaxCurrencyBalance {
+		return fmt.Errorf("task %s invalid currency reward", referenceKey)
+	}
+	var currencyID int64
+	if err := tx.QueryRow(ctx, `select id from currencies where code=$1 and status='active' for share`, currencyCode).Scan(&currencyID); err != nil {
 		return err
 	}
-	err = tx.QueryRow(ctx, `insert into user_currency_balances(user_id,currency_id,balance,updated_at)
-		values($1,$2,$3,now())
-		on conflict(user_id,currency_id) do update
-		set balance=user_currency_balances.balance+excluded.balance,updated_at=now()
-		returning balance`, userID, currencyID, amount).Scan(&balance)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `insert into currency_transactions(
-		user_id,currency_id,amount_delta,balance_after,transaction_type,reference_type,reference_key
-	) values($1,$2,$3,$4,$5,$6,$7)`,
-		userID, currencyID, amount, balance, transactionType, referenceType, referenceKey,
-	)
+	_, err := tx.Exec(ctx, `select credit_currency_reward($1,$2,$3,$4,$5,$6,$6,null,'{}')`, userID, currencyID, amount, transactionType, referenceType, referenceKey)
 	return err
 }

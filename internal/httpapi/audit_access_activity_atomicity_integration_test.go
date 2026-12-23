@@ -95,7 +95,7 @@ func TestAuditCMP003ShopActivityRollsBackMoneyAndConsumptionFullHTTPIntegration(
 		t.Fatal(err)
 	}
 	auditAccessFailActivityThenRecover(t, f, "/api/v1/users/me/shop/purchase", http.MethodPost, map[string]any{"idempotencyKey": newExportID(), "itemCode": "project_heat_boost", "quantity": 1}, 200, activity.ActionCreate, activity.ObjectShopItem)
-	auditAccessFailActivityThenRecover(t, f, "/api/v1/users/me/shop/use", http.MethodPost, map[string]any{"itemCode": "project_heat_boost", "targetType": "mod", "targetId": f.modCode}, 200, activity.ActionUse, activity.ObjectShopItem)
+	auditAccessFailActivityThenRecover(t, f, "/api/v1/users/me/shop/use", http.MethodPost, map[string]any{"idempotencyKey": newExportID(), "itemCode": "project_heat_boost", "targetType": "mod", "targetId": f.modCode}, 200, activity.ActionUse, activity.ObjectShopItem)
 	var quantity, promotions, ledger int
 	if err := f.db.QueryRow(f.ctx, `select (select quantity from user_inventory where user_id=$1),(select count(*) from content_heat_promotions where applied_by=$1),(select count(*) from currency_transactions where user_id=$1 and transaction_type='shop_purchase')`, f.userIDs[f.editor]).Scan(&quantity, &promotions, &ledger); err != nil || quantity != 0 || promotions != 1 || ledger != 1 {
 		t.Fatalf("quantity=%d promotions=%d ledger=%d err=%v", quantity, promotions, ledger, err)

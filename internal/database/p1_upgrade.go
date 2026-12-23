@@ -147,7 +147,9 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	}
 	statements = append(statements, `drop index if exists idx_fk_community_post_project_refs_community_post_proj_cefd4ba1,
  idx_fk_community_post_resource_refs_community_post_res_f5cb87dc,idx_fk_simple_project_parent_refs_simple_project_paren_4a05d95c,
- idx_fk_user_drafts_user_drafts_user_id_fkey_283a2c58`)
+ idx_fk_user_drafts_user_drafts_user_id_fkey_283a2c58,
+ idx_fk_community_post_translations_community_post_tran_82f8f1f2,
+ idx_fk_realtime_connection_leases_realtime_connection__727712af`)
 	statements = append(statements, coreSchemaStatements()...)
 	statements = append(statements, currentForeignKeyIndexes())
 	for index, statement := range statements {

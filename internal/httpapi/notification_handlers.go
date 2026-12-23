@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"mcmods-cn-backend/internal/querycache"
+	"mcmods-cn-backend/internal/queue"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -21,10 +22,11 @@ var notificationKinds = map[string]bool{
 }
 
 type publishSystemNotificationRequest struct {
-	Title        string `json:"title"`
-	Body         string `json:"body"`
-	SourceLocale string `json:"sourceLocale"`
-	SendEmail    bool   `json:"sendEmail"`
+	IdempotencyKey string `json:"idempotencyKey"`
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	SourceLocale   string `json:"sourceLocale"`
+	SendEmail      bool   `json:"sendEmail"`
 }
 
 type translateNotificationRequest struct {
@@ -90,16 +92,30 @@ func (s *Server) publishSystemNotification(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "failed to resolve publisher")
 		return
 	}
-	err = s.enqueueNotificationTask(r.Context(), notificationEvent{
-		Action: "system", Title: req.Title, Body: req.Body,
-		SourceLocale: req.SourceLocale, SendEmail: req.SendEmail,
-		Data: map[string]any{"publishedBy": publisherPublicID},
-	})
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "通知任务队列不可用")
+	key, ok := requiredRequestKey(w, r, req.IdempotencyKey)
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]bool{"queued": true})
+	op := requestReceipt{currentClaims(r).Subject, "notification.publish", key}
+	tx := s.beginReceipt(w, r, op, []any{req.Title, req.Body, req.SourceLocale, req.SendEmail}, 202, pgx.TxOptions{})
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback(r.Context())
+	id, err := queue.EnqueueTx(r.Context(), tx, notificationTaskCode, "notification.system", "site", "all", r.Header.Get("X-Request-ID"), notificationEvent{
+		Action: "system", Title: req.Title, Body: req.Body, SourceLocale: req.SourceLocale, SendEmail: req.SendEmail, Data: map[string]any{"publishedBy": publisherPublicID}})
+	reply := map[string]any{"queued": true, "taskId": id}
+	if err == nil {
+		err = op.complete(r.Context(), tx, reply)
+	}
+	if err == nil {
+		err = enqueueRequestActivityTx(r, tx)
+	}
+	if err != nil || tx.Commit(r.Context()) != nil {
+		writeError(w, 503, "通知任务队列不可用")
+		return
+	}
+	writeJSON(w, 202, reply)
 }
 
 func (s *Server) deleteSystemNotification(w http.ResponseWriter, r *http.Request) {
@@ -107,17 +123,39 @@ func (s *Server) deleteSystemNotification(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	tag, err := s.db.Exec(r.Context(), `delete from notifications where public_id = $1 and recipient_id is null and kind = 'system'`, publicID)
+	ctx := r.Context()
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "删除系统通知失败")
+		writeError(w, 500, "删除系统通知失败")
 		return
 	}
-	if tag.RowsAffected() == 0 {
-		writeError(w, http.StatusNotFound, "系统通知不存在")
+	defer tx.Rollback(ctx)
+	var id, queued, accepted, unknown int64
+	err = tx.QueryRow(ctx, `delete from notifications where public_id=$1 and recipient_id is null and kind='system' returning id`, publicID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "系统通知不存在")
 		return
 	}
-	s.cache.BumpUnreadEpoch(r.Context())
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	// Stop the page producer before closing admission for already queued mail.
+	if err == nil {
+		_, err = tx.Exec(ctx, `delete from broadcast_email_fanouts where notification_id=$1`, id)
+	}
+	if err == nil {
+		err = tx.QueryRow(ctx, `update broadcast_mail_status set cancelled_at=clock_timestamp() where notification_id=$1 returning enqueued`, id).Scan(&queued)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = nil
+		}
+	}
+	if err == nil && queued > 0 {
+		err = tx.QueryRow(ctx, `select count(*) filter(where p.event_type='accepted'),count(*) filter(where p.event_type in ('reconcile_required','smtp.attempt'))
+ from broadcast_mail_operations o join processed_events p on p.consumer='notification.email' and p.event_id=o.operation_id where o.notification_id=$1`, id).Scan(&accepted, &unknown)
+	}
+	if err != nil || tx.Commit(ctx) != nil {
+		writeError(w, 500, "删除系统通知失败")
+		return
+	}
+	s.cache.BumpUnreadEpoch(ctx)
+	writeJSON(w, 200, map[string]any{"deleted": true, "emailCancelled": true, "enqueued": queued, "accepted": accepted, "inFlightOrUnknown": unknown, "notAcceptedOrSkipped": queued - accepted - unknown})
 }
 
 func (s *Server) notifications(w http.ResponseWriter, r *http.Request) {
@@ -154,22 +192,30 @@ func (s *Server) markNotificationRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.cache.InvalidateUnread(r.Context(), claims.Subject)
+	s.publishRealtimeUser(claims.Subject, "unread.changed", map[string]string{"kind": "notifications"})
 	writeJSON(w, http.StatusOK, map[string]bool{"read": true})
 }
 
 func (s *Server) markAllNotificationsRead(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	var readBefore time.Time
-	err := s.db.QueryRow(r.Context(), markAllNotificationsReadSQL, claims.Subject).Scan(&readBefore)
-	if errors.Is(err, pgx.ErrNoRows) {
-		// A newer concurrent snapshot already won the conditional upsert.
-		err = s.db.QueryRow(r.Context(), `select read_at from notification_read_watermarks where user_id=$1`, claims.Subject).Scan(&readBefore)
-	}
+	tx, err := s.db.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "更新通知状态失败")
+		writeError(w, 500, "更新通知状态失败")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	// A new READ COMMITTED statement takes its snapshot after the previous
+	// watermark transaction has released this user's lock.
+	if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtextextended('read-all:'||$1::bigint::text,0))`, claims.Subject); err == nil {
+		err = tx.QueryRow(r.Context(), markAllNotificationsReadSQL, claims.Subject).Scan(&readBefore)
+	}
+	if err != nil || tx.Commit(r.Context()) != nil {
+		writeError(w, 500, "更新通知状态失败")
 		return
 	}
 	s.cache.InvalidateUnread(r.Context(), claims.Subject)
+	s.publishRealtimeUser(claims.Subject, "unread.changed", map[string]string{"kind": "notifications"})
 	writeJSON(w, http.StatusOK, map[string]any{"read": true, "readBefore": readBefore})
 }
 
@@ -245,7 +291,12 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if kind == "system" {
-		writeAPIError(w, http.StatusForbidden, "SYSTEM_NOTIFICATION_TRANSLATION_DISABLED", "系统通知已按接收语言生成，无需 AI 翻译", 0, nil)
+		writeAPIError(w, http.StatusForbidden, "SYSTEM_NOTIFICATION_TRANSLATION_DISABLED", "系统通知保留发布原文或模板回退语言，不支持 AI 翻译", 0, map[string]any{"sourceLocale": sourceLocale})
+		return
+	}
+	if normalizeContentLocale(sourceLocale) == req.TargetLocale {
+		skipRequestActivity(r)
+		writeJSON(w, 200, map[string]any{"cached": false, "original": true, "countsTowardDailyTokenQuota": false, "translation": map[string]string{"title": title, "body": body}})
 		return
 	}
 	var cachedTitle, cachedBody string
@@ -305,9 +356,28 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "创建翻译任务失败")
 		return
 	}
+	var current bool
+	err = tx.QueryRow(r.Context(), `select title=$3 and body=$4 and source_locale=$5 and kind=$6 from notifications
+ where id=$1 and (recipient_id is null or recipient_id=$2) for share`, notificationID, claims.Subject, title, body, sourceLocale, kind).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !current {
+		writeAPIError(w, 409, "NOTIFICATION_SOURCE_CHANGED", "通知内容已变更，请刷新后重试", 0, nil)
+		return
+	}
+	if err != nil {
+		writeError(w, 503, "读取通知失败")
+		return
+	}
 	var existingUID, existingStatus string
-	err = tx.QueryRow(r.Context(), `select task_uid,status from ai_tasks where task_type=$1 and concurrency_key=$2
-		and payload=$3::jsonb and status in ('queued','running','retrying') order by created_at desc limit 1`, aiTaskNotificationTranslation, concurrencyKey, string(rawPayload)).Scan(&existingUID, &existingStatus)
+	err = tx.QueryRow(r.Context(), `select uid,state,title,body from (
+ select ''::text uid,'cached'::text state,p.title,p.body,0 priority`+currentNotificationProjectionSQL+`
+ union all (select task_uid,status,'','',1 from ai_tasks where task_type=$4 and concurrency_key=$5
+ and payload=$6::jsonb and status in ('queued','running','retrying') order by created_at desc limit 1)
+ ) candidates order by priority limit 1`, notificationID, claims.Subject, req.TargetLocale, aiTaskNotificationTranslation, concurrencyKey, rawPayload).Scan(&existingUID, &existingStatus, &cachedTitle, &cachedBody)
+	if err == nil && existingStatus == "cached" {
+		skipRequestActivity(r)
+		writeJSON(w, 200, map[string]any{"cached": true, "translation": map[string]string{"title": cachedTitle, "body": cachedBody}})
+		return
+	}
 	if err == nil {
 		if err = tx.Commit(r.Context()); err != nil {
 			writeError(w, http.StatusInternalServerError, "创建翻译任务失败")

@@ -181,7 +181,7 @@ func TestReviewDirectMessageSerializesWithBlocking(t *testing.T) {
 	if _, err = tx.Exec(f.ctx, `insert into user_blocks(blocker_id,blocked_id) values($1,$2)`, b, a); err != nil {
 		t.Fatal(err)
 	}
-	send := auditCompletionAsyncJSON(f.test013Fixture, f.editor, "POST", "/api/v1/messages/conversations/"+conversation, map[string]string{"body": "blocked"})
+	send := auditCompletionAsyncJSON(f.test013Fixture, f.editor, "POST", "/api/v1/messages/conversations/"+conversation, map[string]string{"idempotencyKey": newExportID(), "body": "blocked"})
 	start := auditCompletionAsyncJSON(f.test013Fixture, f.editor, "POST", "/api/v1/messages/conversations", map[string]string{"userId": f.publicIDs[f.otherEditor]})
 	auditCompletionAwaitLocks(t, f.test013Fixture, 2)
 	if err = tx.Commit(f.ctx); err != nil {

@@ -75,6 +75,7 @@ type updateContentLocalizationPayload struct {
 }
 
 type enqueuedContentTranslation struct {
+	Shared            bool
 	taskID            int64
 	TaskUID           string
 	Status            string
@@ -623,7 +624,7 @@ func reserveAITaskQuotaTx(ctx context.Context, tx pgx.Tx, actorID, tokenLimit, r
 	if actorID <= 0 || tokenLimit <= 0 || reserved <= 0 {
 		return errAIQuotaExceeded
 	}
-	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, actorID); err != nil {
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('ai-quota:'||$1::bigint::text,0))`, actorID); err != nil {
 		return err
 	}
 	var used, pending int64

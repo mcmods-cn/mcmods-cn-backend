@@ -56,6 +56,10 @@ func TestCommunityPostReadsAndUpdatesDoNotHideDataFailures(t *testing.T) {
 	}
 
 	update := goFunctionBody(t, source, "updateCommunityPost")
+	if !strings.Contains(update, "s.submitCommunityEdit(") {
+		t.Fatal("edit bypassed transaction submission")
+	}
+	update += goFunctionBody(t, source, "submitCommunityEdit")
 	if strings.Contains(update, "if err != nil || tx.Commit") {
 		t.Fatal("community update still combines apply and commit failures")
 	}

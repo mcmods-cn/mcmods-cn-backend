@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -138,10 +139,10 @@ func notificationPageSQL(userID int64, request notificationPageRequest) (string,
 	left join notification_receipts receipt on receipt.notification_id=n.id and receipt.user_id=$1
 	left join notification_read_watermarks watermark on watermark.user_id=$1
 	left join lateral (select jsonb_agg(jsonb_build_object('id',selected_actor.public_id,'username',selected_actor.username)
-		order by selected_actor.id desc) items
-		from (select actor.id,actor.public_id,actor.username
+		order by selected_actor.created_at desc,selected_actor.id desc) items
+		from (select na.created_at,actor.id,actor.public_id,actor.username
 			from notification_actors na join users actor on actor.id=na.actor_id
-			where na.notification_id=n.id order by actor.id desc limit 3) selected_actor) actor_page on true
+			where na.notification_id=n.id order by na.created_at desc,na.actor_id desc limit 3) selected_actor) actor_page on true
 	order by n.updated_at desc,n.id desc`
 	return query, args
 }
@@ -163,12 +164,14 @@ func (s *Server) loadNotificationPage(ctx context.Context, userID int64, request
 		); err != nil {
 			return notificationPage{}, err
 		}
-		_ = json.Unmarshal(rawData, &item.Data)
-		_ = json.Unmarshal(rawActors, &item.Actors)
-		if item.Data == nil {
+		decoder := json.NewDecoder(bytes.NewReader(rawData))
+		decoder.UseNumber()
+		if decoder.Decode(&item.Data) != nil || item.Data == nil {
+			slog.Warn("invalid notification data", "notification_id", item.InternalID)
 			item.Data = map[string]any{}
 		}
-		if item.Actors == nil {
+		if json.Unmarshal(rawActors, &item.Actors) != nil || item.Actors == nil {
+			slog.Warn("invalid notification actors", "notification_id", item.InternalID)
 			item.Actors = []notificationActor{}
 		}
 		items = append(items, item)
@@ -180,6 +183,16 @@ func (s *Server) loadNotificationPage(ctx context.Context, userID int64, request
 	if hasMore {
 		items = items[:request.Limit]
 	}
+	sizes, err := jsonArrayPrefixSizes(items)
+	if err != nil {
+		return notificationPage{}, err
+	}
+	n := largestJSONPrefix(sizes, maxCatalogResponseBytes-notificationMaximumCursorBytes-128)
+	if n == 0 && len(items) > 0 {
+		return notificationPage{}, errors.New("notification exceeds response limit")
+	}
+	hasMore = hasMore || n < len(items)
+	items = items[:n]
 	nextCursor := ""
 	if hasMore {
 		last := items[len(items)-1]
@@ -190,12 +203,11 @@ func (s *Server) loadNotificationPage(ctx context.Context, userID int64, request
 	return notificationPage{Items: items, HasMore: hasMore, NextCursor: nextCursor}, nil
 }
 
-const markAllNotificationsReadSQL = `insert into notification_read_watermarks(user_id,max_notification_id,read_at,updated_at,visibility_snapshot)
- values($1,coalesce((select max(id) from notifications),0),clock_timestamp(),clock_timestamp(),pg_current_snapshot())
+const markAllNotificationsReadSQL = `insert into notification_read_watermarks(user_id,max_notification_id,read_at,updated_at,visibility_snapshot,broadcast_count)
+ values($1,coalesce((select max(id) from notifications),0),clock_timestamp(),clock_timestamp(),pg_current_snapshot(),(select live_count from notification_broadcast_state where singleton))
  on conflict(user_id) do update set
-  max_notification_id=excluded.max_notification_id,read_at=excluded.read_at,
+  broadcast_count=excluded.broadcast_count,max_notification_id=excluded.max_notification_id,read_at=excluded.read_at,
   updated_at=excluded.updated_at,visibility_snapshot=excluded.visibility_snapshot
- where notification_read_watermarks.read_at<=excluded.read_at
  returning read_at`
 
 // An older INSERT statement can wait behind a newer receipt transaction.

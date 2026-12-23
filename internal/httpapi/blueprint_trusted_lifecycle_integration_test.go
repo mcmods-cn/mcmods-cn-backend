@@ -113,7 +113,7 @@ func TestWave05BlueprintSealedModeratedSystemConversionAndRetirement(t *testing.
 		t.Fatal(err)
 	}
 	download := path + "/variants/" + variant + "/download"
-	f.require(t, "", "POST", download, nil, 200)
+	f.requireWithKey(t, "", "POST", download, nil, 200, newExportID())
 	render := func(etag string, want int) string {
 		t.Helper()
 		req, e := http.NewRequestWithContext(f.ctx, "GET", origin.URL+path+"/render", nil)
@@ -161,7 +161,7 @@ func TestWave05BlueprintSealedModeratedSystemConversionAndRetirement(t *testing.
 	if hidden.RenderAvailable || len(hidden.Variants) > 0 {
 		t.Fatal("quarantined file advertised")
 	}
-	f.require(t, "", "POST", download, nil, 404)
+	f.requireWithKey(t, "", "POST", download, nil, 404, newExportID())
 	f.require(t, f.otherEditor, "POST", path+"/convert", convert, 409)
 	exec(`update blueprints set cover_file_id=null,cover_object_key='' where public_id=$1`, id)
 	check(`select retire_at>now()+interval '6 days' from blueprint_job_artifacts where role='cover'`)

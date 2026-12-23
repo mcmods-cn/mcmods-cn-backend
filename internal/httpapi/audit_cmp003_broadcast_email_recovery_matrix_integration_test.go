@@ -32,7 +32,7 @@ func TestAuditCMP003BroadcastEmailRecipientPolicyAndSingleConnectionWorkersRecov
 		t.Fatal(err)
 	}
 	title := "Owned partial broadcast atomicity"
-	f.require(t, f.reviewer, http.MethodPost, "/api/v1/admin/notifications", map[string]any{"title": title, "body": "Synthetic email intents only", "sourceLocale": "en-US", "sendEmail": true}, 202)
+	f.require(t, f.reviewer, http.MethodPost, "/api/v1/admin/notifications", map[string]any{"idempotencyKey": newExportID(), "title": title, "body": "Synthetic email intents only", "sourceLocale": "en-US", "sendEmail": true}, 202)
 	var eventID string
 	var raw []byte
 	if err := f.db.QueryRow(f.ctx, `select event_id,payload from nats_outbox where event_type='notification.system' and payload->>'title'=$1`, title).Scan(&eventID, &raw); err != nil {

@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -21,6 +23,8 @@ const notificationTaskCode = "notifications"
 const broadcastEmailBatchSize = 128
 
 type notificationEvent struct {
+	Generation     string            `json:"generation,omitempty"`
+	MessageID      string            `json:"messageId,omitempty"`
 	WatchID        int64             `json:"watchId,omitempty"`
 	Action         string            `json:"action"`
 	NotificationID int64             `json:"notificationId,omitempty"`
@@ -38,6 +42,9 @@ type notificationEvent struct {
 }
 
 type NotificationWorker struct {
+	mailMu                sync.Mutex
+	mailRevision          string
+	cachedMailer          mailer.Mailer
 	db                    *pgxpool.Pool
 	queue                 *queue.Client
 	fallback              config.SMTPConfig
@@ -59,7 +66,12 @@ func (worker *NotificationWorker) Start() error {
 
 func (worker *NotificationWorker) handleEvent(ctx context.Context, raw []byte) error {
 	var event notificationEvent
-	if err := json.Unmarshal(raw, &event); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&event); err != nil {
+		return err
+	}
+	if err := ensureJSONEOF(decoder); err != nil {
 		return err
 	}
 	switch event.Action {
@@ -74,6 +86,21 @@ func (worker *NotificationWorker) handleEvent(ctx context.Context, raw []byte) e
 	case "follow":
 		return worker.aggregateFollowerNotification(ctx, event)
 	case "email":
+		if event.TemplateKey == "direct_message_email" {
+			var sender, preview string
+			err := worker.db.QueryRow(ctx, `select s.username,left(m.body,160) from direct_messages m
+ join users s on s.id=m.sender_id and s.status='active' join users r on r.id=m.recipient_id and r.status='active' and r.email_verified
+ join user_notification_settings prefs on prefs.user_id=r.id and prefs.email_enabled
+ where m.public_id=$1 and m.recipient_id=$2 and m.read_at is null and not exists(
+ select from user_blocks where (blocker_id=s.id and blocked_id=r.id) or (blocker_id=r.id and blocked_id=s.id))`, event.MessageID, event.RecipientID).Scan(&sender, &preview)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			event.TemplateValues = map[string]string{"sender": sender, "preview": preview}
+		}
 		if event.TemplateKey != "" {
 			rendered, err := renderNotificationTemplate(ctx, worker.db, event.RecipientID, event.TemplateKey, event.TemplateValues)
 			if err != nil {
@@ -81,7 +108,7 @@ func (worker *NotificationWorker) handleEvent(ctx context.Context, raw []byte) e
 			}
 			event.Title, event.Body = rendered.Title, rendered.Body
 		}
-		return worker.sendUserEmail(ctx, event.RecipientID, event.Title, event.Body)
+		return worker.dispatchEmail(ctx, event)
 	default:
 		return fmt.Errorf("unsupported notification action: %s", event.Action)
 	}
@@ -131,6 +158,9 @@ func (worker *NotificationWorker) createSystemNotification(ctx context.Context, 
 		}
 		if _, err = tx.Exec(ctx, `insert into broadcast_email_fanouts(notification_id,source_event_key,through_user_id,title,body)
 			select $1,$2,coalesce(max(id),0),$3,$4 from users`, noticeID, sourceKey, event.Title, event.Body); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `insert into broadcast_mail_status(notification_id) values($1)`, noticeID); err != nil {
 			return err
 		}
 		if err = enqueueBroadcastEmailBatchTx(ctx, tx, noticeID, 0); err != nil {
@@ -222,13 +252,27 @@ func (worker *NotificationWorker) aggregateCommentWatchNotification(ctx context.
 	if event.RecipientID <= 0 {
 		return fmt.Errorf("comment watch notification recipient is required")
 	}
-	if event.WatchID > 0 {
-		event.Data["watchId"] = event.WatchID
+	if event.Data == nil {
+		event.Data = map[string]any{}
 	}
-	watchID := fmt.Sprint(event.Data["watchId"])
-	if watchID == "" || watchID == "<nil>" {
-		return fmt.Errorf("comment watch notification watch ID is required")
+	if event.WatchID == 0 {
+		switch value := event.Data["watchId"].(type) {
+		case json.Number:
+			event.WatchID, _ = value.Int64()
+		case string:
+			event.WatchID, _ = strconv.ParseInt(value, 10, 64)
+		case int64:
+			event.WatchID = value
+		case int:
+			event.WatchID = int64(value)
+		}
 	}
+	if event.WatchID <= 0 {
+		return errors.New("comment watch notification watch ID is required")
+	}
+	watchID := strconv.FormatInt(event.WatchID, 10)
+	event.Data["watchId"] = event.WatchID
+	event.Data["replyCount"] = 1
 	tx, err := worker.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -238,7 +282,7 @@ func (worker *NotificationWorker) aggregateCommentWatchNotification(ctx context.
 	if err != nil || !claimed {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, event.RecipientID); err != nil {
+	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('watch:'||$1::bigint::text||':'||$2::text,0))`, event.RecipientID, watchID); err != nil {
 		return err
 	}
 	if event.Kind == commentWatchNoticeKind {
@@ -252,10 +296,13 @@ func (worker *NotificationWorker) aggregateCommentWatchNotification(ctx context.
 	}
 	var notificationID int64
 	var replyCount int
-	err = tx.QueryRow(ctx, `select id,coalesce((data->>'replyCount')::integer,1)
-		from notifications where recipient_id=$1 and kind='comment_watch_reply'
-		  and data->>'watchId'=$2 and updated_at>now()-interval '5 minutes'
-		order by updated_at desc,id desc limit 1 for update`, event.RecipientID, watchID).
+	err = tx.QueryRow(ctx, `select n.id,coalesce((n.data->>'replyCount')::integer,1)
+ from notifications n
+ left join notification_receipts receipt on receipt.notification_id=n.id and receipt.user_id=$1
+ left join notification_read_watermarks watermark on watermark.user_id=$1
+ where n.recipient_id=$1 and n.kind='comment_watch_reply' and n.data->>'watchId'=$2
+ and n.updated_at>now()-interval '5 minutes' and `+notificationUnreadPredicateSQL+`
+ order by n.updated_at desc,n.id desc limit 1 for update of n`, event.RecipientID, watchID).
 		Scan(&notificationID, &replyCount)
 	rawData, _ := json.Marshal(event.Data)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -271,10 +318,6 @@ func (worker *NotificationWorker) aggregateCommentWatchNotification(ctx context.
 			body=$3,data=data||$4::jsonb,updated_at=clock_timestamp() where id=$1`,
 			notificationID, fmt.Sprintf("插眼的评论有了 %d 条新回复", replyCount),
 			strings.TrimSpace(event.Body), string(rawData))
-		if err == nil {
-			_, err = tx.Exec(ctx, `delete from notification_receipts where notification_id=$1 and user_id=$2`,
-				notificationID, event.RecipientID)
-		}
 		if err == nil {
 			_, err = tx.Exec(ctx, `delete from notification_translations where notification_id=$1`, notificationID)
 		}
@@ -308,14 +351,29 @@ func (worker *NotificationWorker) aggregateFollowerNotification(ctx context.Cont
 	if err != nil || !claimed {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, event.RecipientID); err != nil {
+	if err = lockUserRelationshipPairTx(ctx, tx, event.ActorID, event.RecipientID); err != nil {
+		return err
+	}
+	var live bool
+	err = tx.QueryRow(ctx, `select exists(select from user_follows f join users a on a.id=f.follower_id join users r on r.id=f.followed_id
+ where f.follower_id=$1 and f.followed_id=$2 and f.generation::text=$3 and a.status='active' and r.status='active'
+ and not exists(select from user_blocks where (blocker_id=$1 and blocked_id=$2) or (blocker_id=$2 and blocked_id=$1)))`, event.ActorID, event.RecipientID, event.Generation).Scan(&live)
+	if err != nil {
+		return err
+	}
+	if !live {
+		return tx.Commit(ctx)
+	}
+	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('follower:'||$1::bigint::text,0))`, event.RecipientID); err != nil {
 		return err
 	}
 
 	var notificationID int64
+	var count int
+	sendMail := true
 	err = tx.QueryRow(
 		ctx,
-		`select n.id
+		`select n.id,n.actor_count,n.last_email_at is null or n.last_email_at<=clock_timestamp()-interval '5 minutes'
          from notifications n
          left join notification_receipts receipt on receipt.notification_id=n.id and receipt.user_id=$1
          left join notification_read_watermarks watermark on watermark.user_id=$1
@@ -324,7 +382,7 @@ func (worker *NotificationWorker) aggregateFollowerNotification(ctx context.Cont
 		 limit 1
 		 for update of n`,
 		event.RecipientID,
-	).Scan(&notificationID)
+	).Scan(&notificationID, &count, &sendMail)
 	if err != nil && err != pgx.ErrNoRows {
 		return err
 	}
@@ -338,17 +396,22 @@ func (worker *NotificationWorker) aggregateFollowerNotification(ctx context.Cont
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, `insert into notification_actors (notification_id, actor_id) values ($1, $2) on conflict do nothing`, notificationID, event.ActorID); err != nil {
+	var actor int64
+	err = tx.QueryRow(ctx, `insert into notification_actors(notification_id,actor_id,created_at) values($1,$2,clock_timestamp()) on conflict do nothing returning actor_id`, notificationID, event.ActorID).Scan(&actor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tx.Commit(ctx)
+	}
+	if err != nil {
 		return err
 	}
-
+	count++
 	rows, err := tx.Query(
 		ctx,
 		`select u.username
 		 from notification_actors a
 		 join users u on u.id = a.actor_id
 		 where a.notification_id = $1
-		 order by a.created_at desc
+		 order by a.created_at desc,a.actor_id desc
 		 limit 3`,
 		notificationID,
 	)
@@ -368,10 +431,6 @@ func (worker *NotificationWorker) aggregateFollowerNotification(ctx context.Cont
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	var count int
-	if err := tx.QueryRow(ctx, `select count(*) from notification_actors where notification_id = $1`, notificationID).Scan(&count); err != nil {
-		return err
-	}
 	actors := strings.Join(names, ", ")
 	if actors == "" {
 		actors = "—"
@@ -388,15 +447,17 @@ func (worker *NotificationWorker) aggregateFollowerNotification(ctx context.Cont
 		return err
 	}
 	if _, err := tx.Exec(ctx, `update notifications set title=$2,body=$3,source_locale=$4,
-		template_key=$5,template_version=$6,template_params=$7::jsonb,updated_at=clock_timestamp() where id=$1`,
-		notificationID, rendered.Title, rendered.Body, rendered.Locale, rendered.Key, rendered.Version, string(params)); err != nil {
+		template_key=$5,template_version=$6,template_params=$7::jsonb,actor_count=$8,last_email_at=case when $9 then clock_timestamp() else last_email_at end,updated_at=clock_timestamp() where id=$1`,
+		notificationID, rendered.Title, rendered.Body, rendered.Locale, rendered.Key, rendered.Version, string(params), count, sendMail); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `delete from notification_translations where notification_id=$1`, notificationID); err != nil {
 		return err
 	}
-	if err := enqueueUserEmailTx(ctx, tx, event.RecipientID, rendered.Title, rendered.Body); err != nil {
-		return err
+	if sendMail {
+		if err := enqueueUserEmailTx(ctx, tx, event.RecipientID, rendered.Title, rendered.Body); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
@@ -414,7 +475,7 @@ func (worker *NotificationWorker) publishRealtime(userID int64, eventType string
 	if randomErr != nil {
 		return
 	}
-	_ = worker.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), realtimeEvent{ID: broadcastID, Type: eventType, Data: data})
+	publishUserBroadcast(worker.queue, userID, realtimeEvent{ID: broadcastID, Type: eventType, Data: data})
 }
 
 func claimProcessedEventTx(ctx context.Context, tx pgx.Tx, consumer string) (bool, error) {
@@ -443,7 +504,7 @@ func (worker *NotificationWorker) sendBroadcastEmailBatch(ctx context.Context, n
 	var throughUserID int64
 	var sourceKey, title, body string
 	err = tx.QueryRow(ctx, `select through_user_id,source_event_key,title,body from broadcast_email_fanouts
-		where notification_id=$1 and last_user_id=$2 for update`, notificationID, afterUserID).Scan(&throughUserID, &sourceKey, &title, &body)
+		where notification_id=$1 and last_user_id=$2 and exists(select from broadcast_mail_status where notification_id=$1 and cancelled_at is null) for update`, notificationID, afterUserID).Scan(&throughUserID, &sourceKey, &title, &body)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // A redelivered batch already advanced the cursor or finished the broadcast.
 	}
@@ -457,13 +518,16 @@ func (worker *NotificationWorker) sendBroadcastEmailBatch(ctx context.Context, n
 	), queued as (
 		insert into nats_outbox(event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at,operation_id,delivery_id)
 		select 'broadcast-'||$4::text||'-user-'||page.id::text,'notification.email.requested',1,$5,'user',page.id::text,'',
-			jsonb_build_object('action','email','recipientId',page.id,'title',$6::text,'body',$7::text),now(),'pending',now(),
+			jsonb_build_object('action','email','recipientId',page.id,'notificationId',$8::bigint,'title',$6::text,'body',$7::text),now(),'pending',now(),
 			'broadcast-email:'||$4::text||':'||page.id::text,gen_random_uuid()::text
 		from page join user_notification_settings settings on settings.user_id=page.id
 		where page.status='active' and page.email_verified and settings.email_enabled
-		on conflict(event_id) do nothing
-	) select coalesce(max(id),$1),count(*) from page`,
-		afterUserID, throughUserID, broadcastEmailBatchSize, sourceKey, notificationTaskCode, title, body).Scan(&lastUserID, &count)
+		on conflict(event_id) do nothing returning operation_id
+ ), tracked as (insert into broadcast_mail_operations(operation_id,notification_id)
+ select operation_id,$8 from queued returning notification_id),
+ counted as (update broadcast_mail_status set enqueued=enqueued+(select count(*) from tracked) where notification_id=$8)
+ select coalesce(max(id),$1),count(*) from page`,
+		afterUserID, throughUserID, broadcastEmailBatchSize, sourceKey, notificationTaskCode, title, body, notificationID).Scan(&lastUserID, &count)
 	if err != nil {
 		return err
 	}
@@ -482,26 +546,35 @@ func (worker *NotificationWorker) sendBroadcastEmailBatch(ctx context.Context, n
 }
 
 func (worker *NotificationWorker) sendUserEmail(ctx context.Context, userID int64, subject string, body string) error {
+	return worker.dispatchEmail(ctx, notificationEvent{RecipientID: userID, Title: subject, Body: body})
+}
+func (worker *NotificationWorker) dispatchEmail(ctx context.Context, event notificationEvent) error {
+	userID, subject, body := event.RecipientID, event.Title, event.Body
 	if userID <= 0 {
 		return nil
 	}
-	var email string
+	var email, revision string
+	var settings []byte
+	prior, active := worker.mailSnapshot()
 	err := worker.db.QueryRow(
 		ctx,
-		`select u.email
-		 from users u
+		`select u.email,config.revision,case when config.revision<>$3 then config.value end
+         from users u cross join (`+smtpSnapshotSQL+`) config
 		 join user_notification_settings s on s.user_id = u.id
-		 where u.id = $1 and u.status = 'active' and u.email_verified = true and s.email_enabled = true`,
-		userID,
-	).Scan(&email)
+		 where u.id = $1 and u.status = 'active' and u.email_verified = true and s.email_enabled = true
+ and ($2::text='' or exists(select from direct_messages m join users sender on sender.id=m.sender_id and sender.status='active'
+ where m.public_id=$2 and m.recipient_id=u.id and m.read_at is null and not exists(select from user_blocks
+ where (blocker_id=m.sender_id and blocked_id=u.id) or (blocker_id=u.id and blocked_id=m.sender_id))))`,
+		userID, event.MessageID, prior,
+	).Scan(&email, &revision, &settings)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return deliverNotificationEmail(ctx, worker.db, func() error {
-		active, err := worker.activeMailer(ctx)
+	return deliverReservedEmail(ctx, worker.db, event.NotificationID, func() error {
+		active, err := worker.resolveMailer(prior, active, revision, settings)
 		if err != nil {
 			return err
 		}
@@ -509,7 +582,48 @@ func (worker *NotificationWorker) sendUserEmail(ctx context.Context, userID int6
 	})
 }
 
+// Fetch settings only when the authoritative tuple changed. The recipient
+// gate and revision are read in a single statement on the hot delivery path.
+const smtpSnapshotSQL = `select coalesce(s.tableoid::text||':'||s.xmin::text||':'||s.ctid::text,'fallback') revision,s.value
+    from (select 1) a left join system_settings s on s.key='mail.smtp'`
+
+func (worker *NotificationWorker) mailSnapshot() (string, mailer.Mailer) {
+	worker.mailMu.Lock()
+	defer worker.mailMu.Unlock()
+	return worker.mailRevision, worker.cachedMailer
+}
+
+func (worker *NotificationWorker) resolveMailer(prior string, cached mailer.Mailer, revision string, raw []byte) (mailer.Mailer, error) {
+	if prior == revision {
+		return cached, nil
+	}
+	worker.mailMu.Lock()
+	defer worker.mailMu.Unlock()
+	if worker.mailRevision == revision {
+		return worker.cachedMailer, nil
+	}
+	config := worker.fallback
+	if revision != "fallback" {
+		payload, err := decodeMailSettings(raw, worker.settingsEncryptionKey, worker.previousSettingsKeys...)
+		if err != nil {
+			return mailer.Mailer{}, err
+		}
+		config = smtpConfigFromPayload(payload)
+	}
+	active := mailer.New(config)
+	if worker.mailRevision == prior {
+		worker.mailRevision = revision
+		worker.cachedMailer = active
+	}
+	return active, nil
+}
+
 func (worker *NotificationWorker) activeMailer(ctx context.Context) (mailer.Mailer, error) {
-	payload, err := readMailSettings(ctx, worker.db, worker.fallback, worker.settingsEncryptionKey, worker.previousSettingsKeys...)
-	return mailer.New(smtpConfigFromPayload(payload)), err
+	prior, cached := worker.mailSnapshot()
+	var revision string
+	var raw []byte
+	if err := worker.db.QueryRow(ctx, `select revision,case when revision<>$1 then value end from (`+smtpSnapshotSQL+`) config`, prior).Scan(&revision, &raw); err != nil {
+		return mailer.Mailer{}, err
+	}
+	return worker.resolveMailer(prior, cached, revision, raw)
 }

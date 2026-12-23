@@ -38,7 +38,7 @@ func TestAuditMsgReviewBeforeAndAfterSnapshotPlanWithCompleteIndexesIntegration(
  create index idx_notifications_broadcast_page on notifications(updated_at desc,id desc) where recipient_id is null;
  create index idx_notifications_broadcast_revision on notifications(revision_xid,id) include(updated_at) where recipient_id is null;
  create temporary table notification_receipts(notification_id bigint not null,user_id bigint not null,read_at timestamptz,read_revision_xid xid8,primary key(notification_id,user_id));
- create temporary table notification_read_watermarks(user_id bigint primary key,max_notification_id bigint not null,read_at timestamptz not null,updated_at timestamptz not null,visibility_snapshot pg_snapshot);
+ create temporary table notification_read_watermarks(user_id bigint primary key,max_notification_id bigint not null,read_at timestamptz not null,updated_at timestamptz not null,visibility_snapshot pg_snapshot,broadcast_count bigint);
  create temporary table notification_broadcast_state(singleton boolean primary key,live_count bigint not null,max_notification_id bigint not null);
  create temporary table direct_messages(id bigint primary key,recipient_id bigint not null,read_at timestamptz);
  create index idx_direct_messages_recipient_read on direct_messages(recipient_id,read_at);
@@ -100,5 +100,44 @@ func TestAuditMsgReviewBeforeAndAfterSnapshotPlanWithCompleteIndexesIntegration(
 	}
 	if strings.Contains(plans["after"], "Rows Removed by Filter: 100000") {
 		t.Fatal("optimized query still filters the entire old broadcast prefix")
+	}
+
+	// A large directed-ID gap after read-all makes an ID midpoint choose
+	// 100,000 broadcasts instead of one. Every user shares the same boundary.
+	if _, err = db.Exec(ctx, `insert into notifications(id,recipient_id,updated_at) values(999999999,999,now()),(1000000000,null,now());
+    update notification_broadcast_state set live_count=100001,max_notification_id=1000000000;analyze notifications`); err != nil {
+		t.Fatal(err)
+	}
+	truth, err := loadUnreadTruth(ctx, db, unreadTruthInternalUsersSQL, users)
+	if err != nil || len(truth) != len(users) {
+		t.Fatal(err, len(truth))
+	}
+	for _, item := range truth {
+		if item.Summary.Notifications != 1 {
+			t.Fatal(item)
+		}
+	}
+	for _, query := range []string{string(before), unreadTruthInternalUsersSQL} {
+		rows, err := db.Query(ctx, "explain(analyze,buffers,format text) "+query, users)
+		if err != nil {
+			t.Fatal(err)
+		}
+		suffix := false
+		for rows.Next() {
+			var line string
+			if err = rows.Scan(&line); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(line, "notifications prefix") || strings.Contains(line, "notifications suffix") || strings.Contains(line, "Execution Time:") {
+				t.Log("skew", line)
+				if strings.Contains(line, "notifications suffix") && strings.Contains(line, "loops=1)") {
+					suffix = true
+				}
+			}
+		}
+		rows.Close()
+		if rows.Err() != nil || query == unreadTruthInternalUsersSQL && !suffix {
+			t.Fatal("skewed broadcast suffix was not shared", rows.Err())
+		}
 	}
 }

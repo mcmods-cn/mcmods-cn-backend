@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strconv"
+
 	"strings"
 	"time"
 
@@ -234,7 +234,7 @@ func (worker *ProjectUpdateNotificationWorker) process(ctx context.Context, even
 			if randomErr != nil {
 				continue
 			}
-			_ = worker.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), realtimeEvent{ID: broadcastID, Type: "notification.created", Data: map[string]any{"kind": "system"}})
+			publishUserBroadcast(worker.queue, userID, realtimeEvent{ID: broadcastID, Type: "notification.created", Data: map[string]any{"kind": "system"}})
 		}
 	}
 	return nil

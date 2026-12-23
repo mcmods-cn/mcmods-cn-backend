@@ -2,22 +2,25 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
 
 var (
+	errBountyTooSmall                         = errors.New("question bounty is too small after tax")
+	errRefundOutstanding                      = errors.New("previous bounty refund is still pending")
 	errCommunityPostBountyCurrencyUnavailable = errors.New("question bounty currency is unavailable")
 	errCommunityPostBountyCannotBeAdded       = errors.New("a question bounty can only be selected when the question is created")
 	errCommunityPostBountyCannotBeChanged     = errors.New("an existing question bounty cannot be changed")
 )
 
 func isCommunityPostBountyInputError(err error) bool {
-	return errors.Is(err, errCommunityPostBountyCurrencyUnavailable) || errors.Is(err, errCommunityPostBountyCannotBeAdded) || errors.Is(err, errCommunityPostBountyCannotBeChanged)
+	return errors.Is(err, errBountyTooSmall) || errors.Is(err, errRefundOutstanding) || errors.Is(err, errCommunityPostBountyCurrencyUnavailable) || errors.Is(err, errCommunityPostBountyCannotBeAdded) || errors.Is(err, errCommunityPostBountyCannotBeChanged)
 }
 
 func holdCommunityPostBountyTx(ctx context.Context, tx pgx.Tx, postID int64, publicID string, authorID int64, snapshot communityPostSnapshot) error {
@@ -25,17 +28,28 @@ func holdCommunityPostBountyTx(ctx context.Context, tx pgx.Tx, postID int64, pub
 		return nil
 	}
 	var currencyID int64
-	if err := tx.QueryRow(ctx, `select id from currencies where code=$1 and status='active'`, snapshot.BountyCurrency).Scan(&currencyID); err != nil {
+	var rate int
+	if err := tx.QueryRow(ctx, `select id,transfer_tax_bps from currencies where code=$1 and status='active' for share`, snapshot.BountyCurrency).Scan(&currencyID, &rate); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errCommunityPostBountyCurrencyUnavailable
 		}
 		return err
 	}
+	tax, _, err := calculateTransferAmounts(snapshot.BountyAmount, rate)
+	if err != nil {
+		return errBountyTooSmall
+	}
 	if _, err := changeCurrencyBalanceByIDTx(ctx, tx, authorID, currencyID, -snapshot.BountyAmount,
 		"question_bounty_hold", nil, "community_post_bounty", publicID, map[string]any{"amount": snapshot.BountyAmount}); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `insert into community_post_bounties(post_id,currency_id,amount) values($1,$2,$3)`, postID, currencyID, snapshot.BountyAmount)
+	tag, err := tx.Exec(ctx, `insert into community_post_bounties(post_id,currency_id,amount,frozen_tax_bps,frozen_tax)
+ values($1,$2,$3,$4,$5) on conflict(post_id) do update set status='held',recipient_id=null,tax_amount=0,net_amount=0,
+ frozen_tax_bps=excluded.frozen_tax_bps,frozen_tax=excluded.frozen_tax,settled_at=null,hold_number=community_post_bounties.hold_number+1
+ where community_post_bounties.status='refunded' and community_post_bounties.currency_id=excluded.currency_id`, postID, currencyID, snapshot.BountyAmount, rate, tax)
+	if err == nil && tag.RowsAffected() != 1 {
+		return errCommunityPostBountyCannotBeChanged
+	}
 	return err
 }
 
@@ -45,7 +59,7 @@ func validateCommunityPostBountyEditTx(ctx context.Context, tx pgx.Tx, postID in
 	err := tx.QueryRow(ctx, `select bounty.currency_id,currency.code,bounty.amount,bounty.status,post.resolution_status
 		from community_post_bounties bounty join currencies currency on currency.id=bounty.currency_id
 		join community_posts post on post.id=bounty.post_id
-		where bounty.post_id=$1 for update of bounty`, postID).Scan(&currencyID, &currency, &amount, &status, &resolution)
+		where bounty.post_id=$1`, postID).Scan(&currencyID, &currency, &amount, &status, &resolution)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if snapshot.BountyCurrency != "" || snapshot.BountyAmount != 0 {
 			return errCommunityPostBountyCannotBeAdded
@@ -58,46 +72,48 @@ func validateCommunityPostBountyEditTx(ctx context.Context, tx pgx.Tx, postID in
 	if snapshot.Kind != "discussion" || snapshot.BountyCurrency != currency || snapshot.BountyAmount != amount {
 		return errCommunityPostBountyCannotBeChanged
 	}
-	if status == "refunded" && resolution == "open" {
-		if _, err = changeCurrencyBalanceByIDTx(ctx, tx, authorID, currencyID, -amount,
-			"question_bounty_hold", nil, "community_post_bounty", publicID, map[string]any{"amount": amount, "resubmitted": true}); err != nil {
+	if status == "held" {
+		var pending bool
+		if err = tx.QueryRow(ctx, `select exists(select from community_bounty_refund_claims where post_id=$1)`, postID).Scan(&pending); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `update community_post_bounties set status='held',recipient_id=null,tax_amount=0,
-			net_amount=0,settled_at=null where post_id=$1`, postID)
+		if pending {
+			return errRefundOutstanding
+		}
+	}
+	if status == "refunded" && resolution == "open" {
+		return holdCommunityPostBountyTx(ctx, tx, postID, publicID, authorID, snapshot)
 	}
 	return err
 }
 
 func refundCommunityPostBountyTx(ctx context.Context, tx pgx.Tx, postID, authorID int64, publicID, reason string) error {
-	var currencyID, amount int64
-	err := tx.QueryRow(ctx, `select currency_id,amount from community_post_bounties where post_id=$1 and status='held' for update`, postID).
-		Scan(&currencyID, &amount)
+	var coin int64
+	err := tx.QueryRow(ctx, `select currency_id from community_post_bounties where post_id=$1 and status='held'`, postID).Scan(&coin)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if _, err = changeCurrencyBalanceByIDTx(ctx, tx, authorID, currencyID, amount,
-		"question_bounty_refund", nil, "community_post_bounty", publicID, map[string]any{"amount": amount, "reason": reason}); err != nil {
+	if _, err = lockCurrencyBalanceTx(ctx, tx, authorID, coin); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `update community_post_bounties set status='refunded',settled_at=now() where post_id=$1`, postID)
+	if _, err = tx.Exec(ctx, `insert into community_bounty_refund_claims(post_id,user_id,currency_id,remaining,hold_number,reason)
+ select post_id,$2,currency_id,amount,hold_number,$3 from community_post_bounties where post_id=$1 and status='held'
+ on conflict(post_id) do nothing`, postID, authorID, reason); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `select settle_deleted_bounty_refunds($1,$2)`, authorID, coin)
 	return err
 }
 
-func (s *Server) loadCommunityPostBounty(ctx context.Context, postID int64) (*communityPostBounty, error) {
-	values, err := s.loadCommunityPostBounties(ctx, []int64{postID})
-	return values[postID], err
-}
-
-func (s *Server) loadCommunityPostBounties(ctx context.Context, postIDs []int64) (map[int64]*communityPostBounty, error) {
+func readPostBounties(ctx context.Context, q followProjectBatchQueryer, postIDs []int64) (map[int64]*communityPostBounty, error) {
 	result := make(map[int64]*communityPostBounty, len(postIDs))
 	if len(postIDs) == 0 {
 		return result, nil
 	}
-	rows, err := s.db.Query(ctx, `select bounty.post_id,currency.code,currency.name,currency.icon,currency.translations,
+	rows, err := q.Query(ctx, `select bounty.post_id,currency.code,currency.name,currency.icon,currency.translations,
 		bounty.amount,bounty.status,bounty.tax_amount,bounty.net_amount
 		from community_post_bounties bounty join currencies currency on currency.id=bounty.currency_id
 		where bounty.post_id=any($1::bigint[])`, postIDs)
@@ -113,9 +129,9 @@ func (s *Server) loadCommunityPostBounties(ctx context.Context, postIDs []int64)
 			&bounty.Amount, &bounty.Status, &bounty.TaxAmount, &bounty.NetAmount); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal(translations, &bounty.Translations)
-		if bounty.Translations == nil {
-			bounty.Translations = map[string]any{}
+		bounty.Translations, err = decodeStoredJSONObject(translations, "bounty currency translations")
+		if err != nil {
+			return nil, fmt.Errorf("post %d currency %s: %w", postID, bounty.Currency, err)
 		}
 		result[postID] = &bounty
 	}
@@ -171,29 +187,29 @@ func (s *Server) acceptCommunityPostAnswer(w http.ResponseWriter, r *http.Reques
 	}
 	var currencyID, amount int64
 	var bountyStatus string
-	var taxBPS int
-	err = tx.QueryRow(r.Context(), `select bounty.currency_id,bounty.amount,bounty.status,currency.transfer_tax_bps
-		from community_post_bounties bounty join currencies currency on currency.id=bounty.currency_id
-		where bounty.post_id=$1 for update of bounty`, postID).Scan(&currencyID, &amount, &bountyStatus, &taxBPS)
+	var currency string
+	var tax, received int64
+	err = tx.QueryRow(r.Context(), `select bounty.currency_id,bounty.amount,bounty.status,currency.code,bounty.frozen_tax,bounty.frozen_net
+ from community_post_bounties bounty join currencies currency on currency.id=bounty.currency_id
+ where bounty.post_id=$1 for update of bounty`, postID).
+		Scan(&currencyID, &amount, &bountyStatus, &currency, &tax, &received)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, "failed to load question bounty")
 		return
 	}
-	tax, received := int64(0), int64(0)
+	template := "question_answer_accepted"
+	values := map[string]string{"name": title}
 	if err == nil {
 		if bountyStatus != "held" {
 			writeError(w, http.StatusConflict, "question bounty is no longer available")
 			return
 		}
-		var amountErr error
-		tax, received, amountErr = calculateTransferAmounts(amount, taxBPS)
-		if amountErr != nil {
-			writeError(w, http.StatusConflict, "question bounty is too small after tax")
-			return
-		}
-		if _, err = changeCurrencyBalanceByIDTx(r.Context(), tx, recipientID, currencyID, received,
-			"question_bounty_award", &authorID, "community_post_bounty", publicID,
-			map[string]any{"gross": amount, "tax": tax, "commentId": commentPublicID}); err != nil {
+		template = "question_bounty_awarded"
+		values["currency"] = currency
+		values["tax"] = strconv.FormatInt(tax, 10)
+		values["net"] = strconv.FormatInt(received, 10)
+		if _, err = tx.Exec(r.Context(), `select credit_currency_reward($1,$2,$3,'question_bounty_award','community_post_bounty',$4,$4,$5,
+ jsonb_build_object('gross',$6::bigint,'tax',$7::bigint,'commentId',$8::text))`, recipientID, currencyID, received, publicID, authorID, amount, tax, commentPublicID); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to award question bounty")
 			return
 		}
@@ -208,7 +224,7 @@ func (s *Server) acceptCommunityPostAnswer(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "failed to resolve question")
 		return
 	}
-	if err = enqueueTemplatedNotificationTx(r.Context(), tx, "community_post.answer.accepted", recipientID, claims.Subject, "question_answer_accepted", map[string]string{"name": title}, map[string]any{
+	if err = enqueueTemplatedNotificationTx(r.Context(), tx, "community_post.answer.accepted", recipientID, claims.Subject, template, values, map[string]any{
 		"communityPostId": publicID, "commentId": commentPublicID, "targetLabel": title,
 		"url": communityPostPath("discussion", publicID) + "#comment-" + commentPublicID,
 	}, r.Header.Get("X-Request-ID")); err != nil {

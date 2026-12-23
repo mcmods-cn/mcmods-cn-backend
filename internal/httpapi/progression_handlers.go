@@ -37,16 +37,19 @@ type levelRecalculationPayload struct {
 }
 
 type taskPayload struct {
-	PublicID      string         `json:"publicId,omitempty"`
-	Code          string         `json:"code"`
-	Name          string         `json:"name"`
-	Description   string         `json:"description"`
-	Icon          string         `json:"icon"`
-	Translations  map[string]any `json:"translations"`
-	RefreshPeriod string         `json:"refreshPeriod"`
-	Condition     map[string]any `json:"condition"`
-	Rewards       map[string]any `json:"rewards"`
-	Status        string         `json:"status"`
+	PendingExperienceRewards int64          `json:"pendingExperienceRewards,omitempty"`
+	Archived                 bool           `json:"archived,omitempty"`
+	PreviousID               string         `json:"previousId,omitempty"`
+	PublicID                 string         `json:"publicId,omitempty"`
+	Code                     string         `json:"code"`
+	Name                     string         `json:"name"`
+	Description              string         `json:"description"`
+	Icon                     string         `json:"icon"`
+	Translations             map[string]any `json:"translations"`
+	RefreshPeriod            string         `json:"refreshPeriod"`
+	Condition                map[string]any `json:"condition"`
+	Rewards                  map[string]any `json:"rewards"`
+	Status                   string         `json:"status"`
 }
 
 var errTaskCurrencyRewardDuplicate = errors.New("task currency reward codes must be unique")
@@ -120,27 +123,16 @@ func (s *Server) userTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	location := loadLocation(timezone)
-	rows, err := s.db.Query(r.Context(), `select id,public_id,code,name,description,icon,translations,
-		refresh_period,condition,rewards,status
-		from task_definitions where status='active' order by created_at,id`)
+	rows, err := s.db.Query(r.Context(), taskDefinitionSelect+`where status='active' order by created_at,id`)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load tasks")
 		return
 	}
 	defer rows.Close()
 	type taskRow struct {
-		id            int64
-		publicID      string
-		code          string
-		name          string
-		description   string
-		icon          string
-		refreshPeriod string
-		status        string
-		translations  map[string]any
-		condition     map[string]any
-		rewards       map[string]any
-		periodKey     string
+		id int64
+		taskPayload
+		periodKey string
 	}
 	tasks := make([]taskRow, 0)
 	taskIDs := make([]int64, 0)
@@ -149,25 +141,12 @@ func (s *Server) userTasks(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	for rows.Next() {
 		var item taskRow
-		var translationsRaw, conditionRaw, rewardsRaw []byte
-		if err = rows.Scan(&item.id, &item.publicID, &item.code, &item.name, &item.description, &item.icon, &translationsRaw,
-			&item.refreshPeriod, &conditionRaw, &rewardsRaw, &item.status); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode tasks")
+		if item.id, item.taskPayload, err = scanTaskDefinition(rows); err != nil {
+			log.Printf("load user task: %v", err)
+			writeError(w, 500, "failed to decode task configuration")
 			return
 		}
-		item.translations, err = decodeStoredJSONObject(translationsRaw, "task translations")
-		if err != nil {
-			log.Printf("load user task %s translations: %v", item.publicID, err)
-			writeError(w, http.StatusInternalServerError, "failed to decode task translations")
-			return
-		}
-		item.condition, item.rewards, err = decodeTaskConfigurationMaps(conditionRaw, rewardsRaw)
-		if err != nil {
-			log.Printf("load user task %s configuration: %v", item.publicID, err)
-			writeError(w, http.StatusInternalServerError, "failed to decode task configuration")
-			return
-		}
-		item.periodKey = progression.PeriodKey(item.refreshPeriod, now, location)
+		item.periodKey = progression.PeriodKey(item.RefreshPeriod, now, location)
 		tasks = append(tasks, item)
 		taskIDs = append(taskIDs, item.id)
 		if _, exists := periodKeySet[item.periodKey]; !exists {
@@ -218,9 +197,9 @@ func (s *Server) userTasks(w http.ResponseWriter, r *http.Request) {
 	for _, item := range tasks {
 		progress := progressByTask[strconv.FormatInt(item.id, 10)+"\x00"+item.periodKey]
 		items = append(items, map[string]any{
-			"publicId": item.publicID, "code": item.code, "name": item.name, "description": item.description,
-			"icon": item.icon, "translations": item.translations, "refreshPeriod": item.refreshPeriod,
-			"condition": item.condition, "rewards": item.rewards, "status": item.status,
+			"publicId": item.PublicID, "code": item.Code, "name": item.Name, "description": item.Description,
+			"icon": item.Icon, "translations": item.Translations, "refreshPeriod": item.RefreshPeriod,
+			"condition": item.Condition, "rewards": item.Rewards, "status": item.Status,
 			"periodKey": item.periodKey, "progress": progress.progress,
 			"completedAt": progress.completedAt, "rewardedAt": progress.rewardedAt,
 		})
@@ -267,8 +246,8 @@ func (s *Server) updateLevelConfig(w http.ResponseWriter, r *http.Request) {
 	roleIDs := make([]int64, 0)
 	payload.RoleTrackCode = strings.TrimSpace(payload.RoleTrackCode)
 	for index, threshold := range payload.LevelThresholds {
-		if threshold < 0 || (index > 0 && threshold <= payload.LevelThresholds[index-1]) {
-			writeError(w, http.StatusBadRequest, "level thresholds must be non-negative and strictly increasing")
+		if threshold <= 0 || (index > 0 && threshold <= payload.LevelThresholds[index-1]) {
+			writeError(w, http.StatusBadRequest, "level thresholds must be positive and strictly increasing")
 			return
 		}
 	}
@@ -340,8 +319,12 @@ func (s *Server) updateLevelConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminTasks(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Query(r.Context(), `select public_id,code,name,description,icon,translations,
-		refresh_period,condition,rewards,status from task_definitions order by created_at,id`)
+	// Pending experience rows retain the immutable taskID:period key even
+	// after an operator archives or replaces the definition.
+	rows, err := s.db.Query(r.Context(), `with pending as (
+        select split_part(reference_key,':',1) task,count(*) total from pending_experience_rewards group by 1
+    ) select `+taskDefinitionFields+`,coalesce(pending.total,0) from task_definitions current_task
+        left join pending on pending.task=current_task.id::text order by created_at,id`)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load tasks")
 		return
@@ -349,23 +332,12 @@ func (s *Server) adminTasks(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	items := make([]taskPayload, 0)
 	for rows.Next() {
-		var item taskPayload
-		var translationsRaw, conditionRaw, rewardsRaw []byte
-		if err = rows.Scan(&item.PublicID, &item.Code, &item.Name, &item.Description, &item.Icon,
-			&translationsRaw, &item.RefreshPeriod, &conditionRaw, &rewardsRaw, &item.Status); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode tasks")
-			return
-		}
-		item.Translations, err = decodeStoredJSONObject(translationsRaw, "task translations")
+		var pending int64
+		_, item, err := scanTaskDefinition(rows, &pending)
+		item.PendingExperienceRewards = pending
 		if err != nil {
-			log.Printf("load admin task %s translations: %v", item.PublicID, err)
-			writeError(w, http.StatusInternalServerError, "failed to decode task translations")
-			return
-		}
-		item.Condition, item.Rewards, err = decodeTaskConfigurationMaps(conditionRaw, rewardsRaw)
-		if err != nil {
-			log.Printf("load admin task %s configuration: %v", item.PublicID, err)
-			writeError(w, http.StatusInternalServerError, "failed to decode task configuration")
+			log.Printf("load admin task: %v", err)
+			writeError(w, 500, "failed to decode task configuration")
 			return
 		}
 		items = append(items, item)
@@ -460,12 +432,38 @@ func (s *Server) saveTask(w http.ResponseWriter, r *http.Request, currentPublicI
 		}
 	}
 	var publicID string
-	if currentPublicID == "" {
+	var previous *int64
+	payload.PendingExperienceRewards = 0
+	payload.Archived = false
+	payload.PreviousID = ""
+	if currentPublicID != "" {
+		var id int64
+		var changed bool
+		err = tx.QueryRow(r.Context(), `select id,(refresh_period<>$2 or condition<>$3::jsonb or rewards<>$4::jsonb),
+ coalesce((select public_id from task_definitions p where p.id=t.previous_id),'') from task_definitions t where public_id=$1 and archived_at is null for update`, currentPublicID, payload.RefreshPeriod, condition, rewards).Scan(&id, &changed, &payload.PreviousID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, 404, "task was not found")
+			return
+		}
+		if err != nil {
+			writeError(w, 500, "failed to load task version")
+			return
+		}
+		if changed {
+			if _, err = tx.Exec(r.Context(), `update task_definitions set archived_at=now(),status='disabled',updated_at=now() where id=$1`, id); err != nil {
+				writeError(w, 500, "failed to archive task")
+				return
+			}
+			previous = &id
+			payload.PreviousID = currentPublicID
+		}
+	}
+	if currentPublicID == "" || previous != nil {
 		err = tx.QueryRow(r.Context(), `insert into task_definitions(
-			code,name,description,icon,translations,refresh_period,condition,rewards,status,created_by
-		) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning public_id`,
+			code,name,description,icon,translations,refresh_period,condition,rewards,status,created_by,previous_id
+ ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning public_id`,
 			payload.Code, payload.Name, payload.Description, payload.Icon, translations,
-			payload.RefreshPeriod, condition, rewards, payload.Status, currentClaims(r).Subject).Scan(&publicID)
+			payload.RefreshPeriod, condition, rewards, payload.Status, currentClaims(r).Subject, previous).Scan(&publicID)
 	} else {
 		err = tx.QueryRow(r.Context(), `update task_definitions set code=$2,name=$3,description=$4,
 			icon=$5,translations=$6,refresh_period=$7,condition=$8,rewards=$9,status=$10,updated_at=now()
@@ -509,7 +507,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	tag, err := tx.Exec(r.Context(), `delete from task_definitions where public_id=$1`, publicID)
+	tag, err := tx.Exec(r.Context(), `update task_definitions set status='disabled',archived_at=coalesce(archived_at,now()),updated_at=now() where public_id=$1`, publicID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete task")
 		return
@@ -526,7 +524,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to delete task")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	writeJSON(w, http.StatusOK, map[string]bool{"archived": true})
 }
 
 type adminActivityEventRow struct {
@@ -568,7 +566,18 @@ func collectAdminActivityEvents(rows checkedRows) ([]map[string]any, error) {
 func (s *Server) adminActivityEvents(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	limit := boundedInt(query.Get("limit"), 100, 1, 500)
-	offset := boundedInt(query.Get("offset"), 0, 0, 1_000_000)
+	if query.Has("offset") || query.Has("page") {
+		writeError(w, 400, "use the activity cursor")
+		return
+	}
+	rawCursor := query.Get("cursor")
+	query.Del("cursor")
+	scope := notificationPageScope(currentClaims(r).Subject, "activity:"+query.Encode(), limit)
+	cursor, err := decodeNotificationPageCursor(rawCursor, scope)
+	if err != nil {
+		writeError(w, 400, "invalid activity cursor")
+		return
+	}
 	conditions := []string{"true"}
 	args := make([]any, 0, 8)
 	addCondition := func(sql string, value any) {
@@ -576,39 +585,53 @@ func (s *Server) adminActivityEvents(w http.ResponseWriter, r *http.Request) {
 		conditions = append(conditions, strings.ReplaceAll(sql, "?", "$"+strconv.Itoa(len(args))))
 	}
 	if value := strings.TrimSpace(query.Get("userId")); value != "" {
-		addCondition("account.public_id=?", strings.ToLower(value))
+		addCondition("event.user_id=(select id from users where public_id=?)", strings.ToLower(value))
 	}
 	if value := normalizeCode(query.Get("action")); value != "" {
-		addCondition("action.code=?", value)
+		addCondition("event.action_id=(select id from activity_actions where code=?)", value)
 	}
 	if value := normalizeCode(query.Get("objectType")); value != "" {
-		addCondition("object_type.code=?", value)
+		addCondition("event.object_type_id=(select id from activity_object_types where code=?)", value)
 	}
 	if value := strings.TrimSpace(query.Get("objectPublicId")); value != "" {
-		addCondition("route.public_id=?", value)
+		addCondition("event.object_route_id in (select id from public_routes where public_id=?)", value)
 	}
-	if value := strings.TrimSpace(query.Get("from")); value != "" {
-		if timestamp, err := time.Parse(time.RFC3339, value); err == nil {
-			addCondition("event.occurred_at>=?", timestamp)
+	var from time.Time
+	for _, name := range []string{"from", "to"} {
+		if raw := query.Get(name); query.Has(name) {
+			stamp, e := time.Parse(time.RFC3339, raw)
+			if e != nil || len(query[name]) != 1 {
+				writeAPIError(w, 400, "ACTIVITY_TIME_INVALID", name+" 请填写含时区的 RFC3339 时间", 0, map[string]any{"field": name})
+				return
+			}
+			if name == "from" {
+				from = stamp
+				addCondition("event.occurred_at>=?", stamp)
+			} else {
+				if !from.IsZero() && stamp.Before(from) {
+					writeAPIError(w, 400, "ACTIVITY_TIME_RANGE", "结束时间不能早于开始时间", 0, nil)
+					return
+				}
+				addCondition("event.occurred_at<=?", stamp)
+			}
 		}
 	}
-	if value := strings.TrimSpace(query.Get("to")); value != "" {
-		if timestamp, err := time.Parse(time.RFC3339, value); err == nil {
-			addCondition("event.occurred_at<=?", timestamp)
-		}
+	if cursor != nil {
+		args = append(args, cursor.UpdatedAt, cursor.ID)
+		conditions = append(conditions, fmt.Sprintf("(event.occurred_at,event.id)<($%d,$%d)", len(args)-1, len(args)))
 	}
-	args = append(args, limit, offset)
-	rows, err := s.db.Query(r.Context(), `select event.id::text,account.public_id,account.username,
+	args = append(args, limit+1)
+	rows, err := s.db.Query(r.Context(), `with page as materialized (
+ select * from user_activity_events event where `+strings.Join(conditions, " and ")+` order by occurred_at desc,id desc limit $`+strconv.Itoa(len(args))+`)
+ select event.id::text,account.public_id,account.username,
 		action.code,action.name,object_type.code,object_type.name,coalesce(route.public_id,''),
 		event.markdown_added_bytes,event.occurred_at
-		from user_activity_events event
+		from page event
 		left join users account on account.id=event.user_id
 		join activity_actions action on action.id=event.action_id
 		join activity_object_types object_type on object_type.id=event.object_type_id
 		left join public_routes route on route.id=event.object_route_id
-		where `+strings.Join(conditions, " and ")+`
-		order by event.occurred_at desc,event.id desc
-		limit $`+strconv.Itoa(len(args)-1)+` offset $`+strconv.Itoa(len(args)), args...)
+		order by event.occurred_at desc,event.id desc`, args...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load activity events")
 		return
@@ -618,7 +641,14 @@ func (s *Server) adminActivityEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load activity events")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "limit": limit, "offset": offset})
+	next := ""
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[limit-1]
+		id, _ := strconv.ParseInt(last["id"].(string), 10, 64)
+		next = encodeNotificationPageCursor(notificationPageCursor{notificationCursorVersion, scope, last["occurredAt"].(time.Time), id})
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "limit": limit, "hasMore": next != "", "nextCursor": next})
 }
 
 func taskInteger(value any) (int64, bool) {
@@ -671,8 +701,8 @@ func normalizeTaskRewards(rewards map[string]any) ([]string, error) {
 	if value, exists := rewards["experience"]; exists {
 		var integer bool
 		experience, integer = taskInteger(value)
-		if !integer || experience < 0 {
-			return nil, errors.New("task experience reward must be a nonnegative integer")
+		if !integer || experience < 0 || experience > progression.MaxExperienceReward {
+			return nil, errors.New("task experience reward must be an integer from 0 to 1000000000000")
 		}
 	}
 	rewards["experience"] = experience
@@ -715,8 +745,8 @@ func normalizeTaskCurrencyRewards(rawCurrencies map[string]any) (map[string]int6
 	for rawCode, value := range rawCurrencies {
 		code := normalizeCode(rawCode)
 		amount, integer := taskInteger(value)
-		if code == "" || !integer || amount <= 0 {
-			return nil, errors.New("task currency rewards must use a currency code and positive amount")
+		if code == "" || !integer || amount <= 0 || amount > progression.MaxCurrencyBalance {
+			return nil, errors.New("task currency rewards require a currency code and an integer amount from 1 to 100000000000000")
 		}
 		if _, duplicate := currencies[code]; duplicate {
 			return nil, errTaskCurrencyRewardDuplicate
@@ -728,4 +758,26 @@ func normalizeTaskCurrencyRewards(rawCurrencies map[string]any) (map[string]int6
 
 func stringIn(value string, allowed ...string) bool {
 	return slices.Contains(allowed, value)
+}
+
+const taskDefinitionFields = `id,public_id,code,name,description,icon,translations,refresh_period,condition,rewards,status,archived_at is not null,
+ coalesce((select public_id from task_definitions previous where previous.id=current_task.previous_id),'')`
+const taskDefinitionSelect = `select ` + taskDefinitionFields + ` from task_definitions current_task `
+
+func scanTaskDefinition(row pgx.Row, extra ...any) (int64, taskPayload, error) {
+	var id int64
+	var t taskPayload
+	var translations, condition, rewards []byte
+	fields := []any{&id, &t.PublicID, &t.Code, &t.Name, &t.Description, &t.Icon, &translations, &t.RefreshPeriod, &condition, &rewards, &t.Status, &t.Archived, &t.PreviousID}
+	err := row.Scan(append(fields, extra...)...)
+	if err == nil {
+		t.Translations, err = decodeStoredJSONObject(translations, "task translations")
+	}
+	if err == nil {
+		t.Condition, t.Rewards, err = decodeTaskConfigurationMaps(condition, rewards)
+	}
+	if err != nil {
+		return 0, t, fmt.Errorf("task %s: %w", t.PublicID, err)
+	}
+	return id, t, nil
 }

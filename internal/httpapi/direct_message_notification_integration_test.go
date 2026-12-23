@@ -82,7 +82,7 @@ func TestDirectMessageAndEmailOutboxCommitOrRollbackTogether(t *testing.T) {
 	if _, err = connection.Exec(ctx, `create temp table direct_conversations(id bigint primary key,last_message_id bigint,updated_at timestamptz not null);
 		create temp table direct_messages(
 			id bigserial primary key,public_id text not null unique default md5(random()::text),conversation_id bigint not null,
-			sender_id bigint not null,recipient_id bigint not null,body text not null,read_at timestamptz,created_at timestamptz not null default now());
+			sender_id bigint not null,recipient_id bigint not null,body text not null,client_key text, unique(conversation_id,sender_id,client_key),read_at timestamptz,created_at timestamptz not null default now());
 		create temp table nats_outbox(
 			id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 			subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',
@@ -97,7 +97,7 @@ func TestDirectMessageAndEmailOutboxCommitOrRollbackTogether(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	item, err := createDirectMessageTx(ctx, tx, 5, 7, 8, "Hello", false, &event, "trace-message")
+	item, err := createDirectMessageTx(ctx, tx, 5, 7, 8, "Hello", "test-message", &event, "trace-message")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,12 +110,12 @@ func TestDirectMessageAndEmailOutboxCommitOrRollbackTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err = connection.QueryRow(ctx, `select count(*),coalesce(max(aggregate_id),''),coalesce(max(trace_id),''),
-		coalesce(max(payload->>'templateKey'),''),coalesce(max(payload#>>'{templateValues,sender}'),'')
+		coalesce(max(payload->>'templateKey'),''),coalesce(max(payload->>'messageId') filter(where not(payload ? 'templateValues') and not(payload ? 'body')),'')
 		from nats_outbox where subject='notifications' and event_type='notification.direct_message_email.requested'`).
 		Scan(&events, &aggregateID, &traceID, &templateKey, &sender); err != nil {
 		t.Fatal(err)
 	}
-	if messages != 1 || events != 1 || aggregateID != item.ID || traceID != "trace-message" || templateKey != "direct_message_email" || sender != "Alex" {
+	if messages != 1 || events != 1 || aggregateID != item.ID || traceID != "trace-message" || templateKey != "direct_message_email" || sender != item.ID {
 		t.Fatalf("message/outbox = %d/%d aggregate=%q trace=%q template=%q sender=%q", messages, events, aggregateID, traceID, templateKey, sender)
 	}
 	var committedUpdatedAt time.Time
@@ -127,7 +127,7 @@ func TestDirectMessageAndEmailOutboxCommitOrRollbackTogether(t *testing.T) {
 		t.Fatalf("conversation last_message_id=%d", committedLastMessageID)
 	}
 
-	if _, err = connection.Exec(ctx, `alter table nats_outbox add constraint reject_message_email check(payload#>>'{templateValues,sender}'<>'Rejected')`); err != nil {
+	if _, err = connection.Exec(ctx, `alter table nats_outbox add constraint reject_message_email check(trace_id<>'trace-rejected')`); err != nil {
 		t.Fatal(err)
 	}
 	rejected := notificationEvent{Action: "email", RecipientID: 8, TemplateKey: "direct_message_email", TemplateValues: map[string]string{"sender": "Rejected", "preview": "No"}}
@@ -135,7 +135,7 @@ func TestDirectMessageAndEmailOutboxCommitOrRollbackTogether(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = createDirectMessageTx(ctx, tx, 5, 7, 8, "must rollback", false, &rejected, "trace-rejected"); err == nil {
+	if _, err = createDirectMessageTx(ctx, tx, 5, 7, 8, "must rollback", "rollback-message", &rejected, "trace-rejected"); err == nil {
 		t.Fatal("outbox constraint failure was not returned")
 	}
 	if err = tx.Rollback(ctx); err != nil {

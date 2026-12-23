@@ -33,7 +33,11 @@ func readMailSettings(ctx context.Context, db mailSettingsReader, fallback confi
 	if err != nil {
 		return mailConfigPayload{}, fmt.Errorf("%w: %w", errMailSettingsUnavailable, err)
 	}
-	raw, err = security.DecryptSetting(key, raw, previous...)
+	return decodeMailSettings(raw, key, previous...)
+}
+
+func decodeMailSettings(raw []byte, key string, previous ...string) (mailConfigPayload, error) {
+	raw, err := security.DecryptSetting(key, raw, previous...)
 	if err != nil {
 		return mailConfigPayload{}, fmt.Errorf("%w: %w", errMailSettingsUnavailable, err)
 	}

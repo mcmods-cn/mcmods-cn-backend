@@ -131,6 +131,23 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 	}
 	grantTEST044Permissions(t, ctx, pool, senderID,
 		"shop.project_heat_boost.purchase", "shop.project_heat_boost.use")
+	for _, quantity := range []string{"0", "-1", "101", "null", "1.2", "true", "\"1\""} {
+		response := performTEST044Request(ctx, purchaseHandler, senderToken, http.MethodPost, "/api/v1/users/me/shop/purchase", fmt.Sprintf(`{"itemCode":"project_heat_boost","quantity":%s,"idempotencyKey":"purchase-boost"}`, quantity), nil)
+		if response.Code != 400 {
+			t.Fatalf("quantity=%s code=%d", quantity, response.Code)
+		}
+	}
+	assertTEST044Balances(t, ctx, pool, diamondID, map[int64]int64{senderID: 700, recipientID: 1270})
+	// A different buyer holding a shared catalog lock must allow purchases
+	// and uses. Admin edits require an exclusive lock until both finish.
+	peer, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Rollback(ctx)
+	if _, err = peer.Exec(ctx, "select id from shop_items where code='project_heat_boost' for share"); err != nil {
+		t.Fatal(err)
+	}
 	if response := performTEST044Request(ctx, purchaseHandler, senderToken, http.MethodPost,
 		"/api/v1/users/me/shop/purchase", `{"itemCode":"project_heat_boost","quantity":2,"idempotencyKey":"purchase-boost"}`, nil); response.Code != http.StatusOK {
 		t.Fatalf("purchase status=%d body=%s", response.Code, response.Body.String())
@@ -151,7 +168,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 		t.Fatal(err)
 	}
 	useHandler := server.requirePermission("shop.use", server.useShopItem)
-	useBody := `{"itemCode":"project_heat_boost","targetType":"mod","targetId":"t044mod01"}`
+	useBody := `{"idempotencyKey":"use-%d","itemCode":"project_heat_boost","targetType":"mod","targetId":"t044mod01"}`
 	var useWait sync.WaitGroup
 	startUses := make(chan struct{})
 	useStatuses := make(chan int, 2)
@@ -161,7 +178,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 			defer useWait.Done()
 			<-startUses
 			response := performTEST044Request(ctx, useHandler, senderToken, http.MethodPost,
-				"/api/v1/users/me/shop/use", useBody, nil)
+				"/api/v1/users/me/shop/use", fmt.Sprintf(useBody, index), nil)
 			useStatuses <- response.Code
 		}()
 	}
@@ -172,6 +189,15 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 		if status != http.StatusOK {
 			t.Fatalf("concurrent heat use status=%d want=200", status)
 		}
+	}
+	if replay := performTEST044Request(ctx, useHandler, senderToken, http.MethodPost, "/api/v1/users/me/shop/use", fmt.Sprintf(useBody, 0), nil); replay.Code != 200 {
+		t.Fatalf("lost use receipt %d: %s", replay.Code, replay.Body.String())
+	}
+	if err = peer.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if conflict := performTEST044Request(ctx, useHandler, senderToken, http.MethodPost, "/api/v1/users/me/shop/use", `{"idempotencyKey":"use-0","itemCode":"project_heat_boost","targetType":"mod","targetId":"t044mod02"}`, nil); conflict.Code != 409 {
+		t.Fatalf("changed target reused receipt status=%d body=%s", conflict.Code, conflict.Body.String())
 	}
 	assertTEST044Inventory(t, ctx, pool, senderID, heatItemID, 0)
 	var counter int64
@@ -203,7 +229,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 		t.Fatalf("heat facts counter=%d sequences=%v powers=%v", counter, sequences, powers)
 	}
 	if response := performTEST044Request(ctx, useHandler, senderToken, http.MethodPost,
-		"/api/v1/users/me/shop/use", useBody, nil); response.Code != http.StatusConflict {
+		"/api/v1/users/me/shop/use", fmt.Sprintf(useBody, 3), nil); response.Code != http.StatusConflict {
 		t.Fatalf("empty inventory use status=%d body=%s", response.Code, response.Body.String())
 	}
 

@@ -37,7 +37,7 @@ func TestAuditDGR001TranslationResultsRecheckCurrentSourceFullHTTPIntegration(t 
 	if _, err := f.db.Exec(f.ctx, `insert into ai_tasks(task_uid,task_type,provider,model,status,payload,created_by) values('audit-community-visible',$1,'fixture','fixture','completed',$2,$3)`, aiTaskContentTranslation, communityPayload, f.userIDs[f.editor]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.Exec(f.ctx, `insert into community_post_translations(post_id,locale,source_revision_id,title,body_markdown) values($1,'zh-CN',$2,'Synthetic translated title','Synthetic translated body')`, postID, revisionID); err != nil {
+	if _, err := f.db.Exec(f.ctx, `insert into community_post_translations(post_id,locale,source_revision_id,title,body_markdown,ai_task_id) select $1,'zh-CN',$2,'Synthetic translated title','Synthetic translated body',id from ai_tasks where task_uid='audit-community-visible'`, postID, revisionID); err != nil {
 		t.Fatal(err)
 	}
 	path = "/api/v1/community/translations/audit-community-visible"

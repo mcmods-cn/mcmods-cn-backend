@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"github.com/jackc/pgx/v5"
 	"net/http"
@@ -16,14 +18,38 @@ import (
 // Commit the reservation before touching SMTP. A crash leaves the event
 // inspectable and prevents a second worker from sending an uncertain delivery.
 func deliverNotificationEmail(ctx context.Context, db *pgxpool.Pool, send func() error) error {
+	return deliverReservedEmail(ctx, db, 0, send)
+}
+
+func deliverReservedEmail(ctx context.Context, db *pgxpool.Pool, noticeID int64, send func() error) error {
 	operationID := queue.OperationIDFromContext(ctx)
 	if operationID == "" {
 		return errors.New("notification email is missing its delivery event")
 	}
-	tag, err := db.Exec(ctx, `insert into processed_events(consumer,event_id,event_type)
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if noticeID > 0 {
+		// Admission and cancellation serialize on the campaign. Once admitted
+		// (reservation committed), a send is in flight and cannot be recalled.
+		var cancelled bool
+		err = tx.QueryRow(ctx, `select cancelled_at is not null from broadcast_mail_status where notification_id=$1 for share`, noticeID).Scan(&cancelled)
+		if err != nil {
+			return err
+		}
+		if cancelled {
+			return nil
+		}
+	}
+	tag, err := tx.Exec(ctx, `insert into processed_events(consumer,event_id,event_type)
 		values('notification.email',$1,'reconcile_required') on conflict(consumer,event_id)
  do update set event_type='reconcile_required',processed_at=clock_timestamp() where processed_events.event_type='explicitly_rejected'`, operationID)
 	if err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
@@ -57,7 +83,16 @@ func deliverNotificationEmail(ctx context.Context, db *pgxpool.Pool, send func()
 	return errors.Join(sendErr, err)
 }
 
+type mailCursor struct {
+	At     time.Time `json:"t"`
+	ID     string    `json:"i"`
+	Filter string    `json:"f"`
+	Phase  string    `json:"p"`
+}
 type mailReview struct {
+	EligibleAt  time.Time `json:"eligibleAt"`
+	Actionable  bool      `json:"actionable"`
+	Phase       string    `json:"phase"`
 	OperationID string    `json:"operationId"`
 	DeliveryID  string    `json:"deliveryId"`
 	State       string    `json:"state"`
@@ -65,8 +100,26 @@ type mailReview struct {
 }
 
 func (s *Server) emailReconciliation(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Query(r.Context(), `select event_id,processed_at from processed_events where consumer='notification.email'
- and event_type in ('reconcile_required','smtp.attempt') order by processed_at,event_id limit 100`)
+	q := r.URL.Query()
+	filter := strings.TrimSpace(q.Get("operationId"))
+	phase := q.Get("phase")
+	limit, valid := parsePageLimit(q.Get("limit"), 100, 100)
+	if !valid || len(filter) > 256 || !stringIn(phase, "", "pending", "in_flight") {
+		writeError(w, 400, "invalid reconciliation filter")
+		return
+	}
+	var cursor mailCursor
+	if raw := q.Get("cursor"); raw != "" {
+		data, err := base64.RawURLEncoding.DecodeString(raw)
+		if len(raw) > 2048 || err != nil || json.Unmarshal(data, &cursor) != nil || cursor.At.IsZero() || cursor.ID == "" || cursor.Filter != filter || cursor.Phase != phase {
+			writeError(w, 400, "invalid reconciliation cursor")
+			return
+		}
+	}
+	rows, err := s.db.Query(r.Context(), `select event_id,processed_at,processed_at+interval '2 minutes',processed_at<=now()-interval '2 minutes'
+ from processed_events where consumer='notification.email' and event_type in ('reconcile_required','smtp.attempt')
+ and ($1='' or event_id=$1) and (processed_at,event_id)>($2,$3)
+ and ($4='' or (processed_at<=now()-interval '2 minutes')=($4='pending')) order by processed_at,event_id limit $5`, filter, cursor.At, cursor.ID, phase, limit+1)
 	if err != nil {
 		writeError(w, 503, "mail ledger unavailable")
 		return
@@ -75,9 +128,13 @@ func (s *Server) emailReconciliation(w http.ResponseWriter, r *http.Request) {
 	items := []mailReview{}
 	for rows.Next() {
 		item := mailReview{State: "reconcile_required"}
-		if rows.Scan(&item.OperationID, &item.ReservedAt) != nil {
+		if rows.Scan(&item.OperationID, &item.ReservedAt, &item.EligibleAt, &item.Actionable) != nil {
 			writeError(w, 503, "mail ledger unavailable")
 			return
+		}
+		item.Phase = "in_flight"
+		if item.Actionable {
+			item.Phase = "pending"
 		}
 		item.DeliveryID = mailer.DeliveryID(item.OperationID)
 		items = append(items, item)
@@ -86,7 +143,14 @@ func (s *Server) emailReconciliation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "mail ledger unavailable")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items})
+	next := ""
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[limit-1]
+		raw, _ := json.Marshal(mailCursor{last.ReservedAt, last.OperationID, filter, phase})
+		next = base64.RawURLEncoding.EncodeToString(raw)
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "nextCursor": next, "hasMore": next != "", "limit": limit})
 }
 
 // Confirmation closes the uncertainty window. No generic "retry unknown"
@@ -116,9 +180,18 @@ func (s *Server) confirmEmailAccepted(w http.ResponseWriter, r *http.Request) {
 	}
 	var matched string
 	err = tx.QueryRow(ctx, `update processed_events set event_type='accepted',processed_at=now() where consumer='notification.email'
- and event_id=$1 and processed_at=$2 and processed_at<now()-interval '2 minutes' and event_type in ('reconcile_required','smtp.attempt') returning event_id`, request.OperationID, request.ReservedAt).Scan(&matched)
+ and event_id=$1 and processed_at=$2 and processed_at<=now()-interval '2 minutes' and event_type in ('reconcile_required','smtp.attempt') returning event_id`, request.OperationID, request.ReservedAt).Scan(&matched)
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, 409, "reservation changed or still in flight")
+		var flight bool
+		if e := tx.QueryRow(ctx, `select exists(select from processed_events where consumer='notification.email' and event_id=$1 and processed_at=$2 and event_type in ('reconcile_required','smtp.attempt') and processed_at>now()-interval '2 minutes')`, request.OperationID, request.ReservedAt).Scan(&flight); e != nil {
+			writeError(w, 503, "mail ledger unavailable")
+			return
+		}
+		if flight {
+			writeAPIError(w, 409, "MAIL_IN_FLIGHT", "reservation is still in flight", 0, map[string]any{"eligibleAt": request.ReservedAt.Add(2 * time.Minute)})
+		} else {
+			writeAPIError(w, 409, "MAIL_RESERVATION_CHANGED", "refresh the mail reservation", 0, nil)
+		}
 		return
 	}
 	if err == nil {

@@ -197,3 +197,27 @@ func TestRedisKeysAreEnvironmentNamespaced(t *testing.T) {
 		t.Fatalf("expected namespaced key, got %v", redisServer.Keys())
 	}
 }
+
+func TestWave7UnreadBatchFencesAndPartialFailure(t *testing.T) {
+	cache, server := redisStateTestCache(t)
+	ctx := context.Background()
+	truth := map[int64]UnreadSummary{}
+	for id := int64(1); id <= 101; id++ {
+		truth[id] = UnreadSummary{Messages: id}
+		if _, err := cache.LoadUnread(ctx, id, func(context.Context) (UnreadSummary, error) { return truth[id], nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	truth[3] = UnreadSummary{Messages: 200}
+	a, b, c := cache.unreadKeys(1), cache.unreadKeys(2), cache.unreadKeys(3)
+	server.Del(b[1])
+	server.Set(b[1], "wrong-type")
+	server.Set(c[2], "reserved")
+	results := cache.ReconcileUnreadBatch(ctx, truth)
+	if len(results) != 101 || results[2].Err == nil || !results[3].Drifted || results[3].Err != nil || results[1].Err != nil || results[1].Drifted {
+		t.Fatal(results[1], results[2], results[3])
+	}
+	if !server.Exists(a[1]) || server.Exists(c[1]) || server.Exists(c[2]) {
+		t.Fatal("wrong derivative invalidated")
+	}
+}

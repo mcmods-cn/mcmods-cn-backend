@@ -1212,6 +1212,11 @@ func (s *Server) downloadBlueprintVariant(w http.ResponseWriter, r *http.Request
 		writeError(w, 502, "failed to sign blueprint download")
 		return
 	}
+	ticketKey, ok := requiredRequestKey(w, r, "")
+	if !ok {
+		return
+	}
+	receipt := requestReceipt{claims.Subject, "blueprint.download", ticketKey}
 	ctx := withOSSDownloadTransactionHook(r.Context(), func(ctx context.Context, tx pgx.Tx) error {
 		if e := s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
 			return e
@@ -1224,10 +1229,22 @@ func (s *Server) downloadBlueprintVariant(w http.ResponseWriter, r *http.Request
 		if newKey != key || newID != id || newOwner != owner || newName != name {
 			return pgx.ErrNoRows
 		}
+		prior, e := receipt.claim(ctx, tx, []any{publicID, variantID, id, owner})
+		if e != nil {
+			return e
+		}
+		if prior != nil {
+			return errTicketReplayed
+		}
+		if e = receipt.complete(ctx, tx, true); e != nil {
+			return e
+		}
 		return s.recordOwnedContentDownloadTx(ctx, tx, "blueprint", publicID, owner, claims.Subject)
 	})
 	if err = s.commitOSSDownloadTicket(r.WithContext(ctx), key); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, errIntentConflict) {
+			writeReceiptFailure(w, err)
+		} else if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, 409, "blueprint file changed")
 		} else {
 			writeError(w, 500, "failed to persist OSS download")

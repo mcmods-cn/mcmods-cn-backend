@@ -99,8 +99,8 @@ func TestSearchProjectionBoundsMultilingualRowsBeforeTransfer(t *testing.T) {
 	}
 	defer tx.Rollback(ctx)
 	_, err = tx.Exec(ctx, `
-		create temporary table community_posts(id bigint,kind text,title text,body_markdown text,minecraft_versions text[],review_status text,status text,author_id bigint,published_at timestamptz,created_at timestamptz);
-		create temporary table community_post_translations(post_id bigint,locale text,title text,body_markdown text);
+		create temporary table community_posts(id bigint,kind text,title text,body_markdown text,minecraft_versions text[],review_status text,status text,author_id bigint,published_at timestamptz,created_at timestamptz,published_revision_id bigint default 42);
+		create temporary table community_post_translations(post_id bigint,locale text,title text,body_markdown text,source_revision_id bigint default 42,ai_task_id bigint default 2);
 		create temporary table community_post_project_refs(id bigint,display_order int,target_type text,target_id bigint,post_id bigint);
 		create temporary table public_routes(public_id text,entity_type text,internal_id bigint);
 		create temporary table community_post_resource_refs(id bigint,display_order int,resource_id bigint,post_id bigint);
@@ -112,10 +112,11 @@ func TestSearchProjectionBoundsMultilingualRowsBeforeTransfer(t *testing.T) {
 		insert into community_post_translations select 1,lpad(i::text,3,'0'),
 			case when i<70 then '　原文　' else '译文'||i::text end,
 			case when i<70 then '反复' else repeat('界',100000)||i::text end from generate_series(1,140) i;
-		insert into community_post_project_refs values(1,2,'mod',1,1),(2,0,'mod',2,1),(3,1,'mod',2,1);
+        insert into community_post_project_refs values(1,2,'mod',1,1),(2,0,'mod',2,1),(3,1,'mod',2,1);
 		insert into public_routes values('one','mod',1),('two','mod',2);
 		insert into creators values(2,'author','名字','首发','approved',1,now());
-		insert into content_localizations values('team',2,'en','unrelated');insert into content_localizations select 'author',2,locale,body_markdown from community_post_translations;`)
+		insert into content_localizations values('team',2,'en','unrelated');insert into content_localizations select 'author',2,locale,body_markdown from community_post_translations;
+		insert into community_post_translations values(1,'001','stale glossary','old body',42,1),(1,'001','stale revision','old source',41,3);`)
 	if err != nil {
 		t.Fatal(err)
 	}

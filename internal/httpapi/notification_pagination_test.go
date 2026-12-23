@@ -61,7 +61,7 @@ func TestNotificationPageSQLMergesBoundedDirectAndBroadcastKeysets(t *testing.T)
 		"where n.recipient_id=$1 and n.kind=$2 and (n.updated_at,n.id)<($3,$4)",
 		"where n.recipient_id is null and n.kind=$2 and (n.updated_at,n.id)<($3,$4)",
 		"union all", "limit $5", "notification_read_watermarks", "order by n.updated_at desc,n.id desc",
-		"order by actor.id desc limit 3",
+		"order by na.created_at desc,na.actor_id desc limit 3",
 	} {
 		if !strings.Contains(query, required) {
 			t.Errorf("notification page query is missing %q: %s", required, query)
