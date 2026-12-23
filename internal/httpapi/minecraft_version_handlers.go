@@ -85,7 +85,13 @@ func (s *Server) publicMinecraftVersions(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to load Minecraft version settings")
 		return
 	}
-	writeJSON(w, http.StatusOK, config)
+	writeJSON(w, http.StatusOK, struct {
+		Versions []minecraftVersionOption `json:"versions"`
+		Common   []string                 `json:"commonVersions"`
+		Loaders  []minecraftLoaderOption  `json:"loaders"`
+		Release  string                   `json:"latestRelease,omitempty"`
+		Snapshot string                   `json:"latestSnapshot,omitempty"`
+	}{config.Versions, config.CommonVersions, config.Loaders, config.LatestRelease, config.LatestSnapshot})
 }
 
 func (s *Server) updateMinecraftVersions(w http.ResponseWriter, r *http.Request) {
@@ -336,7 +342,7 @@ func normalizeMinecraftLoaderSyncs(items []minecraftLoaderSyncStatus) []minecraf
 		if len(item.Error) > 500 {
 			item.Error = item.Error[:500]
 		}
-		if item.Status != "synced" && item.Status != "failed" {
+		if item.Status != "synced" && item.Status != "failed" && item.Status != "pending" {
 			item.Status = "failed"
 		}
 		if item.VersionCount < 0 {
@@ -413,7 +419,7 @@ func defaultMinecraftVersionConfig() minecraftVersionConfig {
 func StartMinecraftVersionSyncScheduler(ctx context.Context, db *pgxpool.Pool) {
 	lifecycle.Go(ctx, func() {
 		runMinecraftVersionSyncScheduler(ctx, func(ctx context.Context) (minecraftVersionConfig, error) {
-			return syncMinecraftVersionCatalog(ctx, db)
+			return runMinecraftCatalogSync(ctx, db, true)
 		})
 	})
 }
@@ -431,7 +437,7 @@ func runMinecraftVersionSyncScheduler(ctx context.Context, synchronize func(cont
 				} else {
 					log.Printf("synchronize Minecraft versions: %v", err)
 				}
-			} else {
+			} else if config.Versions != nil {
 				log.Printf("Minecraft and mod loader versions synchronized")
 				for _, status := range config.LoaderSyncs {
 					if status.Status == "failed" {
@@ -443,7 +449,7 @@ func runMinecraftVersionSyncScheduler(ctx context.Context, synchronize func(cont
 			return
 		}
 		next := nextMinecraftVersionSync(time.Now())
-		timer := time.NewTimer(time.Until(next))
+		timer := time.NewTimer(min(time.Minute, time.Until(next)))
 		select {
 		case <-lifecycle.Stopping(ctx):
 			timer.Stop()

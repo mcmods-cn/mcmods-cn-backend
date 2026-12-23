@@ -87,11 +87,11 @@ func (f test015ServerFixture) proof(t *testing.T, token, status, scan string, so
 }
 
 func test015Submission(address, proof string) createMinecraftServerRequest {
-	return createMinecraftServerRequest{Address: address, Name: "TEST015 HTTP server", ShortDescription: "public summary",
+	return createMinecraftServerRequest{Address: address, ProofText: "PROOF_PRIVATE_TEST015 ownership explanation", ProofFileIDs: []string{proof}, serverProfile: serverProfile{Name: "TEST015 HTTP server", ShortDescription: "public summary",
 		BodyMarkdown: "BODY_PRIVATE_TEST015 full server introduction", MinecraftVersions: []string{"1.21.1"}, Languages: []string{"en-US"},
-		PrimaryTag: "survival", OnlineMode: true, ProofText: "PROOF_PRIVATE_TEST015 ownership explanation", ProofFileIDs: []string{proof},
+		PrimaryTag: "survival", OnlineMode: true,
 		Links: []createServerLinkRequest{{Kind: "website", Label: "official", URL: "https://server.example.invalid"}},
-		Mods:  []createServerModRequest{{ID: "test015_machine", Version: "declared"}, {ID: "test015_manual", Version: "manual-v1"}}}
+		Mods:  []createServerModRequest{{ID: "test015_machine", Version: "declared"}, {ID: "test015_manual", Version: "manual-v1"}}}}
 }
 
 func (f test015ServerFixture) create(t *testing.T, token string, request createMinecraftServerRequest) (int64, string) {
@@ -248,8 +248,8 @@ func TestTEST015ServerSubmissionProofPrivacyAndObjectPermissionsHTTPIntegration(
 	before = f.serverFacts(t)
 	f.require(t, f.editor, http.MethodPost, "/api/v1/servers", requestA, 409)
 	f.serverUnchanged(t, before)
-	update := updateMinecraftServerRequest{Name: "authorized update", ShortDescription: "updated summary", BodyMarkdown: "updated body", MinecraftVersions: []string{"1.21.1"}, Languages: []string{"en-US"}, PrimaryTag: "survival", OnlineMode: true,
-		Links: []createServerLinkRequest{{Kind: "website", URL: "https://updated.example.invalid"}}, Mods: []createServerModRequest{{ID: "test015_new_manual", Version: "v2"}}}
+	update := updateMinecraftServerRequest{BaseProfileVersion: 1, serverProfile: serverProfile{Name: "authorized update", ShortDescription: "updated summary", BodyMarkdown: "updated body", MinecraftVersions: []string{"1.21.1"}, Languages: []string{"en-US"}, PrimaryTag: "survival", OnlineMode: true,
+		Links: []createServerLinkRequest{{Kind: "website", URL: "https://updated.example.invalid"}}, Mods: []createServerModRequest{{ID: "test015_new_manual", Version: "v2"}}}}
 	// Submitting a server is not automatic project-edit authorization.
 	before = f.serverFacts(t)
 	f.require(t, f.editor, http.MethodPatch, "/api/v1/servers/"+publicA, update, 403)
@@ -311,11 +311,11 @@ func TestTEST015ServerReviewConcurrentTransitionAndNotificationRollbackHTTPInteg
 	path := "/api/v1/admin/server-reviews/" + publicID
 	for _, token := range []string{f.editor, f.denied} {
 		before := f.serverFacts(t)
-		f.require(t, token, http.MethodPatch, path, map[string]string{"status": "approved"}, 403)
+		f.require(t, token, http.MethodPatch, path, map[string]any{"profileVersion": 1, "status": "approved"}, 403)
 		f.serverUnchanged(t, before)
 	}
 	before := f.serverFacts(t)
-	f.require(t, f.reviewer, http.MethodPatch, path, map[string]string{"status": "rejected"}, 400)
+	f.require(t, f.reviewer, http.MethodPatch, path, map[string]any{"profileVersion": 1, "status": "rejected"}, 400)
 	f.serverUnchanged(t, before)
 	// Failure to persist the notification intent must roll back the review,
 	// publication pointer and search projection, making the same review retryable.
@@ -324,7 +324,7 @@ func TestTEST015ServerReviewConcurrentTransitionAndNotificationRollbackHTTPInteg
 		t.Fatal(err)
 	}
 	before = f.serverFacts(t)
-	f.require(t, f.reviewer, http.MethodPatch, path, map[string]string{"status": "approved"}, 500)
+	f.require(t, f.reviewer, http.MethodPatch, path, map[string]any{"profileVersion": 1, "status": "approved"}, 500)
 	f.serverUnchanged(t, before)
 	if _, err := f.db.Exec(f.ctx, `alter table nats_outbox drop constraint test015_reject_review_notification`); err != nil {
 		t.Fatal(err)
@@ -336,7 +336,7 @@ func TestTEST015ServerReviewConcurrentTransitionAndNotificationRollbackHTTPInteg
 		group.Add(1)
 		go func(state string) {
 			defer group.Done()
-			raw, err := json.Marshal(map[string]string{"status": state, "note": "TEST015 independent concurrent review"})
+			raw, err := json.Marshal(map[string]any{"profileVersion": 1, "status": state, "note": "TEST015 independent concurrent review"})
 			if err != nil {
 				failures <- err
 				return
@@ -384,7 +384,7 @@ func TestTEST015ServerReviewConcurrentTransitionAndNotificationRollbackHTTPInteg
 		t.Fatalf("review durable facts state=%s reviewer=%d reviewed=%t published=%t notification intents=%d", state, reviewer, reviewed, publicationMatches, notifications)
 	}
 	before = f.serverFacts(t)
-	f.require(t, f.reviewer, http.MethodPatch, path, map[string]string{"status": "approved"}, 409)
+	f.require(t, f.reviewer, http.MethodPatch, path, map[string]any{"profileVersion": 1, "status": "approved"}, 409)
 	f.serverUnchanged(t, before)
 	want := 404
 	if state == "approved" {
@@ -392,10 +392,10 @@ func TestTEST015ServerReviewConcurrentTransitionAndNotificationRollbackHTTPInteg
 	}
 	f.require(t, "", http.MethodGet, "/api/v1/servers/"+publicID, nil, want)
 	_, rejectedID := f.create(t, f.editor, test015Submission("owned-rejected.invalid:25565", proof))
-	f.require(t, f.reviewer, http.MethodPatch, "/api/v1/admin/server-reviews/"+rejectedID, map[string]string{"status": "rejected", "note": "proof insufficient"}, 200)
+	f.require(t, f.reviewer, http.MethodPatch, "/api/v1/admin/server-reviews/"+rejectedID, map[string]any{"profileVersion": 1, "status": "rejected", "note": "proof insufficient"}, 200)
 	f.require(t, "", http.MethodGet, "/api/v1/servers/"+rejectedID, nil, 404)
 	_, approvedID := f.create(t, f.editor, test015Submission("owned-approved.invalid:25565", proof))
-	f.require(t, f.reviewer, http.MethodPatch, "/api/v1/admin/server-reviews/"+approvedID, map[string]string{"status": "approved"}, 200)
+	f.require(t, f.reviewer, http.MethodPatch, "/api/v1/admin/server-reviews/"+approvedID, map[string]any{"profileVersion": 1, "status": "approved"}, 200)
 	f.require(t, "", http.MethodGet, "/api/v1/servers/"+approvedID, nil, 200)
 	raw := f.require(t, "", http.MethodGet, "/api/v1/servers?limit=1", nil, 200)
 	if bytes.Contains(raw, []byte("PRIVATE_TEST015")) || bytes.Contains(raw, []byte("bodyMarkdown")) || bytes.Contains(raw, []byte("proofText")) {

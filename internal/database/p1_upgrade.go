@@ -94,6 +94,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 		statements = generation174UpgradeStatements()
 	case 174:
 		expected = generation174Definition
+	case 179:
+		expected = generation179Definition
 	case 178:
 		expected = generation178Definition
 	case 177:
@@ -169,7 +171,10 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 		statements = append(statements, `drop index if exists idx_fk_catalog_import_jobs_catalog_import_jobs_created_ab902537`)
 		statements = append(statements, importPipelineStatements()...)
 	}
-	statements = append(statements, projectWorkflowUpgradeDDL()...)
+	if generation < 179 {
+		statements = append(statements, projectWorkflowUpgradeDDL()...)
+	}
+	statements = append(statements, catalogAndServerDDL()...)
 	statements = append(statements, currentForeignKeyIndexes())
 	for index, statement := range statements {
 		if _, err = tx.Exec(ctx, statement); err != nil {

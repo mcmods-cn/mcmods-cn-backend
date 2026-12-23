@@ -58,6 +58,27 @@ func ReadDatabaseIdentity(ctx context.Context, admin DatabaseAdmin, name string)
 }
 
 func CreateOwnedDatabase(ctx context.Context, admin DatabaseAdmin, scope DatabaseScope) (DatabaseIdentity, error) {
+	return createDatabase(ctx, admin, scope, "")
+}
+
+// CloneOwnedDatabase only copies a sealed, fully identified fixture. The new
+// database gets its own independent name, OID and cleanup nonce.
+func CloneOwnedDatabase(ctx context.Context, admin DatabaseAdmin, scope DatabaseScope, template DatabaseIdentity) (DatabaseIdentity, error) {
+	if !scope.validIdentity(template) {
+		return DatabaseIdentity{}, ErrDatabaseOwnership
+	}
+	actual, exists, err := ReadDatabaseIdentity(ctx, admin, template.Name)
+	if err != nil || !exists || actual != template {
+		return DatabaseIdentity{}, errors.Join(ErrDatabaseOwnership, err)
+	}
+	var sealed bool
+	if err = admin.QueryRow(ctx, `select not datallowconn and datdba=current_user::regrole from pg_catalog.pg_database where oid=$1`, template.OID).Scan(&sealed); err != nil || !sealed {
+		return DatabaseIdentity{}, errors.Join(ErrDatabaseOwnership, err)
+	}
+	return createDatabase(ctx, admin, scope, " template "+pgx.Identifier{template.Name}.Sanitize())
+}
+
+func createDatabase(ctx context.Context, admin DatabaseAdmin, scope DatabaseScope, options string) (DatabaseIdentity, error) {
 	identity := DatabaseIdentity{}
 	if !databasePrefixPattern.MatchString(scope.Prefix) {
 		return identity, ErrDatabaseOwnership
@@ -77,7 +98,7 @@ func CreateOwnedDatabase(ctx context.Context, admin DatabaseAdmin, scope Databas
 	if err := admin.QueryRow(ctx, `select current_user::pg_catalog.text`).Scan(&identity.Owner); err != nil {
 		return identity, err
 	}
-	if _, err := admin.Exec(ctx, "create database "+pgx.Identifier{identity.Name}.Sanitize()); err != nil {
+	if _, err := admin.Exec(ctx, "create database "+pgx.Identifier{identity.Name}.Sanitize()+options); err != nil {
 		return identity, err
 	}
 	actual, exists, err := ReadDatabaseIdentity(ctx, admin, identity.Name)

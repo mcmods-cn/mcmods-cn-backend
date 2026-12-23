@@ -138,7 +138,7 @@ func appendReviewedProjectUpdateEventTx(ctx context.Context, tx pgx.Tx, requestI
 		err = tx.QueryRow(ctx, `select id from public_routes where entity_type=$1 and internal_id=$2`, entityType, entityID).Scan(&routeID)
 	} else if strings.HasPrefix(aggregateType, "mod_content_") {
 		err = tx.QueryRow(ctx, `select route.id from content_revisions revision
-			join public_routes route on route.entity_type='mod' and route.public_id=revision.snapshot->>'modPublicId'
+			join public_routes route on route.entity_type='mod' and route.public_id=revision.snapshot->>'modId'
 			where revision.id=$1`, revisionID).Scan(&routeID)
 	} else {
 		return nil

@@ -38,7 +38,7 @@ func TestAuditFixCMP003ServerCreateUpdateActivityIsAtomic(t *testing.T) {
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], false)
 	internalID, publicID := f.create(t, f.editor, request)
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.edit."+publicID)
-	update := updateMinecraftServerRequest{Name: "Atomic updated server", ShortDescription: "summary", BodyMarkdown: "An updated server body with additional words", MinecraftVersions: []string{"1.21.1"}, Languages: []string{"en-US"}, PrimaryTag: "survival", OnlineMode: true, Links: []createServerLinkRequest{{Kind: "website", URL: "https://updated.example.invalid"}}, Mods: []createServerModRequest{{ID: "atomic_updated_mod", Version: "v2"}}}
+	update := updateMinecraftServerRequest{BaseProfileVersion: 1, serverProfile: serverProfile{Name: "Atomic updated server", ShortDescription: "summary", BodyMarkdown: "An updated server body with additional words", MinecraftVersions: []string{"1.21.1"}, Languages: []string{"en-US"}, PrimaryTag: "survival", OnlineMode: true, Links: []createServerLinkRequest{{Kind: "website", URL: "https://updated.example.invalid"}}, Mods: []createServerModRequest{{ID: "atomic_updated_mod", Version: "v2"}}}}
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 	before = f.serverFacts(t)
 	raw = f.require(t, f.editor, http.MethodPatch, "/api/v1/servers/"+publicID, update, 500)

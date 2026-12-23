@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/image/draw"
+	"image"
 	"image/png"
 	"io"
 	"math"
@@ -472,7 +474,23 @@ func safeFavicon(value string) string {
 	if err != nil || config.Width <= 0 || config.Height <= 0 || config.Width > 512 || config.Height > 512 {
 		return ""
 	}
-	return value
+	src, err := png.Decode(bytes.NewReader(decoded))
+	if err != nil {
+		return ""
+	}
+	// Strip all ancillary chunks and cap both dimensions before transport.
+	w, h := config.Width, config.Height
+	if largest := max(w, h); largest > 72 {
+		w = max(1, w*72/largest)
+		h = max(1, h*72/largest)
+	}
+	thumb := image.NewNRGBA(image.Rect(0, 0, w, h))
+	draw.CatmullRom.Scale(thumb, thumb.Bounds(), src, src.Bounds(), draw.Src, nil)
+	var buf bytes.Buffer
+	if png.Encode(&buf, thumb) != nil || buf.Len() > 32768 {
+		return ""
+	}
+	return prefix + base64.StdEncoding.EncodeToString(buf.Bytes())
 }
 
 func writeStatusHandshake(writer io.Writer, host string, port int) error {

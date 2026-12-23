@@ -97,6 +97,24 @@ func TestCatalogResourcePresentationBatchHasConstantQueryBudgetIntegration(t *te
 	if len(mixedItems) != len(mixedReferences) {
 		t.Fatalf("mixed presentations=%d want=%d", len(mixedItems), len(mixedReferences))
 	}
+	duplicates := []catalogPresentationBatchReference{mixedReferences[2], mixedReferences[0], mixedReferences[2], mixedReferences[0]}
+	expanded, _ := invokeCatalogPresentationBatchIntegration(t, ctx, server, counter, duplicates, 2)
+	if len(expanded) != 4 || expanded[0].ResolvedLocale == "zh-CN" || expanded[0].ResolvedName != "PERF068 Mod" {
+		t.Fatal(expanded)
+	}
+	for i, item := range expanded {
+		if item.InputIndex != i || item.PublicID != expanded[i%2].PublicID {
+			t.Fatal(expanded)
+		}
+	}
+	if _, err := pool.Exec(ctx, `insert into content_localizations(subject_type,subject_id,locale,name,review_status)
+ select 'mod',id,'zh-CN','真实译名','approved' from mods where project_code='p68mod001'`); err != nil {
+		t.Fatal(err)
+	}
+	localized, _ := invokeCatalogPresentationBatchIntegration(t, ctx, server, counter, duplicates[:1], 1)
+	if len(localized) != 1 || localized[0].ResolvedLocale != "zh-CN" || localized[0].ResolvedName != "真实译名" {
+		t.Fatal(localized)
+	}
 	kinds := map[string]bool{}
 	for _, item := range mixedItems {
 		kinds[item.Kind] = true

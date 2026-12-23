@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -18,6 +17,9 @@ type minecraftServerProofFile struct {
 }
 
 type minecraftServerReviewItem struct {
+	ProfileVersion    int64                      `json:"profileVersion"`
+	DetectedMods      []minecraftServerMod       `json:"detectedMods"`
+	DeclaredMods      []createServerModRequest   `json:"declaredMods"`
 	ID                string                     `json:"id"`
 	Name              string                     `json:"name"`
 	Address           string                     `json:"address"`
@@ -140,18 +142,27 @@ func (s *Server) adminMinecraftServerReviewDetail(w http.ResponseWriter, r *http
 		return
 	}
 	var item minecraftServerReviewItem
-	err := s.db.QueryRow(r.Context(), `select server.public_id,server.name,server.address,
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		writeError(w, 500, "读取服务器审核资料失败")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	err = tx.QueryRow(r.Context(), `select server.public_id,server.name,server.address,
 		server.short_description,server.body_markdown,server.minecraft_versions,
 		server.dedicated_client,server.languages,server.primary_tag,server.has_whitelist,
 		server.online_mode,server.modded,server.loader,server.proof_text,server.review_status,
-		server.review_note,submitter.public_id,submitter.username,server.created_at,server.reviewed_at
-		from minecraft_servers server join users submitter on submitter.id=server.submitted_by
+		server.review_note,submitter.public_id,submitter.username,server.created_at,server.reviewed_at,server.profile_version,`+serverDeclaredModsSQL+`,`+serverLinksSQL+`,
+ coalesce((select jsonb_agg(jsonb_build_object('id',file.public_id,'originalName',file.original_name,'sizeBytes',greatest(file.size_bytes,file.source_size_bytes)) order by proof.display_order,file.id)
+ from minecraft_server_proof_files proof join oss_files file on file.id=proof.oss_file_id
+ where proof.server_id=server.id and `+safeReviewAttachmentPredicate+`),'[]')
+ from minecraft_servers server join users submitter on submitter.id=server.submitted_by
 		where server.public_id=$1`, publicID).Scan(
 		&item.ID, &item.Name, &item.Address, &item.ShortDescription, &item.BodyMarkdown,
 		&item.MinecraftVersions, &item.DedicatedClient, &item.Languages, &item.PrimaryTag,
 		&item.HasWhitelist, &item.OnlineMode, &item.Modded, &item.Loader, &item.ProofText,
 		&item.ReviewStatus, &item.ReviewNote, &item.SubmitterID, &item.SubmitterUsername,
-		&item.CreatedAt, &item.ReviewedAt,
+		&item.CreatedAt, &item.ReviewedAt, &item.ProfileVersion, &item.DeclaredMods, &item.Links, &item.ProofFiles,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "服务器不存在")
@@ -162,12 +173,12 @@ func (s *Server) adminMinecraftServerReviewDetail(w http.ResponseWriter, r *http
 		writeError(w, http.StatusInternalServerError, "读取服务器审核资料失败")
 		return
 	}
-	item.ProofFiles, err = s.minecraftServerProofFiles(r.Context(), publicID)
+	item.Mods, err = readMinecraftServerMods(r.Context(), tx, publicID)
 	if err == nil {
-		item.Links, err = s.minecraftServerLinks(r.Context(), publicID)
+		err = tx.Commit(r.Context())
 	}
 	if err == nil {
-		item.Mods, err = s.minecraftServerMods(r.Context(), publicID)
+		item.Mods, err = s.decorateServerModIcons(r.Context(), item.Mods)
 	}
 	if err != nil {
 		log.Printf("load minecraft server review associations server=%s: %v", publicID, err)
@@ -177,30 +188,8 @@ func (s *Server) adminMinecraftServerReviewDetail(w http.ResponseWriter, r *http
 	item.ProofFileCount = len(item.ProofFiles)
 	item.LinkCount = len(item.Links)
 	item.ModCount = len(item.Mods)
+	item.DetectedMods = detectedServerMods(item.Mods)
 	writeJSON(w, http.StatusOK, item)
-}
-
-func (s *Server) minecraftServerProofFiles(ctx context.Context, publicID string) ([]minecraftServerProofFile, error) {
-	rows, err := s.db.Query(ctx, `select file.public_id,file.original_name,
-		greatest(file.size_bytes,file.source_size_bytes)
-		from minecraft_server_proof_files proof
-		join minecraft_servers server on server.id=proof.server_id
-		join oss_files file on file.id=proof.oss_file_id
-		where server.public_id=$1 and `+safeReviewAttachmentPredicate+`
-		order by proof.display_order,file.id`, publicID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]minecraftServerProofFile, 0)
-	for rows.Next() {
-		var item minecraftServerProofFile
-		if err = rows.Scan(&item.ID, &item.OriginalName, &item.SizeBytes); err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	return items, rows.Err()
 }
 
 func (s *Server) reviewMinecraftServer(w http.ResponseWriter, r *http.Request) {
@@ -210,8 +199,9 @@ func (s *Server) reviewMinecraftServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Status string `json:"status"`
-		Note   string `json:"note"`
+		ProfileVersion int64  `json:"profileVersion"`
+		Status         string `json:"status"`
+		Note           string `json:"note"`
 	}
 	if decodeJSON(r, &request) != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
@@ -231,7 +221,7 @@ func (s *Server) reviewMinecraftServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "审核说明过长")
 		return
 	}
-	var serverID, submitterID int64
+	var serverID, submitterID, profileVersion int64
 	var name string
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -239,8 +229,8 @@ func (s *Server) reviewMinecraftServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	err = tx.QueryRow(r.Context(), `select id,submitted_by,name from minecraft_servers
-		where public_id=$1 and review_status='pending' for update`, publicID).Scan(&serverID, &submitterID, &name)
+	err = tx.QueryRow(r.Context(), `select id,submitted_by,name,profile_version from minecraft_servers
+		where public_id=$1 and review_status='pending' for update`, publicID).Scan(&serverID, &submitterID, &name, &profileVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "服务器不存在或已经审核")
 		return
@@ -255,6 +245,14 @@ func (s *Server) reviewMinecraftServer(w http.ResponseWriter, r *http.Request) {
 	}
 	if !claimsAllow(claims, "server.review") {
 		writeError(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	if request.ProfileVersion < 1 {
+		writeError(w, 400, "请提供审核时的服务器资料版本")
+		return
+	}
+	if request.ProfileVersion != profileVersion {
+		writeAPIError(w, 409, "SERVER_PROFILE_CHANGED", "服务器资料已变更，请重新审核", 0, map[string]any{"profileVersion": profileVersion})
 		return
 	}
 	if _, err = tx.Exec(r.Context(), `update minecraft_servers set

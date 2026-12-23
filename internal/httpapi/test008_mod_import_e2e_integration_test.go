@@ -198,7 +198,7 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select count(*) from oss_object_deletion_outbox
-		where oss_file_id=$1 and reason='catalog-import-consumed'`, sourceFileID).Scan(&sourceDeletions); err != nil {
+		where oss_file_id=$1 and reason='mod-export-import-consumed'`, sourceFileID).Scan(&sourceDeletions); err != nil {
 		t.Fatal(err)
 	}
 	providerMu.Lock()
@@ -222,7 +222,7 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 	}
 	cancelAsset := modExportUploadAsset{
 		ObjectKey: "mcmods/test008/cancel-" + nonce + ".png", Original: "cancel.png",
-		Digest: strings.Repeat("c", 64), ContentType: "image/png", ByteLength: 3, Data: []byte("png"),
+		Digest: sha256Hex([]byte("png")), ContentType: "image/png", ByteLength: 3, Data: []byte("png"),
 	}
 	if _, err = server.registerCatalogImportArtifacts(
 		ctx, cancelJobID, cancelRunToken, ossConfig, actorID, iconRendererImportSource, []modExportUploadAsset{cancelAsset},
@@ -259,9 +259,13 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 		t.Fatal(err)
 	}
 	err = server.compensateCatalogImportArtifactsTx(ctx, cancelTx, cancelJobID, cancelRunToken, "test008-concurrent-cancel")
+	var guarded bool
+	if err == nil {
+		err = cancelTx.QueryRow(ctx, `select a.cleanup_reason='test008-concurrent-cancel' and a.status='planned' and f.status='pending' and not exists(select from oss_object_deletion_outbox where oss_file_id=f.id)
+ from catalog_import_job_artifacts a join oss_files f on f.id=a.oss_file_id where a.job_id=$1`, cancelJobID).Scan(&guarded)
+	}
 	_ = cancelTx.Rollback(ctx)
-	var lockError *pgconn.PgError
-	if !errors.As(err, &lockError) || lockError.Code != "55P03" {
+	if err != nil || !guarded {
 		t.Fatalf("compensation overtook an in-flight PUT: %v", err)
 	}
 	release()

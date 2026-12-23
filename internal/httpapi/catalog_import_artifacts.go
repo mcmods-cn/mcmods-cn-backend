@@ -185,7 +185,7 @@ func activateCatalogImportArtifactsTx(ctx context.Context, tx pgx.Tx, jobID, run
 	tag, err := tx.Exec(ctx, `update oss_files set status='active',updated_at=now()
 		where status='pending' and id in (
 			select oss_file_id from catalog_import_job_artifacts
-			where job_id=$1 and run_token=$2 and status='planned'
+			where job_id=$1 and run_token=$2 and status='planned' and uploaded_at is not null and cleanup_reason is null
 		)`, jobID, runToken)
 	if err != nil {
 		return err
@@ -205,49 +205,47 @@ func activateCatalogImportArtifactsTx(ctx context.Context, tx pgx.Tx, jobID, run
 }
 
 func (s *Server) compensateCatalogImportArtifactsTx(ctx context.Context, tx pgx.Tx, jobID, runToken, reason string) error {
-	// Match finalization's job -> artifact -> file lock order. Uploads hold a
-	// shared artifact lock until PUT returns, so deletion cannot overtake PUT.
+	// Never retire an object during PUT. Mark outstanding claims for the
+	// recovery worker, including when a new generation takes over the job.
 	var lockedJobID string
 	if err := tx.QueryRow(ctx, `select id from catalog_import_jobs where id=$1 for update`, jobID).Scan(&lockedJobID); err != nil {
 		return err
 	}
-	query := `select artifact.oss_file_id from catalog_import_job_artifacts artifact
-		where artifact.job_id=$1 and artifact.status='planned'`
-	arguments := []any{jobID}
-	if runToken != "" {
-		query += ` and artifact.run_token=$2`
-		arguments = append(arguments, runToken)
-	}
-	query += ` order by artifact.oss_file_id for update of artifact`
-	rows, err := tx.Query(ctx, query, arguments...)
+	rows, err := tx.Query(ctx, `update catalog_import_job_artifacts set cleanup_reason=coalesce(cleanup_reason,$3)
+ where job_id=$1 and ($2='' or run_token=$2) and status='planned'
+ returning oss_file_id,cleanup_reason,coalesce(upload_until>clock_timestamp(),false)`, jobID, runToken, reason)
 	if err != nil {
 		return err
 	}
-	fileIDs := make([]int64, 0)
+	type retired struct {
+		id     int64
+		reason string
+	}
+	var pending []retired
 	for rows.Next() {
-		var fileID int64
-		if err = rows.Scan(&fileID); err != nil {
+		var item retired
+		var live bool
+		if err = rows.Scan(&item.id, &item.reason, &live); err != nil {
 			rows.Close()
 			return err
 		}
-		fileIDs = append(fileIDs, fileID)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	for _, fileID := range fileIDs {
-		if err = s.tombstoneOSSFileTx(ctx, tx, fileID, reason); err != nil {
-			return err
+		if !live {
+			pending = append(pending, item)
 		}
 	}
-	updateQuery := `update catalog_import_job_artifacts set status='abandoned',updated_at=now()
-		where job_id=$1 and status='planned'`
-	if runToken != "" {
-		updateQuery += ` and run_token=$2`
+	if err = rows.Err(); err != nil {
+		return err
 	}
-	if _, err = tx.Exec(ctx, updateQuery, arguments...); err != nil {
+	sort.Slice(pending, func(i, j int) bool { return pending[i].id < pending[j].id })
+	ids := make([]int64, 0, len(pending))
+	for _, item := range pending {
+		if err = s.tombstoneOSSFileTx(ctx, tx, item.id, item.reason); err != nil {
+			return err
+		}
+		ids = append(ids, item.id)
+	}
+	if _, err = tx.Exec(ctx, `update catalog_import_job_artifacts set status='abandoned',upload_until=null,upload_token=null,updated_at=now()
+ where oss_file_id=any($1) and status='planned'`, ids); err != nil {
 		return err
 	}
 	return nil
@@ -269,7 +267,8 @@ func (s *Server) recoverOrphanedCatalogImportArtifacts(ctx context.Context) (boo
 		from catalog_import_job_artifacts artifact
 		join catalog_import_jobs job on job.id=artifact.job_id
 		where artifact.status='planned'
-		  and (job.status not in ('validating','importing') or job.run_token<>artifact.run_token)
+		  and (artifact.upload_until is null or artifact.upload_until<=clock_timestamp())
+ and (artifact.cleanup_reason is not null or job.status not in ('validating','importing') or job.run_token<>artifact.run_token)
 		order by artifact.oss_file_id for update of job skip locked limit 1`).Scan(&jobID, &runToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -299,32 +298,43 @@ func lockCatalogImportAttemptTx(ctx context.Context, tx pgx.Tx, jobID, runToken 
 
 func (s *Server) catalogImportUploadGuard(jobID, runToken string) func(context.Context, string, func(context.Context) error) error {
 	return func(ctx context.Context, objectKey string, upload func(context.Context) error) error {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		tx, err := s.db.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(context.Background())
-		if err = lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
-			return err
-		}
-		var fileID int64
-		err = tx.QueryRow(ctx, `select artifact.oss_file_id
-			from catalog_import_job_artifacts artifact
-			join catalog_import_jobs job on job.id=artifact.job_id
-			where artifact.job_id=$1 and artifact.run_token=$2 and artifact.object_key=$3
-			  and artifact.status='planned' and job.run_token=$2 and job.status in ('validating','importing')
-			for share of artifact`, jobID, runToken, objectKey).Scan(&fileID)
+		// A statement-level shared lock orders the claim against cancellation.
+		// The provider receives neither a connection nor a transaction.
+		var token string
+		err := s.db.QueryRow(ctx, `with current_job as materialized (
+ select id from catalog_import_jobs where id=$1 and run_token=$2 and status in ('validating','importing')
+ and coalesce(heartbeat_at,updated_at)>clock_timestamp()-$4::interval for share)
+ update catalog_import_job_artifacts a set upload_token=gen_random_uuid(),upload_until=clock_timestamp()+interval '60 seconds'
+ from current_job j where a.job_id=j.id and a.run_token=$2 and a.object_key=$3 and a.status='planned'
+ and a.upload_token is null and a.uploaded_at is null and a.cleanup_reason is null returning a.upload_token::text`,
+			jobID, runToken, objectKey, pgInterval(modExportStaleAfter)).Scan(&token)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errModExportLeaseLost
 		}
 		if err != nil {
 			return err
 		}
-		if err = upload(ctx); err != nil {
-			return err
+		putCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		putErr := upload(putCtx)
+		// A cancelled caller still needs to release its own claim. Losing either
+		// fence leaves a durable cleanup request, never a publishable file.
+		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		var confirmed bool
+		err = s.db.QueryRow(finish, `with job as materialized (
+ select run_token=$2 and status in ('validating','importing') and coalesce(heartbeat_at,updated_at)>clock_timestamp()-$4::interval valid
+ from catalog_import_jobs where id=$1 for share),
+ result as (select a.oss_file_id,job.valid and $6 and a.cleanup_reason is null and a.upload_until>clock_timestamp() ok
+ from catalog_import_job_artifacts a cross join job where a.job_id=$1 and a.run_token=$2 and a.object_key=$3 and a.upload_token=$5::uuid and a.status='planned')
+ update catalog_import_job_artifacts a set upload_token=null,upload_until=null,
+ uploaded_at=case when result.ok then clock_timestamp() end,
+ cleanup_reason=case when not result.ok then coalesce(a.cleanup_reason,'catalog-import-unconfirmed') end
+ from result where result.oss_file_id=a.oss_file_id and a.upload_token=$5::uuid and a.status='planned'
+ returning a.uploaded_at is not null`, jobID, runToken, objectKey, pgInterval(modExportStaleAfter), token, putErr == nil && putCtx.Err() == nil).Scan(&confirmed)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && !confirmed && putErr == nil {
+			err = errModExportLeaseLost
 		}
-		return tx.Commit(ctx)
+		return errors.Join(putErr, err)
 	}
 }

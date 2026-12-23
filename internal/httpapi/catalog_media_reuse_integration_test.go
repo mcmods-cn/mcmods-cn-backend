@@ -2,11 +2,15 @@ package httpapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"image"
 	"net/url"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/database"
@@ -105,6 +109,9 @@ func TestCatalogMediaOwnershipAndImportProjectionIntegration(t *testing.T) {
 	attach := func(job string) {
 		exec(`insert into catalog_import_media(revision_id,asset_path,media_kind,oss_file_id,sha256,content_type,byte_length,width,height)values($1,'icon','png',$2,$3,'image/png',$4,32,32)`, job, id, sha256Hex(data), len(data))
 	}
+	if err = s.catalogImportUploadGuard("a", "token")(ctx, first[0].ObjectKey, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 	attach("a")
 	tx, e = db.Begin(ctx)
 	if e != nil {
@@ -120,6 +127,28 @@ func TestCatalogMediaOwnershipAndImportProjectionIntegration(t *testing.T) {
 	exec(`delete from content_stats_refresh_queue;update catalog_import_revisions set status='ready',is_active=true where id='a';update catalog_import_jobs set status='ready' where id='a'`)
 	check(`select count(*)=47 and bool_and(version_id=72) from mod_content_section_resources where search_document @@ to_tsquery('simple','refreshed')`)
 	check(`select count(*)=48 from content_stats_refresh_queue q join public_routes r on r.id=q.object_route_id where r.entity_type in ('mod','resource')`)
+	// A second publication of the same observation must preserve identity,
+	// alias provenance and the row versions used by the search projections.
+	var stamp string
+	for i := range 2 {
+		if e = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return promoteImportResources(ctx, tx, []string{"a"}) }); e != nil {
+			t.Fatal(e)
+		}
+		var current string
+		if e = db.QueryRow(ctx, `select r.xmin::text||'/'||a.xmin::text from game_resources r join game_resource_aliases a on a.resource_id=r.entity_id and a.source='canonical' where r.entity_id=74`).Scan(&current); e != nil || i > 0 && current != stamp {
+			t.Fatal("rewritten duplicate", e, stamp, current)
+		}
+		stamp = current
+	}
+	exec(`insert into catalog_entities(id,identity_key,entity_type,status) values(301,'import-tag','tag','active');
+ insert into catalog_tags(entity_id,registry,canonical_id)values(301,'minecraft:item','search:all');
+ insert into tag_import_snapshots(id,tag_id,revision_id) values('tag-snapshot',301,'a');
+ insert into tag_import_members(tag_snapshot_id,raw_member_id,ordinal,resource_id) select 'tag-snapshot','search:example'||i,i-74,i from generate_series(74,88)i;
+ update catalog_entities set status='archived',archived_at=now() where id=74`)
+	previews, e := s.catalogTagPreviewRows(ctx, []int64{301}, map[int64]bool{301: true}, "en-US", "zh-CN")
+	if e != nil || len(previews[301]) != 8 || previews[301][0]["id"] != "search:example75" || previews[301][7]["id"] != "search:example82" {
+		t.Fatal("imported visibility before ranking", previews, e)
+	}
 	second := asset("b")
 	if other := register("b", second); other != id || !second[0].Reused {
 		t.Fatal("identical media was not reused", other, id)
@@ -146,6 +175,62 @@ func TestCatalogMediaOwnershipAndImportProjectionIntegration(t *testing.T) {
 		t.Fatal(e)
 	}
 	check(`select f.status='deleted' and exists(select from oss_object_deletion_outbox where oss_file_id=f.id) from oss_files f where object_key='mcmods/a'`)
+	// Eight blocked PUTs must coexist even with a three-connection pool.
+	exec(`update catalog_import_jobs set status='importing',heartbeat_at=now(),run_token='token' where id='a'`)
+	var batch []modExportUploadAsset
+	for i := range 8 {
+		a := asset(fmt.Sprintf("overlap%d", i))[0]
+		a.Width = i + 100
+		batch = append(batch, a)
+	}
+	register("a", batch)
+	entered, release, done := make(chan struct{}, 8), make(chan struct{}), make(chan error, 8)
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	for _, a := range batch {
+		go func() {
+			done <- s.catalogImportUploadGuard("a", "token")(ctx, a.ObjectKey, func(put context.Context) error {
+				entered <- struct{}{}
+				select {
+				case <-release:
+					return nil
+				case <-put.Done():
+					return put.Err()
+				}
+			})
+		}()
+	}
+	deadline := time.After(10 * time.Second)
+	for range batch {
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatal("early PUT", err)
+		case <-deadline:
+			t.Fatal("PUTs serialized")
+		}
+	}
+	check(`select count(*)=8 from catalog_import_job_artifacts where upload_token is not null`)
+	if err := s.catalogImportUploadGuard("a", "token")(ctx, batch[0].ObjectKey, func(context.Context) error { t.Fatal("duplicate PUT"); return nil }); !errors.Is(err, errModExportLeaseLost) {
+		t.Fatal(err)
+	}
+	exec(`update catalog_import_jobs set heartbeat_at=now(),run_token='replacement' where id='a'`)
+	close(release)
+	for range batch {
+		if err := <-done; !errors.Is(err, errModExportLeaseLost) {
+			t.Fatal("stale confirmation", err)
+		}
+	}
+	check(`select count(*)=8 and bool_and(uploaded_at is null and upload_token is null and cleanup_reason is not null) from catalog_import_job_artifacts where object_key like 'mcmods/overlap%'`)
+	if ok, err := s.recoverOrphanedCatalogImportArtifacts(ctx); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	check(`select run_token='replacement' and status='importing' from catalog_import_jobs where id='a'`)
 }
 
 func TestSocialCatalogSortSources(t *testing.T) {

@@ -180,6 +180,10 @@ func (lease *minecraftVersionSyncLease) Release(ctx context.Context) error {
 }
 
 func syncMinecraftVersionCatalog(ctx context.Context, db *pgxpool.Pool) (config minecraftVersionConfig, returnErr error) {
+	return runMinecraftCatalogSync(ctx, db, false)
+}
+
+func runMinecraftCatalogSync(ctx context.Context, db *pgxpool.Pool, scheduled bool) (config minecraftVersionConfig, returnErr error) {
 	lease, err := acquireMinecraftVersionSyncLease(ctx, db)
 	if err != nil {
 		return minecraftVersionConfig{}, err
@@ -190,14 +194,36 @@ func syncMinecraftVersionCatalog(ctx context.Context, db *pgxpool.Pool) (config 
 		}
 	}()
 
-	manifest, manifestSourceURL, err := fetchMojangVersionManifest(ctx)
-	if err != nil {
-		return minecraftVersionConfig{}, err
-	}
-
 	current, err := loadMinecraftVersionConfig(ctx, lease.connection)
 	if err != nil {
 		return minecraftVersionConfig{}, fmt.Errorf("load Minecraft version configuration before synchronization: %w", err)
+	}
+	if scheduled {
+		last, e := time.Parse(time.RFC3339, current.LastSyncedAt)
+		window := nextMinecraftVersionSync(time.Now()).AddDate(0, 0, -1)
+		recent := e == nil && !last.Before(window)
+		for _, s := range current.LoaderSyncs {
+			if s.Status != "pending" {
+				continue
+			}
+			// Preserve a fresh manual selection even before the first discovery.
+			// A failed incremental refresh must not starve the next daily discovery.
+			var updated time.Time
+			if err := lease.connection.QueryRow(ctx, `select updated_at from system_settings where key=$1`, minecraftVersionsSettingKey).Scan(&updated); err != nil {
+				return current, err
+			}
+			if recent || !updated.Before(window) {
+				return refreshPendingArtifacts(ctx, lease.connection, current)
+			}
+			break
+		}
+		if recent {
+			return minecraftVersionConfig{}, nil
+		}
+	}
+	manifest, manifestSourceURL, err := fetchMojangVersionManifest(ctx)
+	if err != nil {
+		return minecraftVersionConfig{}, err
 	}
 	current.Versions = mergeMojangVersions(manifest, current.Versions)
 	current.SourceURL = manifestSourceURL
@@ -224,7 +250,18 @@ func fetchMojangVersionManifest(ctx context.Context) (mojangVersionManifest, str
 	urls := []string{mojangVersionManifestURL, bmclMojangVersionManifestURL}
 	errors := make([]string, 0, len(urls))
 	for _, sourceURL := range urls {
-		payload, err := fetchMinecraftSource(ctx, sourceURL)
+		payload, err := validatedMinecraftSource(ctx, sourceURL, func(raw []byte) error {
+			var m mojangVersionManifest
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return err
+			}
+			for _, v := range m.Versions {
+				if validMinecraftVersionCode(v.ID) {
+					return nil
+				}
+			}
+			return fmt.Errorf("empty Minecraft manifest")
+		})
 		if err != nil {
 			errors = append(errors, err.Error())
 			continue
@@ -356,7 +393,17 @@ func fetchForgeMinecraftVersions(ctx context.Context, known []string) ([]string,
 	if err != nil {
 		return nil, nil, false, err
 	}
-	return requireResolvedLoaderVersions("Forge", resolveArtifactMinecraftVersions(versions, known), []string{sourceURL}, fallback)
+	games := resolveArtifactMinecraftVersions(versions, known)
+	if sourceURL == forgeMavenMetadataURL {
+		best := groupMavenVersions(versions, known, "forge")
+		games = nil
+		for _, g := range known {
+			if best[g] != "" {
+				games = append(games, g)
+			}
+		}
+	}
+	return requireResolvedLoaderVersions("Forge", games, []string{sourceURL}, fallback)
 }
 
 func fetchNeoForgeMinecraftVersions(ctx context.Context, known []string) ([]string, []string, bool, error) {
@@ -412,7 +459,18 @@ func requireResolvedLoaderVersions(loader string, versions, sourceURLs []string,
 func fetchMinecraftVersionAttempts(ctx context.Context, attempts []minecraftSourceAttempt) ([]string, string, bool, error) {
 	errors := make([]string, 0, len(attempts))
 	for index, attempt := range attempts {
-		payload, err := fetchMinecraftSource(ctx, attempt.url)
+		payload, err := validatedMinecraftSource(ctx, attempt.url, func(raw []byte) error {
+			versions, err := attempt.decode(raw)
+			if err != nil {
+				return err
+			}
+			for _, v := range versions {
+				if strings.TrimSpace(v) != "" {
+					return nil
+				}
+			}
+			return fmt.Errorf("no supported versions")
+		})
 		if err != nil {
 			errors = append(errors, err.Error())
 			continue
@@ -432,6 +490,9 @@ func fetchMinecraftVersionAttempts(ctx context.Context, attempts []minecraftSour
 }
 
 func fetchMinecraftSource(ctx context.Context, sourceURL string) ([]byte, error) {
+	return validatedMinecraftSource(ctx, sourceURL, nil)
+}
+func validatedMinecraftSource(ctx context.Context, sourceURL string, validate func([]byte) error) ([]byte, error) {
 	if payload, ok := minecraftSourceResponses.fresh(sourceURL, time.Now()); ok {
 		return payload, nil
 	}
@@ -439,7 +500,7 @@ func fetchMinecraftSource(ctx context.Context, sourceURL string) ([]byte, error)
 		if payload, ok := minecraftSourceResponses.fresh(sourceURL, time.Now()); ok {
 			return payload, nil
 		}
-		return downloadMinecraftSource(context.WithoutCancel(ctx), sourceURL)
+		return downloadMinecraftSource(context.WithoutCancel(ctx), sourceURL, validate)
 	})
 	select {
 	case <-ctx.Done():
@@ -456,7 +517,7 @@ func fetchMinecraftSource(ctx context.Context, sourceURL string) ([]byte, error)
 	}
 }
 
-func downloadMinecraftSource(ctx context.Context, sourceURL string) ([]byte, error) {
+func downloadMinecraftSource(ctx context.Context, sourceURL string, validate func([]byte) error) ([]byte, error) {
 	select {
 	case minecraftSourceFetchSlots <- struct{}{}:
 		defer func() { <-minecraftSourceFetchSlots }()
@@ -497,6 +558,18 @@ func downloadMinecraftSource(ctx context.Context, sourceURL string) ([]byte, err
 	}
 	if len(payload) > maxMinecraftSourceBytes {
 		return nil, fmt.Errorf("%s exceeds %d bytes", sourceURL, maxMinecraftSourceBytes)
+	}
+	if validate != nil {
+		if err = validate(payload); err != nil {
+			cache := minecraftSourceResponses
+			cache.mu.Lock()
+			if old, ok := cache.entries[sourceURL]; ok && old.lastAccess == stale.lastAccess {
+				delete(cache.entries, sourceURL)
+				cache.totalBytes -= len(old.payload)
+			}
+			cache.mu.Unlock()
+			return nil, fmt.Errorf("decode %s: %w", sourceURL, err)
+		}
 	}
 	minecraftSourceResponses.store(sourceURL, minecraftSourceCacheEntry{
 		payload:      payload,
@@ -564,43 +637,42 @@ func decodeLiteLoaderMinecraftVersions(payload []byte) ([]string, error) {
 	return versions, nil
 }
 
-func resolveArtifactMinecraftVersions(artifacts, known []string) []string {
-	knownOrder := make(map[string]int, len(known))
-	longest := 0
-	for index, version := range known {
-		if _, exists := knownOrder[version]; !exists {
-			knownOrder[version] = index
-			longest = max(longest, len(version))
+func forgeGameMatcher(known []string) func(string) (string, string) {
+	order := map[string]int{}
+	for i, game := range known {
+		if _, ok := order[game]; !ok {
+			order[game] = i
 		}
 	}
-
-	resolved := make([]string, 0, len(artifacts))
-	for _, artifact := range artifacts {
-		artifact = strings.TrimSpace(artifact)
-		if _, exact := knownOrder[artifact]; exact {
-			resolved = append(resolved, artifact)
-			continue
+	return func(artifact string) (string, string) {
+		if _, ok := order[artifact]; ok {
+			return artifact, ""
 		}
-		best, bestOrder := "", len(known)
-		consider := func(candidate string) {
-			if len(candidate) < len(best) || len(candidate) > longest {
-				return
-			}
-			index, known := knownOrder[candidate]
-			if known && (len(candidate) > len(best) || index < bestOrder) {
-				best, bestOrder = candidate, index
+		best, release := "", ""
+		consider := func(game, v string) {
+			if i, ok := order[game]; ok && (len(game) > len(best) || len(game) == len(best) && i < order[best]) {
+				best, release = game, v
 			}
 		}
-		// Historical Forge releases put the game version at either end. A
-		// version can itself contain hyphens, so inspect each boundary.
-		for i := 0; i < len(artifact); i++ {
+		for i := range artifact {
 			if artifact[i] == '-' {
-				consider(artifact[:i])
-				consider(artifact[i+1:])
+				consider(artifact[:i], artifact[i+1:])
+				consider(artifact[i+1:], artifact[:i])
 			}
 		}
-		if best != "" {
-			resolved = append(resolved, best)
+		if strings.HasSuffix(release, "-"+best) {
+			release = strings.TrimSuffix(release, "-"+best)
+		}
+		return best, release
+	}
+}
+
+func resolveArtifactMinecraftVersions(artifacts, known []string) []string {
+	match := forgeGameMatcher(known)
+	resolved := make([]string, 0, len(artifacts))
+	for _, v := range artifacts {
+		if game, _ := match(strings.TrimSpace(v)); game != "" {
+			resolved = append(resolved, game)
 		}
 	}
 	return uniqueTrimmed(resolved, maxMinecraftVersions)

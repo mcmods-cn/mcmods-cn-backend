@@ -367,7 +367,7 @@ func matchedActivityPublicID(r *http.Request) string {
 
 func activityObjectTypeForEntityType(entityType string) int16 {
 	switch strings.ToLower(strings.TrimSpace(entityType)) {
-	case "recipe", "recipe_type", "recipe_layout_template":
+	case "recipe", "recipe_type", "recipe_layout_template", "recipe_template":
 		return activity.ObjectRecipe
 	case "mod":
 		return activity.ObjectMod

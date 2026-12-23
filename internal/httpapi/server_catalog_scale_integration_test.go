@@ -71,6 +71,16 @@ func TestServerCatalogAuthoritativeIndexCursorAndMillionRowCardFetchIntegration(
 	assertServerCardFetchPlan(t, ctx, pool, 1_000_000, []int64{999_941, 999_950, 999_960, 999_970, 999_980, 999_990, 1_000_000})
 	assertServerSQLKeysetPlan(t, ctx, pool, 1_000_000, 500_000)
 
+	// Seed the same attributes as the ranking service. Only
+	// database rows satisfying every live predicate can fill either page.
+	if _, err = pool.Exec(ctx, `create temporary table minecraft_server_mods(like public.minecraft_server_mods including all);
+ update minecraft_servers set last_motd='forge',languages=array['zh-CN'],minecraft_versions=array['1.20.1','1.21.1'],
+ modded=true,last_online=true,online_mode=true,has_whitelist=false
+ where id between 999938 and 1000000 or id between 499938 and 500000;
+ insert into minecraft_server_mods(server_id,raw_mod_id)
+ select s.id,k from minecraft_servers s cross join unnest(array['create','jei']) k where s.last_online`); err != nil {
+		t.Fatal(err)
+	}
 	var requestLock sync.Mutex
 	searchRequests := make([]url.Values, 0, 2)
 	searchHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +190,7 @@ func loadServerCatalogScalePage(t *testing.T, server *Server, path string) serve
 func assertServerCardFetchPlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, rows int, ids []int64) {
 	t.Helper()
 	planRows, err := pool.Query(ctx, `explain (analyze,buffers,format text)
-		select server.public_id,server.name,server.short_description,server.icon_data_uri,
+		select server.public_id,server.name,server.short_description,server.icon_digest,
 			server.modded,server.loader,server.languages,server.primary_tag,server.minecraft_versions,
 			server.last_online,coalesce(server.last_latency_ms,-1),server.last_players_online,
 			server.last_players_max,server.last_checked_at

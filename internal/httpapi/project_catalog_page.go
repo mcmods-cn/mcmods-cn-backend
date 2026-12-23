@@ -56,7 +56,7 @@ func parseProjectCatalogPage(w http.ResponseWriter, r *http.Request, kind string
 	rawSort := r.URL.Query().Get("sort")
 	sort, validSort := parseCatalogSort(rawSort)
 	direction, validDirection := parseCatalogSortDirection(r.URL.Query().Get("order"), sort)
-	if !validSort || !validDirection {
+	if !validSort || !validDirection || sort == catalogSortRelevance && direction == catalogSortAscending && query != "" {
 		writeError(w, http.StatusBadRequest, "invalid catalog sort")
 		return nil
 	}
@@ -92,6 +92,13 @@ func (s *Server) catalogRows(w http.ResponseWriter, r *http.Request, c *projectC
 	offset, total := c.offset, indexed.Total
 	table := kind + "s " + alias
 	order := catalogOrderSQL(c.sort, c.direction, indexed.Used, 4, "coalesce("+alias+".published_at,"+alias+".created_at)", alias+".updated_at", alias+".id", alias+".primary_name")
+	if c.sort == catalogSortRelevance && !indexed.Used && c.query != "" {
+		idColumn := "public_id"
+		if kind == "mod" {
+			idColumn = "project_code"
+		}
+		order = catalogRelevanceOrder(alias, idColumn, "$2")
+	}
 	fail := func() (pgx.Rows, int, func()) {
 		writeSearchError(w, r, "failed to load "+kind+" catalog")
 		release()

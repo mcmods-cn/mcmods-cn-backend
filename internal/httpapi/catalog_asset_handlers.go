@@ -30,51 +30,33 @@ func (s *Server) catalogResourceAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "catalog resource version is invalid")
 		return
 	}
-	err := s.db.QueryRow(r.Context(), `select file.object_key,file.content_type
-		from catalog_entities entity
-		join mod_resource_version_details detail on detail.resource_id=entity.id and detail.status='active'
-		join mod_content_versions version on version.id=detail.version_id and version.status='active'
-		join mods public_mod on public_mod.id=version.mod_id and public_mod.review_status='approved'
-		join oss_files file on file.id=`+versionColumn+` and file.status='active'
-		  and file.scan_status in ('clean','trusted_generated')
-		where entity.public_id=$1 and entity.entity_type='resource' and entity.status='active'
-		  and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "resource")+` and ($2='' or version.public_id=$2)
-		order by case when version.public_id=$2 then 0 else 1 end,detail.updated_at desc
-		limit 1`, publicID, versionPublicID).Scan(&objectKey, &contentType)
-	if errors.Is(err, pgx.ErrNoRows) && assetKind == "icon-small" {
-		err = s.db.QueryRow(r.Context(), `select file.object_key,file.content_type
-			from catalog_entities entity
-			join mod_resource_version_details detail on detail.resource_id=entity.id and detail.status='active'
-			join mod_content_versions version on version.id=detail.version_id and version.status='active'
-		join mods public_mod on public_mod.id=version.mod_id and public_mod.review_status='approved'
-			join oss_files file on file.id=detail.icon_file_id and file.status='active'
-			  and file.scan_status in ('clean','trusted_generated')
-			where entity.public_id=$1 and entity.entity_type='resource' and entity.status='active'
-			  and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "resource")+` and ($2='' or version.public_id=$2)
-			order by case when version.public_id=$2 then 0 else 1 end,detail.updated_at desc
-			limit 1`, publicID, versionPublicID).Scan(&objectKey, &contentType)
+	if assetKind == "icon-small" {
+		versionColumn += ",detail.icon_file_id"
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = s.db.QueryRow(r.Context(), `select file.object_key,file.content_type
-		from catalog_entities entity
-		join catalog_resource_definitions definition on definition.resource_id=entity.id
-		join oss_files file on file.id=`+definitionColumn+`
-		where entity.public_id=$1 and entity.entity_type='resource' and entity.status='active'
-		  and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "resource")+` and file.status='active'
-		  and file.scan_status in ('clean','trusted_generated')`, publicID).Scan(&objectKey, &contentType)
-	}
+	err := s.db.QueryRow(r.Context(), `with visible as materialized(
+ select entity.id from catalog_entities entity where entity.public_id=$1 and entity.entity_type='resource' and `+visibleResourceSQL("entity")+`)
+ select f.object_key,f.content_type from (
+ select choice.id,choice.rank,detail.updated_at,version.id tie from visible e
+ join mod_resource_version_details detail on detail.resource_id=e.id and detail.status='active'
+ join mod_content_versions version on version.id=detail.version_id and version.status='active'
+ join mods m on m.id=version.mod_id and m.review_status='approved'
+ cross join lateral unnest(array[`+versionColumn+`]) with ordinality choice(id,rank)
+ where ($2='' or version.public_id=$2)
+ union all select `+definitionColumn+`,3,null,0 from visible e join catalog_resource_definitions definition on definition.resource_id=e.id
+ ) pick join oss_files f on f.id=pick.id and f.status='active' and f.scan_status in ('clean','trusted_generated')
+ order by pick.rank,pick.updated_at desc,pick.tie desc limit 1`, publicID, versionPublicID).Scan(&objectKey, &contentType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		snapshotColumn := "snapshot.icon_path"
 		if assetKind == "render" {
 			snapshotColumn = "snapshot.preview_path"
 		}
 		var revisionID, assetPath string
-		err = s.db.QueryRow(r.Context(), `with `+latestGlobalExportScopeCTE+`, `+latestGlobalResourceSnapshotCTE+`
-			select snapshot.revision_id::text,`+snapshotColumn+`
-			from catalog_entities entity
-			join latest_resource_snapshots snapshot on snapshot.resource_id=entity.id
-			where entity.public_id=$1 and entity.entity_type='resource' and entity.status='active'
-			  and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "resource")+` and `+snapshotColumn+`<>''`, publicID).Scan(&revisionID, &assetPath)
+		err = s.db.QueryRow(r.Context(), `select snapshot.revision_id,`+snapshotColumn+`
+ from catalog_entities entity join resource_import_snapshots snapshot on snapshot.resource_id=entity.id
+ join catalog_import_revisions revision on revision.id=snapshot.revision_id
+ join mod_content_versions v on v.id=revision.target_version_id
+ where entity.public_id=$1 and entity.entity_type='resource' and `+visibleResourceSQL("entity")+` and `+publicImportRevisionSQL+`
+ and ($2='' or v.public_id=$2) and `+snapshotColumn+`<>'' order by coalesce(revision.activated_at,revision.created_at) desc,snapshot.id desc limit 1`, publicID, versionPublicID).Scan(&revisionID, &assetPath)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "catalog resource asset does not exist")
 			return
@@ -117,7 +99,7 @@ func (s *Server) catalogRecipeTemplateBackground(w http.ResponseWriter, r *http.
 			join recipe_template_import_snapshots snapshot on snapshot.id=template.import_snapshot_id
 			where entity.public_id=$1 and entity.entity_type='recipe_template' and entity.status='active'
 			  and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "recipe_template")+` and type_entity.status='active' and type_entity.archived_at is null
-			  and template.background_file_id is null and exists(select 1 from catalog_import_revisions source_revision join mods source_mod on source_mod.id=source_revision.mod_id where source_revision.id=snapshot.revision_id and source_revision.is_active and source_revision.status in ('ready','partial') and source_mod.review_status='approved')`, publicID).
+			  and template.background_file_id is null and snapshot.background_path<>'' and exists(select from catalog_import_revisions revision where revision.id=snapshot.revision_id and `+publicImportRevisionSQL+`)`, publicID).
 			Scan(&revisionID, &assetPath)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "recipe template background does not exist")

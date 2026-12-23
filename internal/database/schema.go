@@ -5,6 +5,7 @@ import "strings"
 func schemaInstallationStatements() []string {
 	statements := currentDomains()
 	statements = append(statements, projectWorkflowDDL()...)
+	statements = append(statements, catalogAndServerDDL()...)
 	return append(freshDefinitions(statements), currentForeignKeyIndexes())
 }
 

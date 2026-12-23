@@ -206,7 +206,7 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 			writeModContentSubmissionError(w, err)
 			return
 		}
-		resolver, resolveErr := loadCatalogResourceIdentityResolver(r.Context(), tx)
+		resolver, resolveErr := loadCatalogResourceIdentityResolver(r.Context(), tx, ns)
 		if resolveErr != nil {
 			writeError(w, http.StatusInternalServerError, "failed to resolve resource identity")
 			return

@@ -147,10 +147,10 @@ func TestProjectCreationAndImportEntrypointsDoNotGrantAuthorizationIntegration(t
 		result := invokeProjectHandler[struct {
 			ID           string `json:"id"`
 			ReviewStatus string `json:"reviewStatus"`
-		}](t, ctx, claims, http.MethodPost, "/api/v1/servers", createMinecraftServerRequest{
-			Address: "creation-" + nonce + ".test", Name: "Authorization Server",
+		}](t, ctx, claims, http.MethodPost, "/api/v1/servers", createMinecraftServerRequest{Address: "creation-" + nonce + ".test", serverProfile: serverProfile{
+			Name:              "Authorization Server",
 			MinecraftVersions: []string{"1.21.1"}, Languages: []string{"zh-CN"}, PrimaryTag: "survival",
-		}, http.StatusCreated, server.createMinecraftServer)
+		}}, http.StatusCreated, server.createMinecraftServer)
 		if result.ID == "" || result.ReviewStatus != "approved" {
 			t.Fatalf("created server id=%q status=%q", result.ID, result.ReviewStatus)
 		}
@@ -161,8 +161,8 @@ func TestProjectCreationAndImportEntrypointsDoNotGrantAuthorizationIntegration(t
 		assertProjectCreationAuthorizationUnchanged(t, ctx, pool, actorID, authVersion, permissionVersion,
 			baselineRoleBindings, len(grants), "minecraft_server", projectID)
 		request := newProjectHandlerRequest(t, ctx, claims, http.MethodPut, "/api/v1/servers/"+result.ID,
-			updateMinecraftServerRequest{Name: "Authorization Server", MinecraftVersions: []string{"1.21.1"},
-				Languages: []string{"zh-CN"}, PrimaryTag: "survival"})
+			updateMinecraftServerRequest{BaseProfileVersion: 1, serverProfile: serverProfile{Name: "Authorization Server", MinecraftVersions: []string{"1.21.1"},
+				Languages: []string{"zh-CN"}, PrimaryTag: "survival"}})
 		request.SetPathValue("serverId", result.ID)
 		response := httptest.NewRecorder()
 		server.updateMinecraftServer(response, request)

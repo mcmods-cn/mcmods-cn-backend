@@ -34,11 +34,21 @@ type catalogResourceResolverQuery interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
-func loadCatalogResourceIdentityResolver(ctx context.Context, query catalogResourceResolverQuery) (catalogResourceIdentityResolver, error) {
-	rows, err := query.Query(ctx, `select lower(identifier.identifier),mod.project_code,primary_identifier.identifier
+func loadCatalogResourceIdentityResolver(ctx context.Context, query catalogResourceResolverQuery, namespaces ...string) (catalogResourceIdentityResolver, error) {
+	statement := `select lower(identifier.identifier),mod.project_code,primary_identifier.identifier
 		from mod_identifiers identifier
 		join mods mod on mod.id=identifier.mod_id
-		join mod_identifiers primary_identifier on primary_identifier.mod_id=mod.id and primary_identifier.is_primary`)
+		join mod_identifiers primary_identifier on primary_identifier.mod_id=mod.id and primary_identifier.is_primary`
+	var args []any
+	if len(namespaces) > 0 {
+		statement += ` where lower(identifier.identifier)=any($1::text[])`
+		normalized := make([]string, len(namespaces))
+		for i, ns := range namespaces {
+			normalized[i] = strings.ToLower(strings.TrimSpace(ns))
+		}
+		args = append(args, normalized)
+	}
+	rows, err := query.Query(ctx, statement, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -166,32 +176,19 @@ func resourceKindForRegistry(registry string) string {
 	// Tag exports use registry keys such as minecraft:item, while registry
 	// snapshots use their short names. They must resolve to the same identity.
 	normalized = strings.TrimPrefix(normalized, "minecraft:")
+	for kind, family := range catalogRegistryFamilies {
+		if normalized == family || normalized == strings.TrimPrefix(kind, "minecraft.") || normalized == kind {
+			return kind
+		}
+	}
 	switch normalized {
-	case "items", "item":
-		return "minecraft.item"
-	case "blocks", "block":
-		return "minecraft.block"
-	case "fluids", "fluid":
-		return "minecraft.fluid"
-	case "entity_types", "entities", "entity_type":
+	case "entities":
 		return "minecraft.entity_type"
-	case "mob_effects", "effects", "mob_effect":
+	case "effects":
 		return "minecraft.mob_effect"
-	case "enchantments", "enchantment":
-		return "minecraft.enchantment"
-	case "biomes", "biome":
-		return "minecraft.biome"
-	case "dimensions", "dimension":
-		return "minecraft.dimension"
-	case "key_mappings", "key_mapping":
-		return "minecraft.key_mapping"
-	case "advancements", "advancement":
-		return "minecraft.advancement"
-	case "loot_tables", "loot_table":
-		return "minecraft.loot_table"
-	case "game_settings", "game_setting", "game_rules", "game_rule":
+	case "game_rules", "game_rule":
 		return "minecraft.game_setting"
-	case "structures", "world_structures", "structure":
+	case "structures":
 		return "minecraft.structure"
 	default:
 		// Unknown registries must remain separate resource identities. Keeping a

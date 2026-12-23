@@ -40,6 +40,7 @@ type Server struct {
 	registrationDone               chan struct{}
 	handler                        http.Handler
 	ygg                            *yggdrasilService
+	searchCandidates               searchCandidateCache
 	yggMu                          sync.RWMutex
 	yggPersisted                   *yggdrasilRuntime
 	natsConfigMu                   sync.Mutex
@@ -253,6 +254,8 @@ func (s *Server) publicSiteRoutes() {
 	s.mux.HandleFunc("GET /api/v1/oss/files/{publicId}/content", s.requiresStorage(s.publicInlineOSSFile))
 	s.mux.HandleFunc("GET /api/v1/stickers", s.publicStickerCatalog)
 	s.mux.HandleFunc("GET /api/v1/minecraft/versions", s.publicMinecraftVersions)
+	s.mux.HandleFunc("GET /api/v1/server-icons/{digest}", s.serverIcon)
+	s.mux.HandleFunc("GET /api/v1/servers/{serverId}/profiles/{version}", s.requireAuth(s.serverProfileRevision))
 	s.mux.HandleFunc("GET /api/v1/servers/settings", s.optionalAuth(s.publicServerSettings))
 	s.mux.HandleFunc("GET /api/v1/servers", s.optionalAuth(s.publicMinecraftServers))
 	s.mux.HandleFunc("POST /api/v1/servers/probe", s.requirePermission("server.create", s.probeMinecraftServer))
@@ -296,6 +299,8 @@ func (s *Server) serversAndAccountRoutes() {
 }
 
 func (s *Server) catalogRoutes() {
+	s.mux.HandleFunc("GET /api/v1/tags/{publicId}/edit", s.requirePermission("content.write", s.catalogTagEditMembers))
+	s.mux.HandleFunc("GET /api/v1/catalog/resources/{publicId}/versions", s.optionalAuth(s.catalogResourceVersions))
 	s.mux.HandleFunc("GET /api/v1/tags/{publicId}", s.optionalAuth(s.catalogTagDetail))
 	s.mux.HandleFunc("PUT /api/v1/tags/{publicId}", s.requirePermission("content.write", s.catalogTagDetail))
 	s.mux.HandleFunc("DELETE /api/v1/tags/{publicId}", s.requirePermission("content.write", s.catalogTagDetail))

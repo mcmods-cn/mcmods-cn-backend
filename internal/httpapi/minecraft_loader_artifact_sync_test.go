@@ -127,3 +127,58 @@ func TestSynchronizeMRPackLoaderArtifactsBuildsBoundedProvenanceSnapshot(t *test
 func timeForMinecraftArtifactTest() time.Time {
 	return time.Date(2026, time.August, 23, 4, 0, 0, 0, time.UTC)
 }
+
+func TestW13ForgeMirrorAndBadCache(t *testing.T) {
+	resetMinecraftSourceCacheForTest()
+	defer resetMinecraftSourceCacheForTest()
+	original := minecraftVersionHTTPClient
+	defer func() { minecraftVersionHTTPClient = original }()
+	attempts := 0
+	minecraftVersionHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() == forgeMavenMetadataURL {
+			attempts++
+			if attempts == 1 {
+				return loaderMetadataResponse(r, 200, "<html>bad</html>"), nil
+			}
+		} else if r.URL.String() != bmclForgeMavenURL {
+			t.Errorf("unexpected source %s", r.URL)
+		}
+		return loaderMetadataResponse(r, 200, `<metadata><versioning><versions><version>1.20.1-47.4.10</version><version>1.20.1-47.5.1-beta</version></versions></versioning></metadata>`), nil
+	})}
+	for _, source := range []string{bmclForgeMavenURL, forgeMavenMetadataURL, forgeMavenMetadataURL} {
+		items, err := fetchSynchronizedLoaderArtifactVersions(t.Context(), "forge", []string{"1.20.1", "1.19.1"}, timeForMinecraftArtifactTest())
+		if err != nil || len(items) != 1 || items[0].SourceURL != source || items[0].LoaderVersion != "47.4.10" {
+			t.Fatalf("got %#v %v", items, err)
+		}
+	}
+	if attempts != 2 {
+		t.Fatal(attempts)
+	}
+}
+
+func TestW13NeoForgeMirrorsVerifyBothSchemes(t *testing.T) {
+	resetMinecraftSourceCacheForTest()
+	defer resetMinecraftSourceCacheForTest()
+	prior := minecraftVersionHTTPClient
+	defer func() { minecraftVersionHTTPClient = prior }()
+	minecraftVersionHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var v string
+		switch r.URL.String() {
+		case bmclNeoForgeMetadataURL:
+			v = "21.1.12"
+		case bmclNeoForgeLegacyURL:
+			v = "1.20.1-47.1.107"
+		default:
+			return loaderMetadataResponse(r, 503, "down"), nil
+		}
+		return loaderMetadataResponse(r, 200, `<metadata><versioning><versions><version>`+v+`</version></versions></versioning></metadata>`), nil
+	})}
+	games, _, fallback, err := fetchNeoForgeMinecraftVersions(t.Context(), []string{"1.21.1", "1.20.1"})
+	if err != nil || !fallback || len(games) != 2 {
+		t.Fatal(games, err)
+	}
+	artifacts, err := fetchSynchronizedLoaderArtifactVersions(t.Context(), "neoforge", games, timeForMinecraftArtifactTest())
+	if err != nil || len(artifacts) != 2 || artifacts[0].SourceURL != bmclNeoForgeMetadataURL || artifacts[1].SourceURL != bmclNeoForgeLegacyURL || artifacts[1].LoaderVersion != "47.1.107" {
+		t.Fatal(artifacts, err)
+	}
+}

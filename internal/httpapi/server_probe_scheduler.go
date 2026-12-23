@@ -171,9 +171,10 @@ func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim mi
 	// The scheduled time also identifies the claim. Only the current claim on
 	// an approved server may publish samples and replace observed mod evidence.
 	var serverID int64
-	err = tx.QueryRow(ctx, `select id from minecraft_servers
+	var previousIcon string
+	err = tx.QueryRow(ctx, `select id,coalesce(icon_digest,'') from minecraft_servers
 		where id=$1 and review_status='approved' and next_probe_at=$2 for update`,
-		claim.id, claim.nextProbeAt).Scan(&serverID)
+		claim.id, claim.nextProbeAt).Scan(&serverID, &previousIcon)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -188,7 +189,7 @@ func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim mi
 			return err
 		}
 		if _, err = tx.Exec(ctx, `update minecraft_servers set last_online=false,
-			last_latency_ms=null,last_checked_at=now(),last_error=$2,updated_at=now()
+			last_latency_ms=null,last_checked_at=now(),last_error=$2,mod_list_complete=false,loader='',detected_modded=false,modded=exists(select from minecraft_server_mods m join minecraft_server_mod_evidence e on e.server_mod_id=m.id where m.server_id=$1 and e.source='manual')
 			where id=$1`, serverID, message); err != nil {
 			return err
 		}
@@ -201,15 +202,19 @@ func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim mi
 		playersOnline, playersMax, result.MinecraftVersion, result.Protocol); err != nil {
 		return err
 	}
+	icon, err := bindServerIcon(ctx, tx, result.IconDataURI, previousIcon)
+	if err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `update minecraft_servers set
-		last_online=true,last_latency_ms=$2,last_players_online=$3,last_players_max=$4,
+ last_online=true,last_latency_ms=$2,last_players_online=$3,last_players_max=$4,
 		last_motd=$5,last_minecraft_version=$6,last_protocol=$7,last_checked_at=now(),
-		last_error='',icon_data_uri=case when $8<>'' then $8 else icon_data_uri end,
-		modded=modded or $9,loader=case when $10<>'' then $10 else loader end,
-		mod_list_complete=mod_list_complete or $11,updated_at=now()
+		last_error='',icon_digest=$8,detected_modded=$9,
+ modded=$9 or exists(select from minecraft_server_mods m join minecraft_server_mod_evidence e on e.server_mod_id=m.id where m.server_id=$1 and e.source='manual'),
+ loader=$10,mod_list_complete=$11,last_complete_at=case when $11 then now() else last_complete_at end
 		where id=$1`, serverID, result.LatencyMS, result.PlayersOnline, result.PlayersMax,
-		result.MOTD, result.MinecraftVersion, result.Protocol, result.IconDataURI,
-		result.Modded, result.Loader, result.ModListComplete); err != nil {
+		result.MOTD, result.MinecraftVersion, result.Protocol, icon,
+		result.Modded || len(result.Mods) > 0, result.Loader, result.ModListComplete); err != nil {
 		return err
 	}
 	if err = reconcileMinecraftServerProbeMods(ctx, tx, serverID, result.Mods, result.ModListComplete); err != nil {
@@ -225,8 +230,49 @@ func cleanupMinecraftServerSamples(ctx context.Context, db *pgxpool.Pool) {
 		return
 	}
 	cutoff := time.Now().Add(-time.Duration(settings.HistoryDays) * 24 * time.Hour)
-	if _, err := db.Exec(ctx, `delete from minecraft_server_status_samples
-		where checked_at<$1`, cutoff); err != nil {
-		log.Printf("cleanup Minecraft server samples: %v", err)
+	conn, err := db.Acquire(ctx)
+	if err != nil {
+		log.Printf("acquire sample retention connection: %v", err)
+		return
+	}
+	defer conn.Release()
+	var acquired bool
+	if err = conn.QueryRow(ctx, `select pg_try_advisory_lock(hashtextextended('minecraft-server-retention',0))`).Scan(&acquired); err != nil {
+		log.Printf("claim sample retention: %v", err)
+		return
+	}
+	if !acquired {
+		return
+	}
+	defer func() {
+		release, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, e := conn.Exec(release, `select pg_advisory_unlock(hashtextextended('minecraft-server-retention',0))`); e != nil {
+			_ = conn.Hijack().Close(release)
+		}
+	}()
+	for batch := 0; batch < 32; batch++ {
+		tag, e := conn.Exec(ctx, `delete from minecraft_server_status_samples where id in
+ (select id from minecraft_server_status_samples where checked_at<$1 order by checked_at,id limit 2000 for update skip locked)`, cutoff)
+		if e != nil {
+			log.Printf("cleanup Minecraft server samples: %v", e)
+			return
+		}
+		if tag.RowsAffected() < 2000 {
+			break
+		}
+		if batch == 31 {
+			var oldest *time.Time
+			if err = conn.QueryRow(ctx, `select min(checked_at) from minecraft_server_status_samples where checked_at<$1`, cutoff).Scan(&oldest); err != nil {
+				log.Printf("check server sample retention backlog: %v", err)
+			} else if oldest != nil {
+				log.Printf("server sample retention backlog oldest=%s cutoff=%s", oldest.UTC().Format(time.RFC3339), cutoff.UTC().Format(time.RFC3339))
+			}
+		}
+	}
+	if _, err = conn.Exec(ctx, `delete from minecraft_server_icons where digest in(
+ select i.digest from minecraft_server_icons i where not exists(select from minecraft_servers s where s.icon_digest=i.digest)
+ order by i.digest limit 1000 for update of i skip locked)`); err != nil {
+		log.Printf("cleanup server icons: %v", err)
 	}
 }

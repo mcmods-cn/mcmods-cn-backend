@@ -200,10 +200,10 @@ func createGlobalRecipeAuthorityTestTables(t *testing.T, ctx context.Context, db
 			entity_id bigint primary key,recipe_type_id bigint not null,canonical_source_id text,semantic_fingerprint text not null,
 			owner_mod_id bigint,identity_source text not null);
 		create temp table recipe_import_snapshots(
-			id text primary key,recipe_id bigint not null,revision_id text not null,source_recipe_id text not null,source_id_kind text not null);
+			id text primary key,recipe_id bigint not null,revision_id text not null,source_recipe_id text not null,source_id_kind text not null,semantic_fingerprint text not null default '',binding_count int not null default 0);
 		create temp table recipe_layout_templates(
 			entity_id bigint primary key,recipe_type_id bigint not null,template_key text not null,canvas_width integer not null,
-			canvas_height integer not null,image_scale integer not null);
+			canvas_height integer not null,image_scale integer not null,background_file_id bigint,import_snapshot_id text);
 		create temp table recipe_template_slots(
 			id bigint primary key,template_id bigint not null,slot_key text not null,role text not null,ordinal integer not null,
 			x numeric not null,y numeric not null,width numeric not null,height numeric not null,definition jsonb not null);
@@ -218,7 +218,7 @@ func createGlobalRecipeAuthorityTestTables(t *testing.T, ctx context.Context, db
 		create temp table content_localizations(catalog_entity_id bigint,locale text not null,name text not null,
 			review_status text not null default 'approved');
 		create temp table resource_import_snapshots(id text primary key,resource_id bigint not null,revision_id text not null,icon_path text not null);
-		create temp table oss_files(id bigint primary key,public_id text not null);
+		create temp table oss_files(id bigint primary key,public_id text not null,status text,scan_status text);
 		create temp table catalog_resource_definitions(resource_id bigint primary key,icon_file_id bigint);
 		create temp table recipe_type_catalysts(recipe_type_id bigint not null,resource_id bigint not null,ordinal integer not null);
 		create temp table recipe_type_import_snapshots(id text primary key,recipe_type_id bigint not null,revision_id text not null,catalysts jsonb not null,title_names jsonb)`); err != nil {

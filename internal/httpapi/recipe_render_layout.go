@@ -57,48 +57,33 @@ func (s *Server) hydrateAuthoritativeRecipeRenderLayouts(ctx context.Context, re
 		return nil
 	}
 
-	rows, err := s.db.Query(ctx, `select recipe.entity_id,type.canonical_id,definition.definition,
-		template.template_key,template.canvas_width,template.canvas_height,template.image_scale,
-		slot.id,slot.slot_key,slot.role,slot.ordinal,slot.x::float8,slot.y::float8,slot.width::float8,slot.height::float8,slot.definition,
-		binding.id,binding.definition,candidate.candidate_index,resource_entity.public_id,resource.kind_code,
-		resource.canonical_id,resource.namespace,candidate.amount::float8,candidate.probability::float8,
-		candidate.byproduct,candidate.definition,resource_entity.default_locale
-		from recipes recipe
-		join recipe_definitions definition on definition.recipe_id=recipe.entity_id
-		join recipe_types type on type.entity_id=recipe.recipe_type_id
-		join recipe_layout_templates template on template.entity_id=definition.template_id
-		join recipe_template_slots slot on slot.template_id=template.entity_id
-		left join recipe_bindings binding on binding.recipe_id=recipe.entity_id and binding.template_slot_id=slot.id
-		left join recipe_binding_candidates candidate on candidate.binding_id=binding.id
-		left join game_resources resource on resource.entity_id=candidate.resource_id
-		left join catalog_entities resource_entity on resource_entity.id=resource.entity_id
-		where recipe.entity_id=any($1::bigint[])
-		order by recipe.entity_id,slot.ordinal,candidate.candidate_index`, ids)
+	rows, err := s.db.Query(ctx, `select r.entity_id,t.canonical_id,d.definition,l.template_key,l.canvas_width,l.canvas_height,l.image_scale,
+ e.public_id,e.published_revision_id is not null,f.id is not null,coalesce(i.id,''),coalesce(i.revision_id,''),coalesce(i.background_path,''),
+ coalesce(i.background_contains_ingredients,false),coalesce(i.coordinate_space,''),coalesce(i.image_pixels,'{}'),coalesce(i.content_rect,'{}')
+ from recipes r join recipe_definitions d on d.recipe_id=r.entity_id join recipe_types t on t.entity_id=r.recipe_type_id
+ join recipe_layout_templates l on l.entity_id=d.template_id and l.recipe_type_id=t.entity_id
+ join catalog_entities e on e.id=l.entity_id and e.status='active' and e.archived_at is null
+ left join oss_files f on f.id=l.background_file_id and f.status='active' and f.scan_status in ('clean','trusted_generated')
+ left join recipe_template_import_snapshots i on i.id=l.import_snapshot_id and l.background_file_id is null
+ and exists(select from catalog_import_revisions revision where revision.id=i.revision_id and `+publicImportRevisionSQL+`)
+ where r.entity_id=any($1) and `+publicCatalogEntitySQL("e", "recipe_template"), ids)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var recipeID, slotID int64
-		var recipeTypeID, templateKey, slotKey, role string
-		var canvasWidth, canvasHeight, imageScale, ordinal int
-		var x, y, width, height float64
-		var recipeDefinition, slotDefinition []byte
-		var bindingID, candidateIndex sql.NullInt64
-		var bindingDefinition, candidateDefinition []byte
-		var resourcePublicID, kindCode, canonicalID, namespace, defaultLocale sql.NullString
-		var amount, probability sql.NullFloat64
-		var byproduct sql.NullBool
-		if err = rows.Scan(&recipeID, &recipeTypeID, &recipeDefinition, &templateKey, &canvasWidth, &canvasHeight, &imageScale,
-			&slotID, &slotKey, &role, &ordinal, &x, &y, &width, &height, &slotDefinition,
-			&bindingID, &bindingDefinition, &candidateIndex, &resourcePublicID, &kindCode, &canonicalID, &namespace,
-			&amount, &probability, &byproduct, &candidateDefinition, &defaultLocale); err != nil {
+		var recipeID int64
+		var recipeTypeID, templateKey, publicID string
+		var recipeDefinition []byte
+		var canvasWidth, canvasHeight, imageScale int
+		var uploaded, published bool
+		var bg templateBackground
+		if err = rows.Scan(&recipeID, &recipeTypeID, &recipeDefinition, &templateKey, &canvasWidth, &canvasHeight, &imageScale, &publicID, &published, &uploaded,
+			&bg.SnapshotID, &bg.RevisionID, &bg.Path, &bg.Contains, &bg.Space, &bg.Pixels, &bg.Content); err != nil {
 			return err
 		}
+		background, source, _, _ := projectTemplateBackground(publicID, published, uploaded, bg)
 		state := states[recipeID]
-		if state == nil {
-			continue
-		}
 		if state.layout == nil {
 			definition, decodeErr := decodeRecipeJSONObject(recipeDefinition, "authoritative definition")
 			if decodeErr != nil {
@@ -116,9 +101,42 @@ func (s *Server) hydrateAuthoritativeRecipeRenderLayouts(ctx context.Context, re
 				"layout_kind": layoutKind, "underlying_recipe_type_id": recipeTypeID,
 				"template_id": templateKey, "coordinate_space": "logical_pixels", "image_scale": imageScale,
 				"canvas": map[string]any{"width": canvasWidth, "height": canvasHeight}, "slots": state.slots,
-				"background": "", "background_contains_ingredients": false,
+				"background": background, "background_source": source, "background_contains_ingredients": source == "import" && bg.Contains,
+				"image_pixels": bg.Pixels, "content": bg.Content,
+			}
+			if source == "import" && bg.Space != "" {
+				state.layout["coordinate_space"] = bg.Space
 			}
 			state.recipe["layout"] = state.layout
+		}
+
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	rows, err = s.db.Query(ctx, `select d.recipe_id,s.id,s.slot_key,s.role,s.ordinal,s.x::float8,s.y::float8,s.width::float8,s.height::float8,s.definition,b.id,b.definition
+ from recipe_definitions d join recipe_template_slots s on s.template_id=d.template_id
+ left join recipe_bindings b on b.recipe_id=d.recipe_id and b.template_slot_id=s.id
+ where d.recipe_id=any($1) order by d.recipe_id,s.ordinal`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	bindings := map[int64]map[string]any{}
+	var bindingIDs []int64
+	for rows.Next() {
+		var recipeID, slotID int64
+		var slotKey, role string
+		var ordinal int
+		var x, y, width, height float64
+		var slotDefinition, bindingDefinition []byte
+		var bindingID sql.NullInt64
+		if err = rows.Scan(&recipeID, &slotID, &slotKey, &role, &ordinal, &x, &y, &width, &height, &slotDefinition, &bindingID, &bindingDefinition); err != nil {
+			return err
+		}
+		state := states[recipeID]
+		if state == nil || state.layout == nil {
+			continue
 		}
 		slot := state.slotByID[slotID]
 		if slot == nil {
@@ -145,6 +163,32 @@ func (s *Server) hydrateAuthoritativeRecipeRenderLayouts(ctx context.Context, re
 			state.slots = append(state.slots, slot)
 			state.layout["slots"] = state.slots
 		}
+		if bindingID.Valid {
+			bindings[bindingID.Int64] = slot
+			bindingIDs = append(bindingIDs, bindingID.Int64)
+		}
+	}
+	if err = rows.Err(); err != nil || len(bindingIDs) == 0 {
+		return err
+	}
+	rows, err = s.db.Query(ctx, `select c.binding_id,c.candidate_index,e.public_id,r.kind_code,r.canonical_id,r.namespace,c.amount::float8,c.probability::float8,
+ c.byproduct,c.definition,e.default_locale from recipe_binding_candidates c join game_resources r on r.entity_id=c.resource_id
+ join catalog_entities e on e.id=r.entity_id where c.binding_id=any($1) and `+visibleResourceSQL("e")+` order by c.binding_id,c.candidate_index`, bindingIDs)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var candidateIndex sql.NullInt64
+		var candidateDefinition []byte
+		var resourcePublicID, kindCode, canonicalID, namespace, defaultLocale sql.NullString
+		var amount, probability sql.NullFloat64
+		var byproduct sql.NullBool
+		if err = rows.Scan(&id, &candidateIndex, &resourcePublicID, &kindCode, &canonicalID, &namespace, &amount, &probability, &byproduct, &candidateDefinition, &defaultLocale); err != nil {
+			return err
+		}
+		slot := bindings[id]
 		if !candidateIndex.Valid || !resourcePublicID.Valid || !canonicalID.Valid {
 			continue
 		}
@@ -171,7 +215,7 @@ func (s *Server) hydrateAuthoritativeRecipeRenderLayouts(ctx context.Context, re
 }
 
 // hydrateRecipeRenderLayouts builds the API render model from normalized JEI
-// templates and bindings in two set-based queries for the current result page.
+// templates and bindings in header, slot and candidate batches for the current result page.
 func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[string]any) error {
 	snapshotIDs := make([]string, 0, len(recipes))
 	states := make(map[string]*recipeRenderState, len(recipes))
@@ -194,22 +238,10 @@ func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[s
 		coalesce(template.source_template_id,''),coalesce(template.background_path,''),
 		coalesce(template.background_contains_ingredients,false),coalesce(template.coordinate_space,'logical_pixels'),
 		coalesce(template.image_scale,1),coalesce(template.canvas,'{}'::jsonb),
-		coalesce(template.image_pixels,'{}'::jsonb),coalesce(template.content_rect,'{}'::jsonb),
-		coalesce(slot.id,''),coalesce(slot.source_slot_id,''),coalesce(slot.role,''),coalesce(slot.ordinal,0),
-		coalesce(slot.coordinates_available,false),coalesce(slot.rect,'{}'::jsonb),
-		coalesce(slot.visual_rect,'{}'::jsonb),coalesce(slot.data,'{}'::jsonb),
-		coalesce(binding.id,''),coalesce(binding.ingredient_present,false),coalesce(binding.clickable,false),
-		coalesce(binding.placeholder_item,''),coalesce(binding.item_tag_equivalent,''),coalesce(binding.semantic_role,''),
-		coalesce(binding.role_source,''),
-		coalesce(tag_entity.public_id,''),coalesce(tag.registry,''),coalesce(tag.canonical_id,'')
+		coalesce(template.image_pixels,'{}'::jsonb),coalesce(template.content_rect,'{}'::jsonb)
 		from recipe_import_snapshots snapshot
 		left join recipe_template_import_snapshots template on template.id=snapshot.template_id
-		left join recipe_template_import_slots slot on slot.template_id=template.id
-		left join recipe_import_bindings binding on binding.recipe_snapshot_id=snapshot.id and binding.template_slot_id=slot.id
-		left join catalog_tags tag on tag.entity_id=binding.tag_id
-		left join catalog_entities tag_entity on tag_entity.id=tag.entity_id
-		where snapshot.id=any($1::text[])
-		order by snapshot.id,slot.ordinal`, snapshotIDs)
+ where snapshot.id=any($1::text[])`, snapshotIDs)
 	if err != nil {
 		return err
 	}
@@ -217,22 +249,15 @@ func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[s
 		var snapshotID, layoutKind, classificationSource string
 		var originKind, underlyingRecipeTypeID, sourceModID, sourceModVersion, sourceModIDSource, renderLocale string
 		var sourceTemplateID, backgroundPath, coordinateSpace string
-		var slotDatabaseID, sourceSlotID, role, bindingID string
-		var placeholderItem, itemTagEquivalent, semanticRole, roleSource string
-		var tagPublicID, tagRegistry, tagCanonicalID string
-		var layoutAvailable, backgroundContainsIngredients, coordinatesAvailable bool
-		var ingredientPresent, clickable bool
-		var imageScale, slotOrdinal int
+		var layoutAvailable, backgroundContainsIngredients bool
+		var imageScale int
 		var ordered sql.NullBool
 		var width, height sql.NullInt64
-		var parameters, canvas, imagePixels, contentRect, rect, visualRect, slotData []byte
+		var parameters, canvas, imagePixels, contentRect []byte
 		if err = rows.Scan(&snapshotID, &layoutAvailable, &layoutKind, &ordered, &classificationSource, &width, &height,
 			&parameters, &originKind, &underlyingRecipeTypeID, &sourceModID, &sourceModVersion, &sourceModIDSource,
 			&renderLocale, &sourceTemplateID, &backgroundPath, &backgroundContainsIngredients, &coordinateSpace,
-			&imageScale, &canvas, &imagePixels, &contentRect, &slotDatabaseID, &sourceSlotID, &role, &slotOrdinal,
-			&coordinatesAvailable, &rect, &visualRect, &slotData, &bindingID, &ingredientPresent, &clickable,
-			&placeholderItem, &itemTagEquivalent, &semanticRole, &roleSource,
-			&tagPublicID, &tagRegistry, &tagCanonicalID); err != nil {
+			&imageScale, &canvas, &imagePixels, &contentRect); err != nil {
 			rows.Close()
 			return err
 		}
@@ -288,7 +313,39 @@ func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[s
 			}
 			state.recipe["layout"] = state.layout
 		}
-		if slotDatabaseID == "" {
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	rows, err = s.db.Query(ctx, `select snapshot.id,coalesce(slot.id,''),coalesce(slot.source_slot_id,''),coalesce(slot.role,''),coalesce(slot.ordinal,0),
+		coalesce(slot.coordinates_available,false),coalesce(slot.rect,'{}'::jsonb),
+		coalesce(slot.visual_rect,'{}'::jsonb),coalesce(slot.data,'{}'::jsonb),
+		coalesce(binding.id,''),coalesce(binding.ingredient_present,false),coalesce(binding.clickable,false),
+		coalesce(binding.placeholder_item,''),coalesce(binding.item_tag_equivalent,''),coalesce(binding.semantic_role,''),
+		coalesce(binding.role_source,''),
+		coalesce(tag_entity.public_id,''),coalesce(tag.registry,''),coalesce(tag.canonical_id,'')
+ from recipe_import_snapshots snapshot
+		left join recipe_template_import_snapshots template on template.id=snapshot.template_id
+		left join recipe_template_import_slots slot on slot.template_id=template.id
+		left join recipe_import_bindings binding on binding.recipe_snapshot_id=snapshot.id and binding.template_slot_id=slot.id
+		left join catalog_tags tag on tag.entity_id=binding.tag_id
+		left join catalog_entities tag_entity on tag_entity.id=tag.entity_id
+		where snapshot.id=any($1::text[])
+		order by snapshot.id,slot.ordinal`, snapshotIDs)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var snapshotID, slotDatabaseID, sourceSlotID, role, bindingID, placeholderItem, itemTagEquivalent, semanticRole, roleSource, tagPublicID, tagRegistry, tagCanonicalID string
+		var coordinatesAvailable, ingredientPresent, clickable bool
+		var slotOrdinal int
+		var rect, visualRect, slotData []byte
+		if err = rows.Scan(&snapshotID, &slotDatabaseID, &sourceSlotID, &role, &slotOrdinal, &coordinatesAvailable, &rect, &visualRect, &slotData, &bindingID, &ingredientPresent, &clickable, &placeholderItem, &itemTagEquivalent, &semanticRole, &roleSource, &tagPublicID, &tagRegistry, &tagCanonicalID); err != nil {
+			return err
+		}
+		state := states[snapshotID]
+		if state == nil || state.layout == nil || slotDatabaseID == "" {
 			continue
 		}
 		slot, decodeErr := decodeRecipeJSONObject(slotData, "import slot data")

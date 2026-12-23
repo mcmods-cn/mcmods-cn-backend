@@ -209,7 +209,7 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	rawSort := r.URL.Query().Get("sort")
 	sort, validSort := parseCatalogSort(rawSort)
 	direction, validDirection := parseCatalogSortDirection(r.URL.Query().Get("order"), sort)
-	if !validSort || !validDirection {
+	if !validSort || !validDirection || sort == catalogSortRelevance && direction == catalogSortAscending && query != "" {
 		writeError(w, http.StatusBadRequest, "invalid catalog sort")
 		return
 	}
@@ -254,6 +254,9 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	orderSQL := catalogOrderSQL(sort, direction, indexed.Used, 8,
 		"coalesce(project.published_at,project.created_at)", "project.updated_at", "project.id", "project.primary_name")
+	if sort == catalogSortRelevance && !indexed.Used && query != "" {
+		orderSQL = catalogRelevanceOrder("project", "public_id", "$3")
+	}
 	rows, err := s.db.Query(r.Context(), `with matched as materialized (select project.id from simple_projects project `+simpleProjectCatalogFilter+` and ($19='' or project.slug<>$19)),
     page as (select project.id,project.public_id,project.project_type,project.slug,project.default_locale,
 		project.abbreviation,project.minecraft_versions,project.loaders,project.categories,project.features,project.resolution,

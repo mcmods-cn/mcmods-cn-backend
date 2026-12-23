@@ -16,7 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appconfig "mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/database"
+
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -236,53 +236,7 @@ func TestTEST043ContentAIWorkerFailureSuccessAndDuplicateDeliveryIntegration(t *
 
 func newTEST043IsolatedDatabase(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	baseConfig, err := pgxpool.ParseConfig(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminPool, err := pgxpool.NewWithConfig(ctx, baseConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := auditT002DatabaseScope{Prefix: "test043_content_ai_"}
-	identity, err := createAuditT002OwnedDatabase(ctx, adminPool, scope)
-	if err != nil {
-		adminPool.Close()
-		t.Fatalf("create isolated database %s: %v; no cleanup without original OID/owner/nonce", identity.Name, err)
-	}
-	databaseName := identity.Name
-	t.Logf("AUDIT_T002_OWNED_DATABASE name=%s oid=%d owner=%s nonce_marker=%s", identity.Name, identity.OID, identity.Owner, identity.Marker)
-	var pool *pgxpool.Pool
-	t.Cleanup(func() {
-		defer adminPool.Close()
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		if dropErr := cleanupAuditT002OwnedDatabase(cleanupCtx, adminPool, scope, identity, func(ctx context.Context) error {
-			if pool != nil {
-				if err := closeAuditT002OwnedPool(ctx, pool); err != nil {
-					return err
-				}
-				pool = nil
-			}
-			return nil
-		}); dropErr != nil {
-			t.Errorf("isolated database %s cleanup was not confirmed; retain scope for diagnosis: %v", identity.Name, dropErr)
-		}
-	})
-	scopedConfig, err := pgxpool.ParseConfig(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	scopedConfig.ConnConfig.Database = databaseName
-	scopedConfig.MaxConns, scopedConfig.MinConns = 6, 1
-	pool, err = pgxpool.NewWithConfig(ctx, scopedConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = database.Initialize(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	return pool
+	return newTEST018IsolatedDatabase(t, ctx)
 }
 
 func createTEST043User(t *testing.T, ctx context.Context, pool *pgxpool.Pool, cfg appconfig.Config) (int64, string) {

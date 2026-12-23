@@ -11,9 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appconfig "mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/database"
 	"mcmods-cn-backend/internal/querycache"
-	"mcmods-cn-backend/tools/testing/postgrestarget"
+	"mcmods-cn-backend/internal/testsupport"
 )
 
 func TestTEST018ProjectUpdateWorkerBatchesFiltersRetriesAndRecoversIntegration(t *testing.T) {
@@ -268,28 +267,30 @@ var test018DatabaseScope = auditT002DatabaseScope{Prefix: "test018_project_updat
 
 func newTEST018IsolatedDatabase(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	baseConfig, err := postgrestarget.ParseSingleLoopback(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return newTEST018IsolatedDatabaseWithConfig(t, ctx, baseConfig)
+	return newTEST018IsolatedDatabaseWithConfig(t, ctx, nil)
 }
 
-func newTEST018IsolatedDatabaseWithConfig(t *testing.T, ctx context.Context, baseConfig *pgxpool.Config) *pgxpool.Pool {
+func newTEST018IsolatedDatabaseWithConfig(t *testing.T, ctx context.Context, requested *pgxpool.Config) *pgxpool.Pool {
 	t.Helper()
+	baseConfig := httpTestDatabase.config(t, requested)
+	template := httpTestDatabase.template(t, ctx, baseConfig)
+	started := time.Now()
 	adminPool, err := pgxpool.NewWithConfig(ctx, baseConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity, err := createAuditT002OwnedDatabase(ctx, adminPool, test018DatabaseScope)
+	identity, err := testsupport.CloneOwnedDatabase(ctx, adminPool, test018DatabaseScope, template)
 	if err != nil {
 		adminPool.Close()
 		t.Fatalf("create isolated TEST018 database %s: %v; no cleanup without a complete original OID/owner/nonce", identity.Name, err)
 	}
+	t.Logf("clone duration=%s", time.Since(started))
 	t.Logf("TEST018_OWNED_DATABASE name=%s oid=%d owner=%s nonce_marker=%s", identity.Name, identity.OID, identity.Owner, identity.Marker)
 	var pool *pgxpool.Pool
 	t.Cleanup(func() {
 		defer adminPool.Close()
+		start := time.Now()
+		defer func() { t.Logf("cleanup duration=%s", time.Since(start)) }()
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
 		if dropErr := cleanupAuditT002OwnedDatabase(cleanupCtx, adminPool, test018DatabaseScope, identity, func(ctx context.Context) error {
@@ -309,9 +310,6 @@ func newTEST018IsolatedDatabaseWithConfig(t *testing.T, ctx context.Context, bas
 	scopedConfig.MaxConns, scopedConfig.MinConns = 8, 1
 	pool, err = pgxpool.NewWithConfig(ctx, scopedConfig)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err = database.Initialize(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
 	return pool

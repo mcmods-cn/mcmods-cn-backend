@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -95,6 +94,15 @@ func (s *Server) submitCatalogEditorMutation(r *http.Request, snapshot catalogEd
 		return result, errCatalogEditorConflict
 	}
 	snapshot.PublicID = publicID
+	if snapshot.Tag != nil && snapshot.Operation == "edit" {
+		ids, err := tagEditIDs(r.Context(), tx, snapshot.EntityID, publishedRevisionID == nil)
+		if err != nil {
+			return result, err
+		}
+		if snapshot.Tag.MemberResourcePublicIDs == nil || (len(ids) > 0 || snapshot.Tag.MembersBaseline != "") && snapshot.Tag.MembersBaseline != tagMembersBaseline(publicID, ids) {
+			return result, errCatalogEditorConflict
+		}
+	}
 	if snapshot.Operation != "create" && snapshot.Operation != "edit" && snapshot.Operation != "delete" {
 		return result, errCatalogEditorInvalid
 	}
@@ -249,20 +257,7 @@ func catalogAggregateForKind(kind string) string {
 	}
 }
 
-func catalogActivityObjectType(kind string) int16 {
-	switch kind {
-	case "resource":
-		return activity.ObjectResource
-	case "tag":
-		return activity.ObjectTag
-	case "mod":
-		return activity.ObjectMod
-	case "blueprint":
-		return activity.ObjectBlueprint
-	default:
-		return activity.ObjectRecipe
-	}
-}
+func catalogActivityObjectType(kind string) int16 { return activityObjectTypeForEntityType(kind) }
 
 func insertCatalogActivityTx(ctx context.Context, tx pgx.Tx, actorID int64, snapshot catalogEditorSnapshot) (string, error) {
 	actionID := activity.ActionEdit
@@ -729,48 +724,7 @@ func publishCatalogRecipeTemplateTx(
 		backgroundFileID, edit.Canvas.Width, edit.Canvas.Height, edit.Canvas.ImageScale, definition, revisionID, nullableActorID(actorID)); err != nil {
 		return err
 	}
-	slotKeys := make([]string, len(edit.Slots))
-	for index := range edit.Slots {
-		slotKeys[index] = edit.Slots[index].SlotKey
-	}
-	var referencedRemoved bool
-	if err := tx.QueryRow(ctx, `select exists(select 1 from recipe_template_slots slot
-		join recipe_bindings binding on binding.template_slot_id=slot.id
-		where slot.template_id=$1 and not(slot.slot_key=any($2::text[])))`, snapshot.EntityID, slotKeys).Scan(&referencedRemoved); err != nil {
-		return err
-	}
-	if referencedRemoved {
-		return errCatalogEditorConflict
-	}
-	// Move existing ordinals out of the requested range so slot reordering can
-	// be applied with the unique(template_id, ordinal) constraint in place.
-	if _, err := tx.Exec(ctx, `update recipe_template_slots set ordinal=ordinal+1000000 where template_id=$1`, snapshot.EntityID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `delete from recipe_template_slots where template_id=$1 and not(slot_key=any($2::text[]))`, snapshot.EntityID, slotKeys); err != nil {
-		return err
-	}
-	for _, slot := range edit.Slots {
-		var referencedRoleChange bool
-		if err := tx.QueryRow(ctx, `select exists(select 1 from recipe_template_slots slot
-			join recipe_bindings binding on binding.template_slot_id=slot.id
-			where slot.template_id=$1 and slot.slot_key=$2 and slot.role<>$3)`, snapshot.EntityID, slot.SlotKey, slot.Role).Scan(&referencedRoleChange); err != nil {
-			return err
-		}
-		if referencedRoleChange {
-			return errCatalogEditorConflict
-		}
-		slotID := catalogSnapshotID("canonical-template-slot", "stable", strconv.FormatInt(snapshot.EntityID, 10), slot.SlotKey)
-		if _, err := tx.Exec(ctx, `insert into recipe_template_slots(identity_key,template_id,slot_key,role,output_index,ordinal,x,y,width,height,definition)
-			values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)
-			on conflict(template_id,slot_key) do update set role=excluded.role,output_index=excluded.output_index,
-			ordinal=excluded.ordinal,x=excluded.x,y=excluded.y,width=excluded.width,height=excluded.height,definition=excluded.definition`, slotID, snapshot.EntityID, slot.SlotKey, slot.Role,
-			slot.OutputIndex, slot.Ordinal, slot.Rect.X, slot.Rect.Y, slot.Rect.Width, slot.Rect.Height,
-			string(catalogJSON(nonNilJSONObject(slot.Definition)))); err != nil {
-			return err
-		}
-	}
-	return nil
+	return replaceTemplateSlots(ctx, tx, snapshot.EntityID, edit.Slots)
 }
 
 func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEditorSnapshot, revisionID, actorID int64) error {
@@ -784,7 +738,7 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 		where entity.public_id=$1 and entity.status='active' and template.recipe_type_id=$2`, edit.TemplatePublicID, snapshot.ParentEntityID).Scan(&templateID); err != nil {
 		return errCatalogEditorReference
 	}
-	slotRows, err := tx.Query(ctx, `select id,slot_key,role from recipe_template_slots where template_id=$1`, templateID)
+	slotRows, err := tx.Query(ctx, `select id,slot_key,role from recipe_template_slots where template_id=$1 order by id for share`, templateID)
 	if err != nil {
 		return err
 	}
@@ -797,7 +751,7 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 			slotRows.Close()
 			return err
 		}
-		slotIDs[key], slotRoles[key] = id, role
+		slotIDs[strings.ToLower(key)], slotRoles[strings.ToLower(key)] = id, role
 	}
 	if err = slotRows.Err(); err != nil {
 		slotRows.Close()
@@ -821,11 +775,7 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 		}
 		sourceVersionID, sourceModID = versionID, modID
 	}
-	// Applicable versions are relations, not part of the recipe's semantic
-	// content. Excluding them keeps identical recipes reusable across versions.
-	fingerprintEdit := *edit
-	fingerprintEdit.ApplicableVersionIDs = nil
-	fingerprint := sha256Hex(catalogJSON(fingerprintEdit))
+	fingerprint := recipeSemanticFingerprint(edit)
 	if _, err = tx.Exec(ctx, `insert into recipes(entity_id,recipe_type_id,canonical_source_id,semantic_fingerprint,owner_mod_id,identity_source)
 		values($1,$2,$3,$4,$5,'manual') on conflict(entity_id) do update set recipe_type_id=excluded.recipe_type_id,
 		canonical_source_id=excluded.canonical_source_id,semantic_fingerprint=excluded.semantic_fingerprint,
@@ -849,11 +799,9 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 		if _, err = tx.Exec(ctx, `delete from recipe_version_bindings where recipe_id=$1 and not(version_code=any($2::text[]))`, snapshot.EntityID, versions); err != nil {
 			return err
 		}
-		for _, version := range versions {
-			if _, err = tx.Exec(ctx, `insert into recipe_version_bindings(recipe_id,version_code,created_by,source)
-				values($1,$2,$3,'editor') on conflict(recipe_id,version_code) do nothing`, snapshot.EntityID, version, nullableActorID(actorID)); err != nil {
-				return err
-			}
+		if _, err = tx.Exec(ctx, `insert into recipe_version_bindings(recipe_id,version_code,created_by,source)
+ select $1,version,$3,'editor' from unnest($2::text[]) version on conflict(recipe_id,version_code) do nothing`, snapshot.EntityID, versions, nullableActorID(actorID)); err != nil {
+			return err
 		}
 	}
 	var versionBindingCount int
@@ -875,41 +823,7 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 	if err != nil {
 		return err
 	}
-	for ordinal, slotKey := range slotKeys {
-		binding := edit.Bindings[slotKey]
-		bindingID := catalogSnapshotID("canonical-recipe-binding", strconv.FormatInt(revisionID, 10), strconv.FormatInt(snapshot.EntityID, 10), slotKey)
-		var bindingInternalID int64
-		if err = tx.QueryRow(ctx, `insert into recipe_bindings(identity_key,recipe_id,template_slot_id,ordinal,definition)
-			values($1,$2,$3,$4,$5::jsonb) returning id`, bindingID, snapshot.EntityID, slotIDs[slotKey], ordinal,
-			string(catalogJSON(nonNilJSONObject(binding.Definition)))).Scan(&bindingInternalID); err != nil {
-			return err
-		}
-		for index, candidate := range binding.Candidates {
-			resourceID := known[strings.ToLower(strings.TrimSpace(candidate.ResourcePublicID))]
-			if candidate.RawResourceID != "" {
-				resourceID, err = ensurePlaceholderGameResourceTx(ctx, tx, candidate.KindCode, candidate.RawResourceID)
-				if err != nil {
-					return err
-				}
-			}
-			candidateID := catalogSnapshotID("canonical-recipe-candidate", strconv.FormatInt(revisionID, 10), bindingID, strconv.Itoa(index))
-			if _, err = tx.Exec(ctx, `insert into recipe_binding_candidates(identity_key,binding_id,candidate_index,resource_id,amount,probability,byproduct,definition)
-				values($1,$2,$3,$4,$5,$6,$7,$8::jsonb)`, candidateID, bindingInternalID, index, resourceID, candidate.Amount,
-				candidate.Probability, candidate.Byproduct, string(catalogJSON(nonNilJSONObject(candidate.Definition)))); err != nil {
-				return err
-			}
-			if candidate.RawResourceID != "" {
-				if _, err = tx.Exec(ctx, `insert into unresolved_resource_references(
-					source_entity_id,field_path,kind_code,raw_resource_id,resolved_resource_id,status
-				) values($1,$2,$3,$4,$5,'pending')`,
-					snapshot.EntityID, fmt.Sprintf("bindings.%s.candidates.%d", slotKey, index),
-					candidate.KindCode, candidate.RawResourceID, resourceID); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
+	return insertRecipeBindings(ctx, tx, snapshot.EntityID, revisionID, edit.Bindings, slotKeys, slotIDs, known)
 }
 
 func validateCatalogSnapshotReferencesTx(ctx context.Context, tx pgx.Tx, snapshot catalogEditorSnapshot, actorID int64, allowForeignFiles bool) error {
@@ -959,7 +873,7 @@ func validateCatalogSnapshotReferencesTx(ctx context.Context, tx pgx.Tx, snapsho
 			snapshot.Recipe.TemplatePublicID, snapshot.ParentEntityID).Scan(&templateID); err != nil {
 			return errCatalogEditorReference
 		}
-		rows, err := tx.Query(ctx, `select slot_key,role from recipe_template_slots where template_id=$1`, templateID)
+		rows, err := tx.Query(ctx, `select slot_key,role from recipe_template_slots where template_id=$1 order by id for share`, templateID)
 		if err != nil {
 			return err
 		}
@@ -998,62 +912,6 @@ func validateCatalogSnapshotReferencesTx(ctx context.Context, tx pgx.Tx, snapsho
 	default:
 		return errCatalogEditorInvalid
 	}
-}
-
-func ensurePlaceholderGameResourceTx(ctx context.Context, tx pgx.Tx, kindCode, rawResourceID string) (int64, error) {
-	kindCode = strings.TrimSpace(kindCode)
-	rawResourceID = strings.TrimSpace(rawResourceID)
-	if kindCode == "" || rawResourceID == "" || len(rawResourceID) > 255 {
-		return 0, errCatalogEditorReference
-	}
-	findResource := func() (int64, error) {
-		var id int64
-		err := tx.QueryRow(ctx, `select entity_id from game_resources
-			where kind_code=$1 and canonical_id=$2`, kindCode, rawResourceID).Scan(&id)
-		return id, err
-	}
-	if id, err := findResource(); !errors.Is(err, pgx.ErrNoRows) {
-		return id, err
-	}
-	family := kindCode
-	if separator := strings.LastIndex(kindCode, "."); separator >= 0 && separator+1 < len(kindCode) {
-		family = kindCode[separator+1:]
-	}
-	if _, err := tx.Exec(ctx, `insert into resource_kinds(code,family,user_visible)
-		values($1,$2,true) on conflict(code) do nothing`, kindCode, family); err != nil {
-		return 0, err
-	}
-	identityKey := "placeholder:resource:" + sha256Hex([]byte(kindCode+"\x00"+strings.ToLower(rawResourceID)))
-	namespace, resourcePath := "", rawResourceID
-	if separator := strings.Index(rawResourceID, ":"); separator > 0 {
-		namespace, resourcePath = rawResourceID[:separator], rawResourceID[separator+1:]
-	}
-	// The owner of a canonical resource may use a different identity key
-	// (e.g. a concurrent import). Roll back both the entity and its public
-	// ID reservation if either unique key is lost, then read the winner.
-	var entityID int64
-	err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
-		err := sp.QueryRow(ctx, `select id from catalog_entities where identity_key=$1 for key share`, identityKey).Scan(&entityID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			err = sp.QueryRow(ctx, `insert into catalog_entities(identity_key,entity_type,status)
-				values($1,'resource','placeholder') on conflict(identity_key) do nothing returning id`, identityKey).Scan(&entityID)
-		}
-		if err != nil {
-			return err
-		}
-		return sp.QueryRow(ctx, `insert into game_resources(
-			entity_id,kind_code,canonical_id,namespace,resource_path,resolved
-		) values($1,$2,$3,$4,$5,false)
-		on conflict(kind_code,canonical_id) do nothing returning entity_id`,
-			entityID, kindCode, rawResourceID, namespace, resourcePath).Scan(&entityID)
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return findResource()
-	}
-	if err != nil {
-		return 0, err
-	}
-	return entityID, nil
 }
 
 func resolveRecipeBindingResourcesTx(ctx context.Context, tx pgx.Tx, bindings map[string]catalogRecipeBindingEdit, slots []string) (map[string]int64, error) {
