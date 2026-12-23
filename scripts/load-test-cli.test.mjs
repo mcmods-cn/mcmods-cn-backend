@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -60,12 +61,16 @@ function failureMessage(result) {
 test("ordinary writes are distinct across stages and intentional replay keys are stable", async () => {
   for (const scenario of ["comments", "antiabuse"]) {
     const ordinary = [];
+    const digests = new Map();
     const replays = [];
     await withLoadServer(async (request, response) => {
       if (request.method === "POST") {
         let raw = "";
         for await (const chunk of request) raw += chunk;
         const { body, idempotencyKey } = JSON.parse(raw);
+        const digest = createHash("sha256").update(body).digest("hex");
+        if (digests.has(idempotencyKey)) assert.equal(digests.get(idempotencyKey), digest);
+        digests.set(idempotencyKey, digest);
         if (body.endsWith("idempotent replay")) {
           replays.push([idempotencyKey, request.headers["idempotency-key"]]);
         } else {
@@ -83,9 +88,12 @@ test("ordinary writes are distinct across stages and intentional replay keys are
         MCMODS_LOAD_COMMENT_TARGET_TYPE: "mod",
         MCMODS_LOAD_COMMENT_TARGET_ID: "testmod01",
         MCMODS_LOAD_MIN_RISK_REJECTS: "0",
-        ...(scenario === "antiabuse" ? { MCMODS_LOAD_COMMENT_IDEMPOTENCY_KEY: "explicit-replay" } : {}),
+        MCMODS_LOAD_COMMENT_IDEMPOTENCY_KEY: "explicit-replay",
       });
       assert.equal(result.code, 0, failureMessage(result));
+      assert.equal(result.report.stageResults.length, 2);
+      assert.equal(result.report.stageResults.reduce((n, s) => n + s.requests, 0), result.report.requests);
+      assert.ok(result.report.stageResults.every(s => s.latencyMS.p99 >= s.latencyMS.p95 && s.requestsPerSecond > 0));
       assert.ok(ordinary.length > 2);
       assert.equal(new Set(ordinary).size, ordinary.length);
       if (scenario === "antiabuse") {
@@ -231,4 +239,24 @@ test("anti-abuse CLI records a structured 428 challenge as an expected rejection
     assert.equal(result.report.statuses[428], result.report.expectedRejects);
     assert.equal(result.report.unexpectedResponses, 0);
   });
+});
+
+test("strict health checks require JSON liveness and account for redirects", async () => {
+  for (const [status, data, expected] of [[200, '{"data":{"status":"alive"}}', 0], [302, "", 1], [200, "html", 1]]) {
+    await withLoadServer((_req, res) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(data);
+    }, async url => {
+      const result = await runLoad(url, { MCMODS_LOAD_SCENARIO: "infrastructure", MCMODS_LOAD_STRICT: "1" });
+      assert.equal(result.code, expected, failureMessage(result));
+      assert.equal(result.report.bodies.redirects > 0, status === 302);
+    });
+  }
+});
+
+test("invalid stages fail before traffic", async () => {
+  for (const stage of ["0x0", "501x1", "2x3601"]) {
+    const result = await runLoad("http://127.0.0.1:1", { MCMODS_LOAD_STAGES: stage });
+    assert.match(result.stderr, /1\.\.500 and seconds 1\.\.3600/);
+  }
 });

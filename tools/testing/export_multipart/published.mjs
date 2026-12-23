@@ -5,7 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { verifyVanillaTorchSlots } from "./slot-pixels.mjs";
+import { textures, verifyVanillaTorchSlots } from "./slot-pixels.mjs";
 
 const file = process.env.MCMODS_AUDIT_JOURNEY_RUNTIME;
 const frontend = process.env.MCMODS_AUDIT_FRONTEND_REPO;
@@ -190,7 +190,18 @@ try {
   assert.equal(assetURL.origin, api);
   const path = assetURL.searchParams.get("path");
   assert(path);
-  const original = unzipSync(archive, { filter: entry => entry.name === path })[path];
+  const paths = new Set([path]);
+  for (const slot of rendered.layout.slots) {
+    for (const ingredient of slot.alternatives) {
+      if (ingredient.iconPath) paths.add(ingredient.iconPath);
+    }
+  }
+  // Include every API-supplied alternative, including sprites outside the current frame.
+  for (const name of ["coal", "charcoal", "stick", "torch"]) {
+    assert([...paths].some(value => value.endsWith("/" + name + ".png")), "Missing alternative icon");
+  }
+  const originalFile = textures(archive, unzipSync, paths);
+  const original = originalFile(path);
   assert(original);
   const response = await anonymous.request.get(src);
   assert.equal(response.status(), 200);
@@ -198,11 +209,6 @@ try {
   assert.equal(before.info.width, after.info.width);
   assert.equal(before.info.height, after.info.height);
   assert.deepEqual(before.data, after.data);
-  const originalFile = path => {
-    const bytes = unzipSync(archive, {filter: entry => entry.name === path})[path];
-    assert(bytes, "Every displayed ingredient needs an original game texture");
-    return Buffer.from(bytes);
-  };
   report.slotPresentation = await verifyVanillaTorchSlots(card, rendered, fromSource(templatePath), originalFile, sharp);
   await recipePage.screenshot({ path: join(directory, "vanilla-public-recipe.png") });
   assert.deepEqual(pageErrors, []);

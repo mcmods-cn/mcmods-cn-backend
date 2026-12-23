@@ -151,6 +151,23 @@ func scanAudit(root string) (map[string]struct{}, []string) {
 	return ids, errs
 }
 
+// Backslash pairs are literal. An odd run escapes the following pipe.
+func tableCells(line string) []string {
+	cells := []string{}
+	var buf strings.Builder
+	escaped := false
+	for _, r := range line {
+		if r == '|' && !escaped {
+			cells = append(cells, buf.String())
+			buf.Reset()
+			continue
+		}
+		buf.WriteRune(r)
+		escaped = r == '\\' && !escaped
+	}
+	return append(cells, buf.String())
+}
+
 func scanLedger(path string) (map[string]ledgerEntry, map[string][]int, []string) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -161,6 +178,7 @@ func scanLedger(path string) (map[string]ledgerEntry, map[string][]int, []string
 	linesByID := map[string][]int{}
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	var errs []string
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -169,9 +187,10 @@ func scanLedger(path string) (map[string]ledgerEntry, map[string][]int, []string
 		if match == nil {
 			continue
 		}
-		parts := strings.Split(line, "|")
+		parts := tableCells(line)
 		if len(parts) != 17 {
-			return entries, nil, []string{fmt.Sprintf("ledger line %d has %d columns; expected 15", lineNo, len(parts)-2)}
+			errs = append(errs, fmt.Sprintf("ledger line %d has %d columns; expected 15", lineNo, len(parts)-2))
+			continue
 		}
 		field := func(index int) string { return strings.TrimSpace(parts[index]) }
 		entry := ledgerEntry{
@@ -184,7 +203,6 @@ func scanLedger(path string) (map[string]ledgerEntry, map[string][]int, []string
 		linesByID[entry.ID] = append(linesByID[entry.ID], lineNo)
 		entries[entry.ID] = entry
 	}
-	var errs []string
 	if err := scanner.Err(); err != nil {
 		errs = append(errs, fmt.Sprintf("scan ledger: %v", err))
 	}

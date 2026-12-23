@@ -8,6 +8,12 @@
 !cmd/
 !cmd/db-initialize/
 !cmd/db-initialize/*.go
+!cmd/stream-archive/
+!cmd/stream-archive/*.go
+!deploy/
+!deploy/backup/
+!deploy/backup/objects.py
+!deploy/backup/archive.py
 **/*_test.go
 **/testdata/
 **/.env*

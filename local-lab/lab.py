@@ -17,21 +17,38 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-NAME = "mcmods-audit"
 NS = "mcmods-lab"
-CTX = "kind-" + NAME
 STATE = Path.home() / ".mcmods-audit-kind"
 KCFG = STATE / "kubeconfig"
 OWNER = STATE / "kube-system.uid"
+INTENT = STATE / "creation.json"
+NAME = "mcmods-audit"
+CTX = "kind-" + NAME
+
+
+def select_cluster(name):
+    global NAME, CTX
+    if not re.fullmatch("mcmods-audit-[a-f0-9]{16}", name):
+        raise RuntimeError("Invalid kind ownership token")
+    NAME, CTX = name, "kind-" + name
+
+
+def select_saved_cluster():
+    select_cluster(json.loads(INTENT.read_text())["name"])
+
 WEB = "57098a5ecceeacee8ffe62c0ae0ba3d718dec3c1"
 # The default backend is the exact build context of this working tree.
 ROOT = Path(__file__).resolve().parents[1]
 
 
+sys.path.insert(0, str(ROOT / "deploy/release"))
+from baseline import GENERATION
+
+
 def backend_digest():
     h = hashlib.sha256()
     paths = [ROOT / f for f in ("go.mod", "go.sum", "main.go", "Dockerfile", ".dockerignore")]
-    for folder in ("internal", "cmd/db-initialize"):
+    for folder in ("internal", "cmd/db-initialize", "cmd/stream-archive"):
         paths.extend(p for p in (ROOT / folder).rglob("*.go")
                      if not p.name.endswith("_test.go") and "testdata" not in p.parts)
     for path in sorted(paths):
@@ -219,41 +236,16 @@ def deps():
                 "periodSeconds": 3,
             }
         elif name == "redis":
-            c.update(
-                args=[
-                    "redis-server",
-                    "--dir",
-                    "/data",
-                    "--appendonly",
-                    "yes",
-                    "--requirepass",
-                    "$(REDIS_PASSWORD)",
-                ],
-                env=[secenv("REDIS_PASSWORD")],
-            )
+            c.update(args=["redis-server", "/auth/redis.conf"], env=[secenv("REDIS_PASSWORD")])
         elif name == "nats":
             c["ports"].append({"containerPort": 8222})
-            c.update(
-                args=[
-                    "-js",
-                    "-sd",
-                    "/data",
-                    "-m",
-                    "8222",
-                    "--user",
-                    "lab",
-                    "--pass",
-                    "$(NATS_PASSWORD)",
-                ],
-                env=[secenv("NATS_PASSWORD")],
-            )
+            c.update(args=["-c", "/auth/nats.conf"])
         elif name == "typesense":
             c.update(
                 args=[
                     "--thread-pool-size=2",
                     "--num-collections-parallel-load=2",
                     "--data-dir=/data",
-                    "--api-key=$(TYPESENSE_API_KEY)",
                     "--listen-port=8108",
                 ],
                 env=[secenv("TYPESENSE_API_KEY")],
@@ -270,6 +262,11 @@ def deps():
             "metadata": {"name": "data"},
             "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "4Gi"}}},
         }
+        spec = pod(c, securityContext={"fsGroup": 1000})
+        if name in ("nats", "redis"):
+            c["volumeMounts"].append({"name": "auth", "mountPath": "/auth", "readOnly": True})
+            spec["volumes"] = [{"name": "auth", "secret": {"secretName": "lab-credentials",
+                "defaultMode": 0o440, "items": [{"key": name + ".conf", "path": name + ".conf"}]}}]
         entries.append(
             obj(
                 "StatefulSet",
@@ -278,7 +275,7 @@ def deps():
                     "serviceName": name,
                     "replicas": 1,
                     "selector": {"matchLabels": labels(name)},
-                    "template": template(name, pod(c, securityContext={"fsGroup": 1000})),
+                    "template": template(name, spec),
                     "volumeClaimTemplates": [claim],
                 },
                 "apps/v1",
@@ -294,7 +291,7 @@ http {
   access_log off;
   client_body_temp_path /tmp/client; proxy_temp_path /tmp/proxy;
   fastcgi_temp_path /tmp/fastcgi; uwsgi_temp_path /tmp/uwsgi; scgi_temp_path /tmp/scgi;
-  client_max_body_size 64m; client_body_timeout 60s;
+  client_max_body_size 12m; client_body_timeout 30s;
   proxy_connect_timeout 2s; proxy_next_upstream off; proxy_http_version 1.1; proxy_set_header Connection "";
   proxy_set_header Host $http_host;
   proxy_set_header Ali-Real-Client-Ip ""; proxy_set_header Ali-Cdn-Real-Ip "";
@@ -316,6 +313,7 @@ http {
     }
     location @down { default_type application/json; add_header Retry-After 5 always;
       add_header Cache-Control no-store always; return 503 '{"error":"backend temporarily unavailable"}'; }
+    location = /api/site-logo { client_max_body_size 8m; proxy_pass http://web:3000; }
     location / { proxy_pass http://web:3000; error_page 502 504 = @down; }
   }
   server {
@@ -446,7 +444,7 @@ def app_resources(web_sha, api_sha, vip, target):
             obj(
                 "PodDisruptionBudget",
                 name,
-                {"minAvailable": 1, "selector": {"matchLabels": labels(name)}},
+                {"maxUnavailable": 1, "selector": {"matchLabels": labels(name)}},
                 "policy/v1",
             )
         )
@@ -602,6 +600,9 @@ def setup_credentials():
     openssl = shutil.which("openssl") or "C:/Program Files/Git/usr/bin/openssl.exe"
     keys = [ref["name"] for ref in app_env() if "valueFrom" in ref] + ["MINIO_ROOT_PASSWORD"]
     passwords = {key: secrets.token_hex(32) for key in keys}
+    passwords["redis.conf"] = "dir /data\nappendonly yes\nrequirepass " + passwords["REDIS_PASSWORD"] + "\n"
+    passwords["nats.conf"] = ('jetstream { store_dir: "/data" }\nhttp_port: 8222\n'
+                              'authorization { user: "lab", password: "' + passwords["NATS_PASSWORD"] + '" }\n')
     credentials = obj("Secret", "lab-credentials", type="Opaque", stringData=passwords)
     with tempfile.TemporaryDirectory(prefix="lab-cert-") as tmp:
         call(
@@ -663,6 +664,8 @@ def local_docker():
 
 def up(web_sha, api_sha, target):
     local_docker()
+    require(not INTENT.exists() and not KCFG.exists() and not OWNER.exists(), "Run recover or down first")
+    select_cluster("mcmods-audit-" + secrets.token_hex(8))
     require(
         NAME not in call("kind", "get", "clusters", capture=True).splitlines(),
         "The lab name is in use. Run smoke, or down on the owned lab before rebuilding.",
@@ -674,6 +677,11 @@ def up(web_sha, api_sha, target):
     images = build_images(web_sha, api_sha)
     config_file = STATE / "kind.json"
     config_file.write_text(json.dumps(kind_config()), encoding="utf-8")
+    with INTENT.open("x", encoding="utf8") as stream:
+        json.dump(dict(name=NAME, config=hashlib.sha256(config_file.read_bytes()).hexdigest(),
+                       kubeconfig=str(KCFG.resolve())), stream)
+        stream.flush()
+        os.fsync(stream.fileno())
     call(
         "kind",
         "create",
@@ -707,6 +715,7 @@ def up(web_sha, api_sha, target):
     for name in ("worker", "api", "web", "gateway"):
         k("rollout", "status", "deployment/" + name, "--timeout=360s")
     create_bucket(store_key)
+    object_driver(store_key).configure_lifecycle()
     smoke()
 
 
@@ -728,6 +737,23 @@ def request(path, host="mcmods.test", method="GET", body=None, headers=None):
         return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read()
     finally:
         conn.close()
+
+
+def check_body_limits():
+    # With Expect, nginx decides from Content-Length before accepting the body.
+    # Close after the first status line so no mutation reaches an upstream.
+    ctx = ssl.create_default_context(cafile=str(STATE / "ca.crt"))
+    for path, mib in (("/api/v1/site/config", 12), ("/api/site-logo", 8)):
+        for extra, expected in ((0, 100), (1, 413)):
+            length = mib * 1024 * 1024 + extra
+            headers = (f"POST {path} HTTP/1.1\r\nHost: mcmods.test:8443\r\nContent-Length: {length}\r\n"
+                       "Expect: 100-continue\r\nConnection: close\r\n\r\n")
+            with socket.create_connection(("127.0.0.1", 8443), timeout=10) as raw:
+                with ctx.wrap_socket(raw, server_hostname="mcmods.test") as conn:
+                    conn.sendall(headers.encode("ascii"))
+                    with conn.makefile("rb") as response:
+                        code = int(response.readline(1024).split()[1])
+                        require(code == expected, f"Gateway size mismatch for {path} at {length}")
 
 
 def object_driver(secret):
@@ -825,7 +851,7 @@ def run_checks():
         "-v",
         "ON_ERROR_STOP=1",
     ]
-    k(*command, data=source)
+    k(*command, data=source.replace("__GENERATION__", str(GENERATION)))
 
 
 def wait_for(fn, seconds, description):
@@ -869,6 +895,33 @@ def metrics_state():
     return sum(samples) == 1
 
 
+TASKS = {
+    "mcmods-ai-workers": "ai.tasks",
+    "mcmods-notification-workers": "notifications.events",
+    "mcmods-favorite-export-workers": "favorite.modpack-export.tasks",
+    "mcmods-project-update-workers": "project.update.notifications",
+    "mcmods-export-import-workers": "export.import.requested",
+    "mcmods-mod-metadata-import-workers": "mods.metadata.import",
+    "mcmods-blueprint-workers": "blueprints.convert",
+    "mcmods-comment-log-workers": "comments.log-attachments",
+}
+
+
+def queue_ready(report):
+    prefix, stream = CONF["NATS_SUBJECT_PREFIX"], "MCMODS_TASKS"
+    expected = {stream: {k: prefix + "." + v for k,v in TASKS.items()},
+                stream + "_DLQ": {prefix + "-dead-letter-recovery": prefix + ".dead-letter.>",
+                                  prefix + "-max-deliveries": "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES." + stream + ".>"}}
+    for account in report.get("account_details", []):
+        streams = {s["name"]: s for s in account.get("stream_detail", [])}
+        if all({(c["name"], c.get("config", {}).get("filter_subject"), c.get("config", {}).get("ack_policy"))
+                for c in streams.get(name, {}).get("consumer_detail", [])} ==
+               {(durable, subject, "explicit") for durable, subject in consumers.items()}
+               for name, consumers in expected.items()):
+            return True
+    return False
+
+
 def smoke():
     check_owner()
     pins = json.loads((STATE / "pins.json").read_text())
@@ -894,7 +947,7 @@ def smoke():
         if path == "/authentication-write-config":
             require(json.loads(data)["apiBaseURL"] == PUBLIC, "Public API build variable mismatch")
     require(
-        sql("select generation from public.schema_metadata where singleton;") == "176",
+        sql("select generation from public.schema_metadata where singleton;") == str(GENERATION),
         "Schema baseline mismatch",
     )
     require(
@@ -910,13 +963,13 @@ def smoke():
         == "PONG",
         "Redis ping failed",
     )
-    js_url = "/api/v1/namespaces/" + NS + "/pods/nats-0:8222/proxy/jsz?streams=true&consumers=true"
+    js_url = "/api/v1/namespaces/" + NS + "/pods/nats-0:8222/proxy/jsz?accounts=true&streams=true&consumers=true&config=true"
 
     def stream_ready():
         js = json.loads(k("get", "--raw", js_url, capture=True))
-        return js.get("streams", 0) >= 2 and js.get("consumers", 0) >= 9
+        return queue_ready(js)
 
-    wait_for(stream_ready, 120, "JetStream task and dead-letter streams + 8 task consumers + dead-letter consumer")
+    wait_for(stream_ready, 120, "JetStream task and dead-letter streams + 8 task consumers + recovery and advisory consumers")
     typesense_url = "/api/v1/namespaces/" + NS + "/pods/typesense-0:8108/proxy/health"
     require(
         json.loads(k("get", "--raw", typesense_url, capture=True)).get("ok"), "Typesense unavailable"
@@ -932,9 +985,29 @@ def smoke():
     print("Lab smoke passed. Browser address:", PUBLIC, " Certificate:", STATE / "ca.crt")
 
 
-def down():
+def recover_identity():
+    intent = json.loads(INTENT.read_text())
+    require(intent["name"] == NAME and intent["kubeconfig"] == str(KCFG.resolve()) and not KCFG.is_symlink()
+            and intent["config"] == hashlib.sha256((STATE / "kind.json").read_bytes()).hexdigest(),
+            "Creation intent mismatch")
+    nodes = call("kind", "get", "nodes", "--name", NAME, capture=True).splitlines()
+    expected = {NAME + suffix for suffix in ("-control-plane", "-worker", "-worker2")}
+    require(nodes and set(nodes) <= expected and NAME + "-control-plane" in nodes, "Unrecognized cluster nodes")
+    for node in nodes:
+        label = call("docker", "inspect", "--format",
+                     '{{index .Config.Labels "io.x-k8s.kind.cluster"}}', node, capture=True).strip()
+        require(label == NAME, "Unexpected Docker node owner")
+    if not KCFG.exists():
+        call("kind", "export", "kubeconfig", "--name", NAME, "--kubeconfig", KCFG)
+    uid = get_json("namespace", "kube-system")["metadata"]["uid"]
+    require(uid and (not OWNER.exists() or OWNER.read_text().strip() == uid), "Stale cluster UID")
+    return uid
+
+
+def down(recover=False):
     local_docker()
-    check_owner()
+    require(recover or OWNER.exists(), "Missing UID. Use recover for an interrupted creation.")
+    uid = recover_identity()
     with tempfile.TemporaryDirectory() as tmp:
         fresh = Path(tmp) / "current"
         call("kind", "export", "kubeconfig", "--name", NAME, "--kubeconfig", fresh)
@@ -951,19 +1024,39 @@ def down():
             "jsonpath={.metadata.uid}",
             capture=True,
         )
-        require(fresh_uid.strip() == OWNER.read_text().strip(), "Docker cluster UID mismatch")
+        require(fresh_uid.strip() == uid, "Docker cluster UID mismatch")
     call("kind", "delete", "cluster", "--name", NAME, "--kubeconfig", KCFG)
     require(
         NAME not in call("kind", "get", "clusters", capture=True).splitlines(),
         "Owned cluster still exists",
     )
-    for path in (KCFG, STATE / "ca.crt", STATE / "kind.json", STATE / "pins.json", OWNER):
+    for path in (KCFG, STATE / "ca.crt", STATE / "kind.json", STATE / "pins.json", OWNER, INTENT):
         path.unlink(missing_ok=True)
+
+
+def snapshots():
+    apps = app_resources(WEB, "working-tree", "10.96.0.200", False)
+    return {"dependencies.yaml": deps(), "apps.yaml": apps[1:-1], "gateway.yaml": [apps[0], apps[-1]],
+            "kind.yaml": [kind_config()]}
+
+
+def write_snapshots():
+    import yaml
+    class Dumper(yaml.SafeDumper):
+        def ignore_aliases(self, data):
+            return True
+
+    def string(dumper, value):
+        return dumper.represent_scalar("tag:yaml.org,2002:str", value, style="|" if "\n" in value else None)
+    Dumper.add_representer(str, string)
+    for name, items in snapshots().items():
+        path = ROOT / "deploy/overlays/local-dev" / name
+        path.write_text(yaml.dump_all(items, Dumper=Dumper, sort_keys=False), encoding="utf8", newline="\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["render", "up", "smoke", "check", "down"])
+    parser.add_argument("command", choices=["render", "snapshot", "up", "smoke", "check", "down", "recover"])
     parser.add_argument(
         "--target", action="store_true", help="Use new web HTTP probes on a patched build."
     )
@@ -972,7 +1065,11 @@ def main():
     args = parser.parse_args()
     require(re.fullmatch("[a-f0-9]{40}", args.web_sha) and
             (args.api_sha == API or re.fullmatch("[a-f0-9]{40}", args.api_sha)), "invalid image pin")
-    if args.command == "render":
+    if args.command in ("check", "smoke", "down", "recover"):
+        select_saved_cluster()
+    if args.command == "snapshot":
+        write_snapshots()
+    elif args.command == "render":
         print(
             manifest(
                 deps()
@@ -991,7 +1088,7 @@ def main():
         check_owner()
         run_checks()
     else:
-        down()
+        down(recover=args.command == "recover")
 
 
 if __name__ == "__main__":

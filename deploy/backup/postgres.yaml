@@ -38,20 +38,13 @@ spec:
               claimName: backup-vault
           containers:
           - name: backup-postgres
-            image: postgres@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+            image: ghcr.io/mcmods-cn/mcmods-cn-backend-maintenance:release-required
             command:
-            - /bin/sh
-            - -ec
-            - |
-              umask 077
-              stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-              cd /vault
-              file="pg-$stamp.dump"
-              pg_dump -Fc --no-owner --no-privileges -f "$file.partial"
-              pg_restore -l "$file.partial" >/dev/null
-              mv "$file.partial" "$file"
-              sha256sum "$file" > "$file.sha256"
-              psql -XAtq -v ON_ERROR_STOP=1 -c 'select now(),pg_current_wal_lsn(),generation,definition_fingerprint,catalog_fingerprint from schema_metadata' > "$file.lsn"
+            - /usr/bin/python3
+            - -B
+            - /app/archive.py
+            - backup
+            - pg
             securityContext:
               allowPrivilegeEscalation: false
               readOnlyRootFilesystem: true
@@ -73,8 +66,6 @@ spec:
             env:
             - name: HOME
               value: /tmp
-            - name: AWS_PAGER
-              value: ''
             volumeMounts:
             - name: tmp
               mountPath: /tmp
@@ -127,19 +118,13 @@ spec:
               claimName: backup-vault
           containers:
           - name: backup-basebackup
-            image: postgres@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+            image: ghcr.io/mcmods-cn/mcmods-cn-backend-maintenance:release-required
             command:
-            - /bin/sh
-            - -ec
-            - |
-              umask 077
-              stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-              cd /vault
-              dir="base-$stamp"
-              pg_basebackup --pgdata="$dir.partial" --wal-method=stream --checkpoint=spread --manifest-checksums=SHA256 --no-password
-              pg_verifybackup "$dir.partial"
-              mv "$dir.partial" "$dir"
-              sha256sum "$dir/backup_manifest" > "$dir.manifest.sha256"
+            - /usr/bin/python3
+            - -B
+            - /app/archive.py
+            - backup
+            - base
             securityContext:
               allowPrivilegeEscalation: false
               readOnlyRootFilesystem: true
@@ -161,8 +146,6 @@ spec:
             env:
             - name: HOME
               value: /tmp
-            - name: AWS_PAGER
-              value: ''
             volumeMounts:
             - name: tmp
               mountPath: /tmp

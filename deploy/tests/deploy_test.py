@@ -55,7 +55,9 @@ class DeployTests(unittest.TestCase):
         objects = render("backup")
         base = objects[None, "CronJob", "backup-basebackup"]
         self.assertTrue(base["spec"]["suspend"])
-        self.assertIn("pg_verifybackup", json.dumps(base))
+        self.assertEqual(base["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["command"][-3:],
+                         ["/app/archive.py", "backup", "base"])
+        self.assertIn('run("pg_verifybackup",', (DEPLOY / "backup/archive.py").read_text())
         jobs = load((DEPLOY / "backup/restore-check.yaml").read_text(encoding="utf8"))
         self.assertEqual(len(jobs), 3)
         for job in jobs:
@@ -103,7 +105,8 @@ class DeployTests(unittest.TestCase):
                         self.assertIn("readinessProbe", container)
                         budget = get("PodDisruptionBudget", role)["spec"]
                         self.assertEqual(budget["selector"]["matchLabels"], labels)
-                        self.assertGreaterEqual(budget["minAvailable"], 1)
+                        self.assertEqual(budget["maxUnavailable"], 1)
+                        self.assertNotIn("minAvailable", budget)
                         if role != "edge":
                             if len(zones) > 1:
                                 hpa = get("HorizontalPodAutoscaler", role)["spec"]
@@ -117,7 +120,8 @@ class DeployTests(unittest.TestCase):
                                 peak += maximum * 2 + 1
                                 self.assertIn({"name": "APP_ROLE", "value": role}, container["env"])
                                 self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/ready")
-                                self.assertIn({"secretRef": {"name": "backend-runtime"}}, container["envFrom"])
+                                self.assertEqual([x["secretRef"]["name"] for x in container["envFrom"] if "secretRef" in x],
+                                                 ["backend-common", "backend-search-" + role])
                         for name in ([role] if role != "worker" else []) + ([role+"-metrics"] if role in ("worker", "api") else []):
                             svc = get("Service", name)["spec"]
                             self.assertEqual(svc["selector"], labels)
@@ -148,7 +152,7 @@ class DeployTests(unittest.TestCase):
                 self.assertIn("-verify", c["args"])
             self.assertEqual(c["image"], common.IMAGES["api"] + ":release-required")
         pins = {name: repo + "@sha256:" + "a"*64 for name, repo in common.IMAGES.items()}
-        pins.update(generation=176, commit="1"*40, webCommit="2"*40)
+        pins.update(generation=common.GENERATION, commit="1"*40, webCommit="2"*40)
         with tempfile.TemporaryDirectory() as directory:
             release = Path(directory) / "pins.json"
             release.write_text(json.dumps(pins), encoding="utf8")
@@ -156,8 +160,11 @@ class DeployTests(unittest.TestCase):
                 argv = [sys.executable, "-B", str(DEPLOY / "release" / (file + ".py")), str(release)]
                 if file != "verify-images":
                     argv.extend(["--context", "offline", "--environment", "multi-zone"])
-                subprocess.check_output(argv)
-            for bad in ({"generation": 175}, {"commit": ""}, {"api": "backend:latest"}):
+                if file == "rollback":
+                    self.assertNotEqual(subprocess.run(argv, capture_output=True).returncode, 0)
+                else:
+                    subprocess.check_output(argv)
+            for bad in ({"generation": common.GENERATION - 1}, {"commit": ""}, {"api": "backend:latest"}):
                 with self.assertRaises(SystemExit):
                     common.pins(pins | bad)
 

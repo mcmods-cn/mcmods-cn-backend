@@ -34,9 +34,25 @@ func catalogAndServerDDL() []string {
  actor_id bigint references users(id) on delete set null,created_at timestamptz not null default now(),primary key(server_id,version))`,
 		`create index minecraft_server_profile_actor on minecraft_server_profile_revisions(actor_id)`,
 		`create or replace trigger trg_search_servers after insert or delete on minecraft_servers for each row execute function enqueue_search_index_root('server')`,
+		// Explicit OR keeps pg_get_triggerdef stable across pg_dump and reparse.
 		`create trigger trg_search_server_changes after update of public_id,name,short_description,body_markdown,last_motd,primary_tag,languages,minecraft_versions,loader,modded,last_online,has_whitelist,online_mode,review_status,created_at,updated_at on minecraft_servers
- for each row when((old.public_id,old.name,old.short_description,old.body_markdown,old.last_motd,old.primary_tag,old.languages,old.minecraft_versions,old.loader,old.modded,old.last_online,old.has_whitelist,old.online_mode,old.review_status,old.created_at,old.updated_at)
- is distinct from (new.public_id,new.name,new.short_description,new.body_markdown,new.last_motd,new.primary_tag,new.languages,new.minecraft_versions,new.loader,new.modded,new.last_online,new.has_whitelist,new.online_mode,new.review_status,new.created_at,new.updated_at))
+ for each row when(
+  old.public_id is distinct from new.public_id
+  or old.name is distinct from new.name
+  or old.short_description is distinct from new.short_description
+  or old.body_markdown is distinct from new.body_markdown
+  or old.last_motd is distinct from new.last_motd
+  or old.primary_tag is distinct from new.primary_tag
+  or old.languages is distinct from new.languages
+  or old.minecraft_versions is distinct from new.minecraft_versions
+  or old.loader is distinct from new.loader
+  or old.modded is distinct from new.modded
+  or old.last_online is distinct from new.last_online
+  or old.has_whitelist is distinct from new.has_whitelist
+  or old.online_mode is distinct from new.online_mode
+  or old.review_status is distinct from new.review_status
+  or old.created_at is distinct from new.created_at
+  or old.updated_at is distinct from new.updated_at)
  execute function enqueue_search_index_root('server')`,
 		`create or replace trigger trg_admin_project_catalog_servers after update of public_id,name,short_description,address,review_status,submitted_by,updated_at,published_at on minecraft_servers
  for each row execute function refresh_admin_project_catalog_from_project('minecraft_server')`,

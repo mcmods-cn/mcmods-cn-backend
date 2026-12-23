@@ -122,7 +122,7 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 		started := time.Now()
 		recorder := &responseRecorder{ResponseWriter: w}
 		if s.Metrics != nil {
-			finish := s.Metrics.Begin()
+			finish := s.Metrics.BeginRequest(r.Method == http.MethodGet && r.URL.Path == "/api/v1/realtime/events")
 			defer func() {
 				status := recorder.status
 				if status == 0 {

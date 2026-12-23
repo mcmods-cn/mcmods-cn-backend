@@ -149,7 +149,7 @@ class V2DatabaseOwnershipTest(unittest.TestCase):
         self.assertTrue(all('force' not in value.lower() and 'terminate_backend' not in value.lower() for value in commands))
 
     def namespace_result(self, *args, **kwargs):
-        kwargs['stdout'].write(json.dumps({'redis_namespace_empty': True, 'nats_owned_stream_absent': True}))
+        kwargs['stdout'].write(json.dumps({'redis_namespace_empty': True, 'nats_owned_stream_absent': True, 'nats_owned_dlq_absent': True}))
         return SimpleNamespace(returncode=0)
 
     def cleanup_context(self, sql_responses):

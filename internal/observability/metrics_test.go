@@ -36,3 +36,25 @@ func TestScrapeWithholdsFailedAndFormerLeaderSnapshots(t *testing.T) {
 		t.Fatal(w)
 	}
 }
+
+func TestStreamFailureKeepsSeparateSuccessTimeAndShortRequestGauge(t *testing.T) {
+	m := &Metrics{}
+	finishStream := m.BeginRequest(true)
+	finishShort := m.Begin()
+	if m.short.Load() != 1 || m.active.Load() != 2 {
+		t.Fatal("stream counted as short")
+	}
+	finishShort(200)
+	if m.short.Load() != 0 || m.active.Load() != 1 {
+		t.Fatal("stream pinned short capacity")
+	}
+	finishStream(200)
+	m.store(Values{"stream_sample_up": 1, "dlq_stream_sample_up": 0}, nil)
+	first := m.global.Load().values
+	m.store(Values{"stream_sample_up": 0, "dlq_stream_sample_up": 1}, nil)
+	now := m.global.Load().values
+	if first["stream_last_success_seconds"] == 0 || first["dlq_stream_last_success_seconds"] != 0 ||
+		now["stream_last_success_seconds"] != first["stream_last_success_seconds"] || now["dlq_stream_last_success_seconds"] == 0 || now["stream_sample_up"] != 0 {
+		t.Fatal(first, now)
+	}
+}

@@ -19,6 +19,11 @@ func advisorySubject(stream string) string {
 	return "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES." + stream + ".>"
 }
 
+// DefaultStreamPolicies returns the same validated pair used to provision a fresh installation.
+func DefaultStreamPolicies(prefix, stream string) ([]nats.StreamConfig, error) {
+	return streamPolicies(NormalizeConfig(config.NATSConfig{SubjectPrefix: prefix, JetStream: config.JetStreamConfig{Stream: stream, Enabled: true}}))
+}
+
 func streamPolicies(cfg config.NATSConfig) ([]nats.StreamConfig, error) {
 	j := cfg.JetStream
 	if err := j.ValidateLimits(); err != nil {
@@ -141,8 +146,27 @@ type StreamUsage struct {
 // StreamUsage is an on-demand administrator probe. A failed or disabled
 // broker returns a missing sample and does not hide database-backed metrics.
 func (c *Client) StreamUsage(ctx context.Context) *StreamUsage {
+	main, dead := c.StreamSamples(ctx)
+	if main != nil {
+		main.DeadLetter = dead
+	}
+	return main
+}
+
+// StreamMonitoringEnabled follows configured intent, including broadcast-only replicas.
+func (c *Client) StreamMonitoringEnabled() bool {
 	if c == nil {
-		return nil
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg.Enabled && c.cfg.JetStream.Enabled
+}
+
+// StreamSamples probes both independent streams even if the first lookup fails.
+func (c *Client) StreamSamples(ctx context.Context) (*StreamUsage, *StreamUsage) {
+	if c == nil {
+		return nil, nil
 	}
 	c.mu.RLock()
 	js, cfg, conn := c.jetStream, c.cfg.JetStream, c.conn
@@ -153,23 +177,22 @@ func (c *Client) StreamUsage(ctx context.Context) *StreamUsage {
 		var err error
 		js, err = conn.JetStream()
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 	}
 	if js == nil {
-		return nil
+		return nil, nil
 	}
-	probe, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	info, err := js.StreamInfo(cfg.Stream, nats.Context(probe))
-	if err != nil {
-		return nil
+	sample := func(name string) *StreamUsage {
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		info, err := js.StreamInfo(name, nats.Context(probe))
+		if err != nil {
+			return nil
+		}
+		return streamSample(info)
 	}
-	usage := streamSample(info)
-	if dead, err := js.StreamInfo(cfg.Stream+"_DLQ", nats.Context(probe)); err == nil {
-		usage.DeadLetter = streamSample(dead)
-	}
-	return usage
+	return sample(cfg.Stream), sample(cfg.Stream + "_DLQ")
 }
 
 func streamSample(info *nats.StreamInfo) *StreamUsage {

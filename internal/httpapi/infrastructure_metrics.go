@@ -422,15 +422,19 @@ func (s *Server) CollectGlobal(ctx context.Context, conn *pgxpool.Conn) (observa
 		return nil, err
 	}
 	v := observability.Values{"expired_ban_publications": float64(d.BanPending), "expired_ban_retries": float64(d.BanRetrying), "outbox_pending": float64(d.PendingOutbox), "outbox_oldest_seconds": d.OldestSeconds, "outbox_retry": float64(d.AwaitingRetry), "dead_letters": float64(d.DeadLetters), "oss_deletion_dead": float64(d.OSSDeletionDead), "oss_rehome_dead": float64(d.OSSRehomeDead), "oss_multipart_dead": float64(d.OSSMultipartDead), "activity_pending": float64(activity), "search_pending": float64(search), "search_oldest_seconds": age}
-	if stream := s.queue.StreamUsage(ctx); stream != nil {
-		v["stream_bytes"] = float64(stream.Bytes)
-		v["stream_max_bytes"] = float64(stream.MaxBytes)
-		if dead := stream.DeadLetter; dead != nil {
-			v["dlq_stream_bytes"] = float64(dead.Bytes)
-			v["dlq_stream_max_bytes"] = float64(dead.MaxBytes)
+	main, dead := s.queue.StreamSamples(ctx)
+	streamMetrics(v, main, dead)
+	return v, nil
+}
+
+func streamMetrics(v observability.Values, main, dead *queue.StreamUsage) {
+	for prefix, sample := range map[string]*queue.StreamUsage{"stream": main, "dlq_stream": dead} {
+		v[prefix+"_sample_up"] = observability.Bool(sample != nil && sample.MaxBytes > 0)
+		if sample != nil && sample.MaxBytes > 0 {
+			v[prefix+"_bytes"] = float64(sample.Bytes)
+			v[prefix+"_max_bytes"] = float64(sample.MaxBytes)
 		}
 	}
-	return v, nil
 }
 
 func (s *Server) ProcessMetrics() observability.Values {
@@ -465,7 +469,8 @@ func (s *Server) ProcessMetrics() observability.Values {
 		"worker_active": active, "worker_finished_total": finished, "worker_failed_total": failed,
 		"cache_hits_total": float64(c.Hits), "cache_misses_total": float64(c.Misses), "cache_errors_total": float64(c.Errors), "cache_origin_total": float64(c.PostgresLoads), "unread_drift_total": float64(c.UnreadDrifts),
 		"search_ready": observability.Bool(s.search.Ready()), "search_fallback_total": float64(searchFallbacks.Load()), "search_busy_total": float64(searchRejected.Load()), "search_timeout_total": float64(searchTimeouts.Load()),
-		"queue_connected": observability.Bool(q.Connected), "queue_paused": observability.Bool(q.DispatchPaused), "queue_recovering": observability.Bool(q.Recovering),
+		"stream_monitoring_enabled": observability.Bool(s.queue.StreamMonitoringEnabled()),
+		"queue_connected":           observability.Bool(q.Connected), "queue_paused": observability.Bool(q.DispatchPaused), "queue_recovering": observability.Bool(q.Recovering),
 		"oss_blocked": observability.Bool(s.cfg.OSSGate.Blocked()), "app_log_failures_total": float64(s.appLogFailures.Load()), "access_dropped_total": float64(logs.OverflowDropped + logs.Failed), "activity_dropped_total": float64(a.DroppedBestEffort), "activity_enqueue_failed_total": float64(a.DurableEnqueueFailures),
 	}
 }

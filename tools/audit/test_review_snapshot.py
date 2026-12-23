@@ -24,6 +24,12 @@ class ReviewSnapshotTests(unittest.TestCase):
     def evaluate(self, records, *, lines=6, **options):
         return evaluate(records, COMMIT, BLOB, SHA, lines, {}, **options)
 
+    def test_partial_evidence_cannot_borrow_a_signature(self):
+        for state in ("partial", "reviewing"):
+            item = self.evaluate([proof(semantic_review=""), proof(status=state, read_ranges=[[1,6]])])
+            self.assertEqual(item["status"], "reviewing")
+            self.assertFalse(item["reading"]["complete"])
+
     def test_inventory_without_human_review_remains_pending(self):
         item = self.evaluate([])
         self.assertEqual(item["status"], "pending")

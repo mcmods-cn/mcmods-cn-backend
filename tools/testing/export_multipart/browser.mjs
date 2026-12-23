@@ -242,10 +242,13 @@ try {
   assert(job.id);
   const result = { ...facts, jobId: job.id };
   if (cfg.handoffDir) await newPrivateReceipt(join(cfg.handoffDir, "multipart-browser-result.json"), result);
-  process.stdout.write(JSON.stringify(result));
+  process.stdout.write(JSON.stringify(cfg.handoffDir
+    ? { status: "complete", sha256: facts.sha256, confirmedParts: confirmed.length, resumedParts: puts[1].length }
+    : result));
 } catch (err) {
   // Signed transport details and the private fixture token must not be logged.
-  console.error(step + ": " + String(err.message).split("\n")[0].replace(/https?:\/\/[^\s]+/g, "[fixture URL]"), failures);
+  if (cfg.handoffDir) console.error(step, err.name);
+  else console.error(step + ": " + String(err.message).split("\n")[0].replace(/https?:\/\/[^\s]+/g, "[fixture URL]"), failures);
   process.exitCode = 1;
 } finally {
   abandonRequests.resolve();

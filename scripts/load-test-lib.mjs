@@ -87,3 +87,43 @@ export function summarizeLoadOutcomes({
     failureReasons,
   };
 }
+
+// Drain every body for connection reuse. Retain only bounded JSON required by the contract.
+export async function readLoadBody(response, inspect, limit = 256 * 1024) {
+  const json = /^application\/(?:[\w.-]+\+)?json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "");
+  let bytes = 0;
+  const chunks = [];
+  if (response.body) {
+    for await (const chunk of response.body) {
+      bytes += chunk.byteLength;
+      if (inspect && json && bytes <= limit) chunks.push(chunk);
+    }
+  }
+  const result = { bytes, json, oversized: bytes > limit, malformed: false };
+  if (inspect && json && !result.oversized) {
+    try {
+      result.payload = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+    } catch {
+      result.malformed = true;
+    }
+  }
+  return result;
+}
+
+export function strictSuccess(request, status, body) {
+  if (!body.json || body.oversized || body.malformed) return false;
+  const data = body.payload?.data;
+  if (!data || typeof data !== "object") return false;
+  const path = request.path.split("?")[0];
+  if (path === "/live" || path === "/ready") {
+    return status === 200 && data.status === (path === "/live" ? "alive" : "ready");
+  }
+  if ((request.method ?? "GET") === "GET") {
+    if (status !== 200) return false;
+    if (/\/(mods|servers|posts|comments|replies|conversations)$/.test(path) || path.includes("/content-projects/")) {
+      return Array.isArray(data.items) || Array.isArray(data.comments) || Array.isArray(data.conversations);
+    }
+    if (path.endsWith("/card")) return Boolean(data.id || data.publicId || data.user);
+  } else if (![200, 201, 202].includes(status)) return false;
+  return Object.keys(data).length > 0;
+}

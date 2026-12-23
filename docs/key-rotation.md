@@ -39,3 +39,15 @@ go run ./cmd/settings-rekey --apply
 当前密钥为至少 2048 位的 RSA 私钥，采用 PKCS#1 或 PKCS#8 PEM，再做 Base64 编码。额外读取位置只接受同样经过 Base64 编码的 PKIX 公钥 PEM。部署管理的签名密钥按上述步骤轮换，预置阶段仅分发 B 的公钥。标准元数据 `signaturePublickey` 始终给出当前公钥。重叠期间扩展字段 `signaturePublickeys` 顺序提供当前和备用公钥。仅支持单公钥的客户端应在切换时刷新元数据，必要时安排兼容窗口。
 
 通过 `/api/v1/admin/config/yggdrasil` 的普通保存会保留原密钥来源。显式设置 `rotatePrivateKey` 或提交新私钥后由加密数据库文档管理签名，所有实例按数据库修订值加载。轮换会保留上一个公钥，确认客户端完成切换后单独提交带最新修订值和完整可写配置的 `retirePreviousKey=true` 更新。部署管理的备用公钥通过移除相应 Secret 引用退役。
+
+## 跨区只读验收
+
+每轮预置、换写和撤旧前后保存各自的发布档案和 UID 回执。以本轮可信摘要复查全部区域、控制器和实际 Pod。
+
+```sh
+python3 -B deploy/release/review-release.py current.json --archive-sha256 "$SHA" --context "$CTX" --environment multi-zone --journal rollout.jsonl --dependencies key-check.json
+```
+
+核对每区四个角色的 Secret 名称、UID、resourceVersion、Ready 数量与未退出写者，检查锁和每个 Job 的 UID、终态。各区同一逻辑版本的对象 UID 可以不同，必须与各自档案一致。签发系统还要独立核对材料版本和授权对应关系，脚本不读取密钥值。
+
+由值班人员对照会话与任务存量、最长有效期、永久限制、外部写入清单和密文只读检查，在私有 `key-check.json` 填入 `clusterUID`、`changeId`、`observedAt`（最近 300 秒内的 Unix 秒）及与档案 `secrets` 匹配的 `secretVersions`。按实际剩余数量填写 `oldSessions`、`delegations`、`challenges`、`forms`、`rateLimits`、`fingerprints`、`permanentRestrictions`、`previousCiphertexts`、`externalWriters`。未知项保留为空，禁止假填零。任一依赖未清或证据缺失均阻止撤旧。完成跨副本登录、撤销、旧数据读取、新写入重读和回退演练，人工复核后再决定切换。只读检查不修改 Secret、锁或流量。

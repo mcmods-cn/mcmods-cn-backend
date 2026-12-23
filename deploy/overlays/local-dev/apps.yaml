@@ -146,7 +146,7 @@ metadata:
   name: worker
   namespace: mcmods-lab
 spec:
-  minAvailable: 1
+  maxUnavailable: 1
   selector:
     matchLabels:
       app: worker
@@ -330,7 +330,7 @@ metadata:
   name: api
   namespace: mcmods-lab
 spec:
-  minAvailable: 1
+  maxUnavailable: 1
   selector:
     matchLabels:
       app: api
@@ -456,7 +456,7 @@ metadata:
   name: web
   namespace: mcmods-lab
 spec:
-  minAvailable: 1
+  maxUnavailable: 1
   selector:
     matchLabels:
       app: web

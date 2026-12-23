@@ -1,4 +1,4 @@
--- PostgreSQL generation 176. Run after recovery in the isolated lab with psql -v ON_ERROR_STOP=1.
+-- PostgreSQL generation from lab.py. Run after recovery in the isolated lab with psql -v ON_ERROR_STOP=1.
 -- A failure aborts the check. Backlog samples below require scenario-specific deadlines.
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL statement_timeout = '20s';
@@ -36,7 +36,7 @@ SELECT count(*) AS replayed_without_root FROM nats_outbox
 DO $verify$
 BEGIN
   IF (SELECT count(*) FROM schema_metadata)<>1 OR NOT EXISTS
-    (SELECT 1 FROM schema_metadata WHERE singleton AND generation=176
+    (SELECT 1 FROM schema_metadata WHERE singleton AND generation=__GENERATION__
      AND length(definition_fingerprint)>0 AND length(catalog_fingerprint)>0) THEN
     RAISE EXCEPTION 'schema metadata mismatch';
   END IF;

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -104,5 +105,73 @@ func TestDatabaseBatchesRejectMissingMismatchedRemoteAndNonTestTargets(t *testin
 				t.Fatalf("valid=%v error=%v", test.valid, err)
 			}
 		})
+	}
+}
+
+func TestBinaryEventsRequireOneStartAndTerminalPerSelection(t *testing.T) {
+	for _, tc := range []struct {
+		events string
+		ok     bool
+	}{
+		{"run pass", true}, {"run skip", true}, {"run fail", false}, {"", false}, {"run", false}, {"pass", false}, {"run run pass", false}, {"run pass pass", false},
+	} {
+		var input, log strings.Builder
+		for _, a := range strings.Fields(tc.events) {
+			fmt.Fprintf(&input, "{\"Test\":\"TestOne\",\"Action\":%q}", a)
+		}
+		var c counts
+		if err := c.consume("pkg", []string{"TestOne"}, strings.NewReader(input.String()), &log); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.events, err)
+		}
+		if tc.events == "run skip" && (c.skipped != 1 || c.passed != 0) {
+			t.Fatal(c)
+		}
+	}
+}
+func TestHistoricalShardsDisjointAndExhaustive(t *testing.T) {
+	names := []string{"TestZ", "TestA", "TestB", "FuzzC"}
+	for i, want := range [][]string{{"TestB"}, {"TestZ", "TestA", "FuzzC"}} {
+		if got := allocate("p", names, i, 2, map[string]float64{"p/TestB": 20}); !reflect.DeepEqual(got, want) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestOnePackageBinaryListsAndRunsMultipleBatchesInPackageDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("GOWORK", "off")
+	for name, text := range map[string]string{"go.mod": "module example.org/probe\n\ngo 1.24\n", "probe_test.go": `package probe
+import ("os"; "testing";"fmt")
+func TestMain(m *testing.M){
+  path,err:=os.Executable()
+  if err!=nil {panic(err)}
+  out,err:=os.OpenFile("invocations",os.O_APPEND|os.O_CREATE|os.O_WRONLY,0600)
+  if err!=nil {panic(err)}
+  fmt.Fprintln(out,path)
+  out.Close()
+  os.Exit(m.Run())
+}
+func TestAlpha(t *testing.T){}
+func TestBeta(t *testing.T){t.Skip("condition recorded")}
+func TestGamma(t *testing.T){}
+`} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runSuite("go", []string{"."}, false, 2, 0, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("invocations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(calls) != 3 || calls[0] != calls[1] || calls[0] != calls[2] {
+		t.Fatalf("discovery and batches used %q", calls)
+	}
+	if _, err := os.Stat(calls[0]); !os.IsNotExist(err) {
+		t.Fatal("test binary was retained")
 	}
 }

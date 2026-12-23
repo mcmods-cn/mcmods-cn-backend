@@ -6,6 +6,7 @@ import concurrent.futures
 import contextlib
 import datetime as dt
 import http.client
+import hashlib
 import json
 import os
 import queue
@@ -405,16 +406,66 @@ def duplicate():
     verify_effect(event, 10)
 
 
+def cleanup_upload(driver, path):
+    """Retry independently. Never delete an object with an unproven identity."""
+    item = json.loads(path.read_text())
+    key, uid = item["key"], item["uid"]
+    require(re.fullmatch("retry-[0-9a-f]{16}", key) and
+            re.fullmatch("synthetic-[0-9a-f]{16}", item["target"]), "unexpected cleanup keys")
+    failures = []
+    for name in (item["target"], key):
+        try:
+            resource = "/mcmods-lab/" + name
+            if driver.request("HEAD", resource)[0] == 404:
+                continue
+            size, tag = driver.head(name)
+            require(size == item["size"] and (not item.get(name) or item[name] == tag)
+                    and hashlib.sha256(driver.read(name, tag)).hexdigest() == item["sha256"],
+                    "cleanup object changed")
+            driver.delete(name, tag)
+            require(driver.request("HEAD", resource)[0] == 404, "conditional delete not confirmed")
+        except Exception:
+            failures.append(name)
+    try:
+        def status():
+            return driver.request("GET", "/mcmods-lab/" + key, fields={"uploadId": uid})[0]
+        if status() != 404:
+            driver.abort(key, uid)
+            require(status() == 404, "upload still present")
+    except Exception:
+        failures.append("upload")
+    if failures:
+        raise RuntimeError("Retry multipart cleanup using " + path.name + " for " + ", ".join(failures))
+    path.unlink()
+
+
 def multipart():
     """Synthetic S3 resume, conditional publish, byte verification and abort."""
-    import hashlib
     driver = lab.object_driver(lab.store_secret())
     key = "retry-" + secrets.token_hex(8)
     target = "synthetic-" + secrets.token_hex(8)
-    uid = driver.start(key)
-    source_tag = copy_tag = None
+    for path in lab.STATE.glob("upload-retry-*.json"):
+        cleanup_upload(driver, path)
+    require(driver.check_lifecycle(1, key), "retry upload lifecycle missing")
+    seq = [secrets.token_bytes(5 * 1024 * 1024), secrets.token_bytes(8192)]
+    body = b"".join(seq)
+    path = lab.STATE / ("upload-" + key + ".json")
+
+    def start():
+        uid = driver.start(key)
+        try:
+            with path.open("x", encoding="utf8") as out:
+                json.dump(dict(key=key, target=target, uid=uid, size=len(body),
+                               sha256=hashlib.sha256(body).hexdigest()), out)
+                out.flush()
+                os.fsync(out.fileno())
+        except BaseException:
+            driver.abort(key, uid)
+            raise
+        return uid
+
+    uid = start()
     try:
-        seq = [secrets.token_bytes(5 * 1024 * 1024), secrets.token_bytes(8192)]
         first = driver.upload(key, uid, 1, seq[0])
         require(driver.parts(key, uid) == {1: first}, "part list mismatch")
         second = driver.upload(key, uid, 2, seq[1])
@@ -424,25 +475,16 @@ def multipart():
         require(driver.head(target) == (len(result), copy_tag) and result == b"".join(seq), "S3 bytes disagree")
         record("s3-roundtrip", size=len(result), sha256=hashlib.sha256(result).hexdigest())
     finally:
-        if copy_tag:
-            driver.delete(target, copy_tag)
-        if source_tag:
-            driver.delete(key, source_tag)
-        else:
-            driver.abort(key, uid)
-    uid = driver.start(key)
+        cleanup_upload(driver, path)
+    uid = start()
     try:
         driver.upload(key, uid, 1, seq[0])
     finally:
-        driver.abort(key, uid)
-    require(driver.request("GET", "/mcmods-lab/" + key, fields={"uploadId": uid})[0] == 404,
-            "aborted upload still present")
-    for name in (key, target):
-        require(driver.request("HEAD", "/mcmods-lab/" + name)[0] == 404, "test object still present")
+        cleanup_upload(driver, path)
 
 
 def generation():
-    """Restore into a random new DB. Verify 176, then reject incompatible metadata there only."""
+    """Restore into a random new DB. Verify the current generation, then reject incompatible metadata there only."""
     event = fixture()
     verify_effect(event, 80)
     suffix = secrets.token_hex(6)
@@ -467,14 +509,15 @@ def generation():
             capture=True,
         ).strip()
 
-    def migrate_clone(negative):
+    def migrate_clone(negative, initialize=False):
         sha = json.loads((lab.STATE / "pins.json").read_text())["api"]
         job = lab.migration(sha)
-        name = ("reject-" if negative else "verify-") + suffix
+        name = ("restore-" if initialize else "reject-" if negative else "verify-") + suffix
         job["metadata"]["name"] = name
         job["spec"]["backoffLimit"] = 0
         container = job["spec"]["template"]["spec"]["containers"][0]
-        container["args"].append("-verify")
+        if not initialize:
+            container["args"].append("-verify")
         container["env"].extend(
             [lab.val("DB_NAME", database), lab.val("DATABASE_URL", ""), lab.val("DB_HOST", "pg")]
         )
@@ -484,7 +527,7 @@ def generation():
         if negative:
             detail = k("logs", "job/" + name, capture=True)
             require(
-                "generation 9999 is incompatible with generation 176" in detail,
+                f"generation 9999 is incompatible with generation {lab.GENERATION}" in detail,
                 "Job failed for an unexpected reason",
             )
 
@@ -507,6 +550,7 @@ def generation():
     finally:
         pg("rm", "-f", archive)
     require(scratch("select current_database();") == database, "scratch DB connection mismatch")
+    migrate_clone(False, initialize=True)
     migrate_clone(False)
     require(
         scratch(f"select count(*) from notifications where source_event_id='{event}';") == "1",
@@ -515,7 +559,7 @@ def generation():
     # A negative test only. Never use metadata edits to construct an earlier release.
     changed = scratch(f"""update public.schema_metadata set generation=9999
         where current_database()='{database}' and current_database() like 'audit_clone_%'
-        and singleton and generation=176 returning generation;""")
+        and singleton and generation={lab.GENERATION} returning generation;""")
     require(changed.splitlines()[0] == "9999", "could not establish the mismatch")
     summary = """select generation,definition_fingerprint,catalog_fingerprint,
               (select count(*) from users),(select count(*) from comments),
@@ -524,20 +568,39 @@ def generation():
     before = scratch(summary)
     migrate_clone(True)
     require(before == scratch(summary), "negative migration modified snapshot")
-    require(sql("select generation from schema_metadata where singleton;") == "176", "source changed")
+    require(sql("select generation from schema_metadata where singleton;") == str(lab.GENERATION), "source changed")
     verify_effect(event, 10)
-    record("guarded", db=database, source_generation=176, rejected_generation=9999)
+    record("guarded", db=database, source_generation=lab.GENERATION, rejected_generation=9999)
 
 
 def routes():
     """Exercise each web-to-API pair and the service. Scan public assets in the web images."""
     import ipaddress
 
-    addresses = []
-    for api in lab.ready_pods("api"):
-        ip = ipaddress.ip_address(lab.get_json("pod", api)["status"]["podIP"])
-        addresses.append(f"http://[{ip}]:8080" if ip.version == 6 else f"http://{ip}:8080")
-    require(addresses, "no ready API pods")
+    def members(service):
+        expected = desired("deployment", service)
+        items = lab.get_json("endpointslices", "-l", "kubernetes.io/service-name=" + service)["items"]
+        result = {}
+        for item in items:
+            for ep in item.get("endpoints", []):
+                cond = ep.get("conditions", {})
+                if not cond.get("ready") or cond.get("terminating"):
+                    continue
+                ref = ep["targetRef"]
+                pod = lab.get_json("pod", ref["name"])
+                ip = pod["status"]["podIP"]
+                require(ref["kind"] == "Pod" and ref["uid"] == pod["metadata"]["uid"]
+                        and not pod["metadata"].get("deletionTimestamp") and ip in ep["addresses"]
+                        and any(c["type"] == "Ready" and c["status"] == "True"
+                                for c in pod["status"]["conditions"]), "stale endpoint")
+                result[ref["name"]] = (ref["uid"], ipaddress.ip_address(ip))
+        require(len(result) == expected > 0, "incomplete " + service + " endpoints")
+        return result
+
+    webs, apis = members("web"), members("api")
+    lab.check_body_limits()
+    addresses = [f"http://[{ip}]:8080" if ip.version == 6 else f"http://{ip}:8080"
+                 for _, ip in apis.values()]
     program = r"""
 const fs=require('node:fs'),path=require('node:path');
 let scanned=0;
@@ -564,7 +627,7 @@ if(!scanned) throw new Error('assets missing');
     process.stdout.write(String(scanned));
 })().catch(e=>{console.error(e.message);process.exitCode=1;});
 """
-    for web in lab.ready_pods("web"):
+    for web in webs:
         count = k(
             "exec",
             web,
@@ -577,28 +640,18 @@ if(!scanned) throw new Error('assets missing');
             json.dumps(addresses + ["http://api:8080"]),
             capture=True,
         )
+        require(int(count) > 0, "no static assets scanned")
         record("web-scan", pod=web, assets=int(count), direct_pairs=len(addresses), service=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "case",
-        choices=[
-            "boundaries",
-            "outage",
-            "roll",
-            "kill",
-            "duplicate",
-            "multipart",
-            "generation",
-            "routes",
-        ],
-    )
-    parser.add_argument("service", choices=list(lab.IMAGES), nargs="?")
-    args = parser.parse_args()
-    if (args.case == "outage") != bool(args.service):
-        parser.error("only outage requires a service")
+    require(webs == members("web") and apis == members("api"), "endpoints changed during scan")
+    record("route-coverage", pairs=len(webs) * len(apis), services=len(webs))
+
+
+CASES = ("routes", "boundaries", "outage", "roll", "duplicate", "kill", "multipart", "generation")
+
+
+def run_case(case, service=None, before=True):
     lab.local_docker()
     lab.check_owner()
     require(lab.get_json("namespace", lab.NS)["metadata"]["name"] == lab.NS, "lab namespace missing")
@@ -612,11 +665,12 @@ def main():
         ),
         "unexpected deployment images",
     )
-    lab.smoke()
-    record("start", scenario=args.case, service=args.service)
+    if before:
+        lab.smoke()
+    record("start", scenario=case, service=service)
     try:
-        if args.case == "outage":
-            outage(args.service)
+        if case == "outage":
+            outage(service)
         else:
             {
                 "roll": roll,
@@ -626,12 +680,40 @@ def main():
                 "multipart": multipart,
                 "generation": generation,
                 "routes": routes,
-            }[args.case]()
+            }[case]()
         lab.smoke()
     except BaseException:
-        record("failed", scenario=args.case, service=args.service)
+        record("failed", scenario=case, service=service)
         raise
-    record("passed", scenario=args.case, service=args.service)
+    record("passed", scenario=case, service=service)
+
+
+def suite(keep):
+    require(not lab.INTENT.exists() and not lab.OWNER.exists() and not lab.KCFG.exists(),
+            "suite needs a fresh lab")
+    try:
+        lab.up(lab.WEB, lab.API, False)
+        for case in CASES:
+            for service in (lab.IMAGES if case == "outage" else [None]):
+                run_case(case, service, before=False)
+    finally:
+        if not keep and lab.INTENT.exists():
+            lab.down(recover=not lab.OWNER.exists())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", choices=[*CASES, "suite"])
+    parser.add_argument("service", choices=list(lab.IMAGES), nargs="?")
+    parser.add_argument("--keep", action="store_true", help="leave the owned suite cluster for inspection")
+    args = parser.parse_args()
+    if (args.case == "outage") != bool(args.service) or args.keep and args.case != "suite":
+        parser.error("only outage requires a service and only suite accepts --keep")
+    if args.case == "suite":
+        suite(args.keep)
+    else:
+        lab.select_saved_cluster()
+        run_case(args.case, args.service)
 
 
 if __name__ == "__main__":

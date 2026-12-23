@@ -44,6 +44,12 @@ psql -X $env:DATABASE_URL -v expected_database=isolated_mcmods -v representative
 
 For a reference load of at least 100k catalog rows and 1M activity rows, repeat with a high-cardinality user, a typical user, and a filter with no matching rows. Run shallow and deep offsets and record the data distribution and cache conditions. The `EXPLAIN (ANALYZE, BUFFERS)` statements measure database operations in isolation. Catalog plans focus on sorting, filtering, and pagination in PostgreSQL. Measure association hydration, HTTP, Typesense, and live Redis presence separately. The presence plan reads the candidates for pruning persisted authenticated-session snapshots.
 
-The activity-retention DELETE actually runs inside a transaction followed by `ROLLBACK`. The outbox selection takes row locks for the duration of the statement. Use a database owned by this validation run. A small schema smoke test can check that the plans execute and that rollback preserves rows.
+The default plan set is read-only. Add `-v write_probes=on` only on an exclusive disposable fixture. The activity DELETE and locking outbox probe each run in a rolled-back transaction with a two-second lock timeout and a fifteen-second statement timeout. Use a database owned by this validation run. A small schema smoke test can check that the plans execute and that rollback preserves rows.
 
 The JSON files already under `load-results` and `test-results/load` are immutable historical samples produced before this contract existed. In particular, their two-decimal `errorRate` may show zero despite real failures, and their aggregate 4xx count may include expected rejections. They remain useful only with the accompanying human interpretation and must not be promoted to an automated pass result or rewritten to simulate a new run.
+
+## Availability and stage reports
+
+Set `MCMODS_LOAD_STRICT=1` for availability acceptance. Redirects, unexpected media types, malformed or oversized JSON and missing response fields fail successful-response checks. Explicit abuse and crawler rejections still require the expected status and code. Bodies are drained for connection reuse. JSON inspection retains at most 256 KiB per response. The report records transferred bytes and parse failures.
+
+`MCMODS_LOAD_STAGES` accepts comma-separated concurrency × seconds using a lowercase x, such as `2x10,10x30`. Each concurrency must be 1–500 and each duration 1–3600. Inspect `stageResults` alongside the total for observed duration, throughput, response outcomes, latency and interruption. A fixed comment idempotency key also fixes the body. Use a fresh key for a new write.

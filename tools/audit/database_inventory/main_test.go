@@ -61,6 +61,25 @@ func TestInventoryColumnsExcludeViewsIntegration(t *testing.T) {
 	if err := pool.QueryRow(ctx, "select current_database()").Scan(&actual); err != nil || actual != target {
 		t.Fatal("connected database does not match the exclusively owned target")
 	}
+	reader, err := database.ConnectMaintenance(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	snapshot, err := beginInventory(ctx, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Rollback(ctx)
+	var isolation, readOnly string
+	if err := snapshot.QueryRow(ctx, "select current_setting('transaction_isolation'), current_setting('transaction_read_only')").Scan(&isolation, &readOnly); err != nil {
+		t.Fatal(err)
+	}
+	if isolation != "repeatable read" || readOnly != "on" {
+		t.Fatalf("unexpected inventory transaction %q read_only=%q", isolation, readOnly)
+	}
+	// Pin a catalog snapshot before a second connection commits fixture DDL.
+	queryColumns(ctx, snapshot)
 	suffix := time.Now().UnixNano()
 	tableName := fmt.Sprintf("oct02_inventory_table_%d", suffix)
 	viewName := fmt.Sprintf("oct02_inventory_view_%d", suffix)
@@ -77,6 +96,11 @@ func TestInventoryColumnsExcludeViewsIntegration(t *testing.T) {
 	})
 	if _, err := pool.Exec(ctx, "create view "+viewSQL+" as select id from "+tableSQL); err != nil {
 		t.Fatal(err)
+	}
+	for _, item := range queryColumns(ctx, snapshot) {
+		if item.table == tableName {
+			t.Fatal("concurrently committed table leaked into the earlier snapshot")
+		}
 	}
 	var sawTable bool
 	for _, item := range queryColumns(ctx, pool) {

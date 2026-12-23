@@ -9,10 +9,16 @@ import hashlib
 import json
 from pathlib import Path
 
-from PIL import Image, ImageCms
+from itertools import product
+
+
+def color_chart():
+    grid = set(product((0, 1, 64, 128, 192, 254, 255), repeat=3))
+    return sorted(grid | {(v, v, v) for v in range(256)})
 
 
 def main():
+    from PIL import Image, ImageCms
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--sanitized", type=Path, required=True)
@@ -21,8 +27,9 @@ def main():
     try:
         source = ImageCms.ImageCmsProfile(str(args.source))
         sanitized = ImageCms.ImageCmsProfile(str(args.sanitized))
-        sample = Image.new("RGB", (17, 17))
-        sample.putdata([(i % 256, (i * 71) % 256, (i * 137) % 256) for i in range(289)])
+        colors = color_chart()
+        sample = Image.new("RGB", (len(colors), 1))
+        sample.putdata(colors)
         target = ImageCms.createProfile("sRGB")
         original_rgb = ImageCms.profileToProfile(sample, source, target, outputMode="RGB").tobytes()
         sanitized_rgb = ImageCms.profileToProfile(sample, sanitized, target, outputMode="RGB").tobytes()
@@ -32,7 +39,7 @@ def main():
             "source_profile_load": "PASS",
             "sanitized_profile_load": "PASS",
             "sanitized_description_is_generic": ImageCms.getProfileDescription(sanitized).strip() == "Catalog color profile",
-            "RGB_samples": 289,
+            "RGB_samples": len(colors), "unique_RGB_samples": len(set(colors)),
             "color_conversion_exact_equal": original_rgb == sanitized_rgb,
             "RGB_color_result": "PASS" if original_rgb == sanitized_rgb else "FAIL",
             "engine": ImageCms.core.littlecms_version,

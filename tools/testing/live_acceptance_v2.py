@@ -15,7 +15,6 @@ import selectors
 import signal
 import socket
 import subprocess
-import tempfile
 import time
 import urllib.parse
 
@@ -30,145 +29,8 @@ BE = Path(__file__).resolve().parents[2]
 FE = STATE = SCOPE = COPY = BASE = None
 ADOPT_PREPARED_COPY = False
 SCOPE_CREATED_THIS_CALL = False
-FRONTEND_SOURCE_DIRS = ('app', 'components', 'lib', 'public')
+FRONTEND_SOURCE_DIRS = ('app', 'components', 'lib', 'public', 'browser-tests')
 FRONTEND_SOURCE_FILES = ('next.config.ts', 'proxy.ts', 'package.json', 'package-lock.json', 'tsconfig.json', 'postcss.config.mjs')
-CLEANUP_GO_SOURCE = r'''
-// Private test-resource cleanup; Python verifies container owners and endpoints.
-package main
-
-import (
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"net"
-	"net/url"
-	"os"
-	"regexp"
-	"strings"
-	"time"
-
-	"github.com/nats-io/nats.go"
-	"github.com/redis/go-redis/v9"
-)
-
-func main() {
-	if err := run(); err != nil {
-		// Avoid rendering sensitive provider URLs or environment values.
-		fmt.Fprintln(os.Stderr, "exact owned namespace cleanup failed; inspect private input/guards")
-		os.Exit(1)
-	}
-}
-
-func run() error {
-	if len(os.Args) != 2 {
-		return errors.New("private environment file is required")
-	}
-	data, err := os.ReadFile(os.Args[1])
-	if err != nil {
-		return err
-	}
-	var env map[string]string
-	if err := json.Unmarshal(data, &env); err != nil {
-		return err
-	}
-	namespace := env["REDIS_NAMESPACE"]
-	if !regexp.MustCompile(`^live_[a-f0-9]{32}$`).MatchString(namespace) {
-		return errors.New("invalid owned namespace")
-	}
-	nonce := strings.TrimPrefix(namespace, "live_")
-	stream := "LIVE_" + strings.ToUpper(nonce)
-	if env["NATS_JETSTREAM_STREAM"] != stream || env["NATS_SUBJECT_PREFIX"] != "live."+nonce {
-		return errors.New("NATS namespace mismatch")
-	}
-	if env["REDIS_PREFIX"] != "" && env["REDIS_PREFIX"] != "mcmods" {
-		return errors.New("unexpected Redis prefix")
-	}
-	if env["REDIS_DB"] != "" && env["REDIS_DB"] != "0" {
-		return errors.New("unexpected Redis DB")
-	}
-	for _, key := range []string{"REDIS_USERNAME", "REDIS_PASSWORD", "NATS_TOKEN", "NATS_USERNAME", "NATS_PASSWORD"} {
-		if env[key] != "" {
-			return errors.New("credentials are not expected in this fresh scope")
-		}
-	}
-	host, _, err := net.SplitHostPort(env["REDIS_ADDR"])
-	if err != nil || host != "127.0.0.1" {
-		return errors.New("Redis is not loopback")
-	}
-	u, err := url.Parse(env["NATS_URL"])
-	if err != nil || u.Scheme != "nats" || u.Hostname() != "127.0.0.1" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" {
-		return errors.New("NATS is not a plain loopback endpoint")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	client := redis.NewClient(&redis.Options{Addr: env["REDIS_ADDR"], DialTimeout: 3 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second})
-	defer client.Close()
-	prefix := "mcmods:" + namespace + ":"
-	var removed int64
-	var cursor uint64
-	for {
-		keys, next, err := client.Scan(ctx, cursor, prefix+"*", 100).Result()
-		if err != nil {
-			return err
-		}
-		for _, key := range keys {
-			if !strings.HasPrefix(key, prefix) {
-				return errors.New("Redis key escaped scope")
-			}
-		}
-		if len(keys) > 0 {
-			count, err := client.Del(ctx, keys...).Result()
-			if err != nil {
-				return err
-			}
-			removed += count
-		}
-		cursor = next
-		if cursor == 0 {
-			break
-		}
-	}
-	cursor = 0
-	for {
-		left, next, err := client.Scan(ctx, cursor, prefix+"*", 100).Result()
-		if err != nil || len(left) > 0 {
-			return errors.New("Redis own keys remain")
-		}
-		cursor = next
-		if cursor == 0 {
-			break
-		}
-	}
-	nc, err := nats.Connect(env["NATS_URL"], nats.Timeout(3*time.Second), nats.NoReconnect())
-	if err != nil {
-		return err
-	}
-	defer nc.Close()
-	js, err := nc.JetStream(nats.MaxWait(3 * time.Second))
-	if err != nil {
-		return err
-	}
-	info, err := js.StreamInfo(stream, nats.Context(ctx))
-	streamRemoved := false
-	if !errors.Is(err, nats.ErrStreamNotFound) {
-		if err != nil {
-			return err
-		}
-		if info.Config.Name != stream || len(info.Config.Subjects) != 1 || info.Config.Subjects[0] != "live."+nonce+".>" {
-			return errors.New("stream subjects are not the exact owned namespace")
-		}
-		if err := js.DeleteStream(stream, nats.Context(ctx)); err != nil {
-			return err
-		}
-		streamRemoved = true
-	}
-	if _, err := js.StreamInfo(stream, nats.Context(ctx)); !errors.Is(err, nats.ErrStreamNotFound) {
-		return errors.New("stream deletion was not confirmed")
-	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"redis_removed_keys": removed, "redis_namespace_empty": true, "nats_owned_stream_removed": streamRemoved, "nats_owned_stream_absent": true, "other_namespaces_untouched": true})
-}
-'''
 PATTERN = re.compile(r'^test_mcmods_live_[a-f0-9]{20}$')
 CLEANUP_VERSION = 2
 DATABASE_MARKER = re.compile(r'^mcmods-live-v2-owned:[a-f0-9]{32}$')
@@ -252,6 +114,27 @@ def build_current():
     if result.returncode or before != source_files():
         raise RuntimeError('current Go build failed or source changed while compiling')
     private_json(SCOPE / 'backend-source.json', before)
+    private_json(SCOPE / 'build-receipt.json', {
+        'source': fingerprint(SCOPE / 'backend-source.json'),
+        'binary': fingerprint(SCOPE / 'backend-current')})
+
+
+def checked_binary():
+    receipt = json.loads((SCOPE / 'build-receipt.json').read_text())
+    binary = SCOPE / 'backend-current'
+    source = SCOPE / 'backend-source.json'
+    if (binary.is_symlink() or source.is_symlink() or receipt.get('source') != fingerprint(source)
+            or receipt.get('binary') != fingerprint(binary) or json.loads(source.read_text()) != source_files()):
+        raise RuntimeError('backend binary or source differs from the build receipt')
+    return str(binary)
+
+
+def frontend_drift(root, expected):
+    paths = [p for folder in FRONTEND_SOURCE_DIRS for p in (root / folder).rglob('*') if p.is_file()]
+    paths.extend(root / name for name in FRONTEND_SOURCE_FILES if (root / name).is_file())
+    observed = {p.relative_to(root).as_posix(): fingerprint(p) for p in paths
+                if not p.is_symlink() and p.resolve().is_relative_to(root)}
+    return sorted(k for k in expected.keys() | observed.keys() if expected.get(k) != observed.get(k))
 
 
 def read_child_database_identity(parent, name):
@@ -339,7 +222,6 @@ def scope_record(parent):
 def prepare():
     global SCOPE_CREATED_THIS_CALL
     parent, environment = guarded_parent()
-    SCOPE.mkdir(mode=0o700)
     SCOPE_CREATED_THIS_CALL = True
     database = 'test_mcmods_live_' + secrets.token_hex(10)
     record = {'parent_owner': parent['owner'], 'parent_container': parent['containers']['postgres'],
@@ -371,8 +253,10 @@ def prepare():
     record['environment_sha256'] = fingerprint(SCOPE/'environment.json')
     private_json(SCOPE/'scope.json',record)
     build_current()
-    init_env = os.environ | environment | {'GOMAXPROCS': '2', 'GOWORK': 'off'}
+    init_env = owned.child_environment(environment) | {'GOMAXPROCS': '2', 'GOWORK': 'off'}
     with (SCOPE / 'initialize.private.log').open('w') as output:
+        subprocess.run(['go', 'run', '-p', '1', './cmd/db-initialize'], cwd=BE, env=init_env, stdout=output,
+                       stderr=subprocess.STDOUT, check=True, timeout=180)
         result = subprocess.run(['go', 'run', '-p', '1', './cmd/db-initialize', '--bootstrap-admin'], cwd=BE, env=init_env,
                                 stdout=output, stderr=subprocess.STDOUT, timeout=180)
     if result.returncode:
@@ -608,7 +492,7 @@ def run():
                 if not chunk or len(data)+len(chunk)>1024:
                     raise RuntimeError('startup advisory lease response is invalid')
                 data += chunk
-        for command,cwd,name in [([str(SCOPE/'backend-current')],BE,'backend'),
+        for command,cwd,name in [([checked_binary()],BE,'backend'),
              (['npm','run','dev','--','--hostname','127.0.0.1','--port',str(frontend_port)],COPY,'frontend')]:
             output=(SCOPE/(name+'.private.log')).open('w');outputs.append(output)
             process=subprocess.Popen(command,cwd=cwd,env=runtime_env,stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
@@ -616,7 +500,7 @@ def run():
         wait_response(api+'/api/v1/auth/me',401,processes)
         wait_response(origin+'/login',200,processes)
         with (BASE/'backend-a-live-current.log').open('w') as output:
-            browser_test=subprocess.Popen(['npm','run','test:live'],cwd=FE,env=runtime_env,
+            browser_test=subprocess.Popen(['npm','run','test:live'],cwd=COPY,env=runtime_env,
                 stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
             processes.append(browser_test)
             outcome['exit_code']=browser_test.wait(timeout=120)
@@ -640,13 +524,10 @@ def run():
         current = source_files()
         outcome['backend_source_drift'] = sorted(set(original) ^ set(current)) + [
             name for name in original.keys() & current.keys() if original[name] != current[name]]
-        current_frontend_paths = [p for directory in FRONTEND_SOURCE_DIRS
-            for p in (FE/directory).rglob('*') if p.is_file()]
-        current_frontend = {p.relative_to(FE).as_posix():fingerprint(p) for p in current_frontend_paths}
-        current_frontend.update({name:fingerprint(FE/name) for name in FRONTEND_SOURCE_FILES if (FE/name).is_file()})
-        outcome['frontend_copy_drift'] = sorted(set(frontend)^set(current_frontend))+[
-            name for name in frontend.keys()&current_frontend.keys() if frontend[name]!=current_frontend[name]]
-        if outcome['backend_source_drift'] or outcome['frontend_copy_drift']:
+        outcome["frontend_source_drift"] = frontend_drift(FE, frontend)
+        outcome["frontend_copy_drift"] = frontend_drift(COPY, frontend)
+        outcome["generated_files_excluded"] = [".next/", "node_modules/", "next-env.d.ts"]
+        if any(outcome[k] for k in ("backend_source_drift","frontend_copy_drift","frontend_source_drift")):
             outcome['exit_code'] = 1
             outcome['failure_summary'] = 'Source changed during acceptance; rebuild and repeat this bounded journey.'
     except Exception as error:
@@ -692,23 +573,15 @@ def cleanup():
         actual=environment[key] if name=='redis' else urllib.parse.urlsplit(environment[key]).netloc
         if binding['HostIp']!='127.0.0.1' or actual!=wanted:
             raise RuntimeError('service endpoint identity mismatch; refusing cleanup')
-    # Public-client-only imports permit a temp Go file outside this repository.
-    # It can never create a package visible to go test ./... or staged output.
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode='w',suffix='.go',prefix='live_cleanup_',dir=SCOPE,delete=False) as source:
-            source.write(CLEANUP_GO_SOURCE)
-            temporary = Path(source.name)
-        temporary.chmod(0o600)
-        with (SCOPE/'namespace-cleanup.private.log').open('w') as output:
-            completed=subprocess.run(['go','run','-p','1',str(temporary),str(SCOPE/'environment.json')],
-                cwd=BE,env=os.environ|{'GOMAXPROCS':'2', 'GOWORK':'off'},stdout=output,stderr=subprocess.STDOUT,timeout=60)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    with (SCOPE/'namespace-cleanup.private.log').open('w') as output:
+        completed=subprocess.run(['go','run','-p','1','./tools/testing/live_cleanup',str(SCOPE/'environment.json')],
+            cwd=BE,env=owned.child_environment({}) | {'GOMAXPROCS':'2', 'GOWORK':'off'},
+            stdout=output,stderr=subprocess.STDOUT,timeout=120)
     if completed.returncode:
         raise RuntimeError('owned namespace cleanup failed; no database drop attempted')
     namespaces=json.loads((SCOPE/'namespace-cleanup.private.log').read_text())
+    if not all(namespaces.get(k) is True for k in ("redis_namespace_empty","nats_owned_stream_absent","nats_owned_dlq_absent")):
+        raise RuntimeError("namespace confirmation incomplete")
     creation=drop_original_child_database(parent,record)
     record['created']=False
     private_json(SCOPE/'scope.json',record)
@@ -744,48 +617,53 @@ def copy_guard(parent):
 
 
 def main():
-    import fcntl  # The live runner requires Linux process ownership and flock.
     global FE,STATE,SCOPE,COPY,BASE,ADOPT_PREPARED_COPY
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state',required=True,type=Path,help='state created by isolated_environment.py')
-    parser.add_argument('--frontend',required=True,type=Path,help='actual frontend repository')
+    parser.add_argument('--frontend',type=Path,help='actual frontend repository')
     parser.add_argument('--scope',required=True,type=Path,help='new private directory per acceptance run')
-    parser.add_argument('--frontend-copy',required=True,type=Path,help='dedicated dependency-installed disposable Next copy')
+    parser.add_argument('--frontend-copy',type=Path,help='dedicated dependency-installed disposable Next copy')
     parser.add_argument('--adopt-prepared-copy',action='store_true',help='explicitly confirm that frontend-copy is disposable')
     parser.add_argument('action',choices=['prepare','run','cleanup','all'],nargs='?',default='all')
     args=parser.parse_args()
     os.umask(0o077)
-    if not hasattr(os,'pidfd_open') or not hasattr(signal,'pidfd_send_signal'):
-        raise RuntimeError('live acceptance requires Linux pidfd process identity support')
-    FE,STATE,SCOPE,COPY=[p.resolve() for p in [args.frontend,args.state,args.scope,args.frontend_copy]]
-    BASE=SCOPE
-    ADOPT_PREPARED_COPY=args.adopt_prepared_copy
-    if args.action in ('prepare','all') and SCOPE.exists():
-        raise RuntimeError('new acceptance needs a new private scope; existing scopes are never adopted')
-    if SCOPE==STATE or SCOPE.is_relative_to(STATE) or STATE.is_relative_to(SCOPE):
-        raise RuntimeError('run scope must be separate from the parent environment state')
-    if SCOPE.is_relative_to(BE) or SCOPE.is_relative_to(FE) or BE.is_relative_to(SCOPE) or FE.is_relative_to(SCOPE):
-        raise RuntimeError('private run scope must be outside both repositories')
-    parent,_=guarded_parent()
-    copy_guard(parent)
-    # Serialize acceptance against this exact dedicated Next copy, not against
-    # other workers/services/isolated copies in the task.
-    with (COPY/'.mcmods-live-run.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        try:
-            if args.action=='prepare':
-                prepare();return 0
-            if args.action=='run':return run()
-            if args.action=='cleanup':cleanup();return 0
+    STATE, SCOPE = args.state.resolve(), args.scope.resolve()
+    BASE = SCOPE
+    ADOPT_PREPARED_COPY = args.adopt_prepared_copy
+    if (SCOPE == STATE or SCOPE.is_relative_to(STATE) or STATE.is_relative_to(SCOPE)
+            or SCOPE.is_relative_to(BE) or BE.is_relative_to(SCOPE) or args.scope.is_symlink()):
+        raise RuntimeError('scope must be private and separate from state and repository')
+    if args.action != 'cleanup':
+        if not args.frontend or not args.frontend_copy:
+            parser.error('--frontend and --frontend-copy required for runtime')
+        if not hasattr(os,'pidfd_open') or not hasattr(signal,'pidfd_send_signal'):
+            raise RuntimeError('live acceptance requires Linux pidfd process identity support')
+        FE, COPY = args.frontend.resolve(), args.frontend_copy.resolve()
+        if any(SCOPE.is_relative_to(root) or root.is_relative_to(SCOPE) for root in (FE,COPY)):
+            raise RuntimeError('scope must be separate from frontend inputs')
+    if args.action in ('prepare','all'):
+        SCOPE.mkdir(mode=0o700)
+    with owned.lifecycle_lock(STATE, shared=True), owned.lifecycle_lock(SCOPE):
+        parent, _ = guarded_parent()
+        if args.action == 'cleanup':
+            cleanup()
+            return 0
+        if not COPY.is_dir() or COPY == FE or COPY.is_relative_to(FE) or FE.is_relative_to(COPY):
+            raise RuntimeError('unsafe frontend copy')
+        with owned.lifecycle_lock(COPY):
+            copy_guard(parent)
+            if args.action == 'prepare':
+                prepare()
+                return 0
+            if args.action == 'run':
+                return run()
             try:
                 prepare()
                 return run()
             finally:
-                record_path=SCOPE/'scope.json'
-                if SCOPE_CREATED_THIS_CALL and record_path.exists() and json.loads(record_path.read_text()).get('created'):
+                path = SCOPE / 'scope.json'
+                if SCOPE_CREATED_THIS_CALL and path.exists() and json.loads(path.read_text()).get('created'):
                     cleanup()
-        finally:
-            fcntl.flock(lock,fcntl.LOCK_UN)
 
 
 if __name__=='__main__':

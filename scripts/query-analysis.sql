@@ -1,5 +1,9 @@
 -- See docs/load-testing.md for the isolated dataset and required psql arguments.
--- The activity-retention DELETE is executed in a transaction and rolled back.
+-- Enable write probes only on an exclusive fixture, never alongside a benchmark.
+\if :{?write_probes}
+\else
+  \set write_probes off
+\endif
 \set ON_ERROR_STOP on
 
 \if :{?expected_database}
@@ -123,7 +127,10 @@ where action_id=:'representative_action_id'::bigint
   and object_type_id=2
   and occurred_at>=now()-interval '30 days' and occurred_at<now();
 
+\if :write_probes
 begin;
+set local lock_timeout='2s';
+set local statement_timeout='15s';
 explain (analyze, buffers, format text)
 delete from user_activity_events
 where id in (
@@ -133,6 +140,9 @@ where id in (
 );
 rollback;
 
+begin;
+set local lock_timeout='2s';
+set local statement_timeout='15s';
 explain (analyze, buffers, format text)
 select id,user_id,action_id,object_type_id,object_route_id,
   object_public_id,object_entity_type,object_internal_id,markdown_added_bytes,
@@ -142,6 +152,8 @@ where available_at<=now()
 order by available_at,id
 limit 256
 for update skip locked;
+rollback;
+\endif
 
 explain (analyze, buffers, format text)
 select count(*),min(created_at)

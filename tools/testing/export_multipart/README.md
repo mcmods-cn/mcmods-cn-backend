@@ -17,3 +17,7 @@ The browser leaves after IndexedDB records parts 1 and 3, reopens the editor, tr
 An owner of a running `TestAuditLiveGameJourneyFixture` can run the browser against its existing Next process to continue the *same* upload through its worker. Set `MCMODS_AUDIT_JOURNEY_RUNTIME` to that private fixture's runtime JSON, and set `MCMODS_AUDIT_FRONTEND_REPO` to its installed checkout. Use `node tools/testing/export_multipart/browser.mjs --live-fixture` with stdout redirected inside the fixture's owner-only directory. The fixture inspects the active binding and writes `multipart-binding-proof.json` before releasing the original job request. Keep the ZIP, runtime, credentials and identifying checkpoints private. The binding proof contains only counts, sizes, hashes and verification results.
 
 For a complete Minecraft 1.20.1 vanilla namespace export, keep the same live fixture, frontend and environment. After the browser receives HTTP 202, run `node tools/testing/export_multipart/published.mjs` from the backend checkout. It opens the job returned by the editor, signs in as the independent reviewer and checks the anonymous resource, torch recipe, rendered image and sign mesh against the original package. The script expects actual vanilla entries and the existing multipart result in the owner-only journey directory. The two small loader fixtures use the general game browser test instead.
+
+## 私有交接与像素复核
+
+浏览器仅在运行目录写入 `multipart-browser-result.json`，禁止把该文件、路径、会话或签名 URL 上传到公开日志。后续脚本核对样本摘要与任务身份，一次提取所需纹理并限制解包总量。逐槽比较时检查完整画布，允许一像素采样边缘，框外额外变化会使验收失败。

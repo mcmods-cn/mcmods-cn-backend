@@ -54,7 +54,7 @@ python3 -B tools/testing/isolated_environment.py run -- go run ./tools/testing/d
 和 Modrinth 元数据测试仍需要各自显式条件。它们与真实 AI 供应商测试不同，不会由本工具偷偷启用。
 每批 `DB_SUITE selection` 列出从 Go 实际发现、传给该次测试进程的顶层用例。对照该批的 PASS、FAIL、SKIP 按包和名称核对；子用例按完整名称单列，选中但没有终态的用例保留为未完成。托管 PostgreSQL 步骤在进程返回后输出 `DB_SUITE runner_exit` 并将同一退出码交给 CI。作业被外部中断时可能没有该行。
 
-复现 CI 空库门时，使用全新且已核实归属的专用 PostgreSQL 18.6 数据库，以 `go run ./cmd/db-initialize` 安装 generation 172。账号浏览联调使用单独的合成身份。记录实际源码提交、数据库代际、每批终态和仍跳过的用例，恢复与重跑范围以同一源码为准。[批次工具](../tools/testing/db_suite/README.md) · [当前执行结果](governance.md#当前版本与验收)
+复现 CI 空库门时，使用全新且已核实归属的专用 PostgreSQL 18.6 数据库，以 `go run ./cmd/db-initialize` 安装 generation 180 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179)。账号浏览联调使用单独的合成身份。记录实际源码提交、数据库代际、每批终态和仍跳过的用例，恢复与重跑范围以同一源码为准。[批次工具](../tools/testing/db_suite/README.md) · [当前执行结果](governance.md#当前版本与验收)
 
 默认单元/race门和真实DB门应区分环境。若运行默认门，显式取消
 `MCMODS_TEST_DATABASE_URL`并设`MCMODS_RUN_DB_INTEGRATION=0`；应用`DATABASE_URL`
@@ -124,7 +124,13 @@ python3 -B tools/testing/live_acceptance_v2.py \
   --adopt-prepared-copy all
 ```
 
-此驱动从已核验的服务创建专用测试数据库和合成账号，保留测试退出码和隔离范围内的运行证据。源码记录、会话和运行环境文件留在私有目录。清理失败时先核对该目录的状态，再针对同一范围执行 `cleanup`。第三方登录、真实邮件及付费供应商按各自的外部验证流程处理。[清理和失败恢复](#结束与失败恢复)
+此驱动从已核验的服务创建专用测试数据库和合成账号，保留测试退出码和隔离范围内的运行证据。源码记录、会话和运行环境文件留在私有目录。清理失败时先核对该目录的状态，再针对同一范围执行 `cleanup`。清理只需要 state 与 scope，可在原前端副本缺失时继续。
+
+```sh
+python3 -B tools/testing/live_acceptance_v2.py --state "$PWD/.audit-test-environment" --scope "$acceptance_dir/run" cleanup
+```
+
+持有父环境共享锁期间，down 无法拆除服务。同一 scope 和同一前端副本各自独占。运行期只用记录的环境及单节点回环拓扑，从副本加载浏览器用例与依赖，校验两侧源码、构建回执和二进制。清理前重新核对主流和死信流名称、精确主题、创建时间及数据库原始归属，遇到不符时保留现场。第三方登录、真实邮件及付费供应商按各自的外部验证流程处理。[清理和失败恢复](#结束与失败恢复)
 
 常规生产产物 browser fixture 要用它自己的编译地址构建：
 

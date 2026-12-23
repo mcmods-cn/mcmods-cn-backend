@@ -29,23 +29,33 @@ type sample struct {
 	at     time.Time
 }
 type Metrics struct {
-	Local      func() Values
-	global     atomic.Pointer[sample]
-	leader, up atomic.Bool
-	active     atomic.Int64
-	counts     [6]atomic.Uint64
-	buckets    [6]atomic.Uint64
-	elapsed    atomic.Int64
+	Local         func() Values
+	global        atomic.Pointer[sample]
+	leader, up    atomic.Bool
+	active, short atomic.Int64
+	counts        [6]atomic.Uint64
+	buckets       [6]atomic.Uint64
+	elapsed       atomic.Int64
 }
 
 var bounds = [...]time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 250 * time.Millisecond, time.Second, 5 * time.Second, 30 * time.Second}
 
 func (m *Metrics) Begin() func(int) {
+	return m.BeginRequest(false)
+}
+
+func (m *Metrics) BeginRequest(stream bool) func(int) {
 	start := time.Now()
+	if !stream {
+		m.short.Add(1)
+	}
 	m.active.Add(1)
 	return func(status int) {
 		elapsed := time.Since(start)
 		m.active.Add(-1)
+		if !stream {
+			m.short.Add(-1)
+		}
 		m.counts[min(5, max(0, status/100))].Add(1)
 		m.elapsed.Add(int64(elapsed))
 		for i, d := range bounds {
@@ -58,7 +68,21 @@ func (m *Metrics) Begin() func(int) {
 
 func (m *Metrics) store(v Values, err error) {
 	if err == nil {
-		m.global.Store(&sample{v, time.Now()})
+		now := time.Now()
+		prev := m.global.Load()
+		for _, prefix := range []string{"stream", "dlq_stream"} {
+			if up, ok := v[prefix+"_sample_up"]; ok {
+				key := prefix + "_last_success_seconds"
+				if up == 1 {
+					v[key] = float64(now.Unix())
+				} else if prev != nil {
+					v[key] = prev.values[key]
+				} else {
+					v[key] = 0
+				}
+			}
+		}
+		m.global.Store(&sample{v, now})
 	}
 	m.up.Store(err == nil)
 }
@@ -142,6 +166,7 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fmt.Fprintf(w, "go_goroutines %d\nmcmods_http_in_flight %d\n", runtime.NumGoroutine(), m.active.Load())
+	fmt.Fprintf(w, "mcmods_http_short_in_flight %d\n", m.short.Load())
 	var count uint64
 	for i := range m.counts {
 		v := m.counts[i].Load()

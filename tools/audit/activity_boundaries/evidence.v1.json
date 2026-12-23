@@ -1,0 +1,360 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "handlers": [
+        "commentsForTarget",
+        "commentItem",
+        "projectChangelogs",
+        "projectChangelogItem"
+      ],
+      "commit": "1fa99ab",
+      "evidence": "logs/backend_revisions/pg-atomic-boundaries-final.log",
+      "scope": "Comment create/edit/delete, pending skip and independent approval; changelog create/edit. Comment idempotency, actual task/XP/currency recovery also in pg-comment-rewards-atomic.log; target and author scopes from those fixtures."
+    },
+    {
+      "handlers": [
+        "reviewPendingComment"
+      ],
+      "commit": "cc1ac92",
+      "evidence": "logs/backend_revisions/pg-manual-review-and-queue-cursor.log",
+      "scope": "Pending comment approve/reject/restore, original author activity; queue pagination with105 visible+5 hidden parents. Earlier moderation authority/notification/watch tests also required."
+    },
+    {
+      "handlers": [
+        "createMinecraftServer",
+        "updateMinecraftServer",
+        "ratingItem",
+        "adjustAdminUserBalance"
+      ],
+      "commit": "6cd207e",
+      "evidence": "logs/backend_revisions/pg-more-activity-boundaries-first.log",
+      "scope": "Server create/update using controlled real probe, rating create/update/delete, admin actual/no-op balance adjustment; precise activity failure, full business snapshots and retry."
+    },
+    {
+      "handlers": [
+        "skins",
+        "skinDetail",
+        "myPlayerProfiles",
+        "myPlayerProfile",
+        "skinWardrobeItem",
+        "setPlayerProfileTexture"
+      ],
+      "commit": "d8c1f52",
+      "evidence": "logs/backend_revisions/pg-skin-activity-corrected-constants.log",
+      "scope": "9 write verbs across library/profile/wardrobe/equip; actual PNG and controlled OSS, shared approved blob remains intact; exact create/edit/delete3/3/2."
+    },
+    {
+      "handlers": [
+        "communityPosts",
+        "communityPostItem",
+        "simpleProjects",
+        "simpleProjectItem",
+        "createMod",
+        "createModpack",
+        "modpackItem"
+      ],
+      "commit": "740ac02",
+      "evidence": "logs/backend_revisions/race-project-community-activity.log",
+      "scope": "Four community and six simple project kinds create/edit; Mod create and modpack create/edit. Specific outbox failure and complete DB facts, independent review/publication. Mod normal route correction logged pg-mod-pack-activity-corrected-route.log."
+    },
+    {
+      "handlers": [
+        "reviewContentRevision",
+        "reviewModRevision"
+      ],
+      "commit": "7c85df1",
+      "evidence": "logs/backend_revisions/pg-mod-blueprint-review-final.log",
+      "scope": "Shared manual-review successful resolution boundary verified by catalog decision; automatic Mod approval object annotation distinction verified. Other transitive review kinds still need their own original policy matrix; this does not certify all aggregates."
+    },
+    {
+      "handlers": [
+        "submitModRevision",
+        "updateBlueprint"
+      ],
+      "commit": "7c85df1",
+      "evidence": "logs/backend_revisions/pg-mod-blueprint-review-final.log",
+      "scope": "Mod revision review-required/no-review; blueprint initial metadata/edit with independent approval. Outbox failure, full facts and exact original event identity."
+    },
+    {
+      "handlers": [
+        "acceptCommunityPostAnswer",
+        "selfSolveCommunityPost",
+        "reviewMinecraftServer"
+      ],
+      "commit": "4d39641",
+      "evidence": "logs/backend_revisions/pg-settlement-activity-first.log",
+      "scope": "Award/refund held bounty under existing policy, server approve/reject, financial ledger/notification/activity rollback and conflict replay. Existing money concurrency matrix retained."
+    },
+    {
+      "handlers": [
+        "reviewCreatorClaim",
+        "revokeCreatorClaim",
+        "updateCreatorMembers",
+        "reviewProjectEditorApplication"
+      ],
+      "commit": "36b495c",
+      "evidence": "logs/backend_revisions/pg-governance-activity-first.log",
+      "scope": "Creator approve/reject/revoke and derived access, team membership, editor app approve/reject and assignment, complete audit/notification/facts rollback; independent ordinary reviewer."
+    },
+    {
+      "handlers": [
+        "convertBlueprint",
+        "retryBlueprint"
+      ],
+      "commit": "09cf6df",
+      "evidence": "logs/backend_revisions/pg-blueprint-job-activity-first.log",
+      "scope": "Activity/job/NATS intent atomic; retry after3 actual controlled source GET503 Worker failures; recovered actual Worker completes, public artifact. All3 blueprint format neighbors retained."
+    },
+    {
+      "handlers": [
+        "launcherCredential",
+        "launcherSession",
+        "followUser",
+        "userBlock",
+        "deleteUserOSSFile"
+      ],
+      "commit": "98810a7",
+      "evidence": "logs/backend_revisions/pg-user-activity-first.log",
+      "scope": "Credential PUT/DELETE including absent-account branch and session revoke, follow, block/unblock, actual user file deletion/quota/outbox; exact activity fault rollback/retry. Does not cover unfollow or unrelated user config."
+    },
+    {
+      "handlers": [
+        "createCreator",
+        "updateCreator",
+        "claimCreator",
+        "purchaseShopItem",
+        "useShopItem"
+      ],
+      "commit": "fd4d188",
+      "evidence": "logs/backend_access/claim-and-activity-atomicity-first.log",
+      "scope": "Backend_access verified creator create/edit/claim and shop purchase/use financial/consumption rollback; retain separate agent evidence and access-race-final.log."
+    },
+    {
+      "handlers": [
+        "checkIn",
+        "transferCurrency"
+      ],
+      "commit": "1bfb498",
+      "evidence": "logs/backend_revisions/pg-economy-activity-first.log",
+      "scope": "Ordinary user check-in/transfer: precise activity outbox failure preserves balances/ledger/check-in rows, recovery exact1 activity, duplicate check-in conflict, FID001/TEST044 neighbors."
+    },
+    {
+      "handlers": [
+        "createFavoriteCollection",
+        "updateFavoriteCollection",
+        "deleteFavoriteCollection",
+        "patchFavoriteMembership",
+        "setFavoriteMembership"
+      ],
+      "commit": "831a6a8",
+      "evidence": "logs/backend_revisions/pg-favorite-activity-first.log",
+      "scope": "Collection create/edit/delete, membership replace and both delta add/remove: exact activity failure leaves quota/popularity/export-task/association facts unchanged, recovery exact create/edit/delete1/4/1; visibility/popularity/DB-error neighbors under race."
+    },
+    {
+      "handlers": [
+        "claimReport",
+        "takeoverReport",
+        "resolveUnifiedReport",
+        "reopenUnifiedReport"
+      ],
+      "commit": "5f392ac",
+      "evidence": "logs/backend_revisions/pg-report-activity-first.log",
+      "scope": "Actual HTTP report creation through claim, privileged takeover, valid-with-hide/invalid-without-hide resolution, reopen; exact outbox failure rolls all assignment/moderation/review/notification facts back, recover once, duplicate reopen409; existing responsibility/idempotency/punitive-boundary neighbors."
+    },
+    {
+      "handlers": [
+        "createAdminUser",
+        "updateUserPermissions",
+        "updateUserStatus"
+      ],
+      "commit": "48c98b2",
+      "evidence": "logs/backend_revisions/pg-admin-account-isolated-9dd89ed.log",
+      "scope": "Admin identity/default role/manual permission/status audit and intent rollback/recovery; exact owned3 files over clean9dd89ed base, source SHA index preserved. Original admin authorization/SEC004/SEC021 neighbors under race."
+    },
+    {
+      "handlers": [
+        "unfollowUser",
+        "updateNotificationSettings"
+      ],
+      "commit": "6f44a3c",
+      "evidence": "logs/backend_revisions/pg-profile-preferences-activity-first.log",
+      "scope": "Existing/no-op unfollow and partial notification preference updates: precise activity fault leaves all relationship/user/preference facts unchanged, recovery exact1 event per call, cross-user preferences isolated. Additional isolated9dd+owned files race includes financial refactor and original language/follow/block neighbors."
+    },
+    {
+      "handlers": [
+        "commentPin",
+        "commentReaction"
+      ],
+      "commit": "e8d17f3",
+      "evidence": "logs/backend_revisions/pg-comment-interaction-activity-isolated.log",
+      "scope": "Pin/unpin preserve explicitEdit and reaction add/remove preserve existingEdit/Delete; precise activity failure full comment/counter/heat/association snapshots unchanged, recovery exact1 intent, full original TEST038 matrix normal20.264s and race28.171s."
+    },
+    {
+      "handlers": [
+        "updateEconomyConfig",
+        "createCurrency",
+        "updateCurrency",
+        "createShopItem",
+        "updateShopItem"
+      ],
+      "commit": "cdf0364",
+      "evidence": "logs/backend_revisions/pg-economy-configuration-activity-first.log",
+      "scope": "Economy config, currency create/edit and shop create/edit: exact outbox fault preserves all settings/currency/shop/permission/ledger rows; declarations moved into same tx with identical startup SQL; recovery exact1 intent. Active-reference conflict/invariants/module gate/TEST044 race PASS."
+    },
+    {
+      "handlers": [
+        "createTask",
+        "updateTask",
+        "deleteTask",
+        "updateLevelConfig",
+        "upgradeUserRoleTrack",
+        "downgradeUserRoleTrack",
+        "updateProfileConfig",
+        "updateUserProfileSettings"
+      ],
+      "commit": "2ec6587",
+      "evidence": "logs/backend_revisions/race-fixtures-progression-profile.log",
+      "scope": "Eight actual HTTP mutation routes, eleven success branches: task CRUD, level config plus job, up/down plus no-op, profile admin config and first Create/later Edit/no-op settings. Exact activity failure/fullfacts/recovery, original role lock concurrency and module gate. Legacy and REMQ02 matrices also pass in same selected race48.295s; not all profile/avatar branches or final fixed3repo acceptance."
+    },
+    {
+      "handlers": [
+        "adminSiteChangelogs",
+        "adminSiteChangelogDetail"
+      ],
+      "commit": "78e7505",
+      "evidence": "logs/backend_revisions/pg-site-affairs-activity-first.log",
+      "scope": "POST creation and PUT edit only: changelog translation/facts/outbox rollback on exact failure, recovery1 intent, anonymous public title and stale409zero writes. GET dispatch only reads; no new activity policy. Selected AI/site race6.917s alsoPASS."
+    },
+    {
+      "handlers": [
+        "createAITask",
+        "retryAITaskDelivery",
+        "requestCommunityPostTranslation"
+      ],
+      "commit": "d8687cb",
+      "evidence": "logs/backend_revisions/race-ai-site-activity-final.log",
+      "scope": "Actual new admin AI task and community translation quota/task/NATS/activity atomic; duplicate202 and cached200 create no new activity. Retry-delivery preserves same event/task and transactional security app-log, skips duplicate Create reward. Real activity consumer proves1 reward/7XP/2diamonds; actual controlled TLS Worker failure/recovery/duplicate neighbor separatelyPASS. Typed cached fixture is not provider execution. Selected race6.917sPASS."
+    },
+    {
+      "handlers": [
+        "preflightFavoriteModpackExport",
+        "createFavoriteModpackExport",
+        "rebuildFavoriteModpackExportPreview"
+      ],
+      "commit": "1214a95",
+      "evidence": "logs/backend_revisions/race-favorite-export-activity.log",
+      "scope": "Preflight/job/two rebuild sources exact activity failure/fullfacts/recovery; typed selected-file snapshot separate from actual Worker neighbor; race9.413s. No vendor/browser acceptance inferred."
+    },
+    {
+      "handlers": [
+        "adminUpdateAntiAbuseUserState",
+        "subscribeReviewCompletion"
+      ],
+      "commit": "97f31f2",
+      "evidence": "logs/backend_revisions/race-risk-and-review-subscription-activity.log",
+      "scope": "Account risk state and unique review subscription with notification intent; precise failure/fullfacts/recovery and duplicate no new Create; race18.759s. Notification intent is not live queue delivery."
+    },
+    {
+      "handlers": [
+        "projectFiles",
+        "projectFile",
+        "downloadProjectFile",
+        "createProjectFileUpload",
+        "completeProjectFileUpload"
+      ],
+      "commit": "36c96fb",
+      "evidence": "logs/backend_revisions/race-project-file-activity.log",
+      "scope": "Project version create/delete/audit and internal/external downloads; source upload wrapper activity; actual owned PUT/GET bytes and original TEST016 neighbors under race30.086s. Current parent approved checked before external disclosure."
+    },
+    {
+      "handlers": [
+        "downloadCommentAttachment",
+        "downloadFavoriteModpackExport"
+      ],
+      "commit": "f23b162",
+      "evidence": "logs/backend_revisions/race-prepared-download-redirect.log",
+      "scope": "Authenticated prepared redirects commit original classified activity before Location; exact failure no disclosure, signed GET bytes, anonymous unchanged and foreign export410. Typed generated artifact is not producer acceptance."
+    },
+    {
+      "handlers": [
+        "downloadBlueprintVariant"
+      ],
+      "commit": "e9be10b",
+      "evidence": "logs/backend_revisions/race-owned-download-reward-exact-constraint.log",
+      "scope": "Existing owner reward/count/ledger and original activity commit before capability. Exact23514 rollback, recovery/self/anonymous policies; actual three format Worker/review/bytes neighbors. General telemetry best effort perARCH020."
+    },
+    {
+      "handlers": [
+        "completeOSSDirectUpload",
+        "completeUserOSSDirectUpload",
+        "updateOSSFileScanStatus",
+        "updateOSSConfig"
+      ],
+      "commit": "1f2e49a",
+      "evidence": "agent-results/backend_access_oss_activity.json",
+      "scope": "Use sibling ledger core completion/scan/config named precise activity fault+registration/quota/audit cases and actual conversion bytes. This handler entry does not certify all scoped wrappers or final CMP003."
+    },
+    {
+      "handlers": [
+        "createOSSDirectUpload",
+        "createUserOSSDirectUpload",
+        "presignOSSFile",
+        "presignUserOSSFile",
+        "adminReplayOSSDeletion",
+        "adminReplayOSSRehome",
+        "adminReplayOSSMultipartSession"
+      ],
+      "commit": "f889d76",
+      "evidence": "logs/backend_access/oss-ticket-replay-race-r2.log",
+      "scope": "Sibling named ticket reservation/session/association, original route event and three replay queue/audit boundaries. Named scopes only; telemetry behavior superseded by e9be10b+b6f66dd."
+    },
+    {
+      "handlers": [
+        "abortOSSDirectUpload"
+      ],
+      "commit": "3b8e26c",
+      "evidence": "logs/backend_access/oss-deferred-review-boundaries-race-r2.log",
+      "scope": "Typed original intent with real DB-clock lease fencing through HTTP/replacement Worker/consumer; exact expiry/migration guards and recovery59.213s. See sibling migration/quiescence policy; legacy empty intents do not infer rewards."
+    },
+    {
+      "handlers": [
+        "ossDownloadStats",
+        "ossUploadLogs"
+      ],
+      "commit": "b6f66dd",
+      "evidence": "logs/backend_access/oss-observability-view-and-telemetry-race.log",
+      "scope": "Only two operational administrator GETs explicitly View/File; actual consumer cannot award Upload/Download contribution. General telemetry fault remains200 with metric, actual signed bytes and original durable activity. True GET downloads retain their original classifications."
+    },
+    {
+      "handlers": [
+        "createFileLogShares"
+      ],
+      "commit": "c4a7b9f",
+      "evidence": "logs/backend_revisions/race-log-share-review-boundaries-final.log",
+      "scope": "New share batch and original single Create/File event atomically; precise activity fault/zero facts, reuse/allfailed no new creation, two one-slot HTTP pools and reverse barriers, exact occupied-source conflict207. Normal first4.890s and final race10.454s; temp hard-crash cleanup unverified."
+    },
+    {
+      "handlers": [
+        "createEmbeddedIconImportUpload",
+        "completeEmbeddedIconImportUpload",
+        "createModExportUpload",
+        "completeModExportUpload",
+        "presignCreatorClaimAttachment",
+        "presignProjectEditorApplicationAttachment",
+        "presignMinecraftServerProof"
+      ],
+      "commit": "6abbcb6",
+      "evidence": "logs/backend_revisions/race-seven-wrappers-and-summary-original-neighbors.log",
+      "scope": "Seven actual HTTP/PG wrapper branches: exact activity failure, unchanged full facts, correct owner/permission/association, original event identity, actual owned source and signed GET bytes. Review evidence uses real scan HTTP and actual claim/application submission; server pending stage explicitly typed, original TEST015 independent neighbor. Import completed replay no new event. Named race22.163s only, not all helper branches or full release."
+    },
+    {
+      "handlers": [
+        "favoriteMembershipSummary"
+      ],
+      "commit": "2e2a963",
+      "evidence": "logs/backend_revisions/race-seven-wrappers-and-summary-original-neighbors.log",
+      "scope": "Only SELECT query explicitly View/User under existingARCH006 lossy policy. Real before monitor2Create/25XP/3diamond/1ledger; after2requests one throttledView, zero creations/rewards. No task/reward/permission policy change, old rows not relabeled."
+    }
+  ]
+}

@@ -122,3 +122,61 @@ spec:
         severity: critical
       annotations:
         summary: Investigate durable activity failure
+    - alert: McmodsMainStreamSampleMissing
+      expr: >-
+        max by(data_domain) (mcmods_stream_monitoring_enabled == 1)
+        unless on(data_domain) (
+          (mcmods_global_stream_sample_up == 1)
+          and on(namespace,pod) (mcmods_snapshot_up == 1)
+          and on(namespace,pod) (time() - mcmods_global_stream_last_success_seconds < 45))
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: Check stream INFO permission and JetStream connectivity
+        runbook_url: https://github.com/mcmods-cn/mcmods-cn-backend/blob/main/deploy/README.md#alerts
+    - alert: McmodsDeadLetterStreamSampleMissing
+      expr: >-
+        max by(data_domain) (mcmods_stream_monitoring_enabled == 1)
+        unless on(data_domain) (
+          (mcmods_global_dlq_stream_sample_up == 1)
+          and on(namespace,pod) (mcmods_snapshot_up == 1)
+          and on(namespace,pod) (time() - mcmods_global_dlq_stream_last_success_seconds < 45))
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: Check dlq_stream INFO permission and JetStream connectivity
+        runbook_url: https://github.com/mcmods-cn/mcmods-cn-backend/blob/main/deploy/README.md#alerts
+    - alert: McmodsSearchBacklogStalled
+      expr: max by(data_domain) (mcmods_global_search_oldest_seconds and on(namespace,pod) (mcmods_snapshot_up == 1)) > 300
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: Reconcile search_oldest_seconds before retry
+        runbook_url: https://github.com/mcmods-cn/mcmods-cn-backend/blob/main/deploy/README.md#alerts
+    - alert: McmodsObjectDeletionStalled
+      expr: max by(data_domain) (mcmods_global_oss_deletion_dead and on(namespace,pod) (mcmods_snapshot_up == 1)) > 0
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: Reconcile oss_deletion_dead before retry
+        runbook_url: https://github.com/mcmods-cn/mcmods-cn-backend/blob/main/deploy/README.md#alerts
+    - alert: McmodsObjectRehomeStalled
+      expr: max by(data_domain) (mcmods_global_oss_rehome_dead and on(namespace,pod) (mcmods_snapshot_up == 1)) > 0
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: Reconcile oss_rehome_dead before retry
+        runbook_url: https://github.com/mcmods-cn/mcmods-cn-backend/blob/main/deploy/README.md#alerts
+    - alert: McmodsObjectMultipartStalled
+      expr: max by(data_domain) (mcmods_global_oss_multipart_dead and on(namespace,pod) (mcmods_snapshot_up == 1)) > 0
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: Reconcile oss_multipart_dead before retry
+        runbook_url: https://github.com/mcmods-cn/mcmods-cn-backend/blob/main/deploy/README.md#alerts

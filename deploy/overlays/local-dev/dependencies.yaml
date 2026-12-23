@@ -259,14 +259,12 @@ spec:
         volumeMounts:
         - name: data
           mountPath: /data
+        - name: auth
+          mountPath: /auth
+          readOnly: true
         args:
         - redis-server
-        - --dir
-        - /data
-        - --appendonly
-        - 'yes'
-        - --requirepass
-        - $(REDIS_PASSWORD)
+        - /auth/redis.conf
         env:
         - name: REDIS_PASSWORD
           valueFrom:
@@ -275,6 +273,14 @@ spec:
               key: REDIS_PASSWORD
       securityContext:
         fsGroup: 1000
+      volumes:
+      - name: auth
+        secret:
+          secretName: lab-credentials
+          defaultMode: 288
+          items:
+          - key: redis.conf
+            path: redis.conf
   volumeClaimTemplates:
   - metadata:
       name: data
@@ -321,24 +327,22 @@ spec:
         volumeMounts:
         - name: data
           mountPath: /data
+        - name: auth
+          mountPath: /auth
+          readOnly: true
         args:
-        - -js
-        - -sd
-        - /data
-        - -m
-        - '8222'
-        - --user
-        - lab
-        - --pass
-        - $(NATS_PASSWORD)
-        env:
-        - name: NATS_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: lab-credentials
-              key: NATS_PASSWORD
+        - -c
+        - /auth/nats.conf
       securityContext:
         fsGroup: 1000
+      volumes:
+      - name: auth
+        secret:
+          secretName: lab-credentials
+          defaultMode: 288
+          items:
+          - key: nats.conf
+            path: nats.conf
   volumeClaimTemplates:
   - metadata:
       name: data
@@ -389,7 +393,6 @@ spec:
         - --thread-pool-size=2
         - --num-collections-parallel-load=2
         - --data-dir=/data
-        - --api-key=$(TYPESENSE_API_KEY)
         - --listen-port=8108
         env:
         - name: TYPESENSE_API_KEY
@@ -451,13 +454,13 @@ spec:
         env:
         - name: MINIO_ROOT_USER
           value: labstore
-        - name: MINIO_API_CORS_ALLOW_ORIGIN
-          value: https://mcmods.test:8443
         - name: MINIO_ROOT_PASSWORD
           valueFrom:
             secretKeyRef:
               name: lab-credentials
               key: MINIO_ROOT_PASSWORD
+        - name: MINIO_API_CORS_ALLOW_ORIGIN
+          value: https://mcmods.test:8443
       securityContext:
         fsGroup: 1000
   volumeClaimTemplates:

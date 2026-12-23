@@ -48,18 +48,77 @@ def instant(value):
     return parsed
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, response, code, message, headers, new_url):
-        return None
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from fixture_clients import NoRedirect, origin, owned_sql, poll_session, jetstream_info
 
 
-def origin(raw, scheme):
-    parsed = urllib.parse.urlsplit(raw)
-    if not (parsed.scheme == scheme and parsed.hostname == '127.0.0.1' and parsed.port):
-        raise ValueError('Invalid fixture loopback origin')
-    if not (not parsed.username and not parsed.password and parsed.path in ('', '/') and not parsed.query and not parsed.fragment):
-        raise ValueError('Expected a bare origin without credentials')
-    return parsed.scheme + '://' + parsed.netloc
+def safe_snapshot(snapshot):
+    sanitized = copy.deepcopy(snapshot)
+    for entry in sanitized['jobs']:
+        for key in ['upload_object_key', 'sealed_source_key', 'stored_object_key']:
+            entry[key + '_SHA256'] = sha(entry.pop(key).encode())
+    for entry in sanitized['deletions']:
+        entry['keySHA256'] = sha(entry.pop('key').encode())
+    return sanitized
+
+def stream_evidence(name, request, check):
+    roles = {name: ["mcmods-export-import-workers", "mcmods-notification-workers", "mcmods-project-update-workers"],
+             name + "_DLQ": ["mcmods-audit-final-game-journey-dead-letter-recovery",
+                             "mcmods-audit-final-game-journey-max-deliveries"]}
+    evidence = {}
+    for stream, consumers in roles.items():
+        data = request("$JS.API.STREAM.INFO." + stream)
+        check("File-backed JetStream " + stream, data["config"]["storage"] == "file" and data["config"]["name"] == stream)
+        evidence[stream] = dict(info=data, consumers=[])
+        for durable in consumers:
+            info = request("$JS.API.CONSUMER.INFO." + stream + "." + durable)
+            check("Consumer identity " + durable, info["name"] == durable and info["stream_name"] == stream)
+            for key in ("num_pending", "num_ack_pending", "num_redelivered"):
+                check(durable + " " + key, info[key] == 0)
+            if durable in roles[name][:2]:
+                check("One delivery and ACK " + durable, info["delivered"]["consumer_seq"] == info["ack_floor"]["consumer_seq"] == 1)
+            evidence[stream]["consumers"].append(info)
+    return {"readOnlyAPI": True, "streams": evidence}
+
+
+def retirement_sample(query, head, earliest, latest):
+    row = query()
+    status = head()
+    if status not in (200, 404):
+        raise ValueError("Unexpected raw HEAD status")
+    if status == 404 and row["status"] != "completed":
+        # The object may have disappeared while crossing the eligibility boundary.
+        row = query()
+        if row["status"] not in ("completed", "processing"):
+            raise ValueError("Raw storage absent without a matching deletion attempt")
+    now = instant(row["databaseNow"])
+    if now < earliest and (row["status"] != "pending" or row["attempts"] != 0 or status != 200):
+        raise ValueError("Raw deletion before eligibility")
+    if row["status"] == "completed":
+        deleted = instant(row["deletedAt"])
+        if not earliest <= deleted <= min(now, latest):
+            raise ValueError("Raw deletedAt outside authorized window")
+        if status != 404 or row["attempts"] != 1 or any(row[k] for k in ("holdReason","failureClass","lastError")):
+            raise ValueError("Inconsistent completion evidence")
+    elif row["status"] not in ("pending", "processing") or now > latest:
+        raise ValueError("Raw retirement failed or timed out")
+    return row, status
+
+
+def watch_retirement(query, head, earliest, latest, deadline, log, clock=time.monotonic, wait=time.sleep):
+    observations = []
+    while clock() < deadline:
+        row, status = retirement_sample(query, head, earliest, latest)
+        entry = {k: row[k] for k in ("databaseNow","status","attempts","notBefore","holdReason","failureClass","deletedAt")}
+        entry.update(actualRawStorageHEAD=status, at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        observations.append(entry)
+        with log.open("a") as stream:
+            stream.write(json.dumps(entry) + "\n")
+        if row["status"] == "completed" and clock() <= deadline:
+            return observations
+        remaining = (earliest - instant(row["databaseNow"])).total_seconds()
+        wait(max(0, min(deadline - clock(), 15 if remaining > 20 else 1)))
+    raise ValueError("Raw observation deadline exceeded")
 
 
 def main():
@@ -177,84 +236,10 @@ def main():
         for key in ('jobId', 'revisionId'):
             if not (str(uuid.UUID(native[key])) == native[key]):
                 raise ValueError('Noncanonical journey identifier')
-        environment = dict(os.environ)
-        for key in ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_TLS', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH']:
-            environment.pop(key, None)
-        docker = ['docker', '--host=unix:///var/run/docker.sock']
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'testing'))
-        import isolated_environment
-        lab = pathlib.Path(os.environ['MCMODS_AUDIT_OWNED_ENV_DIR'])
-        if not (lab.is_absolute()):
-            raise ValueError('Lab path must be absolute')
-        record = isolated_environment.read_resource_record(lab)
-        container = record['containers']['postgres']
-        description = isolated_environment.verify_container(container, record['owner'])
-        binding = runtime['databaseBinding']
-        ports = description['NetworkSettings']['Ports']['5432/tcp']
-        if not (ports == [{'HostIp': '127.0.0.1', 'HostPort': str(binding['port'])}] and binding['host'] == '127.0.0.1'):
-            raise ValueError('Database port is not the bound loopback port')
-        env_cfg = load(lab / 'environment.json')
-        control = urllib.parse.urlsplit(env_cfg['DATABASE_URL'])
-        if not (control.scheme in ('postgres', 'postgresql') and control.hostname == binding['host'] and control.port == binding['port']):
-            raise ValueError('Database connection endpoint mismatch')
-        if not (control.username == binding['role'] == binding['owner'] and control.path == '/' + record['database']):
-            raise ValueError('Database role or database name mismatch')
-        database_name = binding['name']
-        if not (database_name == record['database'] or re.fullmatch(r'test_mcmods_journey_[0-9a-f]{16}', database_name)):
-            raise ValueError('Unrecognized fixture database name')
-        def sql(statement):
-            run = subprocess.run(docker + ['exec', '-i', container, 'psql', '-U', binding['role'], '-d', database_name, '-X', '-qAt', '-v', 'ON_ERROR_STOP=1'], input=statement, capture_output=True, text=True, env=environment)
-            if run.returncode:
-                raise AssertionError('Exact owned read-only PostgreSQL query failed: ' + run.stderr[-1000:])
-            return run.stdout.strip()
+        sql, pg_command, pg_environment = owned_sql(runtime)
 
-        db_oid, db_owner, db_marker = sql("select oid,pg_get_userbyid(datdba),coalesce(shobj_description(oid,'pg_database'),'') from pg_database where datname=current_database()").split('|', 2)
-        if not (int(db_oid) == binding['oid'] and db_owner == binding['owner']):
-            raise ValueError('Database OID or owner mismatch')
-        if database_name != record['database']:
-            if not (re.fullmatch('owned-export-journey-' + database_name.removeprefix('test_mcmods_journey_') + '[0-9a-f]{16}', db_marker)):
-                raise ValueError('Export journey database ownership marker mismatch')
-        owner, marker = sql(f"select pg_get_userbyid(nspowner),obj_description(oid,'pg_namespace') from pg_namespace where nspname='{schema}'").split('|', 1)
-        if not (owner == binding['role'] and re.fullmatch('mcmods-owned-test:' + schema.removeprefix('mcmods_audit_') + '[0-9a-f]{16}', marker)):
-            raise ValueError('Schema ownership marker mismatch')
-
-        # Read-only JetStream API requests over the exact owned embedded broker.
-        # No consumer delivery, ACK, message replay or business subject publish.
         def jetstream_request(subject):
-            parsed = urllib.parse.urlsplit(runtime['natsURL'])
-            if not (parsed.scheme == 'nats' and parsed.hostname == '127.0.0.1' and parsed.port and not parsed.username and not parsed.password):
-                raise ValueError('Invalid owned NATS endpoint')
-            if not (subject.startswith('$JS.API.STREAM.INFO.') or subject.startswith('$JS.API.CONSUMER.INFO.')):
-                raise ValueError('Unexpected NATS information subject')
-            inbox = '_INBOX.mcmods_final_readonly_' + uuid.uuid4().hex
-            with socket.create_connection(('127.0.0.1', parsed.port), timeout=5) as connection:
-                stream = connection.makefile('rb')
-                info = stream.readline(65536)
-                if not (info.startswith(b'INFO ')):
-                    raise ValueError('Missing NATS INFO response')
-                server = json.loads(info[5:])
-                if not (server['server_id'] == runtime['natsServerID'] and not server.get('auth_required', False)):
-                    raise ValueError('NATS server identity mismatch')
-                connection.sendall(('CONNECT {"verbose":false,"pedantic":false,"lang":"python","version":"audit-owned","name":"mcmods-final-readonly"}\r\nSUB ' + inbox + ' 1\r\nPUB ' + subject + ' ' + inbox + ' 0\r\n\r\n').encode())
-                for _ in range(16):
-                    line = stream.readline(65536)
-                    if line == b'PING\r\n':
-                        connection.sendall(b'PONG\r\n')
-                    elif line.startswith(b'MSG '):
-                        parts = line.decode().strip().split()
-                        if not (parts[1] == inbox and 0 < int(parts[-1]) < 1 << 20):
-                            raise ValueError('Unexpected inbox or message size')
-                        body = stream.read(int(parts[-1]))
-                        if not (stream.read(2) == b'\r\n'):
-                            raise ValueError('Malformed NATS frame terminator')
-                        result = json.loads(body)
-                        if not ('error' not in result):
-                            raise ValueError('NATS returned an error')
-                        return result
-                    else:
-                        if not (line in (b'+OK\r\n', b'PONG\r\n')):
-                            raise ValueError('Unexpected owned broker protocol response')
-            raise AssertionError('Owned JetStream read-only API response missing')
+            return jetstream_info(runtime, subject)
 
         def database():
             # Values above are validated public IDs / UUIDs; schema is guarded.
@@ -418,16 +403,8 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
         stream_name = runtime['natsStream']
         if not (stream_name == 'MCMODS_AUDIT_FINAL_GAME_JOURNEY'):
             raise ValueError('Unexpected journey stream name')
-        stream = jetstream_request('$JS.API.STREAM.INFO.' + stream_name)
-        check('Actual official file-backed JetStream', stream['config']['storage'] == 'file' and stream['config']['name'] == stream_name)
-        consumers = []
-        for name in ['mcmods-export-import-workers', 'mcmods-notification-workers', 'mcmods-project-update-workers', 'mcmods-audit-final-game-journey-dead-letter-recovery']:
-            info = jetstream_request('$JS.API.CONSUMER.INFO.' + stream_name + '.' + name)
-            check('Actual consumer drained ' + name, info['name'] == name and info['num_pending'] == info['num_ack_pending'] == info['num_redelivered'] == 0)
-            if name in ['mcmods-export-import-workers', 'mcmods-notification-workers']:
-                check('Exactly one actual delivery and ACK ' + name, info['delivered']['consumer_seq'] == info['ack_floor']['consumer_seq'] == 1)
-            consumers.append(info)
-        (output / 'actual-jetstream.json').write_text(json.dumps({'stream': stream, 'consumers': consumers, 'readOnlyAPI': True}, indent=2) + '\n')
+        queue_report = stream_evidence(stream_name, jetstream_request, check)
+        (output / 'actual-jetstream.json').write_text(json.dumps(queue_report, indent=2) + '\n')
 
         current = load(runtime_path)
         check('Actual Monitor consumed durable events with default production options', current['activityScope']['actualMonitor'] and current['activityScope']['actualProgression'] and current['activityScope']['noSyntheticRewardPolicy'] and current['activityMetrics']['flushedDurable'] == 3 and current['activityMetrics']['durableBacklog'] == 0 and current['activityMetrics']['flushFailures'] == 0)
@@ -455,15 +432,6 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
             check('Faithful same-origin body/security/cache/Vary ' + path, pair[0] == pair[1] and pair[0]['status'] == 200)
             public_checks.append({'path': path, 'responses': pair})
 
-        def safe_snapshot(snapshot):
-            sanitized = copy.deepcopy(snapshot)
-            for entry in sanitized['jobs']:
-                for key in ['upload_object_key', 'sealed_source_key', 'stored_object_key']:
-                    entry[key + '_SHA256'] = sha(entry.pop(key).encode())
-            for entry in sanitized['deletions']:
-                entry['keySHA256'] = sha(entry.pop('key').encode())
-            return sanitized
-
         initial_database = copy.deepcopy(data)
         check('All core native/PG/queue/asset/cache assertions fit the declared120s observer phase', time.monotonic() <= observer_started + CORE_SETTLE_SECONDS)
         (output / 'database-core.json').write_text(json.dumps(safe_snapshot(initial_database), indent=2) + '\n')
@@ -471,39 +439,34 @@ select jsonb_build_object('readOnly',current_setting('transaction_read_only'),'i
 
         # This is a separate predeclared real-wall-clock phase, not an extension
         # of the120s core budget. No TTL/clock/next_attempt_at is changed.
-        raw_observations = []
         raw_log = output / 'raw-expiry-observations.jsonl'
         raw_log.touch(exist_ok=False)
-        while True:
-            final_data = database()
-            if not (len(final_data['jobs']) == 1):
-                raise ValueError('Expected one final import job')
-            final_job = final_data['jobs'][0]
-            if not (final_job['raw_cap_max_expires_at'] == job['raw_cap_max_expires_at']):
-                raise ValueError('Unexpected new capability issuance outside declared direct-PUT native route set')
-            current_raw = [entry for entry in final_data['deletions'] if entry['key'] == job['upload_object_key'] and entry['rawBindingId'] == job['binding_id']]
-            if not (len(current_raw) == 1):
-                raise ValueError('Expected one raw deletion intent')
-            current_raw = current_raw[0]
-            db_now = instant(final_data['databaseNow'])
-            actual_raw_status, _, _ = fetch(oss + '/' + urllib.parse.quote(job['upload_object_key'], safe='/'), 'HEAD')
-            raw_observations.append({'at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'databaseNow': final_data['databaseNow'], 'status': current_raw['status'], 'attempts': current_raw['attempts'], 'notBefore': current_raw['nextAttemptAt'], 'actualRawStorageHEAD': actual_raw_status, 'holdReason': current_raw['holdReason'], 'failureClass': current_raw['failureClass']})
-            with raw_log.open('a') as stream:
-                stream.write(json.dumps(raw_observations[-1]) + '\n')
-            if db_now < raw_not_before:
-                if not (current_raw['status'] == 'pending' and current_raw['attempts'] == 0 and actual_raw_status == 200):
-                    raise ValueError('Live capability raw cleanup occurred early or eligibility consumed failure budget')
-            if current_raw['status'] == 'completed' and current_raw['deletedAt'] and actual_raw_status == 404:
-                if not (db_now >= max_expiry + datetime.timedelta(seconds=1) and current_raw['attempts'] == 1 and current_raw['holdReason'] == current_raw['failureClass'] == current_raw['lastError'] == ''):
-                    raise ValueError('Unexpected raw deletion time or result')
-                if not (instant(current_raw['deletedAt']) <= max_expiry + datetime.timedelta(seconds=1 + RAW_NORMAL_POLL_SECONDS + RAW_POLL_MARGIN_SECONDS)):
-                    raise ValueError('Actual raw retirement missed its normal expiry+poll/margin deadline')
-                break
-            if not (current_raw['status'] in ('pending', 'processing')):
-                raise ValueError('Raw retirement entered a real failure/HOLD state')
-            if not (time.monotonic() < raw_deadline):
-                raise ValueError('Predeclared actual maxExpiry+normal poll/margin raw physical window exceeded')
-            time.sleep(1)
+        binding_id = str(uuid.UUID(job['binding_id']))
+        statement = f"""begin read only;
+set local statement_timeout='10s';set local lock_timeout='3s';set local search_path={schema},pg_catalog;
+select jsonb_build_object('databaseNow',clock_timestamp(),'status',d.status,'attempts',d.attempts,
+'notBefore',d.next_attempt_at,'deletedAt',d.deleted_at,'holdReason',d.raw_hold_reason,
+'failureClass',d.failure_class,'lastError',d.last_error,'expiry',c.max_expires_at,'key',b.upload_object_key)
+from oss_upload_byte_bindings b join oss_object_deletion_outbox d on d.raw_upload_binding_id=b.id
+and (b.bucket,b.endpoint,b.upload_object_key)=(d.bucket,d.endpoint,d.object_key)
+join oss_upload_capabilities c on (c.bucket,c.endpoint,c.object_key)=(d.bucket,d.endpoint,d.object_key)
+where b.id='{binding_id}' and b.status='committed'; commit;"""
+        def head():
+            return fetch(oss + '/' + urllib.parse.quote(job['upload_object_key'], safe='/'), 'HEAD')[0]
+
+        with poll_session(pg_command, pg_environment, raw_deadline) as poll:
+            def sample():
+                current = poll(statement)
+                if instant(current['expiry']) != max_expiry or current['key'] != job['upload_object_key']:
+                    raise ValueError('Capability or binding changed')
+                return current
+            latest = max_expiry + datetime.timedelta(seconds=1 + RAW_NORMAL_POLL_SECONDS + RAW_POLL_MARGIN_SECONDS)
+            raw_observations = watch_retirement(sample, head, raw_not_before, latest, raw_deadline, raw_log)
+        final_data = database()
+        final_job, = final_data['jobs']
+        final_raw, = [r for r in final_data['deletions'] if r['rawBindingId'] == binding_id]
+        check('Final raw receipt unchanged', final_raw['deletedAt'] == raw_observations[-1]['deletedAt']
+              and final_raw['status'] == 'completed' and final_raw['key'] == job['upload_object_key'])
         (output / 'raw-expiry-observations.json').write_text(json.dumps(raw_observations, indent=2) + '\n')
         check('Actual ready job/source receipt unchanged during real expiry phase', final_job == job)
         for key in ['revisions', 'recipes', 'candidates', 'audits', 'media', 'outbox', 'pendingActivity', 'creatorActivities', 'notificationCount', 'activeTasks', 'taskProgress', 'experienceRows', 'experienceTransactions', 'currencyTransactions', 'datasetVersion']:

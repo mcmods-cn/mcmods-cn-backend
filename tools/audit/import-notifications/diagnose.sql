@@ -62,16 +62,19 @@ with selected as materialized (
     and job.updated_at >= :'since'::timestamptz
     and job.updated_at < :'until'::timestamptz
   order by job.updated_at,job.id limit :'max_jobs'::integer
+), intents as materialized (
+  select j.id,count(*) n
+  from nats_outbox i join selected j on i.payload->'data'->>'jobId'=j.id
+    and i.payload->>'templateKey'=j.expected_template
+  where i.event_type='notification.direct'
+  group by j.id
+), delivered as materialized (
+  select j.id,count(*) n
+  from notifications n join selected j on n.data->>'jobId'=j.id and n.template_key=j.expected_template
+  group by j.id
 ), retained as materialized (
-  select selected.*,
-    (select count(*) from nats_outbox intent
-     where intent.event_type='notification.direct'
-       and intent.payload->'data'->>'jobId'=selected.id
-       and intent.payload->>'templateKey'=selected.expected_template) as retained_matching_intents,
-    (select count(*) from notifications notification
-     where notification.data->>'jobId'=selected.id
-       and notification.template_key=selected.expected_template) as retained_matching_notifications
-  from selected
+  select j.*,coalesce(i.n,0) as retained_matching_intents,coalesce(d.n,0) as retained_matching_notifications
+  from selected j left join intents i using(id) left join delivered d using(id)
 ), inspected as (
   select retained.*,
     has_current_recipient and retained_matching_intents=0

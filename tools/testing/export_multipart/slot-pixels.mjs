@@ -51,6 +51,44 @@ function drawnPixels(shown, hidden, original, visual) {
   return { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1, changedPixels, originalOpaquePixels };
 }
 
+export function outsidePixels(shown, hidden, hit) {
+  assert.deepEqual(shown.info, hidden.info);
+  let overflow = 0;
+  const { width, height } = shown.info;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      // Allow a single CSS pixel for rasterization at fractional cell edges.
+      if (x >= Math.floor(hit.x) - 1 && x < Math.ceil(hit.x + hit.width) + 1 &&
+          y >= Math.floor(hit.y) - 1 && y < Math.ceil(hit.y + hit.height) + 1) continue;
+      const at = (y * width + x) * 4;
+      if ([0, 1, 2, 3].some(c => Math.abs(shown.data[at+c] - hidden.data[at+c]) > 3)) overflow++;
+    }
+  }
+  return overflow;
+}
+
+export function textures(archive, unzipSync, required) {
+  let budget = 16 * 1024 * 1024;
+  const seen = new Set();
+  const files = unzipSync(archive, { filter(entry) {
+    if (!required.has(entry.name)) return false;
+    assert(!seen.has(entry.name), "Duplicate texture path");
+    seen.add(entry.name);
+    assert(Number.isSafeInteger(entry.originalSize) && entry.originalSize > 0 && entry.originalSize <= budget);
+    budget -= entry.originalSize;
+    return true;
+  }});
+  const cached = new Map();
+  for (const name of required) {
+    assert(files[name] && files[name].length > 0, "Missing source sprite");
+    cached.set(name, Buffer.from(files[name]));
+  }
+  return path => {
+    assert(cached.has(path), "Unregistered texture path");
+    return cached.get(path);
+  };
+}
+
 async function rectanglesInCanvas(img) {
   await img.decode();
   const holder = img.closest(".group.absolute");
@@ -93,18 +131,22 @@ export async function verifyVanillaTorchSlots(card, rendered, document, original
       const path = new URL(measured.src).searchParams.get("path");
       assert(path && target.icons.some(icon => path.endsWith("/" + icon + ".png")));
 
-      let shown, hidden;
+      let shown, hidden, frame;
       await image.evaluate(node => node.setAttribute("data-game-pixel-probe", ""));
       try {
+        frame = await canvas.locator("img").evaluateAll(images => images.map(i => i.currentSrc));
         shown = await canvas.screenshot(capture);
         hidden = await canvas.screenshot({ ...capture, style: "img[data-game-pixel-probe] { visibility: hidden !important; }" });
       } finally {
         await image.evaluate(node => node.removeAttribute("data-game-pixel-probe"));
       }
-      if (await image.evaluate(node => node.currentSrc) !== measured.src) continue;
+      const next = await canvas.locator("img").evaluateAll(images => images.map(i => i.currentSrc));
+      if (JSON.stringify(frame) !== JSON.stringify(next) || await image.evaluate(node => node.currentSrc) !== measured.src) continue;
       const [before, without, source] = await Promise.all([rawPixels(shown), rawPixels(hidden), rawPixels(originalFile(path))]);
       const drawn = drawnPixels(before, without, source, measured.visual);
       const hit = measured.hit;
+      const overflow = outsidePixels(before, without, hit);
+      assert.equal(overflow, 0, target.id + " has visible pixels outside its clickable cell");
 
       // Only these native vanilla item cells are expected to contain the painted pixels.
       // Other renderers can have independent offsets or extents for their visual rectangle.
@@ -113,7 +155,7 @@ export async function verifyVanillaTorchSlots(card, rendered, document, original
         target.id + " painted outside its native item cell");
       result = {
         id: target.id, sourceRect: declared.rect, sourceVisualRect: declared.visual_rect,
-        actualHit: hit, actualImage: measured.visual, canvasScale: scale, sourcePNG: path, actualPainted: drawn,
+        actualHit: hit, actualImage: measured.visual, canvasScale: scale, sourcePNG: path, actualPainted: drawn, overflow,
       };
     }
     assert(result, "A stable source sprite must be visible between tag rotations");

@@ -19,10 +19,17 @@ spec:
   - type: Pods
     pods:
       metric:
-        name: mcmods_http_in_flight
+        name: mcmods_http_short_in_flight
       target:
         type: AverageValue
         averageValue: '30'
+  - type: Pods
+    pods:
+      metric:
+        name: mcmods_sse_connections
+      target:
+        type: AverageValue
+        averageValue: '500'
   behavior:
     scaleDown:
       stabilizationWindowSeconds: 300

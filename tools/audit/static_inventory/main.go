@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"mcmods-cn-backend/tools/audit/internal/routeinventory"
@@ -20,6 +22,7 @@ type fileFinding struct {
 	hash           string
 	responsibility string
 	finding        string
+	note           string
 }
 
 var reviewed = map[string]fileFinding{}
@@ -54,19 +57,39 @@ func writeFileInventory(path, backend, frontend string) error {
 	var firstPartyFiles, completedFiles, excludedFiles, unknownFiles int
 	var firstPartyLines, completedLines int
 	for _, repo := range repos {
-		files, err := gitFiles(repo.root)
+		frozen, err := freeze(repo.root)
 		if err != nil {
 			return err
 		}
+		defer frozen.close()
+		fmt.Fprintf(&out, "提交 %s，主指纹为 Git blob 内容 SHA-256。旧台账按原始字节或仅换行转换匹配。工作树差异单列。\n\n", frozen.commit)
 		out.WriteString("## " + repo.name + "\n\n")
-		out.WriteString("| 文件 | 模块 | 行数 | 审查状态 | 主要职责 | 发现问题 |\n| --- | --- | ---: | --- | --- | --- |\n")
-		for _, relative := range files {
-			full := filepath.Join(repo.root, filepath.FromSlash(relative))
-			lines, err := lineCount(full)
-			if err != nil {
-				return err
+		out.WriteString("| 文件 | 模块 | 行数 | 审查状态 | 主要职责 | 问题 ID | 备注 | 提交 SHA-256 | 工作树 SHA-256 | 差异 |\n| --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- |\n")
+		for _, relative := range frozen.paths {
+			item, known := reviewed[repo.name+"/"+relative]
+			var blob, work facts
+			change := "未读取"
+			if known || !excludedExtensions[strings.ToLower(filepath.Ext(relative))] {
+				blob, err = frozen.read(relative)
+				if err != nil {
+					return err
+				}
+				work, err = scanPath(filepath.Join(repo.root, filepath.FromSlash(relative)))
+				switch {
+				case os.IsNotExist(err):
+					change = "已删除"
+				case err != nil:
+					return err
+				case blob.sha == work.sha:
+					change = "一致"
+				case !blob.binary && !work.binary && blob.lf == work.lf:
+					change = "仅换行"
+				default:
+					change = "内容变化"
+				}
 			}
-			status, responsibility, finding, firstParty := classify(repo.name, repo.root, relative)
+			lines := blob.lines
+			status, responsibility, finding, firstParty := classify(repo.name, relative, blob)
 			if firstParty {
 				firstPartyFiles++
 				firstPartyLines += lines
@@ -79,7 +102,7 @@ func writeFileInventory(path, backend, frontend string) error {
 			} else if status == "排除" {
 				excludedFiles++
 			}
-			fmt.Fprintf(&out, "| `%s` | %s | %d | %s | %s | %s |\n", escape(relative), escape(module(relative)), lines, status, escape(responsibility), escape(finding))
+			fmt.Fprintf(&out, "| `%s` | %s | %d | %s | %s | %s | %s | %s | %s | %s |\n", escape(relative), escape(module(relative)), lines, status, escape(responsibility), escape(finding), escape(item.note), blob.sha, work.sha, change)
 		}
 		out.WriteString("\n")
 	}
@@ -97,12 +120,11 @@ func writeFileInventory(path, backend, frontend string) error {
 	return os.WriteFile(path, []byte(out.String()), 0o644)
 }
 
-func classify(repo, root, relative string) (status, responsibility, finding string, firstParty bool) {
+func classify(repo, relative string, blob facts) (status, responsibility, finding string, firstParty bool) {
 	ext := strings.ToLower(filepath.Ext(relative))
 	key := repo + "/" + filepath.ToSlash(relative)
 	if item, ok := reviewed[key]; ok {
-		currentHash, err := fileHash(filepath.Join(root, filepath.FromSlash(relative)))
-		if err == nil && currentHash == item.hash {
+		if item.hash == blob.sha || (!blob.binary && (item.hash == blob.lf || item.hash == blob.crlf)) {
 			responsibility := item.responsibility
 			if responsibility == "" {
 				responsibility = responsibilityFor(relative)
@@ -145,33 +167,41 @@ func loadReviewLog(path string) error {
 		if len(parts) < 2 {
 			return fmt.Errorf("invalid review log line: %q", line)
 		}
-		responsibility := ""
-		finding := "无"
-		if len(parts) == 3 && strings.TrimSpace(parts[2]) != "" {
-			finding = strings.TrimSpace(parts[2])
-		}
-		if len(parts) == 4 {
-			responsibility = strings.TrimSpace(parts[2])
-			if strings.TrimSpace(parts[3]) != "" {
-				finding = strings.TrimSpace(parts[3])
-			}
-		}
+		responsibility, finding, note := legacyFields(parts)
 		reviewed[filepath.ToSlash(strings.TrimSpace(parts[0]))] = fileFinding{
 			hash:           strings.ToLower(strings.TrimSpace(parts[1])),
 			responsibility: responsibility,
-			finding:        finding,
+			finding:        finding, note: note,
 		}
 	}
 	return scanner.Err()
 }
 
-func fileHash(path string) (string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
+var problemID = regexp.MustCompile(`\b[A-Z][A-Z0-9]+-[0-9]{2,}\b`)
+
+func legacyFields(parts []string) (role, ids, note string) {
+	// v1 has one overloaded field; v2 names the role separately.
+	if len(parts) < 3 {
+		return "", "", "v1 待确认"
 	}
-	sum := sha256.Sum256(raw)
-	return fmt.Sprintf("%x", sum), nil
+	info := strings.TrimSpace(parts[2])
+	if len(parts) == 4 {
+		role = info
+		info = strings.TrimSpace(parts[3])
+	}
+	ids = strings.Join(problemID.FindAllString(info, -1), ", ")
+	if ids != "" {
+		note = strings.Trim(problemID.ReplaceAllString(info, ""), ", ，、;")
+	}
+	if ids == "" && info != "" && info != "无" {
+		if len(parts) == 3 {
+			role = info
+			note = "v1 职责待确认"
+		} else {
+			note = info
+		}
+	}
+	return
 }
 
 func responsibilityFor(path string) string {
@@ -236,49 +266,165 @@ func writeRouteInventory(path, sourceDirectory string) error {
 	return os.WriteFile(path, []byte(out.String()), 0o644)
 }
 
-func gitFiles(root string) ([]string, error) {
-	command := exec.Command("git", "-C", root, "ls-files", "-z")
-	raw, err := command.Output()
-	if err != nil {
-		return nil, err
-	}
-	items := strings.Split(string(raw), "\x00")
-	result := make([]string, 0, len(items))
-	for _, item := range items {
-		if item != "" {
-			result = append(result, filepath.ToSlash(item))
-		}
-	}
-	sort.Strings(result)
-	return result, nil
+type facts struct {
+	lines         int
+	sha, lf, crlf string
+	binary        bool
 }
 
-func lineCount(path string) (int, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer file.Close()
-	var buffer [64 * 1024]byte
-	count := 0
-	unterminated := false
+func scan(r io.Reader) (facts, error) {
+	var result facts
+	raw, lf, crlf := sha256.New(), sha256.New(), sha256.New()
+	var block [65536]byte
+	var normalized, windows []byte
+	var pending, tail bool
 	for {
-		n, err := file.Read(buffer[:])
+		n, err := r.Read(block[:])
 		if n > 0 {
-			count += bytes.Count(buffer[:n], []byte{'\n'})
-			unterminated = buffer[n-1] != '\n'
+			data := block[:n]
+			raw.Write(data)
+			result.lines += bytes.Count(data, []byte{'\n'})
+			result.binary = result.binary || bytes.IndexByte(data, 0) >= 0
+			tail = data[n-1] != '\n'
+			normalized = normalized[:0]
+			if pending {
+				normalized = append(normalized, '\r')
+			}
+			normalized = append(normalized, data...)
+			pending = normalized[len(normalized)-1] == '\r'
+			if pending {
+				normalized = normalized[:len(normalized)-1]
+			}
+			windows = windows[:0]
+			j := 0
+			for i, c := range normalized {
+				if c == '\r' && i+1 < len(normalized) && normalized[i+1] == '\n' {
+					continue
+				}
+				normalized[j] = c
+				j++
+				if c == '\n' {
+					windows = append(windows, '\r')
+				}
+				windows = append(windows, c)
+			}
+			lf.Write(normalized[:j])
+			crlf.Write(windows)
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return 0, fmt.Errorf("count lines in %s: %w", path, err)
+			return facts{}, err
 		}
 	}
-	if unterminated {
-		count++
+	if pending {
+		lf.Write([]byte{'\r'})
+		crlf.Write([]byte{'\r'})
 	}
-	return count, nil
+	if tail {
+		result.lines++
+	}
+	result.sha = fmt.Sprintf("%x", raw.Sum(nil))
+	result.lf = fmt.Sprintf("%x", lf.Sum(nil))
+	result.crlf = fmt.Sprintf("%x", crlf.Sum(nil))
+	return result, nil
+}
+func scanPath(path string) (facts, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return facts{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		dest, err := os.Readlink(path)
+		if err != nil {
+			return facts{}, err
+		}
+		return scan(strings.NewReader(dest))
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return facts{}, err
+	}
+	defer file.Close()
+	return scan(file)
+}
+func lineCount(path string) (int, error) { f, err := scanPath(path); return f.lines, err }
+
+type tree struct {
+	commit  string
+	paths   []string
+	objects map[string]string
+	cmd     *exec.Cmd
+	in      io.WriteCloser
+	out     *bufio.Reader
+}
+
+func freeze(root string) (*tree, error) {
+	run := func(args ...string) ([]byte, error) {
+		return exec.Command("git", append([]string{"-C", root}, args...)...).Output()
+	}
+	sha, err := run("rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	t := &tree{commit: strings.TrimSpace(string(sha)), objects: map[string]string{}}
+	entries, err := run("ls-tree", "-rz", t.commit)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range strings.Split(string(entries), "\x00") {
+		if entry == "" {
+			continue
+		}
+		meta, path, _ := strings.Cut(entry, "\t")
+		fields := strings.Fields(meta)
+		if len(fields) != 3 || fields[1] != "blob" {
+			return nil, fmt.Errorf("unexpected tree entry %q", path)
+		}
+		t.paths = append(t.paths, path)
+		t.objects[path] = fields[2]
+	}
+	sort.Strings(t.paths)
+	t.cmd = exec.Command("git", "-C", root, "cat-file", "--batch")
+	t.in, err = t.cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := t.cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	t.out = bufio.NewReader(stdout)
+	return t, t.cmd.Start()
+}
+func (t *tree) close() { t.in.Close(); t.cmd.Wait() }
+func (t *tree) read(path string) (facts, error) {
+	oid := t.objects[path]
+	if _, err := fmt.Fprintln(t.in, oid); err != nil {
+		return facts{}, err
+	}
+	header, err := t.out.ReadString('\n')
+	if err != nil {
+		return facts{}, err
+	}
+	fields := strings.Fields(header)
+	if len(fields) != 3 || fields[0] != oid || fields[1] != "blob" {
+		return facts{}, fmt.Errorf("unexpected blob for %s", path)
+	}
+	n, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil {
+		return facts{}, err
+	}
+	reader := &io.LimitedReader{R: t.out, N: n}
+	result, err := scan(reader)
+	if err != nil {
+		return facts{}, err
+	}
+	if end, err := t.out.ReadByte(); err != nil || end != '\n' || reader.N != 0 {
+		return facts{}, fmt.Errorf("incomplete blob %s", path)
+	}
+	return result, nil
 }
 
 func escape(value string) string {

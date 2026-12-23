@@ -280,8 +280,20 @@ def inventory(roots, evidence, generated):
         by_key[(row["repo"], row["path"])].append(row)
     files, stats, duplicates, versions = [], {}, [], {}
     for repo, root in roots.items():
-        paths = sorted(set(filter(None, git(root, "ls-files", "-z", "--cached", "--others",
-                                           "--exclude-standard").split("\0"))))
+        def names(*args):
+            return set(filter(None, git(root, *args).split("\0")))
+        head = names("ls-tree", "-r", "-z", "--name-only", "HEAD")
+        index = names("ls-files", "-z", "--cached")
+        paths = sorted(head | index | names("ls-files", "-z", "--others", "--exclude-standard"))
+        renames = {}
+        changes = iter(git(root, "diff", "--cached", "--name-status", "-z", "-M", "HEAD", "--").split("\0"))
+        for change in changes:
+            if not change:
+                continue
+            old = next(changes)
+            if change.startswith(("R","C")):
+                new = next(changes)
+                renames[old], renames[new] = new, old
         algorithm = git(root, "rev-parse", "--show-object-format").strip()
         versions[repo] = {"head": git(root, "rev-parse", "HEAD").strip(),
                           "branch": git(root, "branch", "--show-current").strip()}
@@ -300,9 +312,11 @@ def inventory(roots, evidence, generated):
                                    "canonical_owner": owner})
             reason, sha, blob, lines, valid = "", None, None, None, []
             missing = not file.exists() and not file.is_symlink()
+            staged = path in head and path not in index
+            deleted = missing or staged
             if protected_input(path):
                 status, reason = "excluded", "Potential private credential file: content not read or hashed"
-            elif missing:
+            elif deleted:
                 status = "complete" if row.get("deletion_reviewed") and row.get("deletion_reason") else "partial"
                 reason = row.get("deletion_reason", "Tracked deletion requires explicit review record; retained in denominator")
             elif not file.is_file() and not file.is_symlink():
@@ -353,7 +367,8 @@ def inventory(roots, evidence, generated):
                           "call_chain": details.get("call_chain") or row.get("call_chain", ""),
                           "findings": sorted({f for r in candidates for f in r["findings"]}),
                           "proofs": sorted({r["source"] for r in valid}),
-                          "exclusion": reason, "tracked_deletion": missing,
+                          "exclusion": reason, "tracked_deletion": deleted, "staged_deletion": staged,
+                          "unstaged_deletion": missing and path in index, "renamed_path": renames.get(path),
                           "record_sources": sorted({r["source"] for r in candidates})})
         stats[repo] = {"total": sum(counts.values()), **{key: counts[key] for key in
                         ("complete", "partial", "unreviewed", "excluded")}}
@@ -381,13 +396,28 @@ def markdown(report):
                "  --review-records docs/audit/20261002/review-records.json --output-dir docs/audit/20261002",
                "```", "", "也可用 `--evidence-dir <人工证据目录>` 收集原始台账，使用重复 `--additional-proof <JSON>` 加入新增独立证据。",
                "默认退出0表示生成成功，不表示全部完成；`--require-complete` 会对部分/未审项返回1。", "",
-               "| 仓库/路径 | 归属 | 行数 | 状态 | 实际读段 | SHA-256 | 排除/删除依据 |",
-               "| --- | --- | ---: | --- | --- | --- | --- |"]
-    for row in report["files"]:
-        ranges = ", ".join(f"{a}–{b}" for a, b in row["read_ranges"])
-        values = [f"{row['repo']}/{row['path']}", row["owner"], str(row["lines"] or 0),
-                  row["status"], ranges, row["sha256"] or "未读取", row["exclusion"]]
-        output.append("| " + " | ".join(v.replace("|", "\\|").replace("\n", " ") for v in values) + " |")
+               "## 待处理", ""]
+    def cell(value):
+        return str(value).replace("|", "\\|").replace("\n", " ")
+    for state, title in (("partial", "未完成"), ("unreviewed", "未审")):
+        output.extend(["### " + title, ""])
+        for row in report["files"]:
+            if row["status"] == state:
+                reason = row["exclusion"] or ("缺少当前完整读段或语义签署" if state == "partial" else "尚无证据")
+                output.append(f"- {cell(row['repo'])}/{cell(row['path'])}　{cell(reason)}")
+        output.append("")
+    for repo in report["stats"]:
+        output.extend([f"<details><summary>{cell(repo)} 全量</summary>", "",
+                       "| 路径 | 归属 | 行数 | 状态 | 实际读段 | SHA-256 | 依据 |",
+                       "| --- | --- | ---: | --- | --- | --- | --- |"])
+        for i,row in enumerate(report["files"]):
+            if row["repo"] != repo:
+                continue
+            ranges = ", ".join(f"{a}–{b}" for a,b in row["read_ranges"])
+            sha = f"[{row['sha256'][:12]}]({OUTPUTS[1]}#/files/{i}/sha256)" if row["sha256"] else "未读取"
+            values = [row["path"], row["owner"], row["lines"] or 0, row["status"], ranges, sha, row["exclusion"]]
+            output.append("| " + " | ".join(map(cell,values)) + " |")
+        output.extend(["", "</details>", ""])
     return "\n".join(output) + "\n"
 
 
