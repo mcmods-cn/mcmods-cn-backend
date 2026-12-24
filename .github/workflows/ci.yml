@@ -129,7 +129,7 @@ jobs:
         shell: bash
         env:
           PG_SERVICE: ${{ job.services.postgres.id }}
-          PGUSER: postgres
+          BACKUP_USER: postgres
           SOURCE_DB: mcmods_test
           RESTORED_DB: mcmods_restore_check
           MCMODS_SKIP_DOTENV: "true"
@@ -139,11 +139,11 @@ jobs:
           "$RUNNER_TEMP/db-initialize" -verify
           go test -count=1 -v ./internal/database -run '^TestGeneration179CatalogAndServerUpgradeIntegration$' | tee "$RUNNER_TEMP/upgrade.log"
           grep -q -- '--- PASS: TestGeneration179CatalogAndServerUpgradeIntegration' "$RUNNER_TEMP/upgrade.log"
-          docker exec "$PG_SERVICE" createdb -U "$PGUSER" -T template0 "$RESTORED_DB"
-          docker exec "$PG_SERVICE" pg_dump -U "$PGUSER" --format=custom --no-owner --no-privileges "$SOURCE_DB" |
-            docker exec -i "$PG_SERVICE" pg_restore -U "$PGUSER" --single-transaction --exit-on-error --no-owner --no-privileges -d "$RESTORED_DB"
+          docker exec "$PG_SERVICE" createdb -U "$BACKUP_USER" -T template0 "$RESTORED_DB"
+          docker exec "$PG_SERVICE" pg_dump -U "$BACKUP_USER" --format=custom --no-owner --no-privileges "$SOURCE_DB" |
+            docker exec -i "$PG_SERVICE" pg_restore -U "$BACKUP_USER" --single-transaction --exit-on-error --no-owner --no-privileges -d "$RESTORED_DB"
           bot_id() {
-            docker exec "$PG_SERVICE" psql -XAtq -v ON_ERROR_STOP=1 -U "$PGUSER" -d "$1" -c "select public_id from users where username='autobot' and status='system'"
+            docker exec "$PG_SERVICE" psql -XAtq -v ON_ERROR_STOP=1 -U "$BACKUP_USER" -d "$1" -c "select public_id from users where username='autobot' and status='system'"
           }
           original=$(bot_id "$SOURCE_DB")
           test -n "$original"

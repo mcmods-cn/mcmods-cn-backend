@@ -2,12 +2,12 @@ package searchindex
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -63,7 +63,8 @@ func TestRealTypesenseImportsAndFindsLocalizedTextIntegration(t *testing.T) {
 	// updated_at is a required int64 in the projects collection schema.
 	invalid := maps.Clone(document)
 	invalid["id"], invalid["updated_at"] = "invalid", []string{"invalid"}
-	if err = client.ImportDocuments(ctx, schema.Name, []map[string]any{invalid}); err == nil || !strings.HasPrefix(err.Error(), "typesense rejected a document: ") {
+	var rejected *rejectedDocument
+	if err = client.ImportDocuments(ctx, schema.Name, []map[string]any{invalid}); !errors.As(err, &rejected) || !rejected.permanent() {
 		t.Fatalf("invalid field did not produce a per-document rejection: %v", err)
 	}
 	if err = client.UpsertAlias(ctx, client.Alias("projects"), schema.Name); err != nil {
