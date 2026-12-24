@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -32,7 +34,8 @@ func (s *Server) updateCreatorMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Members []creatorMemberPayload `json:"members"`
+		MembersVersion string                 `json:"membersVersion"`
+		Members        []creatorMemberPayload `json:"members"`
 	}
 	if err := decodeJSON(r, &request); err != nil || request.Members == nil {
 		writeError(w, http.StatusBadRequest, "invalid team members payload")
@@ -77,8 +80,16 @@ func (s *Server) updateCreatorMembers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to audit current team members")
 		return
 	}
+	if version := creatorMembersVersion(before); request.MembersVersion != version {
+		writeAPIError(w, 409, "TEAM_MEMBERS_CHANGED", "read the current team members before saving", 0, map[string]any{"membersVersion": version, "members": before, "differences": creatorMemberDifferences(before, members)})
+		return
+	}
 	if err = replaceCreatorTeamMembersTx(r.Context(), tx, creatorID, members, "approved", true, claims.Subject); err != nil {
-		writeError(w, http.StatusBadRequest, "failed to replace team members")
+		if errors.Is(err, errInvalidMember) {
+			writeError(w, 400, err.Error())
+		} else {
+			reviewReadError(w, err, "team membership")
+		}
 		return
 	}
 	after, err := creatorTeamMemberAuditSnapshotTx(r.Context(), tx, creatorID)
@@ -104,7 +115,7 @@ func (s *Server) updateCreatorMembers(w http.ResponseWriter, r *http.Request) {
 		s.refreshProjectACLVersion(r.Context())) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "count": len(members)})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "count": len(members), "membersVersion": creatorMembersVersion(after)})
 }
 
 func normalizeCreatorTeamMembers(input []creatorMemberPayload) ([]creatorMemberPayload, error) {
@@ -130,7 +141,7 @@ func normalizeCreatorTeamMembers(input []creatorMemberPayload) ([]creatorMemberP
 	return result, nil
 }
 
-func creatorTeamMemberAuditSnapshotTx(ctx context.Context, tx pgx.Tx, creatorID int64) ([]creatorTeamMemberAuditFact, error) {
+func creatorTeamMemberAuditSnapshotTx(ctx context.Context, tx rowsQuery, creatorID int64) ([]creatorTeamMemberAuditFact, error) {
 	rows, err := tx.Query(ctx, `select member.public_id,role.public_id,relation.title,relation.status,relation.display_order
 		from creator_team_members relation
 		join creators member on member.id=relation.member_creator_id
@@ -150,4 +161,38 @@ func creatorTeamMemberAuditSnapshotTx(ctx context.Context, tx pgx.Tx, creatorID 
 		result = append(result, item)
 	}
 	return result, rows.Err()
+}
+
+func creatorMembersVersion(members []creatorTeamMemberAuditFact) string {
+	raw, _ := json.Marshal(members)
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+// Compare the submitted state to the version actually locked. Returning both
+// sides lets the editor retain local changes without an unsafe blind retry.
+type creatorMemberDifference struct {
+	Current  *creatorTeamMemberAuditFact `json:"current"`
+	Proposed *creatorTeamMemberAuditFact `json:"proposed"`
+}
+
+func creatorMemberDifferences(current []creatorTeamMemberAuditFact, requested []creatorMemberPayload) []creatorMemberDifference {
+	byKey := make(map[[2]string]*creatorTeamMemberAuditFact, len(current))
+	for i, m := range current {
+		byKey[[2]string{m.CreatorID, m.RoleID}] = &current[i]
+	}
+	diff := []creatorMemberDifference{}
+	for i, m := range requested {
+		key := [2]string{m.CreatorID, m.RoleID}
+		proposed := creatorTeamMemberAuditFact{CreatorID: m.CreatorID, RoleID: m.RoleID, Title: m.Title, DisplayOrder: i, Status: "approved"}
+		if prev := byKey[key]; prev == nil || *prev != proposed {
+			diff = append(diff, creatorMemberDifference{Current: prev, Proposed: &proposed})
+		}
+		delete(byKey, key)
+	}
+	for i, m := range current {
+		if m.Status != "revoked" && byKey[[2]string{m.CreatorID, m.RoleID}] != nil {
+			diff = append(diff, creatorMemberDifference{Current: &current[i]})
+		}
+	}
+	return diff
 }

@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -75,6 +77,7 @@ type updateContentLocalizationPayload struct {
 }
 
 type enqueuedContentTranslation struct {
+	Shared            bool
 	taskID            int64
 	TaskUID           string
 	Status            string
@@ -94,7 +97,8 @@ func (s *Server) catalogEntityContent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "publicId must be a 9-character mcmods.cn public ID")
 		return
 	}
-	entity, err := s.loadCatalogEntityLocalizations(r.Context(), publicID)
+	full := r.URL.Query().Get("includeBodies") == "1"
+	entity, err := s.loadCatalogLocalizations(r.Context(), publicID, full)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "localized content subject does not exist")
 		return
@@ -142,6 +146,15 @@ func (s *Server) catalogEntityContent(w http.ResponseWriter, r *http.Request) {
 	}
 	if localized, ok := entity.Localizations[resolution.ResolvedLocale]; ok {
 		copy := localized
+		if !full {
+			err = s.db.QueryRow(r.Context(), `select content_markdown from content_localizations
+                where subject_id=$1 and subject_type=$2 and locale=$3 and revision_no=$4 and review_status='approved'`,
+				entity.EntityID, entity.EntityType, localized.Locale, localized.RevisionNo).Scan(&copy.ContentMarkdown)
+			if err != nil {
+				reviewReadError(w, err, "selected localization")
+				return
+			}
+		}
 		response.Localization = &copy
 	}
 	if resolution.RequestedExists {
@@ -199,7 +212,7 @@ func (s *Server) updateCatalogEntityContent(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load localized content subject")
+		reviewReadError(w, err, "localization subject")
 		return
 	}
 
@@ -212,10 +225,14 @@ func (s *Server) updateCatalogEntityContent(w http.ResponseWriter, r *http.Reque
 		currentRevisionID, existingProvenance, err = nil, "", nil
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load localized content revision")
+		reviewReadError(w, err, "localized content revision")
 		return
 	}
 	requestedBaseRevisionID, resolveErr := resolveRevisionPublicID(r.Context(), tx, request.BaseRevisionID)
+	if revisionLookupFailed(resolveErr) {
+		reviewReadError(w, resolveErr, "localization base revision")
+		return
+	}
 	if resolveErr != nil || !sameRevision(requestedBaseRevisionID, currentRevisionID) {
 		writeError(w, http.StatusConflict, "localized content changed after this edit was loaded")
 		return
@@ -244,7 +261,7 @@ func (s *Server) updateCatalogEntityContent(w http.ResponseWriter, r *http.Reque
 		Request:  r,
 	}
 	if err = lockContentRevisionTx(r.Context(), tx, &params); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "failed to lock localized content")
+		reviewReadError(w, err, "localization lock")
 		return
 	}
 	claims, ok := requireCurrentWriteActor(w, r, tx)
@@ -538,6 +555,10 @@ func loadVisibleLocalizationSubject(ctx context.Context, query databaseQuery, pu
 }
 
 func (s *Server) loadCatalogEntityLocalizations(ctx context.Context, publicID string) (catalogEntityLocalizationSet, error) {
+	return s.loadCatalogLocalizations(ctx, publicID, true)
+}
+
+func (s *Server) loadCatalogLocalizations(ctx context.Context, publicID string, full bool) (catalogEntityLocalizationSet, error) {
 	result, err := loadVisibleLocalizationSubject(ctx, s.db, publicID)
 	if err != nil {
 		return result, err
@@ -548,13 +569,13 @@ func (s *Server) loadCatalogEntityLocalizations(ctx context.Context, publicID st
 	}
 	result.DefaultLocale = normalizeContentLocale(result.DefaultLocale)
 	rows, err := s.db.Query(ctx, `
-		select localization.locale,localization.name,localization.summary,localization.content_markdown,
+		select localization.locale,localization.name,localization.summary,case when $3 then localization.content_markdown else '' end,
 		       localization.provenance,localization.source_locale,localization.editable,localization.review_status,
 		       localization.revision_no,revision.public_id,localization.updated_at
 		from content_localizations localization
 		left join content_revisions revision on revision.id=localization.published_revision_id
 		where localization.subject_id=$1 and localization.subject_type=$2 and localization.review_status='approved'
-		order by localization.locale`, result.EntityID, result.EntityType)
+		order by localization.locale`, result.EntityID, result.EntityType, full)
 	if err != nil {
 		return result, err
 	}
@@ -602,9 +623,23 @@ func (s *Server) requestContentLocales(r *http.Request) (string, string) {
 	secondary := "en-US"
 	claims := currentClaims(r)
 	if claims.Subject > 0 {
-		_ = s.db.QueryRow(r.Context(), `
-			select preferred_content_language,secondary_content_language from users where id=$1`, claims.Subject).
-			Scan(&primary, &secondary)
+		cache, _ := r.Context().Value(localePreferenceKey{}).(*localePreference)
+		if cache == nil {
+			cache = &localePreference{}
+		}
+		cache.once.Do(func() {
+			var a, b string
+			if err := s.db.QueryRow(r.Context(), `select preferred_content_language,secondary_content_language from users where id=$1`, claims.Subject).Scan(&a, &b); err != nil {
+				if localePreferenceFailures.Add(1)%100 == 1 {
+					logCatalogEditorReadFailure("content locale preferences", err)
+				}
+				return
+			}
+			cache.owner, cache.primary, cache.secondary = claims.Subject, a, b
+		})
+		if cache.owner == claims.Subject {
+			primary, secondary = cache.primary, cache.secondary
+		}
 	}
 	primary = normalizeContentLocale(primary)
 	secondary = normalizeContentLocale(secondary)
@@ -619,25 +654,29 @@ func (s *Server) requestContentLocales(r *http.Request) (string, string) {
 
 var errAIQuotaExceeded = errors.New("AI token quota exceeded")
 
-func reserveAITaskQuotaTx(ctx context.Context, tx pgx.Tx, actorID, tokenLimit, reserved int64) error {
-	if actorID <= 0 || tokenLimit <= 0 || reserved <= 0 {
-		return errAIQuotaExceeded
+const userAIUsageSQL = `select
+ coalesce(sum(case when status in ('completed','failed') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end),0),
+ coalesce(sum(case when status in ('queued','running','retrying') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end),0)
+ from ai_tasks where created_by=$1 and quota_channel='user' and created_at>=date_trunc('day',now())`
+
+func reserveAITaskQuotaTx(ctx context.Context, tx pgx.Tx, actorID, tokenLimit int64, plan aiTokenPlan) (int64, error) {
+	if actorID <= 0 || tokenLimit <= 0 || plan.minimum <= 0 || plan.preferred < plan.minimum {
+		return 0, errAIQuotaExceeded
 	}
-	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, actorID); err != nil {
-		return err
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('ai-quota:'||$1::bigint::text,0))`, actorID); err != nil {
+		return 0, err
 	}
 	var used, pending int64
-	if err := tx.QueryRow(ctx, `
-		select
-		 coalesce(sum(case when status in ('completed','failed') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end),0),
-		 coalesce(sum(case when status in ('queued','running','retrying') then greatest(input_tokens+output_tokens,quota_reserved_tokens) else 0 end),0)
-		from ai_tasks where created_by=$1 and created_at>=date_trunc('day',now())`, actorID).Scan(&used, &pending); err != nil {
-		return err
+	if err := tx.QueryRow(ctx, userAIUsageSQL, actorID).Scan(&used, &pending); err != nil {
+		return 0, err
 	}
-	if tokenLimit != int64(maxPermissionValue) && used+pending+reserved > tokenLimit {
-		return errAIQuotaExceeded
+	if tokenLimit == int64(maxPermissionValue) {
+		return plan.preferred, nil
 	}
-	return nil
+	if used >= tokenLimit || pending > tokenLimit-used-plan.minimum {
+		return 0, errAIQuotaExceeded
+	}
+	return min(plan.preferred, tokenLimit-used-pending), nil
 }
 
 func (s *Server) enqueueCatalogContentTranslation(
@@ -684,7 +723,7 @@ func (s *Server) enqueueCatalogContentTranslation(
 	}
 	glossaryKey := freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	rawPayload, _ := json.Marshal(payload)
-	reserved, err := aiTranslationReservationForPayload(aiTaskContentTranslation, binding, model, rawPayload)
+	plan, err := planAITranslation(aiTaskContentTranslation, binding, model, rawPayload)
 	if err != nil {
 		return enqueuedContentTranslation{}, fmt.Errorf("%w: %w", errContentTranslationSize, err)
 	}
@@ -699,16 +738,14 @@ func (s *Server) enqueueCatalogContentTranslation(
 	}
 	var existing enqueuedContentTranslation
 	err = tx.QueryRow(ctx, `
-		select task.task_uid,task.status from ai_tasks task
-		where task.task_type=$1 and task.concurrency_key=$2 and (
-		 task.status in ('queued','running','retrying') or (
-		  task.status='completed' and exists(
-		   select 1 from change_requests request
-		   where request.aggregate_type=$3 and request.status='pending'
-		     and request.metadata->>'aiTaskId'=task.task_uid
-		  )
-		 ))
-		order by task.created_at desc limit 1`, aiTaskContentTranslation, concurrencyKey, catalogAggregateLocalization).Scan(
+		select task_uid,status from (
+ (select task_uid,status,created_at,id from ai_tasks where task_type=$1 and md5(concurrency_key)=md5($2) and concurrency_key=$2
+ and status in ('queued','running','retrying') order by created_at desc,id desc limit 1)
+ union all
+ (select task.task_uid,task.status,task.created_at,task.id from change_requests request
+ join ai_tasks task on task.task_uid=request.metadata->>'aiTaskId' where request.aggregate_type=$3 and request.status='pending'
+ and task.task_type=$1 and task.concurrency_key=$2 and task.status='completed' order by task.created_at desc,task.id desc limit 1)
+ ) existing order by created_at desc,id desc limit 1`, aiTaskContentTranslation, concurrencyKey, catalogAggregateLocalization).Scan(
 		&existing.TaskUID, &existing.Status,
 	)
 	if err == nil {
@@ -725,7 +762,7 @@ func (s *Server) enqueueCatalogContentTranslation(
 	}
 	task, err := insertQuotaBackedTranslationTx(ctx, tx, quotaBackedTranslation{
 		provider: provider.Code, model: model.Model, concurrencyKey: concurrencyKey, payload: rawPayload,
-		actorID: actorID, tokenLimit: tokenLimit, reserved: reserved, eventType: "ai.content_translation.requested",
+		actorID: actorID, tokenLimit: tokenLimit, plan: plan, eventType: "ai.content_translation.requested",
 	}, request)
 	if err != nil {
 		return enqueuedContentTranslation{}, err
@@ -733,18 +770,19 @@ func (s *Server) enqueueCatalogContentTranslation(
 	if err = tx.Commit(ctx); err != nil {
 		return enqueuedContentTranslation{}, err
 	}
-	s.logQueuedAITask(ctx, task.taskID, task.TaskUID, aiTaskContentTranslation)
 	return task, nil
 }
 
 type quotaBackedTranslation struct {
 	provider, model, concurrencyKey, eventType string
 	payload                                    []byte
-	actorID, tokenLimit, reserved              int64
+	actorID, tokenLimit                        int64
+	plan                                       aiTokenPlan
 }
 
 func insertQuotaBackedTranslationTx(ctx context.Context, tx pgx.Tx, input quotaBackedTranslation, request *http.Request) (enqueuedContentTranslation, error) {
-	if err := reserveAITaskQuotaTx(ctx, tx, input.actorID, input.tokenLimit, input.reserved); err != nil {
+	reserved, err := reserveAITaskQuotaTx(ctx, tx, input.actorID, input.tokenLimit, input.plan)
+	if err != nil {
 		return enqueuedContentTranslation{}, err
 	}
 	suffix, randomErr := secureHex(16)
@@ -752,11 +790,11 @@ func insertQuotaBackedTranslationTx(ctx context.Context, tx pgx.Tx, input quotaB
 		return enqueuedContentTranslation{}, randomErr
 	}
 	task := enqueuedContentTranslation{TaskUID: "ai_" + suffix, Status: "queued"}
-	err := tx.QueryRow(ctx, `insert into ai_tasks(
+	err = tx.QueryRow(ctx, `insert into ai_tasks(
 		task_uid,task_type,provider,model,status,priority,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens)
 		values($1,$2,$3,$4,'queued',0,$5,$6::jsonb,$7,now(),$8) returning id`,
 		task.TaskUID, aiTaskContentTranslation, input.provider, input.model, input.concurrencyKey, input.payload,
-		input.actorID, input.reserved).Scan(&task.taskID)
+		input.actorID, reserved).Scan(&task.taskID)
 	if err != nil {
 		return enqueuedContentTranslation{}, err
 	}
@@ -859,3 +897,41 @@ func validCatalogPublicID(value string) bool {
 func contentLocalizationAggregateKey(publicID, subjectType, locale string) string {
 	return fmt.Sprintf("%s:%s:%s", subjectType, publicID, normalizeContentLocale(locale))
 }
+
+// The review envelope pins the type, internal ID, public ID and locale. An
+// owned submission can be applied to a private asset only while its submitter
+// still owns it. Never inject the owned route into a public read.
+func lockReviewedLocalizationTx(ctx context.Context, tx pgx.Tx, snapshot catalogLocalizationSnapshot, submitter int64) (*int64, error) {
+	kind := snapshot.SubjectType
+	if (kind == "skin" || kind == "blueprint") && snapshot.Provenance != "ai" {
+		ctx = context.WithValue(ctx, ownedLocalizationRouteKey{}, kind)
+	}
+	entity, owner, err := loadEditableContentSubjectTx(ctx, tx, snapshot.SubjectPublicID)
+	if err != nil {
+		return nil, err
+	}
+	if entity.EntityID != snapshot.EntityID || entity.EntityType != kind {
+		return nil, pgx.ErrNoRows
+	}
+	if owner != 0 && owner != submitter {
+		if _, err = loadVisibleLocalizationSubject(context.WithValue(ctx, ownedLocalizationRouteKey{}, ""), tx, snapshot.SubjectPublicID); err != nil {
+			return nil, err
+		}
+	}
+	var published *int64
+	err = tx.QueryRow(ctx, `select published_revision_id from content_localizations
+        where subject_id=$1 and subject_type=$2 and locale=$3 for update`, entity.EntityID, kind, normalizeContentLocale(snapshot.Locale)).Scan(&published)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return published, err
+}
+
+type localePreferenceKey struct{}
+type localePreference struct {
+	once               sync.Once
+	owner              int64
+	primary, secondary string
+}
+
+var localePreferenceFailures atomic.Uint64

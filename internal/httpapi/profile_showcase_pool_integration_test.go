@@ -39,18 +39,11 @@ func TestShowcaseQueriesReleaseSingleConnectionBeforeResolvingImagesIntegration(
 		}
 	}()
 	server := &Server{db: pool}
-	for _, test := range []struct {
-		name string
-		load func(context.Context, int64) ([]userShowcaseItem, error)
-	}{
-		{"claimed authors", server.loadUserClaimedAuthors},
-		{"projects", server.loadUserShowcaseProjects},
-		{"uploads", server.loadUserShowcaseUploads},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+	for _, section := range []string{"claimedAuthors", "developerProjects", "editorProjects", "uploads", "posts"} {
+		t.Run(section, func(t *testing.T) {
 			queryCtx, queryCancel := context.WithTimeout(ctx, 2*time.Second)
 			defer queryCancel()
-			if _, err := test.load(queryCtx, 123456); err != nil {
+			if _, err := server.showcasePage(queryCtx, 123456, section, userPageCursor{}, 20); err != nil {
 				t.Fatalf("single-connection showcase failed: %v", err)
 			}
 			if err := queryCtx.Err(); err != nil {
@@ -101,7 +94,11 @@ func TestShowcaseImagesUsePublicMediaRoutesIntegration(t *testing.T) {
 	read := func() showcase {
 		return decodeTEST022Data[showcase](t, f.require(t, "", http.MethodGet, "/api/v1/users/"+profile+"/showcase", nil, http.StatusOK))
 	}
-	wanted := map[string]string{blueprint: "/api/v1/blueprints/" + blueprint + "/cover?v=1730000000", skin: "/api/yggdrasil/textures/" + hash}
+	var version string
+	if err := f.db.QueryRow(f.ctx, "select public_id from oss_files where id=$1", coverFile).Scan(&version); err != nil || version == "" {
+		t.Fatalf("missing cover version: %v", err)
+	}
+	wanted := map[string]string{blueprint: "/api/v1/blueprints/" + blueprint + "/cover?v=" + version, skin: "/api/yggdrasil/textures/" + hash}
 	visible := read()
 	for _, items := range [][]userShowcaseItem{visible.EditorProjects, visible.Uploads} {
 		seen := make(map[string]string)
@@ -134,13 +131,13 @@ func TestFavoriteBlueprintCoverUsesItsGuardedMediaRouteIntegration(t *testing.T)
 	f := newTEST013Fixture(t)
 	owner := f.userIDs[f.editor]
 	const key = "blueprints/example/cover/generated.png"
-	var ownerPublicID, blueprint, collection string
+	var ownerPublicID, blueprint, collection, version string
 	var fileID, blueprintID, collectionID int64
 	if err := f.db.QueryRow(f.ctx, `select public_id from users where id=$1`, owner).Scan(&ownerPublicID); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.db.QueryRow(f.ctx, `insert into oss_files(bucket,endpoint,object_key,source,status,scan_status,content_type)
-		values('test','https://example.invalid',$1,'user','active','clean','image/png') returning id`, key).Scan(&fileID); err != nil {
+		values('test','https://example.invalid',$1,'user','active','clean','image/png') returning id,public_id`, key).Scan(&fileID, &version); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.db.QueryRow(f.ctx, `insert into blueprints(owner_id,source_format,status,review_status,cover_file_id,cover_object_key,updated_at)
@@ -157,7 +154,7 @@ func TestFavoriteBlueprintCoverUsesItsGuardedMediaRouteIntegration(t *testing.T)
 	for _, view := range []struct{ viewer, route string }{{f.editor, "me"}, {"", ownerPublicID}} {
 		response := f.require(t, view.viewer, "GET", prefix+view.route+"/favorite-collections/"+collection+"/items", nil, 200)
 		page := decodeTEST022Data[favoriteCollectionItemPageResponse](t, response)
-		if len(page.Items) != 1 || page.Items[0].EntityPublicID != blueprint || page.Items[0].Metadata["iconUrl"] != "/api/v1/blueprints/"+blueprint+"/cover?v=1730000000" {
+		if len(page.Items) != 1 || page.Items[0].EntityPublicID != blueprint || page.Items[0].Metadata["iconUrl"] != "/api/v1/blueprints/"+blueprint+"/cover?v="+version {
 			t.Errorf("favorite blueprint cover: %s", response)
 		}
 	}

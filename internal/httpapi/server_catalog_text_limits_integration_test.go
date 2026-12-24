@@ -25,7 +25,7 @@ func TestTEST015ServerConfiguredTextLimitsAreWritableIntegration(t *testing.T) {
 	_, publicID := f.create(t, f.editor, submission)
 
 	f.require(t, f.reviewer, http.MethodPatch, "/api/v1/admin/server-reviews/"+publicID,
-		map[string]string{"status": "approved"}, http.StatusOK)
+		map[string]any{"profileVersion": 1, "status": "approved"}, http.StatusOK)
 	path := "/api/v1/servers/" + publicID
 	read := func(name, summary string) {
 		t.Helper()
@@ -36,12 +36,12 @@ func TestTEST015ServerConfiguredTextLimitsAreWritableIntegration(t *testing.T) {
 	}
 	read(submission.Name, submission.ShortDescription)
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.edit."+publicID)
-	update := updateMinecraftServerRequest{
+	update := updateMinecraftServerRequest{BaseProfileVersion: 1, serverProfile: serverProfile{
 		Name:             strings.Repeat("川", settings.NameMaxLength),
 		ShortDescription: strings.Repeat("林", settings.SummaryMaxLength),
 		BodyMarkdown:     submission.BodyMarkdown, MinecraftVersions: submission.MinecraftVersions,
 		Languages: submission.Languages, PrimaryTag: submission.PrimaryTag,
-	}
+	}}
 	f.require(t, f.editor, http.MethodPatch, path, update, http.StatusOK)
 	read(update.Name, update.ShortDescription)
 }

@@ -171,7 +171,7 @@ func TestModRevisionHistoryPaginatesOneHundredThousandRowsIntegration(t *testing
 	planRows.Close()
 	plan := strings.Join(planLines, "\n")
 	t.Logf("deep cursor plan:\n%s", plan)
-	if !strings.Contains(plan, "idx_content_revisions_aggregate") || !strings.Contains(plan, "idx_review_events_request_created") ||
+	if !strings.Contains(plan, "Index Scan Backward using content_revisions_aggregate_type_aggregate_key_revision_no_key") || !strings.Contains(plan, "revision_no <") || !strings.Contains(plan, "idx_review_events_request_created") ||
 		strings.Contains(plan, "Seq Scan on content_revisions") || strings.Contains(plan, "Seq Scan on review_events") || strings.Contains(plan, "SubPlan") {
 		t.Fatalf("deep cursor did not use the bounded aggregate index without correlated subplans:\n%s", plan)
 	}

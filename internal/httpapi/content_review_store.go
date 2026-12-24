@@ -124,7 +124,10 @@ func insertLockedContentRevisionTx(ctx context.Context, tx pgx.Tx, params create
 		params.AggregateType, params.AggregateKey).Scan(&pending); err != nil {
 		return result, fmt.Errorf("inspect pending review: %w", err)
 	}
-	if pending {
+	// Observed compatibility changes advance the live baseline while the
+	// manual draft stays pending. Its approval must pass the new base check.
+	compatibility := params.Status == "approved" && params.Source == "auto_update" && params.Metadata["automation"] == "project_compatibility" && (params.AggregateType == "mod" || params.AggregateType == simpleProjectAggregate)
+	if pending && !compatibility {
 		return result, errReviewInProgress
 	}
 	if err := tx.QueryRow(ctx,
@@ -276,6 +279,25 @@ func withdrawPendingContentRequestsTx(ctx context.Context, tx pgx.Tx, aggregateT
 	}
 	ip, userAgent, _ := auditRequestValues(request)
 	for _, requestID := range requestIDs {
+		if aggregateType == modContentAggregateResource {
+			var snap modContentSnapshot
+			var raw []byte
+			if err = tx.QueryRow(ctx, `select r.snapshot from change_requests c join content_revisions r on r.id=c.proposed_revision_id where c.id=$1`, requestID).Scan(&raw); err != nil {
+				return err
+			}
+			if err = json.Unmarshal(raw, &snap); err != nil {
+				return err
+			}
+			if err = tx.QueryRow(ctx, `select id from mods where project_code=$1`, snap.ModPublicID).Scan(&snap.ModID); err != nil {
+				return err
+			}
+			if err = lockModContentScope(ctx, tx, snap); err != nil {
+				return err
+			}
+			if err = rejectPendingModContentCreateTx(ctx, tx, snap); err != nil {
+				return err
+			}
+		}
 		if _, err = tx.Exec(ctx, `
 			insert into review_events(change_request_id,event_type,actor_id,actor_snapshot,note,ip,user_agent)
 			values($1,'withdrawn',$2,$3,'Superseded by a newer initial submission',$4,$5)`,
@@ -375,7 +397,7 @@ func boundedContentChanges(before, after any) []contentChange {
 }
 
 func walkStoredContentChanges(path string, before, after any, depth int, changes *[]contentChange, truncated *bool) {
-	if storedContentValuesEqual(before, after) {
+	if storedContentValuesEqual(before, after) || (depth >= maximumStoredContentChangeDepth && reflect.DeepEqual(before, after)) {
 		return
 	}
 	if len(*changes) >= maximumStoredContentChangeItems-1 {
@@ -411,6 +433,9 @@ func walkStoredContentChanges(path string, before, after any, depth int, changes
 			case !afterExists:
 				*changes = append(*changes, contentChange{Path: childPath, Operation: "remove", Before: beforeValue})
 			case pathTruncated:
+				if reflect.DeepEqual(beforeValue, afterValue) {
+					continue
+				}
 				*changes = append(*changes, storedContentChange(childPath, beforeValue, afterValue))
 			default:
 				walkStoredContentChanges(childPath, beforeValue, afterValue, depth+1, changes, truncated)
@@ -489,18 +514,39 @@ func encodeStoredContentChangeValue(value any) (*string, error) {
 		summary["fields"] = len(typed)
 	case string:
 		summary["characters"] = utf8.RuneCountInString(typed)
-		preview := []rune(typed)
-		if len(preview) > 64 {
-			preview = preview[:64]
+		// The budget is for encoded JSON, including HTML and control escapes.
+		preview := []rune(truncateValidUTF8(typed, 64*utf8.UTFMax))
+		preview = preview[:min(64, len(preview))]
+		summary["preview"] = ""
+		empty, err := json.Marshal(summary)
+		if err != nil {
+			return nil, err
 		}
-		summary["preview"] = string(preview)
+		for len(preview) > 0 {
+			encoded, err := json.Marshal(string(preview))
+			if err != nil {
+				return nil, err
+			}
+			if len(empty)+len(encoded)-2 <= maximumStoredContentChangeValueBytes {
+				break
+			}
+			preview = preview[:len(preview)-1]
+		}
+		if len(preview) > 0 {
+			summary["preview"] = string(preview)
+		} else {
+			delete(summary, "preview")
+		}
 	}
 	raw, err = json.Marshal(summary)
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > maximumStoredContentChangeValueBytes {
-		return nil, errors.New("content change summary exceeds storage budget")
+		raw, err = json.Marshal(map[string]any{"$summary": summary["$summary"], "bytes": summary["bytes"], "sha256": summary["sha256"]})
+		if err != nil {
+			return nil, err
+		}
 	}
 	encoded := string(raw)
 	return &encoded, nil

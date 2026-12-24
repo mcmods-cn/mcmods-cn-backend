@@ -32,7 +32,7 @@ func (row trustedRasterTestRow) Scan(dest ...any) error {
 	if row.err != nil {
 		return row.err
 	}
-	if len(dest) != 9 {
+	if len(dest) != 13 {
 		return fmt.Errorf("unexpected destination count: %d", len(dest))
 	}
 	*dest[0].(*int64) = row.file.ID
@@ -44,6 +44,10 @@ func (row trustedRasterTestRow) Scan(dest ...any) error {
 	*dest[6].(*int64) = row.file.SizeBytes
 	*dest[7].(*string) = row.file.Status
 	*dest[8].(*string) = row.file.ScanStatus
+	*dest[9].(*string) = row.file.Bucket
+	*dest[10].(*string) = row.file.Endpoint
+	*dest[11].(*string) = row.file.Region
+	*dest[12].(*string) = row.file.StoredSHA
 	return nil
 }
 

@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/repairbackup"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/httpapi"
 )
@@ -23,14 +24,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "provide exact --file-ids and a new private --report; no apply operation exists")
 		os.Exit(1)
 	}
-	f, err := os.OpenFile(*path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err := repairbackup.CreatePrivate(*path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "report must be a new private writable file")
 		os.Exit(1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, config.Load().DB.ConnString())
+	pool, err := database.ConnectMaintenance(ctx, config.Load())
 	if err != nil {
 		f.Close()
 		fmt.Fprintln(os.Stderr, "invalid database configuration")

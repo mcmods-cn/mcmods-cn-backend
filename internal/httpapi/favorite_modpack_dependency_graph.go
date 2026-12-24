@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -42,8 +43,8 @@ const favoriteExportDependencyGraphSQL = `with recursive reachable(node_ids,fron
 				select id,related_mod_id,group_id from mod_relationships
 				where mod_id=source_route.internal_id and relation_type='dependency' offset 0
 			) relationship on true
-			join mods dependent on dependent.id=relationship.related_mod_id and dependent.review_status='approved'
-			join public_routes dependent_route on dependent_route.entity_type='mod' and dependent_route.internal_id=dependent.id
+			left join mods dependent on dependent.id=relationship.related_mod_id and dependent.review_status='approved'
+			left join public_routes dependent_route on dependent_route.entity_type='mod' and dependent_route.internal_id=dependent.id
 			left join mod_relationship_groups relation_group on relation_group.id=relationship.group_id
 			where (relation_group.id is null or cardinality(relation_group.minecraft_versions)=0 or $2=any(relation_group.minecraft_versions))
 			and (relation_group.id is null or relation_group.loader='' or lower(relation_group.loader)=lower($3))
@@ -53,14 +54,14 @@ const favoriteExportDependencyGraphSQL = `with recursive reachable(node_ids,fron
 	cross join lateral (
 		select coalesce(array_agg(distinct target_route_id),array[]::bigint[]) node_ids
 		from unnest(batch.target_route_ids) candidate(target_route_id)
-		where not target_route_id=any(current.node_ids)
+		where target_route_id is not null and not target_route_id=any(current.node_ids)
 	) discovered
 	where not current.over_limit and cardinality(current.frontier)>0
 ), completed as materialized (
 	select node_ids,edge_ids,over_limit from reachable
 	where over_limit or cardinality(frontier)=0
 ), graph_nodes as (
-	select route.id route_id,route.public_id,mod.primary_name,
+	select route.id route_id,route.public_id,mod.primary_name,mod.environment,
 		coalesce(external.external_project_id,'') modrinth_project_id
 	from completed
 	cross join lateral unnest(completed.node_ids) bounded(route_id)
@@ -69,24 +70,26 @@ const favoriteExportDependencyGraphSQL = `with recursive reachable(node_ids,fron
 	left join project_external_sources external on external.project_route_id=route.id and external.source_type='modrinth'
 	where not completed.over_limit
 ), graph_edges as (
-	select source_route.id source_route_id,dependent_route.id target_route_id,
+	select source_route.id source_route_id,coalesce(dependent_route.id,0) target_route_id,coalesce(relation_group.mod_version,'') mod_version,
 		relationship.display_order,relationship.id relationship_id
 	from completed
 	cross join lateral unnest(completed.edge_ids) bounded(relationship_id)
 	join mod_relationships relationship on relationship.id=bounded.relationship_id
 	join public_routes source_route on source_route.entity_type='mod' and source_route.internal_id=relationship.mod_id
-	join public_routes dependent_route on dependent_route.entity_type='mod' and dependent_route.internal_id=relationship.related_mod_id
+	left join mod_relationship_groups relation_group on relation_group.id=relationship.group_id
+    left join mods dependent on dependent.id=relationship.related_mod_id and dependent.review_status='approved'
+    left join public_routes dependent_route on dependent_route.entity_type='mod' and dependent_route.internal_id=dependent.id
 	where not completed.over_limit
 )
 select 0::smallint kind,route_id,public_id,primary_name,modrinth_project_id,
-	0::bigint source_route_id,0::bigint target_route_id,0::integer display_order,0::bigint relationship_id
+	0::bigint source_route_id,0::bigint target_route_id,0::integer display_order,0::bigint relationship_id,environment,''::text mod_version
 from graph_nodes
 union all
 select 1::smallint,0::bigint,''::text,''::text,''::text,
-	source_route_id,target_route_id,display_order,relationship_id
+	source_route_id,target_route_id,display_order,relationship_id,''::text,mod_version
 from graph_edges
 union all
-select 2::smallint,0::bigint,''::text,''::text,''::text,0::bigint,0::bigint,0::integer,0::bigint
+select 2::smallint,0::bigint,''::text,''::text,''::text,0::bigint,0::bigint,0::integer,0::bigint,''::text,''::text
 from completed where over_limit
 order by 1,2,6,8,9`
 
@@ -95,6 +98,7 @@ type favoriteExportDependencyNode struct {
 	PublicID          string
 	Name              string
 	ModrinthProjectID string
+	Environment       string
 }
 
 type favoriteExportDependencyEdge struct {
@@ -102,6 +106,7 @@ type favoriteExportDependencyEdge struct {
 	TargetRouteID  int64
 	DisplayOrder   int
 	RelationshipID int64
+	ModVersion     string
 }
 
 type favoriteExportDependencyGraph struct {
@@ -131,7 +136,7 @@ func (s *Server) loadFavoriteExportDependencyGraph(ctx context.Context, seedRout
 		var node favoriteExportDependencyNode
 		var edge favoriteExportDependencyEdge
 		if err = rows.Scan(&kind, &node.RouteID, &node.PublicID, &node.Name, &node.ModrinthProjectID,
-			&edge.SourceRouteID, &edge.TargetRouteID, &edge.DisplayOrder, &edge.RelationshipID); err != nil {
+			&edge.SourceRouteID, &edge.TargetRouteID, &edge.DisplayOrder, &edge.RelationshipID, &node.Environment, &edge.ModVersion); err != nil {
 			return graph, fmt.Errorf("scan favorite export dependency graph: %w", err)
 		}
 		switch kind {
@@ -174,9 +179,10 @@ func (s *Server) loadFavoriteExportDependencyGraph(ctx context.Context, seedRout
 }
 
 type favoriteExportFileCandidate struct {
-	ItemIndex int
-	RouteID   int64
-	ProjectID string
+	ItemIndex   int
+	RouteID     int64
+	ProjectID   string
+	Environment string
 }
 
 type favoriteExportFileResolution struct {
@@ -240,66 +246,96 @@ func (s *Server) appendFavoriteExportDependencies(ctx context.Context, items []f
 	if err != nil {
 		return items, err
 	}
-	frontier := seedRouteIDs
-	for len(frontier) != 0 {
-		candidates := make([]favoriteExportFileCandidate, 0)
-		candidateByRoute := make(map[int64]int)
-		dependencyNames := make([][]string, 0)
-		for _, sourceRouteID := range frontier {
-			sourceIndex, exists := knownRoutes[sourceRouteID]
+	// Resolve the bounded reachable set concurrently, including long chains.
+	// Only the stable walk below may admit a result to the report.
+	candidates := make([]favoriteExportFileCandidate, 0, len(graph.Nodes))
+	for route, node := range graph.Nodes {
+		if _, seed := knownRoutes[route]; !seed {
+			candidates = append(candidates, favoriteExportFileCandidate{RouteID: route, ProjectID: node.ModrinthProjectID})
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].RouteID < candidates[j].RouteID })
+	results, err := resolveFavoriteExportFileCandidates(ctx, candidates, func(ctx context.Context, c favoriteExportFileCandidate) favoriteExportFileResolution {
+		if c.ProjectID == "" {
+			return favoriteExportFileResolution{Reason: exportReasonNoModrinthSource}
+		}
+		file, reason, detail := s.resolveFavoriteModrinthProjectFile(ctx, c.ProjectID, request.MinecraftVersion, request.Loader, cfg)
+		return favoriteExportFileResolution{File: file, Reason: reason, Detail: detail}
+	})
+	if err != nil {
+		return items, err
+	}
+	resolved := make(map[int64]favoriteExportFileResolution, len(results))
+	for i, c := range candidates {
+		resolved[c.RouteID] = results[i]
+	}
+	return assembleFavoriteDependencies(items, request, graph, knownRoutes, seedRouteIDs, resolved)
+}
+
+type favoriteDependencySource struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func (item *favoriteModpackExportItem) labelDependencies() {
+	counts := map[string]int{}
+	for _, source := range item.DependencySources {
+		counts[source.Name]++
+	}
+	for _, source := range item.DependencySources {
+		label := source.Name
+		if counts[label] > 1 {
+			label += " (" + source.ID + ")"
+		}
+		item.DependencyOf = append(item.DependencyOf, label)
+	}
+}
+
+func assembleFavoriteDependencies(items []favoriteModpackExportItem, request favoriteModpackExportRequest, graph favoriteExportDependencyGraph, known map[int64]int, frontier []int64, resolved map[int64]favoriteExportFileResolution) ([]favoriteModpackExportItem, error) {
+	for len(frontier) > 0 {
+		route := frontier[0]
+		frontier = frontier[1:]
+		source := items[known[route]]
+		parent := favoriteDependencySource{ID: graph.Nodes[route].PublicID, Name: source.SourceProjectName}
+		seen := map[int64]bool{}
+		for _, edge := range graph.Edges[route] {
+			if version := strings.TrimSpace(edge.ModVersion); version != "" && version != strings.TrimSpace(source.SelectedVersionName) {
+				continue
+			}
+			target := edge.TargetRouteID
+			if seen[target] {
+				continue
+			}
+			seen[target] = true
+			if target == 0 {
+				// Neither existence, name, nor ID of a private dependency is disclosed.
+				items = append(items, favoriteModpackExportItem{SourceProjectType: "mod", ResultType: "failed", ReasonCode: exportReasonRequiredDependencyUnresolved, DependencySources: []favoriteDependencySource{parent}})
+				continue
+			}
+			index, exists := known[target]
 			if !exists {
-				return items, errors.New("favorite export dependency source is missing from the traversal")
-			}
-			for _, edge := range graph.Edges[sourceRouteID] {
-				if existingIndex, exists := knownRoutes[edge.TargetRouteID]; exists {
-					items[existingIndex].DependencyOf = appendUniqueString(items[existingIndex].DependencyOf, items[sourceIndex].SourceProjectName)
-					continue
+				node, ok := graph.Nodes[target]
+				resolution, found := resolved[target]
+				if !ok || !found {
+					return items, errors.New("incomplete dependency graph")
 				}
-				candidateIndex, exists := candidateByRoute[edge.TargetRouteID]
-				if !exists {
-					node, nodeExists := graph.Nodes[edge.TargetRouteID]
-					if !nodeExists {
-						return items, errors.New("favorite export dependency target is missing from the graph")
-					}
-					candidateIndex = len(candidates)
-					candidateByRoute[edge.TargetRouteID] = candidateIndex
-					candidates = append(candidates, favoriteExportFileCandidate{RouteID: node.RouteID, ProjectID: node.ModrinthProjectID})
-					dependencyNames = append(dependencyNames, nil)
+				item := favoriteModpackExportItem{SourceProjectRouteID: int64Pointer(target), SourceProjectID: node.PublicID, SourceProjectType: "mod", SourceProjectName: node.Name}
+				if resolution.Reason != "" {
+					item.ResultType, item.ReasonCode, item.ReasonDetail = "failed", exportReasonRequiredDependencyUnresolved, firstNonEmpty(resolution.Detail, resolution.Reason)
+				} else {
+					populateFavoriteExportFile(&item, resolution.File, request, node.Environment)
+					item.ResultType = "auto_dependency"
+					frontier = append(frontier, target)
 				}
-				dependencyNames[candidateIndex] = appendUniqueString(dependencyNames[candidateIndex], items[sourceIndex].SourceProjectName)
+				index = len(items)
+				known[target] = index
+				items = append(items, item)
 			}
+			items[index].DependencySources = append(items[index].DependencySources, parent)
 		}
-		resolutions, resolveErr := resolveFavoriteExportFileCandidates(ctx, candidates, func(resolveContext context.Context, candidate favoriteExportFileCandidate) favoriteExportFileResolution {
-			if candidate.ProjectID == "" {
-				return favoriteExportFileResolution{Reason: exportReasonNoModrinthSource}
-			}
-			file, reason, detail := s.resolveFavoriteModrinthProjectFile(resolveContext, candidate.ProjectID, request.MinecraftVersion, request.Loader, cfg)
-			return favoriteExportFileResolution{File: file, Reason: reason, Detail: detail}
-		})
-		if resolveErr != nil {
-			return items, resolveErr
-		}
-		nextFrontier := make([]int64, 0, len(candidates))
-		for index, candidate := range candidates {
-			node := graph.Nodes[candidate.RouteID]
-			item := favoriteModpackExportItem{
-				SourceProjectRouteID: int64Pointer(node.RouteID), SourceProjectID: node.PublicID,
-				SourceProjectType: "mod", SourceProjectName: node.Name, DependencyOf: dependencyNames[index],
-			}
-			resolution := resolutions[index]
-			if resolution.Reason != "" {
-				item.ResultType = "failed"
-				item.ReasonCode = exportReasonRequiredDependencyUnresolved
-				item.ReasonDetail = firstNonEmpty(resolution.Detail, resolution.Reason)
-			} else {
-				populateFavoriteExportFile(&item, resolution.File, request)
-				item.ResultType = "auto_dependency"
-				nextFrontier = append(nextFrontier, node.RouteID)
-			}
-			knownRoutes[node.RouteID] = len(items)
-			items = append(items, item)
-		}
-		frontier = nextFrontier
+	}
+	for i := range items {
+		items[i].labelDependencies()
 	}
 	return items, nil
 }

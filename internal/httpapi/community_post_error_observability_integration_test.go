@@ -69,7 +69,8 @@ func TestCommunityPostCorruptReferencesAndTranslationResultsFailClosedIntegratio
 		insert into resource_import_snapshots values(11,'arch025-revision','', '"corrupt-names"'::jsonb,now());
 		insert into community_post_resource_refs values(1,7,11,'block','minecraft:stone',0);
 
-		create temporary table ai_tasks(
+		create temporary table translation_subscriptions(task_id bigint,user_id bigint);
+ create temporary table ai_tasks(id bigserial,
 			task_uid text primary key,task_type text not null,status text not null,error text not null default '',
 			created_by bigint,payload jsonb not null
 		);
@@ -80,14 +81,14 @@ func TestCommunityPostCorruptReferencesAndTranslationResultsFailClosedIntegratio
 		insert into community_posts values(7,'active','approved',9),(8,'active','approved',9);
 		create temporary table community_post_translations(
 			post_id bigint not null,locale text not null,title text not null,body_markdown text not null,
-			source_revision_id bigint not null
+			source_revision_id bigint not null,ai_task_id bigint
 		);
-		insert into ai_tasks values
+		insert into ai_tasks(task_uid,task_type,status,error,created_by,payload) values
 			('arch025good','content_translation_completion','completed','',42,'{"postInternalId":7,"targetLocale":"zh-CN","sourceRevisionId":9}'::jsonb),
 			('arch025bad','content_translation_completion','completed','',42,'"corrupt-payload"'::jsonb),
 			('arch025missing','content_translation_completion','completed','',42,'{"postInternalId":8,"targetLocale":"zh-CN","sourceRevisionId":9}'::jsonb),
 			('arch025other','content_translation_completion','completed','',77,'{"postInternalId":7,"targetLocale":"zh-CN","sourceRevisionId":9}'::jsonb);
-		insert into community_post_translations values(7,'zh-CN','标题','正文',9);
+		insert into community_post_translations values(7,'zh-CN','标题','正文',9,1);
 	`); err != nil {
 		t.Fatal(err)
 	}

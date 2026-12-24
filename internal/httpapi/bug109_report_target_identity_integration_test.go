@@ -110,8 +110,8 @@ func TestResolveProjectReportNotifiesDevelopersInsteadOfSubmitterIntegration(t *
 	report := decodeTEST022Data[struct{ ID string }](t, f.require(t, f.denied, http.MethodPost, "/api/v1/reports",
 		createUnifiedReportRequest{TargetType: "mod", TargetID: f.modCode, ReasonCode: "misleading_content"}, http.StatusCreated))
 	path := "/api/v1/admin/reports/" + report.ID
-	f.require(t, f.reviewer, http.MethodPost, path+"/claim", nil, http.StatusOK)
-	f.require(t, f.reviewer, http.MethodPost, path+"/resolve", resolveUnifiedReportRequest{
+	f.require(t, f.reviewer, http.MethodPost, path+"/claim", map[string]int{"expectedVersion": 1}, http.StatusOK)
+	f.require(t, f.reviewer, http.MethodPost, path+"/resolve", resolveUnifiedReportRequest{ExpectedVersion: 2,
 		Conclusion: "valid", Note: "confirmed", DeleteTarget: true, IdempotencyKey: "bug109-resolution",
 	}, http.StatusOK)
 

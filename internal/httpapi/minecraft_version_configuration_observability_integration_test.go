@@ -54,6 +54,9 @@ func TestMinecraftVersionConfigurationDistinguishesMissingFromBrokenIntegration(
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &publicMissing) != nil {
 		t.Fatalf("public missing configuration status=%d body=%s; want decodable safe default", response.Code, response.Body.String())
 	}
+	missing.SourceURL = ""
+	missing.LastSyncedAt = ""
+	missing.LoaderSyncs = nil
 	if !reflect.DeepEqual(missing, publicMissing.Data) {
 		t.Fatalf("public response did not contain the initial catalog: %#v", publicMissing.Data)
 	}

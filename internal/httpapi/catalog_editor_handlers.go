@@ -37,7 +37,7 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 	if status == "" {
 		status = "active"
 	}
-	if !stringSet("active", "pending", "archived")[status] {
+	if !stringSet("active", "archived")[status] {
 		writeError(w, http.StatusBadRequest, "invalid resource status")
 		return
 	}
@@ -65,9 +65,14 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := boundedLimit(r.URL.Query().Get("limit"), 40, 100)
 	offset := boundedOffset(r.URL.Query().Get("offset"))
+	includeTotal := r.URL.Query().Get("includeTotal") == "1"
+	if len(query) > 512 {
+		writeError(w, 400, "invalid resource query")
+		return
+	}
 	indexed := indexedSearchPage{}
 	if status == "active" && hasBindings == "" {
-		indexed = s.searchResourcePage(r.Context(), query, kindCode, namespaceFilter, limit, offset)
+		indexed = s.searchResourcePage(r.Context(), query, kindCode, namespaceFilter, limit, offset, includeTotal)
 	}
 	if !indexed.Used && query != "" {
 		bounded, release := searchSQLBudget(w, r)
@@ -77,27 +82,15 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 		defer release()
 		r = bounded
 	}
-	databaseOffset := offset
-	if indexed.Used {
-		databaseOffset = 0
+	if !indexed.Used {
+		var err error
+		indexed, err = s.catalogSearchPage(r.Context(), catalogSearchFilter{q: query, kind: kindCode, namespace: namespaceFilter, status: status, bindings: hasBindings}, limit, offset, includeTotal)
+		if err != nil {
+			writeSearchError(w, r, "failed to search resources")
+			return
+		}
 	}
-	var total int
-	if indexed.Used {
-		total = indexed.Total
-	} else if err := s.db.QueryRow(r.Context(), `with `+latestGlobalExportScopeCTE+`, `+latestGlobalResourceSnapshotCTE+`
-		select count(*)::int from game_resources resource
-		join catalog_entities entity on entity.id=resource.entity_id
-		left join latest_resource_snapshots imported on imported.resource_id=resource.entity_id
-		where entity.status=$4 and `+publicCatalogEntitySQL("entity", "resource")+` and ($1='' or resource.kind_code=$1) and ($3='' or resource.namespace=$3)
-		and ($5='' or ($5='true' and exists(select 1 from mod_resource_version_details detail where detail.resource_id=resource.entity_id))
-		 or ($5='false' and not exists(select 1 from mod_resource_version_details detail where detail.resource_id=resource.entity_id))) and
-		($2='' or entity.public_id=$2 or resource.canonical_id ilike '%'||$2||'%' or exists(select 1 from content_localizations localization
-		 where localization.catalog_entity_id=entity.id and localization.review_status='approved' and localization.name ilike '%'||$2||'%')
-		 or coalesce(imported.names,'{}'::jsonb)::text ilike '%'||$2||'%')`, kindCode, query, namespaceFilter, status, hasBindings).Scan(&total); err != nil {
-		writeSearchError(w, r, "failed to count resources")
-		return
-	}
-	rows, err := s.db.Query(r.Context(), `with `+latestGlobalExportScopeCTE+`, `+latestGlobalResourceSnapshotCTE+`
+	rows, err := s.db.Query(r.Context(), `with `+latestGlobalExportScopeCTE+`
 		select entity.id,entity.public_id,resource.kind_code,resource.canonical_id,resource.namespace,coalesce(imported.registry,''),entity.default_locale,
 		(select revision.public_id from content_revisions revision where revision.id=entity.published_revision_id),
 		coalesce(localization.locale,''),coalesce(localization.name,''),
@@ -111,18 +104,14 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 		(select count(*)::int from mod_resource_version_details detail where detail.resource_id=resource.entity_id)
 		from game_resources resource join catalog_entities entity on entity.id=resource.entity_id
 		left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
-		left join latest_resource_snapshots imported on imported.resource_id=resource.entity_id
+		left join lateral (select snapshot.* from resource_import_snapshots snapshot join latest_revisions source on source.id=snapshot.revision_id
+ where snapshot.resource_id=resource.entity_id order by coalesce(source.activated_at,source.created_at) desc,source.created_at desc,snapshot.id desc limit 1) imported on true
 		left join mods owner on owner.id=resource.owner_mod_id and owner.review_status='approved'
 		left join lateral (select candidate.* from content_localizations candidate where candidate.catalog_entity_id=entity.id and candidate.review_status='approved'
 			 order by case candidate.locale when $4 then 0 when $5 then 1 when entity.default_locale then 2 when 'en-US' then 3 else 4 end limit 1) localization on true
-		where entity.status=$10 and `+publicCatalogEntitySQL("entity", "resource")+` and ($1='' or resource.kind_code=$1) and ($3='' or resource.namespace=$3)
-		and ($11='' or ($11='true' and exists(select 1 from mod_resource_version_details detail where detail.resource_id=resource.entity_id))
-		 or ($11='false' and not exists(select 1 from mod_resource_version_details detail where detail.resource_id=resource.entity_id))) and
-		(($6 and entity.id=any($7::bigint[])) or (not $6 and ($2='' or entity.public_id=$2 or resource.canonical_id ilike '%'||$2||'%' or exists(select 1 from content_localizations candidate
-		 where candidate.catalog_entity_id=entity.id and candidate.review_status='approved' and candidate.name ilike '%'||$2||'%')
-		 or coalesce(imported.names,'{}'::jsonb)::text ilike '%'||$2||'%')))
-		order by case when $6 then array_position($7::bigint[],entity.id) end,resource.kind_code,resource.canonical_id
-		limit $8 offset $9`, kindCode, query, namespaceFilter, primary, secondary, indexed.Used, indexed.IDs, limit, databaseOffset, status, hasBindings)
+		where entity.id=any($1::bigint[]) and entity.status=$6 and ($6<>'active' or entity.archived_at is null) and `+publicCatalogEntitySQL("entity", "resource")+`
+ and ($2='' or resource.kind_code=$2) and ($3='' or resource.namespace=$3)
+ order by array_position($1::bigint[],entity.id)`, indexed.IDs, kindCode, namespaceFilter, primary, secondary, status)
 	if err != nil {
 		writeSearchError(w, r, "failed to read resources")
 		return
@@ -162,7 +151,7 @@ func (s *Server) catalogResources(w http.ResponseWriter, r *http.Request) {
 		writeSearchError(w, r, "failed to read resources")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
+	writeCatalogSearchPage(w, items, indexed, limit, offset)
 }
 
 func catalogLocalizationProvenance(raw []byte, locale, name string) string {
@@ -196,7 +185,8 @@ func (s *Server) createCatalogResource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
 		return
 	}
-	resolver, err := loadCatalogResourceIdentityResolver(r.Context(), s.db)
+	namespace, _ := resourceParts(edit.CanonicalID)
+	resolver, err := loadCatalogResourceIdentityResolver(r.Context(), s.db, namespace)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load Mod ID aliases")
 		return
@@ -265,7 +255,8 @@ func (s *Server) writeCatalogResourceDetail(w http.ResponseWriter, r *http.Reque
 		(select public_id from oss_files where id=definition.render_file_id),coalesce(imported.names,'{}'::jsonb)
 		from game_resources resource
 		left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
-		left join latest_resource_snapshots imported on imported.resource_id=resource.entity_id
+		left join lateral (select snapshot.* from resource_import_snapshots snapshot join latest_revisions source on source.id=snapshot.revision_id
+ where snapshot.resource_id=resource.entity_id order by coalesce(source.activated_at,source.created_at) desc,source.created_at desc,snapshot.id desc limit 1) imported on true
 		where resource.entity_id=$1`, entity.ID).
 		Scan(&kindCode, &canonicalID, &namespace, &registry, &definition, &definitionSchemaVersion, &iconID, &renderID, &importedNames)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -431,12 +422,22 @@ func (s *Server) catalogTags(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := boundedLimit(r.URL.Query().Get("limit"), 40, 100)
 	offset := boundedOffset(r.URL.Query().Get("offset"))
-	var total int
-	if err := s.db.QueryRow(r.Context(), `select count(*)::int from catalog_tags tag
-		join catalog_entities entity on entity.id=tag.entity_id
-		where entity.status='active' and `+publicCatalogEntitySQL("entity", "tag")+` and ($2='' or tag.canonical_id=$2) and ($3='' or tag.registry=$3) and ($1='' or tag.canonical_id ilike '%'||$1||'%' or exists(
-		 select 1 from content_localizations localization where localization.catalog_entity_id=entity.id and localization.review_status='approved' and localization.name ilike '%'||$1||'%'))`, query, canonicalID, registry).Scan(&total); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to count tags")
+	match := r.URL.Query().Get("match")
+	if len(query) > 512 || !stringSet("", "contains", "exact", "prefix")[match] {
+		writeError(w, 400, "invalid tag query")
+		return
+	}
+	if query != "" {
+		bounded, release := searchSQLBudget(w, r)
+		if release == nil {
+			return
+		}
+		defer release()
+		r = bounded
+	}
+	indexed, err := s.catalogSearchPage(r.Context(), catalogSearchFilter{tag: true, q: query, canonical: canonicalID, registry: registry, match: match}, limit, offset, r.URL.Query().Get("includeTotal") == "1")
+	if err != nil {
+		writeSearchError(w, r, "failed to search tags")
 		return
 	}
 	rows, err := s.db.Query(r.Context(), `select entity.id,entity.public_id,tag.registry,tag.canonical_id,entity.default_locale,
@@ -459,11 +460,10 @@ func (s *Server) catalogTags(w http.ResponseWriter, r *http.Request) {
 		left join lateral (select candidate.locale,candidate.name from content_localizations candidate
 		 where candidate.catalog_entity_id=entity.id and candidate.review_status='approved' order by case candidate.locale when $2 then 0 when $3 then 1
 			 when entity.default_locale then 2 when 'en-US' then 3 else 4 end limit 1) localization on true
-		where entity.status='active' and `+publicCatalogEntitySQL("entity", "tag")+` and ($6='' or tag.canonical_id=$6) and ($7='' or tag.registry=$7) and ($1='' or tag.canonical_id ilike '%'||$1||'%' or exists(
-		 select 1 from content_localizations localization where localization.catalog_entity_id=entity.id and localization.review_status='approved' and localization.name ilike '%'||$1||'%'))
-		order by tag.registry,tag.canonical_id limit $4 offset $5`, query, primary, secondary, limit, offset, canonicalID, registry)
+		where entity.id=any($1::bigint[]) and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "tag")+`
+ order by array_position($1::bigint[],entity.id)`, indexed.IDs, primary, secondary)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read tags")
+		writeSearchError(w, r, "failed to read tags")
 		return
 	}
 	defer rows.Close()
@@ -478,7 +478,7 @@ func (s *Server) catalogTags(w http.ResponseWriter, r *http.Request) {
 		var revisionID sql.NullString
 		var count int
 		if err = rows.Scan(&entityID, &publicID, &registry, &canonicalID, &defaultLocale, &revisionID, &count, &contentLocale, &name, &names); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode tags")
+			writeSearchError(w, r, "failed to decode tags")
 			return
 		}
 		if resolvedLocale, resolvedName := catalogResolvedName(names, primary, secondary, defaultLocale); resolvedName != "" {
@@ -491,19 +491,19 @@ func (s *Server) catalogTags(w http.ResponseWriter, r *http.Request) {
 			"locale": contentLocale, "name": name, "names": json.RawMessage(names)})
 	}
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read tags")
+		writeSearchError(w, r, "failed to read tags")
 		return
 	}
 	rows.Close()
 	previews, err := s.catalogTagPreviewRows(r.Context(), previewTagIDs, previewFallback, primary, secondary)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read tag previews")
+		writeSearchError(w, r, "failed to read tag previews")
 		return
 	}
 	for index, item := range items {
 		item["previews"] = previews[previewTagIDs[index]]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
+	writeCatalogSearchPage(w, items, indexed, limit, offset)
 }
 
 const catalogTagPreviewLimit = 8
@@ -516,7 +516,7 @@ func (s *Server) catalogTagPreviewRows(ctx context.Context, tagIDs []int64, allo
 	rows, err := s.db.Query(ctx, `with selected_members as (
 		select member.tag_id,member.resource_id,member.ordinal,
 		 row_number() over(partition by member.tag_id order by member.ordinal,member.resource_id) preview_rank
-		from catalog_tag_members member where member.tag_id=any($1::bigint[])
+		from catalog_tag_members member join catalog_entities visible on visible.id=member.resource_id where member.tag_id=any($1::bigint[]) and `+visibleResourceSQL("visible")+`
 	)
 	select member.tag_id,entity.id,entity.public_id,resource.kind_code,resource.canonical_id,resource.namespace,coalesce(imported.registry,''),member.ordinal,
 	 entity.default_locale,(select public_id from oss_files where id=definition.icon_file_id),coalesce(imported.revision_id,''),coalesce(imported.icon_path,''),coalesce(imported.mod_site_id,''),
@@ -528,9 +528,9 @@ func (s *Server) catalogTagPreviewRows(ctx context.Context, tagIDs []int64, allo
 	left join lateral (select snapshot.registry,snapshot.names,snapshot.revision_id,snapshot.icon_path,mod.slug mod_site_id
 	 from resource_import_snapshots snapshot join catalog_import_revisions revision on revision.id=snapshot.revision_id
 	 join mods mod on mod.id=revision.mod_id where snapshot.resource_id=resource.entity_id
-	 and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')
+	 and `+publicImportRevisionSQL+`
 	 order by (snapshot.icon_path<>'') desc,coalesce(revision.activated_at,revision.created_at) desc limit 1) imported on true
-	where member.preview_rank<=$2 and `+publicCatalogEntitySQL("entity", "resource")+` order by member.tag_id,member.ordinal`, tagIDs, catalogTagPreviewLimit)
+	where member.preview_rank<=$2 order by member.tag_id,member.ordinal,member.resource_id`, tagIDs, catalogTagPreviewLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -549,11 +549,11 @@ func (s *Server) catalogTagPreviewRows(ctx context.Context, tagIDs []int64, allo
 	rows, err = s.db.Query(ctx, `with selected as (
 		select snapshot.tag_id,snapshot.id,snapshot.revision_id
 		from tag_import_snapshots snapshot join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		where snapshot.tag_id=any($1::bigint[]) and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')
+		where snapshot.tag_id=any($1::bigint[]) and `+publicImportRevisionSQL+`
 	), selected_members as (
 		select distinct on(selected.tag_id,member.resource_id) selected.tag_id,selected.revision_id,member.resource_id,member.ordinal
-		from selected join tag_import_members member on member.tag_snapshot_id=selected.id
-		order by selected.tag_id,member.resource_id,member.ordinal
+		from selected join tag_import_members member on member.tag_snapshot_id=selected.id join catalog_entities visible on visible.id=member.resource_id where `+visibleResourceSQL("visible")+`
+ order by selected.tag_id,member.resource_id,member.ordinal,selected.revision_id
 	), ranked_members as (
 		select selected_members.*,row_number() over(partition by tag_id order by ordinal,resource_id) preview_rank from selected_members
 	)
@@ -565,13 +565,11 @@ func (s *Server) catalogTagPreviewRows(ctx context.Context, tagIDs []int64, allo
 	join catalog_entities entity on entity.id=resource.entity_id
 	left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
 	left join lateral (select snapshot.registry,snapshot.names,snapshot.revision_id,snapshot.icon_path from resource_import_snapshots snapshot
-	 join catalog_import_revisions source_revision on source_revision.id=snapshot.revision_id
-	 join mods source_mod on source_mod.id=source_revision.mod_id and source_mod.review_status='approved'
-	 where source_revision.is_active and source_revision.status in ('ready','partial') and snapshot.resource_id=resource.entity_id order by (snapshot.revision_id=member.revision_id) desc,
+	 join catalog_import_revisions revision on revision.id=snapshot.revision_id where `+publicImportRevisionSQL+` and snapshot.resource_id=resource.entity_id order by (snapshot.revision_id=member.revision_id) desc,
 	 (snapshot.icon_path<>'') desc,snapshot.created_at desc limit 1) imported on true
 	left join catalog_import_revisions revision on revision.id=imported.revision_id
 	left join mods mod on mod.id=revision.mod_id
-	where member.preview_rank<=$2 and `+publicCatalogEntitySQL("entity", "resource")+` order by member.tag_id,member.ordinal`, fallbackIDs, catalogTagPreviewLimit)
+	where member.preview_rank<=$2 order by member.tag_id,member.ordinal,member.resource_id`, fallbackIDs, catalogTagPreviewLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +654,13 @@ func (s *Server) catalogTagDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		primary, secondary := s.catalogRequestedLocales(r)
-		members, readErr := s.catalogTagMemberRows(r.Context(), entity.ID, primary, secondary, entity.PublishedRevisionID == nil)
+		limit, ok := parsePageLimit(r.URL.Query().Get("limit"), 50, 100)
+		cursor, cursorErr := catalogPageKey(r, "tag", entity.PublicID, entity.PublishedRevisionID, limit)
+		if !ok || cursorErr != nil {
+			writeError(w, 400, "invalid tag pagination")
+			return
+		}
+		page, readErr := s.tagMembersPage(r.Context(), entity.ID, primary, secondary, entity.PublishedRevisionID == nil, cursor, limit)
 		localizations, localeErr := s.catalogLocalizationRows(r.Context(), entity.ID)
 		if readErr != nil || localeErr != nil {
 			logCatalogEditorReadFailure("tag members/localizations", errors.Join(readErr, localeErr))
@@ -682,7 +686,7 @@ func (s *Server) catalogTagDetail(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"publicId": entity.PublicID, "registry": registry, "canonicalId": canonicalID,
 			"defaultLocale": defaultLocale, "publishedRevisionId": publishedRevisionPublicID,
 			"reviewStatus": reviewStatus, "localizations": localizations,
-			"memberCount": len(members), "members": members})
+			"memberCount": page.count, "members": page.items, "limit": limit, "hasMore": page.next != "", "nextCursor": page.next})
 	case http.MethodPut:
 		var edit catalogTagEdit
 		if decodeJSON(r, &edit) != nil {
@@ -776,7 +780,7 @@ func (s *Server) catalogRecipeTypeDetail(w http.ResponseWriter, r *http.Request)
 		from recipe_types type left join recipe_type_definitions definition on definition.recipe_type_id=type.entity_id
 		left join lateral (select snapshot.title_names from recipe_type_import_snapshots snapshot
 		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		 where snapshot.recipe_type_id=type.entity_id and revision.is_active and revision.status in ('ready','partial') and exists(select 1 from mods public_source where public_source.id=revision.mod_id and public_source.review_status='approved')
+		 where snapshot.recipe_type_id=type.entity_id and `+publicImportRevisionSQL+`
 		 order by coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc limit 1) imported on true
 		where type.entity_id=$1`, entity.ID).
 		Scan(&canonicalID, &definition, &importedNames); errors.Is(err, pgx.ErrNoRows) {
@@ -790,7 +794,7 @@ func (s *Server) catalogRecipeTypeDetail(w http.ResponseWriter, r *http.Request)
 	}
 	var templateCount, recipeCount int
 	if err = s.db.QueryRow(r.Context(), `select count(*)::int from recipe_layout_templates template join catalog_entities entity on entity.id=template.entity_id
-		where template.recipe_type_id=$1 and entity.status='active' and `+publicCatalogEntitySQL("entity", "recipe_template")+``, entity.ID).Scan(&templateCount); err != nil {
+		where template.recipe_type_id=$1 and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "recipe_template")+``, entity.ID).Scan(&templateCount); err != nil {
 		logCatalogEditorReadFailure("recipe type template count", err)
 		writeError(w, http.StatusInternalServerError, "failed to count recipe templates")
 		return
@@ -868,15 +872,15 @@ func (s *Server) catalogRecipeTemplates(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	rows, err := s.db.Query(r.Context(), `select entity.public_id,template.template_key,template.canvas_width,template.canvas_height,
-		template.image_scale,(select public_id from oss_files where id=template.background_file_id),
+		template.image_scale,(select public_id from oss_files where id=template.background_file_id and status='active' and scan_status in ('clean','trusted_generated')),
 		(select revision.public_id from content_revisions revision where revision.id=entity.published_revision_id),
 		(select count(*)::int from recipe_template_slots slot where slot.template_id=template.entity_id),
 		coalesce(import_snapshot.id,''),coalesce(import_snapshot.revision_id,''),coalesce(import_snapshot.background_path,''),
 		coalesce(import_snapshot.background_contains_ingredients,false),coalesce(import_snapshot.coordinate_space,''),
 		coalesce(import_snapshot.image_pixels,'{}'::jsonb),coalesce(import_snapshot.content_rect,'{}'::jsonb)
 		from recipe_layout_templates template join catalog_entities entity on entity.id=template.entity_id
-		left join recipe_template_import_snapshots import_snapshot on import_snapshot.id=template.import_snapshot_id and exists(select 1 from catalog_import_revisions source_revision join mods source_mod on source_mod.id=source_revision.mod_id where source_revision.id=import_snapshot.revision_id and source_revision.is_active and source_revision.status in ('ready','partial') and source_mod.review_status='approved')
-		where template.recipe_type_id=$1 and entity.status='active' and `+publicCatalogEntitySQL("entity", "recipe_template")+`
+		left join recipe_template_import_snapshots import_snapshot on import_snapshot.id=template.import_snapshot_id and template.background_file_id is null and exists(select from catalog_import_revisions revision where revision.id=import_snapshot.revision_id and `+publicImportRevisionSQL+`)
+		where template.recipe_type_id=$1 and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "recipe_template")+`
 		order by template.template_key`, typeEntity.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read templates")
@@ -897,27 +901,7 @@ func (s *Server) catalogRecipeTemplates(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusInternalServerError, "failed to decode templates")
 			return
 		}
-		backgroundURL := ""
-		if backgroundID.Valid || importSnapshotID != "" {
-			backgroundURL = "/api/v1/recipe-templates/" + publicID + "/background"
-		}
-		source := "manual"
-		backgroundSource := "none"
-		var importMetadata any
-		if backgroundID.Valid {
-			backgroundSource = "upload"
-		}
-		if importSnapshotID != "" {
-			if !revisionID.Valid {
-				source = "import"
-			}
-			if !backgroundID.Valid {
-				backgroundSource = "import"
-			}
-			importMetadata = map[string]any{"snapshotId": importSnapshotID, "revisionId": importRevisionID,
-				"backgroundPath": backgroundPath, "backgroundContainsIngredients": backgroundContainsIngredients,
-				"coordinateSpace": coordinateSpace, "imagePixels": json.RawMessage(imagePixels), "contentRect": json.RawMessage(contentRect)}
-		}
+		backgroundURL, backgroundSource, source, importMetadata := projectTemplateBackground(publicID, revisionID.Valid, backgroundID.Valid, templateBackground{importSnapshotID, importRevisionID, backgroundPath, backgroundContainsIngredients, coordinateSpace, imagePixels, contentRect})
 		items = append(items, map[string]any{"publicId": publicID, "templateKey": key, "canvas": map[string]any{"width": width, "height": height, "imageScale": scale},
 			"backgroundFileId": nullableCatalogString(backgroundID), "backgroundUrl": backgroundURL, "backgroundSource": backgroundSource,
 			"publishedRevisionId": nullableCatalogString(revisionID), "slotCount": count, "source": source, "importMetadata": importMetadata})
@@ -1012,12 +996,12 @@ func (s *Server) catalogRecipeTemplateDetail(w http.ResponseWriter, r *http.Requ
 	var backgroundID sql.NullString
 	var definition, imagePixels, contentRect []byte
 	if err = s.db.QueryRow(r.Context(), `select type_entity.public_id,template.template_key,template.canvas_width,template.canvas_height,
-		template.image_scale,(select public_id from oss_files where id=template.background_file_id),template.definition,coalesce(import_snapshot.id,''),
+		template.image_scale,(select public_id from oss_files where id=template.background_file_id and status='active' and scan_status in ('clean','trusted_generated')),template.definition,coalesce(import_snapshot.id,''),
 		coalesce(import_snapshot.revision_id,''),coalesce(import_snapshot.background_path,''),
 		coalesce(import_snapshot.background_contains_ingredients,false),coalesce(import_snapshot.coordinate_space,''),
 		coalesce(import_snapshot.image_pixels,'{}'::jsonb),coalesce(import_snapshot.content_rect,'{}'::jsonb)
 		from recipe_layout_templates template join catalog_entities type_entity on type_entity.id=template.recipe_type_id
-		left join recipe_template_import_snapshots import_snapshot on import_snapshot.id=template.import_snapshot_id and exists(select 1 from catalog_import_revisions source_revision join mods source_mod on source_mod.id=source_revision.mod_id where source_revision.id=import_snapshot.revision_id and source_revision.is_active and source_revision.status in ('ready','partial') and source_mod.review_status='approved')
+		left join recipe_template_import_snapshots import_snapshot on import_snapshot.id=template.import_snapshot_id and template.background_file_id is null and exists(select from catalog_import_revisions revision where revision.id=import_snapshot.revision_id and `+publicImportRevisionSQL+`)
 		where template.entity_id=$1`, entity.ID).
 		Scan(&typePublicID, &key, &width, &height, &scale, &backgroundID, &definition, &importSnapshotID,
 			&importRevisionID, &backgroundPath, &backgroundContainsIngredients, &coordinateSpace, &imagePixels, &contentRect); errors.Is(err, pgx.ErrNoRows) {
@@ -1045,27 +1029,7 @@ func (s *Server) catalogRecipeTemplateDetail(w http.ResponseWriter, r *http.Requ
 	if entity.PublishedRevisionID == nil && len(localizations) == 0 {
 		localizations, defaultLocale = catalogImportedEditorLocalizations(nil, defaultLocale, key)
 	}
-	backgroundURL := ""
-	if backgroundID.Valid || importSnapshotID != "" {
-		backgroundURL = "/api/v1/recipe-templates/" + entity.PublicID + "/background"
-	}
-	source := "manual"
-	backgroundSource := "none"
-	var importMetadata any
-	if backgroundID.Valid {
-		backgroundSource = "upload"
-	}
-	if importSnapshotID != "" {
-		if entity.PublishedRevisionID == nil {
-			source = "import"
-		}
-		if !backgroundID.Valid {
-			backgroundSource = "import"
-		}
-		importMetadata = map[string]any{"snapshotId": importSnapshotID, "revisionId": importRevisionID,
-			"backgroundPath": backgroundPath, "backgroundContainsIngredients": backgroundContainsIngredients,
-			"coordinateSpace": coordinateSpace, "imagePixels": json.RawMessage(imagePixels), "contentRect": json.RawMessage(contentRect)}
-	}
+	backgroundURL, backgroundSource, source, importMetadata := projectTemplateBackground(entity.PublicID, entity.PublishedRevisionID != nil, backgroundID.Valid, templateBackground{importSnapshotID, importRevisionID, backgroundPath, backgroundContainsIngredients, coordinateSpace, imagePixels, contentRect})
 	publishedRevisionPublicID, revisionErr := revisionPublicIDValue(r.Context(), s.db, entity.PublishedRevisionID)
 	if revisionErr != nil {
 		logCatalogEditorReadFailure("recipe template published revision", revisionErr)
@@ -1083,4 +1047,34 @@ func (s *Server) catalogRecipeTemplateDetail(w http.ResponseWriter, r *http.Requ
 		"backgroundUrl": backgroundURL, "backgroundSource": backgroundSource, "definition": json.RawMessage(definition), "slots": slots, "defaultLocale": defaultLocale,
 		"localizations": localizations, "publishedRevisionId": publishedRevisionPublicID,
 		"reviewStatus": reviewStatus, "source": source, "importMetadata": importMetadata})
+}
+
+type templateBackground struct {
+	SnapshotID string          `json:"snapshotId"`
+	RevisionID string          `json:"revisionId"`
+	Path       string          `json:"backgroundPath"`
+	Contains   bool            `json:"backgroundContainsIngredients"`
+	Space      string          `json:"coordinateSpace"`
+	Pixels     json.RawMessage `json:"imagePixels"`
+	Content    json.RawMessage `json:"contentRect"`
+}
+
+func projectTemplateBackground(publicID string, published, uploaded bool, imported templateBackground) (url, background, source string, metadata any) {
+	source, background = "manual", "none"
+	if imported.SnapshotID != "" {
+		metadata = imported
+		if !published {
+			source = "import"
+		}
+		if imported.Path != "" {
+			background = "import"
+		}
+	}
+	if uploaded {
+		background = "upload"
+	}
+	if background != "none" {
+		url = "/api/v1/recipe-templates/" + publicID + "/background"
+	}
+	return
 }

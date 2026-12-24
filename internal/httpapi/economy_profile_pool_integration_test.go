@@ -42,7 +42,7 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 	if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash) values('pool-economy-user','pool@example.invalid','test') returning id,public_id`).Scan(&user, &userPublicID); err != nil {
 		t.Fatal(err)
 	}
-	grantTEST044Permissions(t, ctx, pool, user, "user.avatar.update", "shop.oct02", "project.edit.poolmod01")
+	grantTEST044Permissions(t, ctx, pool, user, "user.avatar.update", "shop.oct02", "shop.purchase", "shop.use", "project.edit.poolmod01")
 	if err = pool.QueryRow(ctx, `select id from currencies where code='diamond'`).Scan(&currency); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,14 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	claims := security.Claims{Subject: user, PublicSubject: userPublicID, PermissionRules: rules}
+	claims, err := security.NewClaims(userPublicID, "pool-economy-user", "pool@example.invalid", 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims.Subject, claims.PermissionRules = user, rules
+	if _, err = pool.Exec(ctx, `insert into auth_sessions(session_hash,user_id,auth_version,expires_at) values($1,$2,1,now()+interval '1 hour')`, security.SessionFingerprint(claims.SessionID), user); err != nil {
+		t.Fatal(err)
+	}
 	invoke := func(t *testing.T, handler http.HandlerFunc, body string) {
 		t.Helper()
 		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -84,7 +91,7 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 	for _, item := range []string{"oct02-background", "oct02-boost"} {
 		t.Run(item, func(t *testing.T) {
 			invoke(t, server.purchaseShopItem, fmt.Sprintf(`{"idempotencyKey":%q,"itemCode":%q,"quantity":1}`, item, item))
-			invoke(t, server.useShopItem, fmt.Sprintf(`{"itemCode":%q,"fileId":%q,"targetType":"mod","targetId":"poolmod01"}`, item, filePublicID))
+			invoke(t, server.useShopItem, fmt.Sprintf(`{"idempotencyKey":"use-%s","itemCode":%q,"fileId":%q,"targetType":"mod","targetId":"poolmod01"}`, item, item, filePublicID))
 		})
 	}
 	t.Run("shop_list", func(t *testing.T) {
@@ -102,7 +109,14 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx)
-		if err = server.tombstoneOSSFileTx(callCtx, tx, fileID, "test legacy"); err != nil || callCtx.Err() != nil {
+		// Never guess a legacy object's storage location from current credentials.
+		if err = server.tombstoneOSSFileTx(callCtx, tx, fileID, "test legacy"); err != errOSSDeletionTargetIncomplete {
+			t.Fatalf("ambiguous legacy location: %v", err)
+		}
+		if _, err = tx.Exec(callCtx, `update oss_files set endpoint='https://storage.invalid',region='cn-hangzhou' where id=$1`, fileID); err != nil {
+			t.Fatal(err)
+		}
+		if err = server.tombstoneOSSFileTx(callCtx, tx, fileID, "known location"); err != nil || callCtx.Err() != nil {
 			t.Fatalf("single-connection tombstone: %v/%v", err, callCtx.Err())
 		}
 	})

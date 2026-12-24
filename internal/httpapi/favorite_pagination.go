@@ -255,14 +255,17 @@ func favoriteCollectionPageSQL(request favoriteCollectionPageRequest) (string, [
 
 func favoriteItemPageSQL(request favoriteItemPageRequest) (string, []any) {
 	arguments := []any{request.OwnerID, request.IncludePrivate, request.ViewerID, request.Moderator, request.CollectionPublicID}
+	const parent = `with parent as materialized (
+        select collection.id from favorite_collections collection
+        where collection.user_id=$1 and ($2 or collection.is_public) and collection.public_id=$5
+    ) `
 	query := `select item.id,item.created_at,item.entity_type,route.public_id,
 		coalesce(mods.primary_name,''),coalesce(mods.secondary_name,''),coalesce(mods.icon_url,''),coalesce(mods.slug,''),
 		coalesce(modpack.primary_name,''),coalesce(modpack.secondary_name,''),coalesce(modpack.icon_url,''),coalesce(modpack.slug,''),
-		coalesce(blueprint.title,''),coalesce(blueprint.public_id,''),case when blueprint.cover_object_key<>'' then blueprint.updated_at end
+		coalesce(blueprint.title,''),coalesce(blueprint.public_id,''),(select public_id from oss_files where id=blueprint.cover_file_id)
 		from favorite_collection_items item
 		` + favoriteTargetJoinsSQL + `
-		where item.collection_id=(select collection.id from favorite_collections collection
-			where collection.user_id=$1 and ($2 or collection.is_public) and collection.public_id=$5)
+		where item.collection_id=(select id from parent)
 		  and ` + favoriteTargetVisibilitySQL("$3", "$4")
 	if request.Cursor != nil {
 		arguments = append(arguments, request.Cursor.CreatedAt, request.Cursor.ID)
@@ -271,7 +274,12 @@ func favoriteItemPageSQL(request favoriteItemPageRequest) (string, []any) {
 	}
 	arguments = append(arguments, request.Limit+1)
 	query += fmt.Sprintf(` order by item.created_at desc,item.id desc limit $%d`, len(arguments))
-	return query, arguments
+	if request.IncludePrivate {
+		// No marker can coexist with an actual page. Item IDs are positive.
+		query = `select 0::bigint,now(),'','','','','','','','','','','','',null
+        where not exists(select 1 from parent) union all (` + query + `)`
+	}
+	return parent + query, arguments
 }
 
 func favoriteCollectionNextCursor(request favoriteCollectionPageRequest, row favoriteCollectionPageRow) string {
@@ -299,7 +307,7 @@ func scanFavoriteItemPageRow(scanner favoriteRowScanner) (favoriteItemPageRow, e
 	err := scanner.Scan(&row.ID, &row.CreatedAt, &row.Item.entityType, &row.Item.entityPublicID,
 		&row.Item.primaryName, &row.Item.secondaryName, &row.Item.iconURL, &row.Item.slug,
 		&row.Item.modpackPrimaryName, &row.Item.modpackSecondaryName, &row.Item.modpackIconURL, &row.Item.modpackSlug,
-		&row.Item.title, &row.Item.publicID, &row.Item.blueprintCoverAt)
+		&row.Item.title, &row.Item.publicID, &row.Item.blueprintCoverVersion)
 	return row, err
 }
 
@@ -434,6 +442,9 @@ func normalizeFavoriteMembershipDeltaRequest(request favoriteMembershipDeltaRequ
 	remove, err := normalizeFavoriteCollectionIDs(request.RemoveCollectionIDs, true)
 	if err != nil {
 		return favoriteMembershipDeltaRequest{}, err
+	}
+	if len(add)+len(remove) == 0 {
+		return favoriteMembershipDeltaRequest{}, errors.New("at least one favorite change is required")
 	}
 	if len(add)+len(remove) > maximumFavoritePageLimit {
 		return favoriteMembershipDeltaRequest{}, errors.New("favorite membership update is too large")

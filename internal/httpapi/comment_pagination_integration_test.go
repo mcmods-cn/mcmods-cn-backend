@@ -23,7 +23,9 @@ func TestCommentKeysetPagesAndCounterFactsAtMillionRowScaleIntegration(t *testin
 			id bigint primary key,public_id text not null,user_id bigint not null,comment_id bigint not null,status text not null,
 			muted_until timestamptz,muted_forever boolean not null,unread_count integer not null,
 			watched_reply_count integer not null,created_at timestamptz not null,last_activity_at timestamptz not null);
-		create temporary table comment_target_counts(
+		create temporary table comment_watch_replies(watch_id bigint,comment_id bigint,read_at timestamptz,primary key(watch_id,comment_id));
+ create index test_watch_unread_replies on comment_watch_replies(watch_id,comment_id) where read_at is null;
+ create temporary table comment_target_counts(
 			target_type text not null,target_id bigint not null,target_version_key bigint not null,visible_count bigint not null,
 			primary key(target_type,target_id,target_version_key));
 		create temporary table comment_target_author_counts(
@@ -57,6 +59,7 @@ func TestCommentKeysetPagesAndCounterFactsAtMillionRowScaleIntegration(t *testin
 		insert into comment_target_counts values('mod',42,0,1100000);
 		insert into comment_target_author_counts values('mod',42,0,2,110000);
 		insert into user_blocks values(7,2);
+        insert into user_blocks select n,2 from generate_series(100,100099) n;
 		create index test_comments_latest on comments(target_type,target_id,coalesce(target_version_id,0),
 			(pinned_at is not null) desc,pinned_at desc,created_at desc,id desc)
 			where parent_id is null and status in ('published','deleted');
@@ -74,7 +77,8 @@ func TestCommentKeysetPagesAndCounterFactsAtMillionRowScaleIntegration(t *testin
 		create index test_watches_activity on comment_watches(user_id,last_activity_at desc,id desc) where status='active';
 		create index test_watches_created on comment_watches(user_id,created_at desc,id desc) where status='active';
 		create index test_watches_unread on comment_watches(user_id,unread_count desc,last_activity_at desc,id desc) where status='active';
-		analyze comments;analyze comment_watches;analyze user_blocks`); err != nil {
+		insert into comment_watch_replies select id,comment_id,null from comment_watches where unread_count>0;
+ analyze comment_watch_replies;analyze comments;analyze comment_watches;analyze user_blocks`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -95,14 +99,14 @@ func TestCommentKeysetPagesAndCounterFactsAtMillionRowScaleIntegration(t *testin
 			cursor.Version = commentPageCursorVersion
 			cursor.Scope = commentRootCursorScope(target, 0)
 			cursor.Sort = test.sort
-			query, args := buildCommentRootPageQuery(target, 0, 20, test.sort, &cursor)
+			query, args := buildCommentRootPageQuery(target, 0, 20, test.sort, &cursor, false)
 			assertCommentPageUsesBoundedIndexPlan(t, ctx, pool, query, args...)
 			if count := countCommentPageRows(t, ctx, pool, query, args...); count == 0 || count > 21 {
 				t.Fatalf("page rows=%d want 1..21", count)
 			}
 		})
 	}
-	firstQuery, firstArgs := buildCommentRootPageQuery(target, 0, 20, "latest", nil)
+	firstQuery, firstArgs := buildCommentRootPageQuery(target, 0, 20, "latest", nil, false)
 	firstPage := readCommentRootPageRows(t, ctx, pool, firstQuery, firstArgs...)
 	if len(firstPage) != 21 {
 		t.Fatalf("first latest page rows=%d want 21", len(firstPage))
@@ -113,7 +117,7 @@ func TestCommentKeysetPagesAndCounterFactsAtMillionRowScaleIntegration(t *testin
 		t.Fatal(err)
 	}
 	stableCursor := &commentRootPageCursor{CreatedAt: anchor.createdAt, HotScore: anchor.hotScore, DescendantCount: anchor.descendantCount, ID: anchor.id}
-	secondQuery, secondArgs := buildCommentRootPageQuery(target, 0, 20, "latest", stableCursor)
+	secondQuery, secondArgs := buildCommentRootPageQuery(target, 0, 20, "latest", stableCursor, false)
 	secondPage := readCommentRootPageRows(t, ctx, pool, secondQuery, secondArgs...)
 	seen := make(map[int64]struct{}, 20)
 	for _, row := range firstPage[:20] {

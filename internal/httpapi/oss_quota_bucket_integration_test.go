@@ -189,13 +189,13 @@ func TestOSSQuotaReservationSettlementTriggersAndRebuildIntegration(t *testing.T
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `update oss_user_daily_quota_usage set active_source_bytes=999,active_stored_bytes=999
-		where user_id=$1 and usage_date=current_date`, userID); err != nil {
+		where user_id=$1 and usage_date=(current_timestamp at time zone 'UTC')::date`, userID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `select pg_temp.rebuild_oss_user_quota_usage($1::bigint)`, userID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `select pg_temp.rebuild_oss_user_daily_quota_usage($1::bigint,current_date)`, userID); err != nil {
+	if _, err = pool.Exec(ctx, `select pg_temp.rebuild_oss_user_daily_quota_usage($1::bigint,(current_timestamp at time zone 'UTC')::date)`, userID); err != nil {
 		t.Fatal(err)
 	}
 	assertOSSQuotaCounters(t, ctx, pool, userID, 250, 200, 0, 0)
@@ -231,7 +231,7 @@ func TestOSSQuotaReadsIgnoreMillionFileHistoryIntegration(t *testing.T) {
 			reserved_source_bytes bigint,reserved_stored_bytes bigint,primary key(user_id,usage_date));
 		insert into oss_files select value from generate_series(1,1000000) value;
 		insert into oss_user_quota_usage values(42,700,500,30,20);
-		insert into oss_user_daily_quota_usage values(42,current_date,300,200,30,20)`); err != nil {
+		insert into oss_user_daily_quota_usage values(42,(current_timestamp at time zone 'UTC')::date,300,200,30,20)`); err != nil {
 		t.Fatal(err)
 	}
 	started := time.Now()
@@ -269,7 +269,7 @@ func assertOSSQuotaCounters(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 	}
 	var dailySource, dailyStored, dailyReservedSource, dailyReservedStored int64
 	if err := pool.QueryRow(ctx, `select active_source_bytes,active_stored_bytes,reserved_source_bytes,reserved_stored_bytes
-		from oss_user_daily_quota_usage where user_id=$1 and usage_date=current_date`, userID).Scan(
+		from oss_user_daily_quota_usage where user_id=$1 and usage_date=(current_timestamp at time zone 'UTC')::date`, userID).Scan(
 		&dailySource, &dailyStored, &dailyReservedSource, &dailyReservedStored,
 	); err != nil {
 		t.Fatal(err)

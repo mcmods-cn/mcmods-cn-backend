@@ -105,7 +105,21 @@ func TestTEST031ProgressionRewardsRolesVersionsAndFailureReplayIntegration(t *te
 		t.Fatal("successful progression commit retained a stale permission-version cache entry")
 	}
 
-	cache.Set(ctx, concurrentCacheKey, []byte("stale-again"), time.Minute)
+	stable, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := syncTrackRole(ctx, stable, concurrentUserID, trackCode, 2); err != nil || changed {
+		stable.Rollback(ctx)
+		t.Fatal("replaced unchanged role", changed, err)
+	}
+	if err = stable.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if version := test031PermissionVersion(t, ctx, pool, concurrentUserID); version != concurrentVersion+1 {
+		t.Fatal("no-op role sync wrote permissions", version)
+	}
+	cache.Set(ctx, concurrentCacheKey, []byte("current-version"), time.Minute)
 	if _, exists := cache.Get(ctx, concurrentCacheKey); !exists {
 		t.Fatal("could not re-prime TEST031 permission-version cache")
 	}
@@ -117,8 +131,8 @@ func TestTEST031ProgressionRewardsRolesVersionsAndFailureReplayIntegration(t *te
 	if version := test031PermissionVersion(t, ctx, pool, concurrentUserID); version != concurrentVersion+1 {
 		t.Fatalf("completed replay changed permission version to %d", version)
 	}
-	if _, exists := cache.Get(ctx, concurrentCacheKey); exists {
-		t.Fatal("completed replay did not invalidate its activity user's version cache")
+	if value, exists := cache.Get(ctx, concurrentCacheKey); !exists || string(value) != "current-version" {
+		t.Fatal("completed replay invalidated an unchanged permission version")
 	}
 
 	if _, err := pool.Exec(ctx, `update task_definitions set status='disabled' where id=$1`, concurrentTaskID); err != nil {
@@ -323,4 +337,41 @@ func newTEST031IsolatedDatabase(t *testing.T, ctx context.Context) *pgxpool.Pool
 		t.Fatal(err)
 	}
 	return pool
+}
+
+func TestWave7RewardCapacityAndRetryIntegration(t *testing.T) {
+	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
+		t.Skip("requires isolated PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	pool := newTEST031IsolatedDatabase(t, ctx)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var uid int64
+	if err = tx.QueryRow(ctx, `insert into users(username,email,password_hash) values('reward_test','wallet@example.invalid','unused') returning id`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `insert into user_currency_balances(user_id,currency_id,balance) select $1,id,99999999999999 from currencies where code='diamond'`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `insert into user_experience(user_id,experience,level) values($1,9223372036854775805,0)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = grantCurrency(ctx, tx, uid, "diamond", 30, "task_reward", "task", "123:period"); err != nil {
+			t.Fatal(err)
+		}
+		if err = (&Service{}).grantExperience(ctx, tx, uid, 30, "task_reward", "123:period", map[int64]bool{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pending, paid, exp int64
+	if err = tx.QueryRow(ctx, `select (select sum(remaining) from currency_reward_claims where user_id=$1),
+    (select sum(amount_delta) from currency_transactions where user_id=$1),(select sum(amount) from pending_experience_rewards where user_id=$1)`, uid).Scan(&pending, &paid, &exp); err != nil || pending != 29 || paid != 1 || exp != 30 {
+		t.Fatal(pending, paid, exp, err)
+	}
 }

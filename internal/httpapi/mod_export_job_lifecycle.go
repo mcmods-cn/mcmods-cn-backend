@@ -72,7 +72,7 @@ func (s *Server) startModExportHeartbeat(parent context.Context, jobID, runToken
 
 func (s *Server) updateModExportJob(ctx context.Context, jobID, runToken, status string, progress int, stage string) error {
 	return s.runCatalogImportStagingTransaction(ctx, jobID, runToken, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `update catalog_import_jobs set status=$2,progress=$3,current_stage=$4,heartbeat_at=clock_timestamp(),updated_at=now() where id=$1`, jobID, status, progress, stage)
+		_, err := tx.Exec(ctx, `update catalog_import_jobs set status=$2,progress=greatest(progress,$3),current_stage=case when progress<=$3 then $4 else current_stage end,heartbeat_at=clock_timestamp(),updated_at=now() where id=$1`, jobID, status, progress, stage)
 		return err
 	})
 }
@@ -178,6 +178,29 @@ func (s *Server) recoverStaleModExportJobs(ctx context.Context) error {
 }
 
 func (s *Server) recoverStaleModExportJobsTx(ctx context.Context, tx pgx.Tx) (int, error) {
+	rows, err := tx.Query(ctx, `with expired as (select id from catalog_import_jobs where status='confirmation_required' and confirmation_expires_at<=now()
+ order by confirmation_expires_at,id limit 64 for update skip locked)
+ update catalog_import_jobs j set status='failed',current_stage='confirmation_expired',error_code='modid_confirmation_expired',
+ modid_confirmation_required=false,finished_at=now(),updated_at=now() from expired e where j.id=e.id returning j.id`)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		if src := takeCatalogSource(id); src != nil {
+			src.close()
+		}
+	}
+	if _, err := tx.Exec(ctx, `with stale as (
+ select r.id from catalog_import_revisions r join catalog_import_jobs j on j.id=r.job_id
+ where r.status='staging' and not r.is_active and (j.status not in ('validating','importing') or j.run_token<>r.import_run_token)
+ order by r.id limit 32 for update of j,r skip locked)
+ delete from catalog_import_revisions r using stale where stale.id=r.id`); err != nil {
+		return 0, err
+	}
 	return s.visitStaleAttempts(ctx, tx, true)
 }
 
@@ -257,15 +280,33 @@ func (s *Server) resetModExportJobForRetryWithRequest(ctx context.Context, jobID
 }
 
 func resetModExportJobForRetryTx(ctx context.Context, tx pgx.Tx, jobID string, modID, actorID int64) (bool, error) {
+	var available bool
+	err := tx.QueryRow(ctx, `select f.status='active' from catalog_import_jobs j join catalog_import_packages p on p.id=j.package_id join oss_files f on f.id=p.archive_file_id where j.id=$1 and j.mod_id=$2 and j.created_by=$3 for update of f`, jobID, modID, actorID).Scan(&available)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !available {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var oldToken string
+	if err := tx.QueryRow(ctx, `select run_token from catalog_import_jobs where id=$1 and mod_id=$2 and created_by=$3 for update`, jobID, modID, actorID).Scan(&oldToken); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
 	tag, err := tx.Exec(ctx, `
-		update catalog_import_jobs
-		set status='queued',progress=0,current_stage='recovery',error_code='',error_detail='{}'::jsonb,
+ update catalog_import_jobs
+ set confirmation_expires_at=null,modid_confirmation_required=false,status='queued',progress=0,current_stage='recovery' ,error_code='',error_detail='{}'::jsonb,
 			started_at=null,finished_at=null,heartbeat_at=null,run_token='',updated_at=now()
 		where id=$1 and mod_id=$2 and created_by=$3 and right(error_code,18)<>'_reupload_required' and (
-			status in ('failed','cancelled') or
+			status in ('failed','cancelled') or (status='confirmation_required' and confirmation_expires_at<=now()) or
 			(status in ('validating','importing') and coalesce(heartbeat_at,updated_at) < now() - $4::interval)
 		)`, jobID, modID, actorID, pgInterval(modExportStaleAfter))
 	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	if err = deleteCatalogImportStagingTx(ctx, tx, jobID, oldToken); err != nil {
 		return false, err
 	}
 	if err = enqueueModExportAttemptTx(ctx, tx, jobID, "mod.catalog_import.retried"); err != nil {

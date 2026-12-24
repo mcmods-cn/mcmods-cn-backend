@@ -33,7 +33,12 @@ func TestOCT02AggregatedNotificationInvalidatesTranslationsIntegration(t *testin
 	}
 	for _, action := range []string{"follow", "comment_watch"} {
 		t.Run(action, func(t *testing.T) {
-			event := notificationEvent{Action: action, RecipientID: recipient, ActorID: firstActor, Title: "first source", Body: "first body", SourceLocale: "zh-CN", Data: map[string]any{"watchId": "watch-synthetic", "replyCount": 1}}
+			event := notificationEvent{Action: action, RecipientID: recipient, ActorID: firstActor, Title: "first source", Body: "first body", SourceLocale: "zh-CN", Data: map[string]any{"watchId": int64(9007199254741099), "replyCount": 1}}
+			if action == "follow" {
+				if err := pool.QueryRow(ctx, `insert into user_follows(follower_id,followed_id) values($1,$2) returning generation::text`, event.ActorID, recipient).Scan(&event.Generation); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := send(event); err != nil {
 				t.Fatal(err)
 			}
@@ -50,6 +55,11 @@ func TestOCT02AggregatedNotificationInvalidatesTranslationsIntegration(t *testin
 			}
 			event.ActorID = secondActor
 			event.Body = "second source body"
+			if action == "follow" {
+				if err := pool.QueryRow(ctx, `insert into user_follows(follower_id,followed_id) values($1,$2) returning generation::text`, event.ActorID, recipient).Scan(&event.Generation); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := send(event); err != nil {
 				t.Fatal(err)
 			}
@@ -64,7 +74,54 @@ func TestOCT02AggregatedNotificationInvalidatesTranslationsIntegration(t *testin
 			if err := pool.QueryRow(ctx, `select count(*) from notifications where recipient_id=$1 and kind=$2`, recipient, kind).Scan(&count); err != nil || count != 1 {
 				t.Fatalf("aggregation broke: %d %v", count, err)
 			}
+			if err := send(event); err != nil {
+				t.Fatal(err)
+			}
+			if action == "follow" {
+				var actors, emails int
+				if err := pool.QueryRow(ctx, `select actor_count,(select count(*) from nats_outbox where payload->>'action'='email') from notifications where id=$1`, notificationID).Scan(&actors, &emails); err != nil || actors != 2 || emails != 1 {
+					t.Fatal(actors, emails, err)
+				}
+				if _, err := pool.Exec(ctx, `update user_follows set generation=gen_random_uuid() where follower_id=$1`, secondActor); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := pool.Exec(ctx, markAllNotificationsReadSQL, recipient); err != nil {
+					t.Fatal(err)
+				}
+				if err := send(event); err != nil {
+					t.Fatal(err)
+				}
+				if err := pool.QueryRow(ctx, `select count(*) from notifications where kind='new_follower'`).Scan(&count); err != nil || count != 1 {
+					t.Fatal(count, err)
+				}
+			} else {
+				var watch string
+				if err := pool.QueryRow(ctx, `select data->>'watchId',(data->>'replyCount')::int from notifications where id=$1`, notificationID).Scan(&watch, &count); err != nil || watch != "9007199254741099" || count != 3 {
+					t.Fatal(watch, count, err)
+				}
+				if _, err := pool.Exec(ctx, markAllNotificationsReadSQL, recipient); err != nil {
+					t.Fatal(err)
+				}
+				if err := send(event); err != nil {
+					t.Fatal(err)
+				}
+				if err := pool.QueryRow(ctx, `select (data->>'replyCount')::int from notifications where id>$1 and kind='comment_watch_reply'`, notificationID).Scan(&count); err != nil || count != 1 {
+					t.Fatal(count, err)
+				}
+			}
 		})
+	}
+	for _, id := range []int64{999999, 1000000} {
+		event := notificationEvent{Action: "comment_watch", RecipientID: recipient, ActorID: firstActor, Title: "Boundary", Body: "Delivered", Data: map[string]any{"watchId": id}}
+		for range 2 {
+			if err := send(event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var n, delta int
+		if err := pool.QueryRow(ctx, `select count(*),max((data->>'replyCount')::int) from notifications where kind='comment_watch_reply' and data->>'watchId'=$1::bigint::text`, id).Scan(&n, &delta); err != nil || n != 1 || delta != 2 {
+			t.Fatal(id, n, delta, err)
+		}
 	}
 	t.Run("literal_template_values_are_persisted", func(t *testing.T) {
 		if _, err := pool.Exec(ctx, `update users set preferred_ui_language='en-US' where id=$1`, recipient); err != nil {
@@ -150,11 +207,46 @@ func TestOCT02NotificationTranslationDeduplicationIncludesSourceSnapshotIntegrat
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
+	// A second request misses the projection and must wait while the
+	// completion is committed. Verify the actual waiting lock via pg_locks.
+	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext('notification:'||$1::bigint::text||':en-US:actor:'||$2::bigint::text))`, notification, user); err != nil {
+		t.Fatal(err)
+	}
+	var owner int
+	if err = tx.QueryRow(ctx, `select pg_backend_pid()`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	translate := func(locale string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/translate", strings.NewReader(`{"targetLocale":"`+locale+`"}`))
+		r.SetPathValue("id", publicID)
+		w := httptest.NewRecorder()
+		server.translateNotification(w, r.WithContext(context.WithValue(ctx, claimsContextKey, claims)))
+		return w
+	}
+	waiter := make(chan *httptest.ResponseRecorder, 1)
+	go func() { waiter <- translate("en-US") }()
+	until := time.Now().Add(5 * time.Second)
+	for {
+		var blocked bool
+		if err = pool.QueryRow(ctx, `select exists(select from pg_locks where locktype='advisory' and not granted and $1=any(pg_blocking_pids(pid)))`, owner).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("second translation did not wait")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err = persistNotificationTranslationTx(ctx, tx, user, payload, result); err != nil {
 		t.Fatal(err)
 	}
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if w := <-waiter; w.Code != 200 || !strings.Contains(w.Body.String(), `"cached":true`) {
+		t.Fatal(w.Code, w.Body)
 	}
 	poll := func(want int) {
 		t.Helper()
@@ -178,6 +270,12 @@ func TestOCT02NotificationTranslationDeduplicationIncludesSourceSnapshotIntegrat
 		t.Fatal(err)
 	}
 	poll(409)
+	if w := translate("en-US"); w.Code != 200 || !strings.Contains(w.Body.String(), `"original":true`) {
+		t.Fatal(w.Code, w.Body)
+	}
+	if _, err = pool.Exec(ctx, `update notifications set source_locale='fr-FR' where id=$1`, notification); err != nil {
+		t.Fatal(err)
+	}
 	if changed := invoke(); changed == first {
 		t.Fatal("changed source reused obsolete queued task")
 	}

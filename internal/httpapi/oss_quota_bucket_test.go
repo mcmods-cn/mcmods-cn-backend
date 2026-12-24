@@ -20,8 +20,12 @@ func TestOSSUploadQuotaHotPathsUseAtomicBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 	ossSource := string(ossBytes) + string(ossAdminBytes) + string(ticketBytes)
-	for _, name := range []string{"enforceUserFileUploadLimits", "enforceUserStoredFileLimit"} {
-		body := goFunctionBody(t, ossSource, name)
+	for _, name := range []string{"reserveUserOSSUploadQuotaTx", "settleUserOSSUploadQuotaTx"} {
+		quota, err := os.ReadFile("oss_quota.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := goFunctionBody(t, string(quota), name)
 		if strings.Contains(strings.ToLower(body), "sum(") || strings.Contains(body, "from oss_files") {
 			t.Fatalf("%s still aggregates oss_files on the upload hot path", name)
 		}
@@ -51,7 +55,11 @@ func TestOSSUploadQuotaHotPathsUseAtomicBuckets(t *testing.T) {
 			t.Fatalf("ticket reservation is not atomic with original activity: %q", fragment)
 		}
 	}
-	completeBody := goFunctionBody(t, ossSource, "completeOSSDirectUploadWithScope")
+	replay, err := os.ReadFile("oss_upload_binding_replay.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeBody := goFunctionBody(t, ossSource, "completeOSSDirectUploadWithScope") + goFunctionBody(t, ossSource, "adoptPreparedUpload") + goFunctionBody(t, string(replay), "replayOSSReceipt")
 	for _, fragment := range []string{"settleUserOSSUploadQuotaTx", "registrationTx.QueryRow", "enqueueRequestActivityTx(r, registrationTx)", "registrationTx.Commit", "releaseUserOSSUploadQuotaReservation"} {
 		if !strings.Contains(completeBody, fragment) {
 			t.Fatalf("direct upload completion does not atomically settle quota step %q", fragment)

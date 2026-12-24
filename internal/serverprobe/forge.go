@@ -71,7 +71,7 @@ func summarizeForgeStatus(payload []byte) (forgeStatusSummary, error) {
 			if err != nil {
 				return forgeStatusSummary{}, err
 			}
-			result.Mods, result.Truncated = mods, truncated
+			result.Mods, result.Truncated = mods, result.Truncated || truncated
 			return result, nil
 		}
 		for _, mod := range status.ForgeData.Mods {
@@ -146,6 +146,23 @@ func decodeForgeOptimized(units []uint16) ([]byte, error) {
 	if size < 0 || size > maxForgeStatusPayload {
 		return nil, fmt.Errorf("invalid decoded size %d", size)
 	}
+	// The two size units and each data unit carry exactly 15 bits.
+	// Verify the entire representation before allocating its declared size.
+	required := (size*8 + 14) / 15
+	if len(units)-2 < required {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if len(units)-2 != required {
+		return nil, errors.New("trailing optimized Forge data")
+	}
+	for _, unit := range units {
+		if unit > 0x7fff {
+			return nil, errors.New("invalid 15-bit Forge unit")
+		}
+	}
+	if used := size * 8 % 15; used != 0 && units[len(units)-1]>>used != 0 {
+		return nil, errors.New("non-zero Forge padding")
+	}
 	result := make([]byte, 0, size)
 	var bitBuffer uint32
 	var bitCount uint
@@ -157,10 +174,6 @@ func decodeForgeOptimized(units []uint16) ([]byte, error) {
 			bitBuffer >>= 8
 			bitCount -= 8
 		}
-	}
-	for len(result) < size {
-		result = append(result, byte(bitBuffer))
-		bitBuffer >>= 8
 	}
 	return result, nil
 }

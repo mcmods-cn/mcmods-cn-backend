@@ -73,7 +73,8 @@ func NewIsolatedTestSchema(ctx context.Context, connectionString string, maxConn
 	statements := schemaInstallationStatements()
 	qualify := ephemeralSchemaFunctionQualifier(name, ephemeralSchemaFunctionNames(statements))
 	for index, raw := range statements {
-		statement := strings.ReplaceAll(raw, "on public.%I", "on %I")
+		statement := strings.ReplaceAll(raw, "on public.%I", "on "+quoted+".%I")
+		statement = strings.ReplaceAll(statement, "column_info.table_schema='public'", "column_info.table_schema='"+name+"'")
 		statement = strings.ReplaceAll(statement, "namespace_row.nspname='public'", "namespace_row.nspname='"+name+"'")
 		statement = qualify(statement)
 		if _, err = tx.Exec(ctx, statement); err != nil {
@@ -81,10 +82,7 @@ func NewIsolatedTestSchema(ctx context.Context, connectionString string, maxConn
 			return nil, fmt.Errorf("install actual schema statement %d: %w", index, err)
 		}
 	}
-	if _, err = tx.Exec(ctx, `create table schema_metadata(singleton boolean primary key default true check(singleton),generation integer not null,installed_at timestamptz not null default now());`); err != nil {
-		return nil, err
-	}
-	if _, err = tx.Exec(ctx, `insert into schema_metadata(singleton,generation) values(true,$1)`, schemaGeneration); err != nil {
+	if err = installTestMetadata(ctx, tx, name, statements); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {

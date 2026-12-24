@@ -95,7 +95,7 @@ func TestSuccessWorkersBoundSlowDatabaseAndDiscardUndrainedWork(t *testing.T) {
 	}
 }
 
-func TestSuccessQueueTruncatesContentBeforeRetention(t *testing.T) {
+func TestSuccessQueueRetainsOnlyDerivedContent(t *testing.T) {
 	service := &Service{
 		cfg:       config.AntiAbuseConfig{Enabled: true},
 		successes: make(chan queuedSuccessRecord, 1),
@@ -104,7 +104,7 @@ func TestSuccessQueueTruncatesContentBeforeRetention(t *testing.T) {
 		t.Fatal("enqueue failed")
 	}
 	queued := <-service.successes
-	if len(queued.input.Content) != maximumQueuedSuccessContentBytes {
+	if queued.input.Content != "" || !queued.decision.fingerprint.ready {
 		t.Fatalf("queued content length = %d", len(queued.input.Content))
 	}
 }
@@ -115,7 +115,9 @@ func TestSuccessQueuePreservesUnicodeWhenBoundingRetainedContent(t *testing.T) {
 	if !service.EnqueueSuccess(Evaluation{Action: "comment.create", Content: prefix + "界"}, Decision{Outcome: Allow}) {
 		t.Fatal("expected a queued record")
 	}
-	if got := (<-service.successes).input.Content; got != prefix {
+	queued := <-service.successes
+	normalized := NormalizeContent(prefix + "界")
+	if got := queued.input.Content; got != "" || queued.decision.fingerprint.exact != ContentHash(normalized) || queued.decision.fingerprint.sim != SimHash(normalized) {
 		t.Fatalf("retained %d bytes, want %d whole UTF-8 bytes", len(got), len(prefix))
 	}
 }

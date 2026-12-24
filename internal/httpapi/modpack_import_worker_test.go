@@ -103,7 +103,10 @@ func TestModrinthIndexModsExtractsProviderReferences(t *testing.T) {
 		t.Fatalf("filename fallback or side metadata is wrong: %#v", mods[1])
 	}
 
-	loaders, versions := modrinthPackCompatibility(modrinthProject{}, modrinthVersion{}, index)
+	loaders, versions, err := modrinthPackCompatibility(modrinthVersion{}, index)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(loaders) != 1 || loaders[0] != "Forge" || len(versions) != 1 || versions[0] != "1.20.1" {
 		t.Fatalf("unexpected compatibility: loaders=%v versions=%v", loaders, versions)
 	}

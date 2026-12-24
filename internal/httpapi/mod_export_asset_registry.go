@@ -39,10 +39,20 @@ func exportAssetRegistrationError(purpose exportAssetPurpose, name string) error
 }
 
 func buildExportAssetPlan(files map[string]*zip.File) (exportAssetPlan, error) {
+	return planExportAssets(files, true)
+}
+
+func planExportAssets(files map[string]*zip.File, validate bool) (exportAssetPlan, error) {
 	fallbacks, err := normalizedExportFallbackAssetPaths(files)
 	if err != nil {
 		return nil, err
 	}
+	return planExportConsumption(files, fallbacks, validate)
+}
+
+// The worker records typed fallback paths while streaming its inventory.
+// Standalone validation also projects every consumed member.
+func planExportConsumption(files map[string]*zip.File, fallbacks map[string]struct{}, validate bool) (exportAssetPlan, error) {
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
@@ -67,6 +77,12 @@ func buildExportAssetPlan(files map[string]*zip.File) (exportAssetPlan, error) {
 			return nil, exportAssetRegistrationError("unknown_path", name)
 		}
 		plan[name] = purpose
+		if !validate {
+			if consumeExportAsset(name, purpose) && files[name].UncompressedSize64 > uint64(exportMemberLimit(name)) {
+				return nil, exportAssetRegistrationError("member_budget", name)
+			}
+			continue
+		}
 		if !exportPurposeRetainsText(purpose) && name != modExportBlockEntityIndexPath && !(strings.HasPrefix(name, "block_entities/models/") && strings.HasSuffix(name, ".mesh.json")) {
 			continue
 		}

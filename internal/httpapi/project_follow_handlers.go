@@ -79,6 +79,13 @@ func followProjectTargetVisibilitySQL(route, viewerParameter, moderatorParameter
 }
 
 func followProjectTargetPublicVisibilitySQL(route string) string {
+	return publicProjectVisibility(route, true)
+}
+func publicProjectVisibility(route string, allowUnlisted bool) string {
+	visibility := "visibility='public'"
+	if allowUnlisted {
+		visibility = "visibility in ('public','unlisted')"
+	}
 	return `case
 		when ` + route + `.entity_type='mod' then exists(select 1 from mods where id=` + route + `.internal_id and review_status='approved')
 		when ` + route + `.entity_type='modpack' then exists(select 1 from modpacks where id=` + route + `.internal_id and review_status='approved')
@@ -86,14 +93,14 @@ func followProjectTargetPublicVisibilitySQL(route string) string {
 		when ` + route + `.entity_type='minecraft_server' then exists(select 1 from minecraft_servers where id=` + route + `.internal_id and review_status='approved')
 		when ` + route + `.entity_type='community_post' then exists(select 1 from community_posts where id=` + route + `.internal_id and status='active' and review_status='approved')
 		when ` + route + `.entity_type='blueprint' then exists(select 1 from blueprints where id=` + route + `.internal_id and status in ('ready','partial') and review_status in ('approved','not_required'))
-		when ` + route + `.entity_type='skin' then exists(select 1 from skin_assets where id=` + route + `.internal_id and status='active' and visibility in ('public','unlisted') and review_status='approved')
+		when ` + route + `.entity_type='skin' then exists(select 1 from skin_assets where id=` + route + `.internal_id and status='active' and ` + visibility + ` and review_status='approved')
 		else false end`
 }
 
 func followProjectTargetSelectSQL(route string) string {
 	return `select ` + route + `.id,` + route + `.internal_id,` + route + `.public_id,` + route + `.entity_type,` + route + `.canonical_path,
 		coalesce(` + followProjectTargetNameSQL(route) + `,` + route + `.public_id),
-		coalesce((` + followProjectTargetUpdatedAtSQL(route) + `)::text,'') from public_routes ` + route
+		` + followProjectTargetUpdatedAtSQL(route) + ` from public_routes ` + route
 }
 
 func resolveFollowProjectTargetWithQueryer(ctx context.Context, queryer followProjectQueryer, publicID string, claims security.Claims) (followProjectTarget, error) {
@@ -144,7 +151,16 @@ func loadFollowProjectTargetsWithQueryer(ctx context.Context, queryer followProj
 }
 
 func scanFollowProjectTarget(scanner followProjectTargetScanner, target *followProjectTarget) error {
-	return scanner.Scan(&target.RouteID, &target.InternalID, &target.PublicID, &target.Type, &target.URL, &target.Name, &target.UpdatedAt)
+	var updated *time.Time
+	err := scanner.Scan(&target.RouteID, &target.InternalID, &target.PublicID, &target.Type, &target.URL, &target.Name, &updated)
+	target.UpdatedAt = projectFollowTime(updated)
+	return err
+}
+func projectFollowTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func (s *Server) projectFollowStatus(w http.ResponseWriter, r *http.Request) {
@@ -155,17 +171,14 @@ func (s *Server) projectFollowStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	var target followProjectTarget
 	var followed, notificationsEnabled, public bool
+	var updated *time.Time
 	err := s.db.QueryRow(r.Context(), `select route.id,route.internal_id,route.public_id,route.entity_type,
-		case when visibility.public then route.canonical_path else '' end,
-		case when visibility.public then coalesce(`+followProjectTargetNameSQL("route")+`,route.public_id) else '' end,
-		case when visibility.public then coalesce((`+followProjectTargetUpdatedAtSQL("route")+`)::text,'') else '' end,
-		follow.user_id is not null,coalesce(follow.notifications_enabled,false),visibility.public
-		from public_routes route
-		cross join lateral(select (`+followProjectTargetPublicVisibilitySQL("route")+`) public) visibility
-		left join project_follows follow on follow.project_route_id=route.id and follow.user_id=$2
-		where route.public_id=$1 and (visibility.public or follow.user_id is not null)`, publicID, currentClaims(r).Subject).
-		Scan(&target.RouteID, &target.InternalID, &target.PublicID, &target.Type, &target.URL, &target.Name, &target.UpdatedAt,
-			&followed, &notificationsEnabled, &public)
+        case when target.name is not null then route.canonical_path else '' end,
+        coalesce(target.name,''),target.updated_at,follow.user_id is not null,coalesce(follow.notifications_enabled,false),target.name is not null
+        from public_routes route `+visibleProjectJoin+` left join project_follows follow on follow.project_route_id=route.id and follow.user_id=$2
+        where route.public_id=$1 and (target.name is not null or follow.user_id is not null)`, publicID, currentClaims(r).Subject).
+		Scan(&target.RouteID, &target.InternalID, &target.PublicID, &target.Type, &target.URL, &target.Name, &updated, &followed, &notificationsEnabled, &public)
+	target.UpdatedAt = projectFollowTime(updated)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "project does not exist")
 		return
@@ -265,17 +278,20 @@ func (s *Server) myProjectFollows(w http.ResponseWriter, r *http.Request) {
 		cursorCreatedAt = &request.Cursor.CreatedAt
 		cursorRouteID = request.Cursor.RouteID
 	}
-	rows, err := s.db.Query(r.Context(), `select route.id,route.public_id,route.entity_type,
-		case when visibility.public then route.canonical_path else '' end,follow.notifications_enabled,follow.created_at,
-		case when visibility.public then coalesce(`+followProjectTargetNameSQL("route")+`,route.public_id) else '' end,
-		case when visibility.public then (`+followProjectTargetUpdatedAtSQL("route")+`) else null end updated_at,
-		not visibility.public unavailable
-		from project_follows follow join public_routes route on route.id=follow.project_route_id
-		cross join lateral(select (`+followProjectTargetPublicVisibilitySQL("route")+`) public) visibility
-		where follow.user_id=$1 and ($2='' or route.entity_type=$2)
-		and ($3='' or route.public_id=$3 or visibility.public and lower(coalesce(`+followProjectTargetNameSQL("route")+`,'')) like '%'||$3||'%')
-		and `+projectFollowPageCursorSQL+`
-		order by follow.created_at desc,follow.project_route_id asc limit $6`, claims.Subject, request.TargetType, request.Query,
+	limit := ""
+	if request.Query == "" {
+		limit = " limit $6"
+	}
+	rows, err := s.db.Query(r.Context(), `with candidates as materialized (
+        select route.*,follow.notifications_enabled,follow.created_at as followed_at
+        from project_follows follow join public_routes route on route.id=follow.project_route_id
+        where follow.user_id=$1 and ($2='' or route.entity_type=$2) and `+projectFollowPageCursorSQL+`
+        order by follow.created_at desc,follow.project_route_id asc`+limit+`)
+        select route.id,route.public_id,route.entity_type,case when target.name is not null then route.canonical_path else '' end,
+        route.notifications_enabled,route.followed_at,coalesce(target.name,''),target.updated_at,target.name is null
+        from candidates route `+visibleProjectJoin+`
+        where ($3='' or route.public_id=$3 or lower(target.name) like '%'||$3||'%')
+        order by route.followed_at desc,route.id limit $6`, claims.Subject, request.TargetType, request.Query,
 		cursorCreatedAt, cursorRouteID, request.Limit+1)
 	if err != nil {
 		writeError(w, 500, "failed to load followed projects")
@@ -298,10 +314,7 @@ func (s *Server) myProjectFollows(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 500, "failed to read followed projects")
 			return
 		}
-		var updatedAtValue any = ""
-		if !unavailable && updatedAt != nil {
-			updatedAtValue = *updatedAt
-		}
+		updatedAtValue := projectFollowTime(updatedAt)
 		pageRows = append(pageRows, followedProjectRow{
 			routeID: routeID, createdAt: createdAt,
 			value: map[string]any{"id": publicID, "type": kind, "url": url, "name": name, "notificationsEnabled": notifications,
@@ -329,3 +342,15 @@ func (s *Server) myProjectFollows(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "limit": request.Limit, "hasMore": hasMore, "nextCursor": nextCursor})
 }
+
+// Follow and delivery share this projection. Unlisted skins remain accessible
+// by direct route, while a private or unavailable project has no target row.
+const visibleProjectJoin = ` left join lateral (
+    select primary_name as name,updated_at from mods where route.entity_type='mod' and id=route.internal_id and review_status='approved'
+    union all select primary_name,updated_at from modpacks where route.entity_type='modpack' and id=route.internal_id and review_status='approved'
+    union all select primary_name,updated_at from simple_projects where project_type=route.entity_type and id=route.internal_id and review_status='approved'
+    union all select name,updated_at from minecraft_servers where route.entity_type='minecraft_server' and id=route.internal_id and review_status='approved'
+    union all select title,updated_at from community_posts where route.entity_type='community_post' and id=route.internal_id and status='active' and review_status='approved'
+    union all select title,updated_at from blueprints where route.entity_type='blueprint' and id=route.internal_id and status in ('ready','partial') and review_status in ('approved','not_required')
+    union all select display_name,updated_at from skin_assets where route.entity_type='skin' and id=route.internal_id and status='active' and visibility in ('public','unlisted') and review_status='approved'
+) target on true `

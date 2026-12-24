@@ -36,13 +36,13 @@ func TestTEST022MessageCursorPreservesConcurrentSendsIntegration(t *testing.T) {
 	type delivery struct {
 		Message directMessageItem `json:"message"`
 	}
-	anchor := decodeTEST022Data[delivery](t, f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{Body: "initial message"}, http.StatusCreated))
+	anchor := decodeTEST022Data[delivery](t, f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "initial message"}, http.StatusCreated))
 	type sendResult struct {
 		status int
 		err    error
 	}
 	send := func(index int, token, body string, result chan<- sendResult) {
-		raw, err := json.Marshal(sendDirectMessageRequest{Body: body})
+		raw, err := json.Marshal(sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: body})
 		if err != nil {
 			result <- sendResult{err: err}
 			return

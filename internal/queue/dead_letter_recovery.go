@@ -94,9 +94,16 @@ func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContex
 			operation, delivery = e.OperationID, e.DeliveryID
 			ctx = eventContext(ctx, e)
 		}
-		err := sink(ctx, DeadLetter{OperationID: operation, DeliveryID: delivery, EventID: info.EventID, EventType: info.EventType, TaskCode: info.TaskCode,
+		letter := DeadLetter{OperationID: operation, DeliveryID: delivery, EventID: info.EventID, EventType: info.EventType, TaskCode: info.TaskCode,
 			FailureStage: "consumer:" + info.TaskCode, LastError: info.LastError, AggregateType: info.AggregateType,
-			AggregateID: info.AggregateID, Payload: message.Data, Attempts: info.Attempts})
+			AggregateID: info.AggregateID, Payload: message.Data, Attempts: info.Attempts}
+		if id := message.Header.Get("MCMods-Event-ID"); id != "" && id != info.EventID || operation != "" && message.Header.Get("MCMods-Operation-ID") != "" && message.Header.Get("MCMods-Operation-ID") != operation {
+			letter = quarantineLetter(letter)
+		}
+		err := sink(ctx, letter)
+		if errors.Is(err, ErrInvalidEventEnvelope) {
+			err = sink(ctx, quarantineLetter(letter))
+		}
 		if err != nil {
 			c.setGenerationError(generation, err)
 			metadata, _ := message.Metadata()

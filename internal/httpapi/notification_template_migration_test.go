@@ -78,7 +78,7 @@ func TestSystemNotificationMigrationRemovesFixedPersistencePaths(t *testing.T) {
 	checks := map[string][]string{
 		"project_editor_application_handlers.go": {"project_editor_application_approved", "project_editor_application_rejected", "enqueueTemplatedNotificationTx"},
 		"creator_handlers.go":                    {"creator_claim_revoked", "enqueueTemplatedNotificationTx"},
-		"review_lock_handlers.go":                {"review_completed", "enqueueTemplatedNotificationTx"},
+		"review_lock_handlers.go":                {"review_completed", "queue.EnqueueBatchTx"},
 		"governance_handlers.go":                 {"account_banned", "ban_released", "report_resolved_valid", "report_resolved_invalid", "moderation_action"},
 		"notification_worker.go":                 {`renderNotificationTemplate(ctx, tx, event.RecipientID, "new_follower"`, "template_version", "enqueueUserEmailTx"},
 	}
@@ -304,7 +304,14 @@ func TestFollowerWorkerPersistsLocalizedTemplateSnapshotIntegration(t *testing.T
 	}
 	cache := querycache.New(config.RedisConfig{})
 	worker := NewNotificationWorker(db, nil, cache, config.SMTPConfig{}, "")
-	if err := worker.aggregateFollowerNotification(ctx, notificationEvent{Action: "follow", RecipientID: 1, ActorID: 2}); err != nil {
+	if _, err := db.Exec(ctx, `alter table users add column status text default 'active';
+ create temp table user_follows(follower_id bigint,followed_id bigint,generation text);
+ insert into user_follows values(2,1,'test');
+ create temp table user_blocks(blocker_id bigint,blocked_id bigint);
+ alter table notifications add column actor_count bigint default 0,add column last_email_at timestamptz`); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.aggregateFollowerNotification(ctx, notificationEvent{Action: "follow", RecipientID: 1, ActorID: 2, Generation: "test"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -371,7 +378,7 @@ func createNotificationTemplateTestTables(t *testing.T, ctx context.Context, db 
 		create temp table notification_read_watermarks(
 			user_id bigint primary key references users(id) on delete cascade,
 			max_notification_id bigint not null default 0 check(max_notification_id>=0),
-			read_at timestamptz not null,updated_at timestamptz not null default now(),visibility_snapshot pg_snapshot);
+			read_at timestamptz not null,updated_at timestamptz not null default now(),visibility_snapshot pg_snapshot,broadcast_count bigint);
 		create temp table nats_outbox(
 			id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 			subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',

@@ -33,7 +33,8 @@ func TestFavoriteExportWorkerRejectsReportCountDriftBeforeUploadIntegration(t *t
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if _, err = pool.Exec(ctx, `
-		create temp table favorite_modpack_export_tasks(
+		create temp table nats_outbox(event_id text unique,event_type text,schema_version integer,subject text,aggregate_type text,aggregate_id text,trace_id text,payload jsonb,occurred_at timestamptz,status text,available_at timestamptz,operation_id text,delivery_id text);
+        create temp table favorite_modpack_export_tasks(
 			id bigserial primary key,public_id text not null unique,owner_user_id bigint not null,
 			pack_name text not null,pack_version_id text not null,minecraft_version text not null,loader_type text not null,
 			loader_version text not null,status text not null,stage text not null,attempt_count integer not null default 0,
@@ -65,12 +66,19 @@ func TestFavoriteExportWorkerRejectsReportCountDriftBeforeUploadIntegration(t *t
 	if err == nil || !strings.Contains(err.Error(), "favorite export result counts") {
 		t.Fatalf("partial report result = %v", err)
 	}
+	if err = worker.process(ctx, "bug069001"); err != nil {
+		t.Fatal(err)
+	}
+	var notices int
+	if err = pool.QueryRow(ctx, `select count(*) from nats_outbox where payload->>'templateKey'='modpack_export_failed'`).Scan(&notices); err != nil || notices != 1 {
+		t.Fatalf("failure notices=%d err=%v", notices, err)
+	}
 	var status, stage, code, leaseToken string
 	if err = pool.QueryRow(ctx, `select status,stage,error_code,lease_token from favorite_modpack_export_tasks where public_id='bug069001'`).
 		Scan(&status, &stage, &code, &leaseToken); err != nil {
 		t.Fatal(err)
 	}
-	if status != "pending" || stage != "retry_wait" || code != "REPORT_INCONSISTENT" || leaseToken != "" {
+	if status != "failed" || stage != "failed" || code != "REPORT_INCONSISTENT" || leaseToken != "" {
 		t.Fatalf("partial report state = %s/%s/%s lease=%q", status, stage, code, leaseToken)
 	}
 }

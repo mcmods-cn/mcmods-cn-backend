@@ -43,7 +43,7 @@ func TestProjectAutomationModrinthReleaseUsesProviderMetadata(t *testing.T) {
 	worker := &ProjectAutomationWorker{}
 	releases, err := worker.loadReleases(context.Background(), projectAutomationJob{
 		SourceType: "modrinth",
-		ExternalID: "fixture-pack",
+		ExternalID: "fixture-pack", Manifest: modrinthProjectFileManifest{ID: "fixture-pack", Status: "approved"},
 	}, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestPublicReleaseProjectionUsesDeclaredPublicStates(t *testing.T) {
 		{"github", "example/project", []string{"1", "2"}},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
-			releases, err := worker.loadReleases(t.Context(), projectAutomationJob{SourceType: tc.source, ExternalID: tc.externalID}, cfg)
+			releases, err := worker.loadReleases(t.Context(), projectAutomationJob{SourceType: tc.source, ExternalID: tc.externalID, Manifest: modrinthProjectFileManifest{ID: tc.externalID, Status: "approved"}}, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -99,15 +99,71 @@ func saveManualMinecraftVersionConfig(ctx context.Context, db *pgxpool.Pool, con
 		return minecraftVersionConfig{}, err
 	}
 	copyMinecraftSyncMetadata(&config, current)
-	normalized, raw, catalogHash, err := normalizedMinecraftVersionConfigJSON(config)
+	normalized, _, hash, err := normalizedMinecraftVersionConfigJSON(config)
 	if err != nil {
 		return minecraftVersionConfig{}, err
 	}
-	if err = upsertMinecraftVersionConfig(ctx, tx, raw); err != nil {
+	old, err := minecraftVersionCatalogHash(current)
+	if err != nil {
 		return minecraftVersionConfig{}, err
 	}
-	if _, err = tx.Exec(ctx, `delete from minecraft_loader_artifact_versions where catalog_hash<>$1`, catalogHash); err != nil {
-		return minecraftVersionConfig{}, fmt.Errorf("invalidate stale Minecraft loader artifacts: %w", err)
+	// Only rebind a verified pair that is in both catalogs. Never resurrect
+	// an older generation just because its hash happens to match the new one.
+	var loaders, games []string
+	for _, l := range normalized.Loaders {
+		code := strings.ToLower(l.Code)
+		if !isMRPackLoader(code) {
+			continue
+		}
+		for _, game := range l.Versions {
+			if minecraftVersionEnabledForLoader(current, game, code) {
+				loaders = append(loaders, code)
+				games = append(games, game)
+			}
+		}
+	}
+	if _, err = tx.Exec(ctx, `delete from minecraft_loader_artifact_versions a where catalog_hash<>$1 or not exists(
+ select from unnest($2::text[],$3::text[]) p(loader,game) where a.loader_type=p.loader and a.minecraft_version=p.game)`, old, loaders, games); err != nil {
+		return minecraftVersionConfig{}, err
+	}
+	if old != hash {
+		if _, err = tx.Exec(ctx, `update minecraft_loader_artifact_versions set catalog_hash=$1 where catalog_hash=$2`, hash, old); err != nil {
+			return minecraftVersionConfig{}, err
+		}
+	}
+	existing := map[string]minecraftLoaderSyncStatus{}
+	for _, s := range normalized.LoaderSyncs {
+		existing[strings.ToLower(s.Code)] = s
+	}
+	normalized.LoaderSyncs = nil
+	for _, l := range normalized.Loaders {
+		code := strings.ToLower(l.Code)
+		status, found := existing[code]
+		if isMRPackLoader(code) {
+			var count int
+			if err = tx.QueryRow(ctx, `select count(*) from minecraft_loader_artifact_versions where catalog_hash=$1 and loader_type=$2`, hash, code).Scan(&count); err != nil {
+				return minecraftVersionConfig{}, err
+			}
+			status.Code = l.Code
+			status.VersionCount = count
+			if count < len(l.Versions) {
+				status.Status = "pending"
+				status.Error = ""
+				status.LastSyncedAt = ""
+			} else if status.Status == "pending" || !found {
+				status.Status = "synced"
+			}
+		} else if !found {
+			continue
+		}
+		normalized.LoaderSyncs = append(normalized.LoaderSyncs, status)
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return minecraftVersionConfig{}, err
+	}
+	if err = upsertMinecraftVersionConfig(ctx, tx, string(raw)); err != nil {
+		return minecraftVersionConfig{}, err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return minecraftVersionConfig{}, err
@@ -136,27 +192,112 @@ func saveSynchronizedMinecraftVersionConfig(ctx context.Context, db minecraftVer
 	if err = upsertMinecraftVersionConfig(ctx, tx, raw); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `delete from minecraft_loader_artifact_versions`); err != nil {
-		return fmt.Errorf("replace Minecraft loader artifact snapshot: %w", err)
+	if _, err = tx.Exec(ctx, `delete from minecraft_loader_artifact_versions where catalog_hash<>$1`, catalogHash); err != nil {
+		return err
 	}
-	rows := make([][]any, 0, len(validated))
-	for _, artifact := range validated {
-		rows = append(rows, []any{catalogHash, artifact.MinecraftVersion, artifact.Loader,
-			artifact.LoaderVersion, artifact.SourceURL, artifact.ObservedAt})
-	}
-	if len(rows) > 0 {
-		if _, err = tx.CopyFrom(ctx, pgx.Identifier{"minecraft_loader_artifact_versions"},
-			[]string{"catalog_hash", "minecraft_version", "loader_type", "loader_version", "source_url", "observed_at"},
-			pgx.CopyFromRows(rows)); err != nil {
-			return fmt.Errorf("save Minecraft loader artifact snapshot: %w", err)
-		}
+	if err = storeLoaderArtifacts(ctx, tx, catalogHash, validated); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
 
+func storeLoaderArtifacts(ctx context.Context, tx pgx.Tx, hash string, items []minecraftLoaderArtifactSnapshot) error {
+	if len(items) == 0 {
+		return nil
+	}
+	var loaders, games, releases, sources []string
+	var observed []time.Time
+	for _, a := range items {
+		loaders = append(loaders, a.Loader)
+		games = append(games, a.MinecraftVersion)
+		releases = append(releases, a.LoaderVersion)
+		sources = append(sources, a.SourceURL)
+		observed = append(observed, a.ObservedAt)
+	}
+	_, err := tx.Exec(ctx, `insert into minecraft_loader_artifact_versions as a(catalog_hash,loader_type,minecraft_version,loader_version,source_url,observed_at)
+ select $1,p.* from unnest($2::text[],$3::text[],$4::text[],$5::text[],$6::timestamptz[]) p
+ on conflict(catalog_hash,minecraft_version,loader_type) do update set loader_version=excluded.loader_version,source_url=excluded.source_url,observed_at=excluded.observed_at
+ where (a.loader_version,a.source_url) is distinct from (excluded.loader_version,excluded.source_url)`, hash, loaders, games, releases, sources, observed)
+	return err
+}
+
+// Pending loader statuses are the durable work queue. Run under the same
+// session lease as discovery but never change an administrator's selections.
+func refreshPendingArtifacts(ctx context.Context, db interface {
+	minecraftVersionTransactionStarter
+	minecraftVersionConfigQueryRower
+}, config minecraftVersionConfig) (minecraftVersionConfig, error) {
+	hash, err := minecraftVersionCatalogHash(config)
+	if err != nil {
+		return config, err
+	}
+	var items []minecraftLoaderArtifactSnapshot
+	var failures error
+	for i, status := range config.LoaderSyncs {
+		if status.Status != "pending" {
+			continue
+		}
+		n := findMinecraftLoader(config.Loaders, status.Code)
+		if n < 0 {
+			continue
+		}
+		loader := config.Loaders[n]
+		code := strings.ToLower(loader.Code)
+		var missing []string
+		if err = db.QueryRow(ctx, `select array(select game from unnest($3::text[]) game where not exists(
+ select from minecraft_loader_artifact_versions a where a.catalog_hash=$1 and a.loader_type=$2 and a.minecraft_version=game))`, hash, code, loader.Versions).Scan(&missing); err != nil {
+			return config, err
+		}
+		var resolved []minecraftLoaderArtifactSnapshot
+		if len(missing) > 0 {
+			var e error
+			resolved, e = fetchSynchronizedLoaderArtifactVersions(ctx, code, missing, time.Now().UTC())
+			if e != nil {
+				failures = errors.Join(failures, e)
+			}
+		}
+		items = append(items, resolved...)
+		status.VersionCount = len(loader.Versions) - len(missing) + len(resolved)
+		if status.VersionCount == len(loader.Versions) {
+			status.Status = "synced"
+			status.LastSyncedAt = time.Now().UTC().Format(time.RFC3339)
+			status.Error = ""
+		} else {
+			failures = errors.Join(failures, fmt.Errorf("%s has %d unverified loader versions", loader.Code, len(loader.Versions)-status.VersionCount))
+		}
+		for _, a := range resolved {
+			status.SourceURLs = append(status.SourceURLs, a.SourceURL)
+			if a.SourceURL == bmclForgeMavenURL || a.SourceURL == bmclNeoForgeMetadataURL || a.SourceURL == bmclNeoForgeLegacyURL {
+				status.UsedFallback = true
+			}
+		}
+		status.SourceURLs = uniqueTrimmed(status.SourceURLs, 8)
+		if len(status.SourceURLs) > 0 {
+			status.SourceURL = status.SourceURLs[0]
+		}
+		config.LoaderSyncs[i] = status
+	}
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return config, err
+	}
+	defer tx.Rollback(ctx)
+	if err = storeLoaderArtifacts(ctx, tx, hash, items); err != nil {
+		return config, err
+	}
+	raw, err := json.Marshal(config)
+	if err != nil {
+		return config, err
+	}
+	if err = upsertMinecraftVersionConfig(ctx, tx, string(raw)); err != nil {
+		return config, err
+	}
+	return config, errors.Join(tx.Commit(ctx), failures)
+}
+
 func upsertMinecraftVersionConfig(ctx context.Context, tx pgx.Tx, raw string) error {
 	_, err := tx.Exec(ctx, `insert into system_settings (key,value,updated_at) values ($1,$2::jsonb,now())
-		on conflict (key) do update set value=excluded.value,updated_at=now()`, minecraftVersionsSettingKey, raw)
+		on conflict (key) do update set value=excluded.value,updated_at=now() where system_settings.value is distinct from excluded.value`, minecraftVersionsSettingKey, raw)
 	if err != nil {
 		return fmt.Errorf("save Minecraft version configuration: %w", err)
 	}

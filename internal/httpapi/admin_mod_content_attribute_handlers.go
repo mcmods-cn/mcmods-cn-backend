@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -12,8 +13,10 @@ import (
 )
 
 type adminModContentAttributeTemplateEdit struct {
-	Definition    map[string]any            `json:"definition"`
-	Localizations []catalogLocalizationEdit `json:"localizations"`
+	ExpectedUpdatedAt time.Time                 `json:"expectedUpdatedAt"`
+	RemoveLocales     []string                  `json:"removeLocales"`
+	Definition        map[string]any            `json:"definition"`
+	Localizations     []catalogLocalizationEdit `json:"localizations"`
 }
 
 // adminModContentAttributeTemplates manages the website-wide built-in data
@@ -23,13 +26,11 @@ func (s *Server) adminModContentAttributeTemplates(w http.ResponseWriter, r *htt
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	rows, err := s.db.Query(r.Context(), `select template.public_id,template.code,template.i18n_key,
 		template.default_locale,template.default_display_mode,
-		coalesce((select jsonb_object_agg(localization.locale,localization.name order by localization.locale)
-			from mod_content_template_localizations localization where localization.template_id=template.id),'{}'::jsonb),
-		coalesce((select jsonb_object_agg(localization.locale,localization.description order by localization.locale)
-			from mod_content_template_localizations localization where localization.template_id=template.id),'{}'::jsonb),
-		template.definition,template.updated_at
-		from mod_content_templates template
-		where template.builtin and template.status='active'
+		coalesce(l.names,'{}'),coalesce(l.descriptions,'{}'),template.definition,template.updated_at
+ from mod_content_templates template
+ cross join lateral (select jsonb_object_agg(locale,name) names,jsonb_object_agg(locale,description) descriptions
+ from mod_content_template_localizations where template_id=template.id) l
+ where template.builtin and template.status='active'
 		  and ($1='' or template.code ilike '%'||$1||'%' or template.i18n_key ilike '%'||$1||'%'
 		    or exists(select 1 from mod_content_template_localizations localization
 		      where localization.template_id=template.id and localization.name ilike '%'||$1||'%'))
@@ -72,7 +73,7 @@ func (s *Server) adminModContentAttributeTemplate(w http.ResponseWriter, r *http
 	templatePublicID := strings.ToLower(strings.TrimSpace(r.PathValue("templateId")))
 	var edit adminModContentAttributeTemplateEdit
 	if !modContentPublicIDPattern.MatchString(templatePublicID) || decodeJSON(r, &edit) != nil ||
-		edit.Definition == nil || validateModContentTemplateDefinition(edit.Definition) != nil {
+		edit.ExpectedUpdatedAt.IsZero() || (edit.Definition == nil && len(edit.Localizations)+len(edit.RemoveLocales) == 0) || edit.Definition != nil && validateModContentTemplateDefinition(edit.Definition) != nil {
 		writeError(w, http.StatusUnprocessableEntity, "invalid resource attribute template")
 		return
 	}
@@ -85,9 +86,10 @@ func (s *Server) adminModContentAttributeTemplate(w http.ResponseWriter, r *http
 	var templateID int64
 	var defaultLocale string
 	var currentDefinition []byte
-	if err = tx.QueryRow(r.Context(), `select id,default_locale,definition from mod_content_templates
+	var baseline time.Time
+	if err = tx.QueryRow(r.Context(), `select id,default_locale,definition,updated_at from mod_content_templates
 		where public_id=$1 and builtin and status='active' for update`, templatePublicID).
-		Scan(&templateID, &defaultLocale, &currentDefinition); err != nil {
+		Scan(&templateID, &defaultLocale, &currentDefinition, &baseline); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "resource data page template not found")
 			return
@@ -95,9 +97,51 @@ func (s *Server) adminModContentAttributeTemplate(w http.ResponseWriter, r *http
 		writeError(w, http.StatusInternalServerError, "failed to read resource attribute template")
 		return
 	}
+	if _, allowed := requireCurrentWritePermission(w, r, tx, "admin.config.write"); !allowed {
+		return
+	}
+	var names, descriptions map[string]string
+	if err = tx.QueryRow(r.Context(), `select coalesce(jsonb_object_agg(locale,name),'{}'),coalesce(jsonb_object_agg(locale,description),'{}')
+ from mod_content_template_localizations where template_id=$1`, templateID).Scan(&names, &descriptions); err != nil {
+		writeError(w, 500, "cannot read translations")
+		return
+	}
+	if !baseline.Equal(edit.ExpectedUpdatedAt) {
+		writeAPIError(w, 409, "ATTRIBUTE_TEMPLATE_CHANGED", "template changed", 0, map[string]any{"updatedAt": baseline, "definition": json.RawMessage(currentDefinition), "pageNames": names, "pageDescriptions": descriptions})
+		return
+	}
 	_, localizations, localizationErr := normalizeCatalogLocalizations(defaultLocale, edit.Localizations)
-	if localizationErr != nil || requireCatalogCreateDefaultLocalization(defaultLocale, localizations) != nil {
-		writeError(w, http.StatusUnprocessableEntity, "invalid resource data page localizations")
+	if localizationErr != nil {
+		writeError(w, 422, "invalid resource data page localizations")
+		return
+	}
+	pageNames, pageDescriptions := maps.Clone(names), maps.Clone(descriptions)
+	changed := map[string]catalogLocalizationEdit{}
+	submitted := map[string]bool{}
+	for _, l := range localizations {
+		submitted[l.Locale] = true
+		if l.Name == "" {
+			writeError(w, 422, "localized name required")
+			return
+		}
+		if names[l.Locale] != l.Name || descriptions[l.Locale] != l.Summary {
+			changed[l.Locale] = l
+		}
+		pageNames[l.Locale], pageDescriptions[l.Locale] = l.Name, l.Summary
+	}
+	removed := []string{}
+	for _, code := range edit.RemoveLocales {
+		locale, e := normalizeCatalogLocale(code)
+		if e != nil || !isEditableContentLocale(locale) || locale == defaultLocale || pageNames[locale] == "" || submitted[locale] {
+			writeError(w, 422, "invalid localization removal")
+			return
+		}
+		removed = append(removed, locale)
+		delete(pageNames, locale)
+		delete(pageDescriptions, locale)
+	}
+	if strings.TrimSpace(pageNames[defaultLocale]) == "" {
+		writeError(w, 422, "default localization required")
 		return
 	}
 	var currentSchema modContentTemplateDefinition
@@ -105,13 +149,23 @@ func (s *Server) adminModContentAttributeTemplate(w http.ResponseWriter, r *http
 		writeError(w, http.StatusInternalServerError, "failed to decode resource attribute template")
 		return
 	}
-	encoded, _ := json.Marshal(edit.Definition)
+	encoded := currentDefinition
+	if edit.Definition != nil {
+		encoded, err = json.Marshal(edit.Definition)
+		if err != nil {
+			writeError(w, 422, "invalid template definition")
+			return
+		}
+	}
 	var nextSchema modContentTemplateDefinition
 	if json.Unmarshal(encoded, &nextSchema) != nil {
 		writeError(w, http.StatusConflict, "resource attribute IDs, types, or page resource kinds cannot be changed")
 		return
 	}
-	if err = validateModContentTemplateSchemaChangeTx(r.Context(), tx, templateID, currentSchema, nextSchema); err != nil {
+	if edit.Definition != nil {
+		err = validateModContentTemplateSchemaChangeTx(r.Context(), tx, templateID, currentSchema, nextSchema)
+	}
+	if err != nil {
 		if errors.Is(err, errCatalogEditorInvalid) || errors.Is(err, errCatalogEditorReference) {
 			writeError(w, http.StatusConflict, "resource attribute IDs, types, or referenced entry types cannot be changed")
 		} else {
@@ -121,25 +175,32 @@ func (s *Server) adminModContentAttributeTemplate(w http.ResponseWriter, r *http
 	}
 	var updatedAt time.Time
 	if err = tx.QueryRow(r.Context(), `update mod_content_templates
-		set definition=$1::jsonb,updated_at=now()
+		set definition=$1::jsonb,updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond')
 		where id=$2 returning updated_at`, string(encoded), templateID).Scan(&updatedAt); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save resource attribute template")
 		return
 	}
-	if _, err = tx.Exec(r.Context(), `delete from mod_content_template_localizations where template_id=$1`, templateID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save resource data page localizations")
-		return
-	}
-	pageNames := make(map[string]string, len(localizations))
-	pageDescriptions := make(map[string]string, len(localizations))
-	for _, localization := range localizations {
-		if _, err = tx.Exec(r.Context(), `insert into mod_content_template_localizations(template_id,locale,name,description)
-			values($1,$2,$3,$4)`, templateID, localization.Locale, localization.Name, localization.Summary); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save resource data page localizations")
+	if len(removed) > 0 {
+		if _, err = tx.Exec(r.Context(), `delete from mod_content_template_localizations where template_id=$1 and locale=any($2)`, templateID, removed); err != nil {
+			writeError(w, 500, "cannot remove translations")
 			return
 		}
-		pageNames[localization.Locale] = localization.Name
-		pageDescriptions[localization.Locale] = localization.Summary
+	}
+	if len(changed) > 0 {
+		if _, err = tx.Exec(r.Context(), `insert into mod_content_template_localizations(template_id,locale,name,description)
+ select $1,key,value->>'name',value->>'summary' from jsonb_each($2::jsonb)
+ on conflict(template_id,locale) do update set name=excluded.name,description=excluded.description`, templateID, changed); err != nil {
+			writeError(w, 500, "cannot save translations")
+			return
+		}
+	}
+	if err = recordAdminOperation(r, tx, "update_attribute_template", templatePublicID, http.StatusOK, map[string]any{
+		"before":         map[string]any{"updatedAt": baseline, "definition": json.RawMessage(currentDefinition), "pageNames": names, "pageDescriptions": descriptions},
+		"after":          map[string]any{"updatedAt": updatedAt, "definition": json.RawMessage(encoded), "pageNames": pageNames, "pageDescriptions": pageDescriptions},
+		"changedLocales": changed, "removedLocales": removed,
+	}); err != nil {
+		writeError(w, 500, "cannot audit template change")
+		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save resource attribute template")

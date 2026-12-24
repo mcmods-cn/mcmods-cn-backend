@@ -66,6 +66,7 @@ type Service struct {
 	riskDailyFailed   atomic.Uint64
 	restrictionFailed atomic.Uint64
 	botRuleLoadFailed atomic.Uint64
+	signalFailures    atomic.Uint64
 }
 
 type queuedSuccessRecord struct {
@@ -74,6 +75,7 @@ type queuedSuccessRecord struct {
 }
 
 type AsyncRecorderMetrics struct {
+	SignalFailures       uint64 `json:"signalFailures"`
 	SuccessQueued        uint64 `json:"successQueued"`
 	SuccessProcessed     uint64 `json:"successProcessed"`
 	SuccessDropped       uint64 `json:"successDropped"`
@@ -111,6 +113,7 @@ type netResolver struct{ value *net.Resolver }
 func (r netResolver) LookupAddr(ctx context.Context, value string) ([]string, error) {
 	return r.value.LookupAddr(ctx, value)
 }
+
 func (r netResolver) LookupHost(ctx context.Context, value string) ([]string, error) {
 	return r.value.LookupHost(ctx, value)
 }
@@ -160,7 +163,7 @@ type accountProfile struct {
 	RestrictionModerationEnd time.Time
 }
 
-func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, error) {
+func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decision, resultErr error) {
 	decision := Decision{Outcome: Allow, Code: "allowed", Message: "request allowed"}
 	if !s.Enabled() || input.Action == "" {
 		return decision, nil
@@ -170,9 +173,7 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 	}
 	settings, err := s.Settings(ctx)
 	if err != nil {
-		// Fail soft for low-risk authenticated traffic. Rate limiting continues
-		// with environment defaults and the Redis/local atomic counter.
-		settings = DefaultSettings()
+		return Decision{}, err
 	}
 	if !settings.Enabled {
 		return decision, nil
@@ -203,39 +204,12 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 		return decision, nil
 	}
 
-	score := profile.RiskScore / 10
-	rules := make([]string, 0, 8)
-	if trust == "new" {
-		score += 15
-		rules = append(rules, "new_account")
-	}
-	if !profile.EmailVerified {
-		score += 8
-		rules = append(rules, "email_unverified")
-	}
-	if trust == "high_risk" || trust == "restricted" {
-		score += 30
-		rules = append(rules, "account_risk_state")
-	}
-	if settings.EmergencyMode && trust != "trusted" {
-		score += 25
-		rules = append(rules, "emergency_mode")
-	}
-	if strings.TrimSpace(input.Honeypot) != "" {
-		score += 80
-		rules = append(rules, "honeypot_filled")
-	}
-	if suspiciousUserAgent(input.UserAgent) {
-		score += 12
-		rules = append(rules, "suspicious_client")
-	}
-	if input.CrawlerClass != "" && input.CrawlerClass != HumanCrawler {
-		score += 35
-		rules = append(rules, "automated_write_client")
-	}
-
+	score, rules := initialSignals(profile, settings, input, trust)
 	if input.FormToken != "" {
-		age, valid := s.consumeFormToken(ctx, input, sessionHash, ipHash)
+		age, valid, storageErr := s.consumeFormToken(ctx, input, sessionHash, ipHash)
+		if storageErr != nil {
+			return Decision{}, fmt.Errorf("form token storage: %w", storageErr)
+		}
 		if !valid {
 			score += 50
 			rules = append(rules, "invalid_form_token")
@@ -252,7 +226,10 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 	challengeUnavailable := false
 	if input.ChallengeProof != "" {
 		var available bool
-		challengePassed, available = s.verifyChallenge(ctx, input, sessionHash, ipHash)
+		challengePassed, available, err = s.verifyChallenge(ctx, input, sessionHash, ipHash)
+		if err != nil {
+			return Decision{}, fmt.Errorf("challenge storage: %w", err)
+		}
 		if challengePassed {
 			score = max(0, score-60)
 			rules = append(rules, "challenge_passed")
@@ -280,20 +257,28 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 	}
 	if policy.PendingLimit > 0 && strings.Contains(input.Action, "submit") {
 		pending, pendingErr := s.pendingReviewCount(ctx, input.UserID)
-		if pendingErr == nil && pending >= policy.PendingLimit {
+		if pendingErr != nil {
+			return Decision{}, fmt.Errorf("review quota: %w", pendingErr)
+		}
+		if pending >= policy.PendingLimit {
 			decision = Decision{Outcome: Delay, Code: "pending_review_limit", Message: "当前待审核内容过多，请等待已有内容完成审核", RiskScore: max(score, 55), Rules: append(rules, "pending_review_quota"), RetryAfter: time.Hour}
 			return decision, nil
 		}
 	}
 
 	normalized := NormalizeContent(duplicateFingerprintContent(input))
+	fingerprint := deriveContent(input, normalized)
+	defer func() { result.fingerprint = fingerprint }()
 	if !challengePassed && normalized != "" && len([]rune(normalized)) >= 3 {
-		duplicateScore, duplicateRules, exactDuplicate, duplicateErr := s.duplicateRisk(ctx, input, normalized, ipHash, settings)
+		duplicateScore, duplicateRules, exactDuplicate, duplicateErr := s.duplicateRisk(ctx, input, normalized, ipHash, settings, fingerprint)
 		var rejection *querycache.RateLimitError
 		if errors.As(duplicateErr, &rejection) {
 			return Decision{}, rejection
 		}
-		if duplicateErr == nil {
+		if duplicateErr != nil {
+			s.signalFailures.Add(1)
+			rules = append(rules, "fingerprint_degraded")
+		} else {
 			score += duplicateScore
 			rules = append(rules, duplicateRules...)
 			if exactDuplicate {
@@ -302,36 +287,7 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (Decision, err
 			}
 		}
 	}
-	if profile.ChallengeRequiredUntil.After(input.Now) && !challengePassed {
-		score = max(score, settings.ChallengeThreshold)
-		rules = append(rules, "challenge_required_state")
-	}
-	if profile.ReviewRequiredUntil.After(input.Now) {
-		score = max(score, settings.ModerationThreshold)
-		rules = append(rules, "moderation_required_state")
-	}
-	if profile.RestrictionChallengeEnd.After(input.Now) && !challengePassed {
-		score = max(score, settings.ChallengeThreshold)
-		rules = append(rules, "administrator_challenge_required")
-	}
-	if profile.RestrictionModerationEnd.After(input.Now) {
-		score = max(score, settings.ModerationThreshold)
-		rules = append(rules, "administrator_moderation_required")
-	}
-
-	decision = mapDecision(score, rules, settings)
-	if challengePassed && decision.Outcome == Allow {
-		decision.Outcome, decision.Code = AllowWithLog, "challenge_passed"
-	}
-	if challengeUnavailable {
-		decision = Decision{Outcome: Moderation, Code: "moderation_required", Message: "验证服务暂时不可用，提交已进入审核", RiskScore: score, Rules: compactStrings(rules), Moderation: true}
-	}
-	if input.Administrator && decision.Outcome != Deny {
-		decision.Outcome = AllowWithLog
-		decision.Code = "administrator_allowed"
-		decision.Message = "request allowed"
-		decision.Moderation = false
-	}
+	decision = resolveDecision(profile, settings, input, score, rules, challengePassed, challengeUnavailable)
 	if decision.Outcome == Challenge {
 		if s.cfg.ChallengeProvider == "disabled" {
 			decision = Decision{Outcome: Moderation, Code: "moderation_required", Message: "提交已进入人工审核", RiskScore: score, Rules: compactStrings(rules), Moderation: true}
@@ -368,7 +324,7 @@ func mapDecision(score int, rules []string, settings Settings) Decision {
 }
 
 func (s *Service) quotaKey(namespace, value string) querycache.QuotaKey {
-	key := querycache.QuotaKey{Current: s.privateHash(namespace, value)}
+	key := querycache.QuotaKey{Current: s.privateHash(namespace, value)}.WithBucket(namespace + "\x00" + strings.TrimSpace(strings.ToLower(value)))
 	if previous := s.cfg.IPHashSecretPrevious; previous != "" {
 		key.Previous = privateHashWithKey(previous, namespace, value)
 	}
@@ -383,7 +339,7 @@ func (s *Service) applyLimits(ctx context.Context, input Evaluation, policy Acti
 		multiplier int
 	}
 	dimensions := []dimension{
-		{"user", querycache.QuotaKey{Current: strconv.FormatInt(input.UserID, 10)}, 1},
+		{"user", querycache.QuotaKey{Current: strconv.FormatInt(input.UserID, 10)}.WithBucket(strconv.FormatInt(input.UserID, 10)), 1},
 		{"session", session, 1}, {"ip", ip, 4},
 		{"subnet", s.quotaKey("subnet", subnetForIP(input.IP)), 8}, {"device", device, 2},
 	}
@@ -395,6 +351,8 @@ func (s *Service) applyLimits(ctx context.Context, input Evaluation, policy Acti
 		{"burst", policy.BurstLimit, time.Duration(policy.BurstSeconds) * time.Second},
 		{"hour", policy.HourLimit, time.Hour}, {"day", policy.DayLimit, 24 * time.Hour},
 	}
+	var windows []querycache.RateWindow
+	var rules []string
 	for _, check := range checks {
 		if check.limit <= 0 || check.window <= 0 {
 			continue
@@ -405,17 +363,18 @@ func (s *Service) applyLimits(ctx context.Context, input Evaluation, policy Acti
 			}
 			key := dim.key.WithPrefix("abuse:" + limitNamespace + ":" + check.label + ":" + dim.name + ":")
 			limit := check.limit * dim.multiplier
-			result := s.cache.ConsumeRateLimitPolicyWithKeys(ctx, key, limit, limit, check.window)
-			if !result.Allowed {
-				return result, "rate_" + check.label + "_" + dim.name
-			}
+			windows = append(windows, querycache.RateWindow{Key: key, Limit: limit, LocalLimit: limit, Window: check.window})
+			rules = append(rules, "rate_"+check.label+"_"+dim.name)
 		}
 	}
 	if policy.ObjectLimit > 0 && input.ObjectKey != "" {
 		key := s.quotaKey("object", input.ObjectKey).WithPrefix("abuse:" + limitNamespace + ":object:" + strconv.FormatInt(input.UserID, 10) + ":")
-		result := s.cache.ConsumeRateLimitPolicyWithKeys(ctx, key, policy.ObjectLimit, policy.ObjectLimit, time.Duration(policy.ObjectMinutes)*time.Minute)
+		windows = append(windows, querycache.RateWindow{Key: key, Limit: policy.ObjectLimit, LocalLimit: policy.ObjectLimit, Window: time.Duration(policy.ObjectMinutes) * time.Minute})
+		rules = append(rules, "rate_object_user")
+	}
+	for i, result := range s.cache.ConsumeRateWindows(ctx, windows) {
 		if !result.Allowed {
-			return result, "rate_object_user"
+			return result, rules[i]
 		}
 	}
 	return querycache.RateLimitResult{Allowed: true}, ""
@@ -482,9 +441,13 @@ func NormalizeRateLimitPercent(value int) int {
 	return min(MaxRateLimitPercent, max(MinRateLimitPercent, value))
 }
 
-func (s *Service) duplicateRisk(ctx context.Context, input Evaluation, normalized, ipHash string, settings Settings) (int, []string, bool, error) {
-	exact := ContentHash(normalized)
-	simhash := SimHash(normalized)
+const fingerprintCandidatesSQL = `select user_id,exact_hash,simhash from anti_abuse_content_fingerprints
+		where action=$1 and created_at>now()-make_interval(hours=>$2::int)
+		  and (user_id=$3 or (ip_hash<>'' and ip_hash=any($4::text[])) or ($5<>'' and object_key<>'' and object_key=$5))
+		order by created_at desc,id desc limit 200`
+
+func (s *Service) duplicateRisk(ctx context.Context, input Evaluation, normalized, ipHash string, settings Settings, fingerprint derivedContent) (int, []string, bool, error) {
+	exact, simhash := fingerprint.exact, fingerprint.sim
 	// Close the race in which two identical requests pass the database lookup
 	// before either request commits its fingerprint. Redis makes this atomic
 	// across instances; the bounded local cache is the single-instance fallback.
@@ -505,31 +468,36 @@ func (s *Service) duplicateRisk(ctx context.Context, input Evaluation, normalize
 	if s.db == nil {
 		return 0, nil, false, nil
 	}
-	rows, err := s.db.Query(ctx, `select user_id,exact_hash,simhash from anti_abuse_content_fingerprints
-		where action=$1 and created_at>now()-make_interval(hours=>$2::int)
-		  and (user_id=$3 or (ip_hash<>'' and ip_hash=any($4::text[])) or ($5<>'' and object_key=$5))
-		order by created_at desc,id desc limit 200`, input.Action, settings.DuplicateWindowHours, input.UserID,
+	rows, err := s.db.Query(ctx, fingerprintCandidatesSQL, input.Action, settings.DuplicateWindowHours, input.UserID,
 		s.readHashes("ip", input.IP, ipHash), input.ObjectKey)
 	if err != nil {
 		return 0, nil, false, err
 	}
 	defer rows.Close()
+	networkExact := false
 	best := 0
 	for rows.Next() {
 		var userID *int64
 		var storedHash string
 		var storedSimhash int64
-		if rows.Scan(&userID, &storedHash, &storedSimhash) != nil {
-			continue
+		if err = rows.Scan(&userID, &storedHash, &storedSimhash); err != nil {
+			return 0, nil, false, err
 		}
 		if storedHash == exact {
 			if userID != nil && *userID == input.UserID {
 				return 100, []string{"exact_duplicate_user"}, true, nil
 			}
-			return 45, []string{"exact_duplicate_network_or_object"}, false, nil
+			networkExact = true
+			continue
 		}
 		similarity := Similarity(simhash, uint64(storedSimhash))
 		best = max(best, similarity)
+	}
+	if err = rows.Err(); err != nil {
+		return 0, nil, false, err
+	}
+	if networkExact {
+		return 45, []string{"exact_duplicate_network_or_object"}, false, nil
 	}
 	if best >= settings.SimilarityThreshold && len([]rune(normalized)) >= 20 {
 		return 35, []string{"near_duplicate_content"}, false, nil
@@ -551,7 +519,7 @@ func (s *Service) RecordDecision(ctx context.Context, input Evaluation, decision
 	// Rejected traffic must not hold an HTTP connection while a remote or busy
 	// database persists security telemetry. The bounded queue applies memory
 	// backpressure; restrictions above still take effect before the response.
-	input.Content = queuedContent(input.Content)
+	prepareRecord(&input, &decision)
 	aggregateOnly := false
 	if decision.Outcome != AccountReview {
 		sampleKey := "anti-abuse:event-sample:" + s.privateHash("event-sample", strconv.FormatInt(input.UserID, 10)+":"+input.Action+":"+string(decision.Outcome)+":"+firstString(decision.Rules)+":"+input.IP)
@@ -577,7 +545,7 @@ func (s *Service) EnqueueSuccess(input Evaluation, decision Decision) bool {
 		default:
 		}
 	}
-	input.Content = queuedContent(input.Content)
+	prepareRecord(&input, &decision)
 	select {
 	case s.successes <- queuedSuccessRecord{input: input, decision: decision}:
 		s.successQueued.Add(1)
@@ -593,7 +561,8 @@ func (s *Service) AsyncMetrics() AsyncRecorderMetrics {
 		return AsyncRecorderMetrics{}
 	}
 	return AsyncRecorderMetrics{
-		SuccessQueued: s.successQueued.Load(), SuccessProcessed: s.successProcessed.Load(),
+		SignalFailures: s.signalFailures.Load(),
+		SuccessQueued:  s.successQueued.Load(), SuccessProcessed: s.successProcessed.Load(),
 		SuccessDropped: s.successDropped.Load(), SuccessFailed: s.successFailed.Load(),
 		SuccessQueueDepth: len(s.successes), SuccessQueueCapacity: cap(s.successes),
 		RiskDropped: s.riskDropped.Load(), RiskQueueDepth: len(s.events), RiskQueueCapacity: cap(s.events),
@@ -751,6 +720,7 @@ func (s *Service) discardRiskEvents() {
 }
 
 func (s *Service) RecordSuccess(ctx context.Context, input Evaluation, decision Decision) error {
+	prepareRecord(&input, &decision)
 	return s.recordSuccess(ctx, input, decision)
 }
 
@@ -766,14 +736,10 @@ func (s *Service) recordSuccess(ctx context.Context, input Evaluation, decision 
 			resultErr = errors.Join(resultErr, err)
 		}
 	}
-	normalized := NormalizeContent(duplicateFingerprintContent(input))
-	if normalized != "" && contentAction(input.Action) {
+	if decision.fingerprint.exact != "" && contentAction(input.Action) {
 		_, err := s.db.Exec(ctx, `insert into anti_abuse_content_fingerprints(user_id,action,object_key,exact_hash,simhash,ip_hash,event_id)
-			values($1,$2,$3,$4,$5,$6,$7)`, input.UserID, input.Action, ObjectKey(input.ObjectKey), ContentHash(normalized), int64(SimHash(normalized)), s.privateHash("ip", input.IP), eventID)
+			values($1,$2,$3,$4,$5,$6,$7)`, input.UserID, input.Action, ObjectKey(input.ObjectKey), decision.fingerprint.exact, int64(decision.fingerprint.sim), s.privateHash("ip", input.IP), eventID)
 		resultErr = errors.Join(resultErr, err)
-	}
-	if s.cache.ClaimThrottle(ctx, "anti-abuse-cleanup", 6*time.Hour) {
-		resultErr = errors.Join(resultErr, s.cleanup(ctx))
 	}
 	return resultErr
 }
@@ -852,11 +818,11 @@ func (s *Service) insertEvent(ctx context.Context, input Evaluation, decision De
 	defer cancel()
 	var id int64
 	err := s.db.QueryRow(timeout, `insert into anti_abuse_events(user_id,action,object_type,object_key,outcome,risk_score,rule_codes,
-		ip_hash,subnet_hash,device_hash,session_hash,crawler_class,content_hash,request_id,metadata)
-		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'{}'::jsonb) returning id`, nullableID(input.UserID), input.Action,
+		ip_hash,subnet_hash,device_hash,session_hash,crawler_class,content_hash,request_id,metadata,decision_source)
+		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'{}'::jsonb,nullif($15,'')) returning id`, nullableID(input.UserID), input.Action,
 		truncate(input.ObjectType, 80), ObjectKey(input.ObjectKey), decision.Outcome, decision.RiskScore, decision.Rules,
 		s.privateHash("ip", input.IP), s.privateHash("subnet", subnetForIP(input.IP)), s.privateHash("device", input.DeviceID),
-		s.privateHash("session", input.SessionID), crawler, contentHash(input.Content), truncate(input.RequestID, 128)).Scan(&id)
+		s.privateHash("session", input.SessionID), crawler, decision.fingerprint.auditHash, truncate(input.RequestID, 128), decision.restrictionSource).Scan(&id)
 	return id, err
 }
 
@@ -885,10 +851,11 @@ func (s *Service) applyAutomaticRestriction(ctx context.Context, input Evaluatio
 	if tag.RowsAffected() == 0 {
 		return tx.Commit(ctx)
 	}
-	if _, err = tx.Exec(ctx, `insert into anti_abuse_user_states(user_id,trust_level,risk_score,hit_count,restricted_until,last_event_at)
-		values($1,'restricted',$2,1,$3,now()) on conflict(user_id) do update set trust_level='restricted',
-		risk_score=greatest(anti_abuse_user_states.risk_score,excluded.risk_score),hit_count=anti_abuse_user_states.hit_count+1,
-		restricted_until=greatest(anti_abuse_user_states.restricted_until,excluded.restricted_until),last_event_at=now(),updated_at=now()`, input.UserID, decision.RiskScore, endsAt); err != nil {
+	// The restriction row is the sole authority for a temporary action.
+	// Never overwrite the administrator's trust level or score.
+	if _, err = tx.Exec(ctx, `insert into anti_abuse_user_states(user_id,hit_count,last_event_at)
+ values($1,1,now()) on conflict(user_id) do update set hit_count=anti_abuse_user_states.hit_count+1,
+ last_event_at=now(),updated_at=now()`, input.UserID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -933,14 +900,30 @@ func (s *Service) InvalidateBotRules(ctx context.Context) {
 	s.cache.Delete(ctx, botRulesCacheKey)
 }
 
+// Read the committed generation outside both caches. In-flight loaders can
+// populate an old generation but can never publish under a newer key.
+func (s *Service) policyKey(ctx context.Context, base string) (string, error) {
+	var version int64
+	err := s.db.QueryRow(ctx, `select version from runtime_versions where name='settings'`).Scan(&version)
+	if err != nil {
+		s.signalFailures.Add(1)
+		return "", err
+	}
+	return base + ":" + strconv.FormatInt(version, 10), nil
+}
+
 func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	defaults := DefaultSettings()
 	if s.db == nil {
 		return defaults, nil
 	}
-	raw, err := s.cache.GetOrLoad(ctx, settingsCacheKey, func(loadCtx context.Context) ([]byte, error) {
+	key, err := s.policyKey(ctx, settingsCacheKey)
+	if err != nil {
+		return defaults, err
+	}
+	raw, err := s.cache.GetOrLoad(ctx, key, func(loadCtx context.Context) ([]byte, error) {
 		var stored []byte
-		err := s.db.QueryRow(loadCtx, `select value from system_settings where key=$1`, settingsKey).Scan(&stored)
+		err := s.db.QueryRow(loadCtx, `select value||jsonb_build_object('revision',revision) from system_settings where key=$1`, settingsKey).Scan(&stored)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return json.Marshal(defaults)
 		}
@@ -1018,18 +1001,52 @@ func ValidateSettings(value Settings) error {
 	return nil
 }
 
-func (s *Service) SaveSettings(ctx context.Context, settings Settings, actorID int64) (Settings, error) {
+var ErrSettingsConflict = errors.New("anti-abuse settings changed")
+
+func (s *Service) SaveSettings(ctx context.Context, settings Settings, actorID int64, reset bool) (Settings, error) {
 	if err := ValidateSettings(settings); err != nil {
 		return settings, err
 	}
 	settings = NormalizeSettings(settings)
-	raw, err := json.Marshal(settings)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return settings, err
 	}
-	_, err = s.db.Exec(ctx, `insert into system_settings(key,value,updated_by,updated_at) values($1,$2::jsonb,$3,now())
-		on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`, settingsKey, raw, actorID)
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1,0))`, settingsKey); err != nil {
+		return settings, err
+	}
+	before := DefaultSettings()
+	var raw []byte
+	var version int64
+	err = tx.QueryRow(ctx, `select value,revision from system_settings where key=$1 for update`, settingsKey).Scan(&raw, &version)
 	if err == nil {
+		if err = json.Unmarshal(raw, &before); err != nil {
+			return settings, err
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return settings, err
+	}
+	before.Revision = version
+	if settings.Revision != version {
+		return before, ErrSettingsConflict
+	}
+	action, method := "update_anti_abuse_config", "PUT"
+	if reset {
+		action, method = "reset_anti_abuse_config", "POST"
+		settings = DefaultSettings()
+	}
+	settings.Revision = version + 1
+	_, err = tx.Exec(ctx, `insert into system_settings(key,value,updated_by) values($1,$2,$3)
+ on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()`, settingsKey, settings, actorID)
+	if err != nil {
+		return settings, err
+	}
+	if _, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,method,path,status,payload)
+ values('admin_operation','warn',$1,$2,$3,$4,$5,200,jsonb_build_object('before',$6::jsonb,'after',$7::jsonb))`, actorID, action, settingsKey, method, "/api/v1/admin/anti-abuse/config"+map[bool]string{true: "/reset"}[reset], before, settings); err != nil {
+		return settings, err
+	}
+	if err = tx.Commit(ctx); err == nil {
 		s.cache.Delete(ctx, settingsCacheKey)
 	}
 	return settings, err
@@ -1037,7 +1054,7 @@ func (s *Service) SaveSettings(ctx context.Context, settings Settings, actorID i
 
 const accountProfileSQL = `select account.created_at,account.email_verified,account.status,coalesce(experience.level,0),
 	coalesce(state.trust_level,'normal'),coalesce(state.risk_score,0),coalesce(state.manually_trusted,false),
-	coalesce(state.challenge_required_until,'epoch'),coalesce(state.review_required_until,'epoch'),coalesce(state.restricted_until,'epoch'),
+	coalesce(state.challenge_required_until,'epoch'),coalesce(state.review_required_until,'epoch'),coalesce(restriction.hard_end,'epoch'),
 	coalesce(restriction.hard_mode,''),coalesce(restriction.hard_end,'epoch'),
 	coalesce(restriction.challenge_end,'epoch'),coalesce(restriction.moderation_end,'epoch')
 	from users account left join user_experience experience on experience.user_id=account.id
@@ -1218,12 +1235,32 @@ func truncate(value string, limit int) string {
 	return value[:limit]
 }
 
-func queuedContent(value string) string {
-	if len(value) <= maximumQueuedSuccessContentBytes {
-		return value
+type derivedContent struct {
+	auditHash, exact string
+	sim              uint64
+	ready            bool
+}
+
+func deriveContent(input Evaluation, normalized string) derivedContent {
+	f := derivedContent{ready: true}
+	if normalized != "" {
+		f.exact = ContentHash(normalized)
+		f.auditHash = f.exact
+		f.sim = SimHash(normalized)
+	} else if input.ContentClass == ContentClassCreatorTeamRoleMetadata {
+		f.auditHash = contentHash(input.Content)
 	}
-	// A short prefix must not keep an entire request body live in a worker queue.
-	return strings.Clone(truncate(value, maximumQueuedSuccessContentBytes))
+	return f
+}
+
+func prepareRecord(input *Evaluation, decision *Decision) {
+	if !decision.fingerprint.ready {
+		decision.fingerprint = deriveContent(*input, NormalizeContent(duplicateFingerprintContent(*input)))
+	}
+	input.Content = ""
+	input.ChallengeProof = ""
+	input.FormToken = ""
+	input.Honeypot = ""
 }
 
 func firstString(values []string) string {
@@ -1232,22 +1269,17 @@ func firstString(values []string) string {
 	}
 	return values[0]
 }
+
 func bounded(value, minimum, maximum, fallback int) int {
 	if value < minimum || value > maximum {
 		return fallback
 	}
 	return value
 }
+
 func boundedAllowZero(value, maximum int) int {
 	if value < 0 || value > maximum {
 		return 0
 	}
 	return value
-}
-
-func (s *Service) cleanup(ctx context.Context) error {
-	_, challengeErr := s.db.Exec(ctx, `delete from anti_abuse_challenges where id in (select id from anti_abuse_challenges where expires_at<now()-interval '1 day' order by id limit 1000)`)
-	_, fingerprintErr := s.db.Exec(ctx, `delete from anti_abuse_content_fingerprints where id in (select id from anti_abuse_content_fingerprints where created_at<now()-make_interval(days=>$1::int) order by id limit 1000)`, s.cfg.FingerprintRetentionDays)
-	_, eventErr := s.db.Exec(ctx, `delete from anti_abuse_events where id in (select id from anti_abuse_events where created_at<now()-make_interval(days=>$1::int) order by id limit 1000)`, s.cfg.EventRetentionDays)
-	return errors.Join(challengeErr, fingerprintErr, eventErr)
 }

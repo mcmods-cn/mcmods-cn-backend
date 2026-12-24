@@ -52,6 +52,42 @@ func queryCommentTargetsByInternalWithQueryer(ctx context.Context, queryer comme
 		return result, nil
 	}
 
+	branches := commentTargetBranches(targetTypes)
+	if len(branches) == 0 {
+		return result, nil
+	}
+	query := `with requested as (
+		select target_type,target_id,target_version_key,$4::bigint viewer_id,$5::boolean moderator
+		from unnest($1::text[],$2::bigint[],$3::bigint[])
+			as request(target_type,target_id,target_version_key)
+	)` + strings.Join(branches, " union all ")
+	moderator := claimsAllow(claims, "comment.moderate") || claimsAllow(claims, "admin.*")
+	rows, err := queryer.Query(ctx, query, types, ids, versionKeys, claims.Subject, moderator)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var identity commentTargetIdentity
+		var info commentTargetInfo
+		if err = rows.Scan(&identity.Type, &identity.ID, &identity.VersionKey, &info.Key, &info.Title, &info.URL); err != nil {
+			return nil, err
+		}
+		info.Type = identity.Type
+		info.InternalID = identity.ID
+		if identity.VersionKey != 0 {
+			versionID := identity.VersionKey
+			info.VersionID = &versionID
+		}
+		result[identity] = info
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func commentTargetBranches(targetTypes map[string]bool) []string {
 	branches := make([]string, 0, 12)
 	if targetTypes["mod"] {
 		branches = append(branches, `select request.target_type,request.target_id,request.target_version_key,
@@ -168,36 +204,5 @@ func queryCommentTargetsByInternalWithQueryer(ctx context.Context, queryer comme
 			where entity.status='active' and detail.status='active' and version.status='active'
 			  and (mod.review_status='approved' or mod.submitted_by=$4 or $5::boolean)`)
 	}
-	if len(branches) == 0 {
-		return result, nil
-	}
-	query := `with requested as (
-		select target_type,target_id,target_version_key,$4::bigint viewer_id,$5::boolean moderator
-		from unnest($1::text[],$2::bigint[],$3::bigint[])
-			as request(target_type,target_id,target_version_key)
-	)` + strings.Join(branches, " union all ")
-	moderator := claimsAllow(claims, "comment.moderate") || claimsAllow(claims, "admin.*")
-	rows, err := queryer.Query(ctx, query, types, ids, versionKeys, claims.Subject, moderator)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var identity commentTargetIdentity
-		var info commentTargetInfo
-		if err = rows.Scan(&identity.Type, &identity.ID, &identity.VersionKey, &info.Key, &info.Title, &info.URL); err != nil {
-			return nil, err
-		}
-		info.Type = identity.Type
-		info.InternalID = identity.ID
-		if identity.VersionKey != 0 {
-			versionID := identity.VersionKey
-			info.VersionID = &versionID
-		}
-		result[identity] = info
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return branches
 }

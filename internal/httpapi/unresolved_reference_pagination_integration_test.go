@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -40,7 +39,9 @@ func TestUnresolvedReferenceProjectionPagesStayBoundedAtOneMillionRowsIntegratio
 
 	fixtureStarted := time.Now()
 	if _, err = pool.Exec(ctx, `
-		create temporary table unresolved_reference_catalog (
+		create temporary table runtime_versions(name text primary key,version bigint);
+insert into runtime_versions values('unresolved_catalog',1);
+create temporary table unresolved_reference_catalog (
 			origin smallint not null,source_row_id bigint not null,source_type text not null,source_id bigint not null,
 			field_path text not null,reference_type text not null,raw_identifier text not null,status text not null,
 			resolved_type text not null,resolved_id text not null,source_label text not null,source_public_id text not null,
@@ -121,7 +122,7 @@ func TestUnresolvedReferenceProjectionPagesStayBoundedAtOneMillionRowsIntegratio
 		Origin:    1, SourceRowID: 1001,
 	}
 	pageSQL, pageArgs := buildUnresolvedReferencePageQuery(deepRequest)
-	deepPlan := unresolvedReferenceScalePlan(t, ctx, pool, pageSQL, pageArgs...)
+	deepPlan := paginationScalePlan(t, ctx, pool, pageSQL, pageArgs...)
 	if !strings.Contains(deepPlan, "idx_unresolved_reference_catalog_status_type_page") &&
 		!strings.Contains(deepPlan, "idx_unresolved_reference_catalog_page") ||
 		strings.Contains(deepPlan, "Seq Scan on unresolved_reference_catalog") {
@@ -139,12 +140,12 @@ func TestUnresolvedReferenceProjectionPagesStayBoundedAtOneMillionRowsIntegratio
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counter.queries.Load()-before != 2 || len(searchPage.Items) != 50 || !searchPage.HasMore {
+	if counter.queries.Load()-before != 1 || len(searchPage.Items) != 50 || !searchPage.HasMore {
 		t.Fatalf("bounded search queries=%d items=%d hasMore=%t",
 			counter.queries.Load()-before, len(searchPage.Items), searchPage.HasMore)
 	}
 	budgetSQL, budgetArgs := buildUnresolvedReferenceSearchBudgetQuery(searchRequest)
-	searchPlan := unresolvedReferenceScalePlan(t, ctx, pool, budgetSQL, budgetArgs...)
+	searchPlan := paginationScalePlan(t, ctx, pool, budgetSQL, budgetArgs...)
 	if !strings.Contains(searchPlan, "idx_unresolved_reference_catalog_raw_prefix") || strings.Contains(searchPlan, "Seq Scan on unresolved_reference_catalog") {
 		t.Fatalf("million-row prefix search lost its raw prefix index:\n%s", searchPlan)
 	}
@@ -182,7 +183,9 @@ func TestUnresolvedReferenceCursorPageStaysRecoverableAfterConcurrentDeletionInt
 	}
 	defer pool.Close()
 	if _, err = pool.Exec(ctx, `
-		create temporary table unresolved_reference_catalog (
+		create temporary table runtime_versions(name text primary key,version bigint);
+insert into runtime_versions values('unresolved_catalog',1);
+create temporary table unresolved_reference_catalog (
 			origin smallint not null,source_row_id bigint not null,source_type text not null,source_id bigint not null,
 			field_path text not null,reference_type text not null,raw_identifier text not null,status text not null,
 			resolved_type text not null,resolved_id text not null,source_label text not null,source_public_id text not null,
@@ -223,26 +226,4 @@ func TestUnresolvedReferenceCursorPageStaysRecoverableAfterConcurrentDeletionInt
 	if len(empty.Items) != 0 || empty.HasMore || empty.NextCursor != "" || empty.Limit != 1 {
 		t.Fatalf("empty cursor page has contradictory facts: %#v", empty)
 	}
-}
-
-func unresolvedReferenceScalePlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, args ...any) string {
-	t.Helper()
-	rows, err := pool.Query(ctx, fmt.Sprintf("explain (analyze,buffers,format text) %s", query), args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err = rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		plan.WriteString(line)
-		plan.WriteByte('\n')
-	}
-	if err = rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return plan.String()
 }

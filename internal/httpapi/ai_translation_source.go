@@ -75,6 +75,15 @@ func verifyClaimedTranslationSourceTx(ctx context.Context, tx pgx.Tx, actor secu
 }
 
 func verifyCatalogTranslationVisibilityTx(ctx context.Context, tx pgx.Tx, actor security.Claims, source contentTranslationTaskPayload) (string, error) {
+	if _, _, err := loadEditableContentSubjectTx(ctx, tx, source.PublicID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errCatalogEditorNotFound) {
+			return "", errAIExecutionPolicy
+		}
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `select locale from content_localizations where subject_id=$1 and subject_type=(select entity_type from public_routes where public_id=$2) and locale=any($3) order by locale for update`, source.EntityID, source.PublicID, []string{source.SourceLocale, source.TargetLocale}); err != nil {
+		return "", err
+	}
 	entity, err := loadVisibleLocalizationSubject(ctx, tx, source.PublicID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", errAIExecutionPolicy
@@ -95,7 +104,7 @@ func verifyPendingCatalogTranslationTx(ctx context.Context, tx pgx.Tx, snapshot 
 	var task preparedAITask
 	var status string
 	var actorID, reserved int64
-	err := tx.QueryRow(ctx, `select task_type,payload,status,coalesce(created_by,0),quota_reserved_tokens from ai_tasks
+	err := tx.QueryRow(ctx, `select task_type,payload,status,coalesce(created_by,0),case when quota_channel='user' then greatest(quota_reserved_tokens,1) else 0 end from ai_tasks
         where ($1::text is not null and task_uid=$1 or $1::text is null and id=$2) and ($2::bigint is null or id=$2) for share`,
 		snapshot.AITaskPublicID, snapshot.AITaskID).Scan(&task.taskType, &task.rawPayload, &status, &actorID, &reserved)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -115,7 +124,7 @@ func verifyPendingCatalogTranslationTx(ctx context.Context, tx pgx.Tx, snapshot 
 		(snapshot.SubjectPublicID != "" && source.PublicID != snapshot.SubjectPublicID) || (source.EntityType != "" && source.EntityType != snapshot.SubjectType) {
 		return errAIExecutionPolicy
 	}
-	actor, err := authorizeAIRequesterTx(ctx, tx, actorID, task.taskType, max(reserved, 1))
+	actor, err := authorizeAIRequesterTx(ctx, tx, actorID, task.taskType, reserved)
 	if err != nil {
 		return err
 	}

@@ -82,19 +82,26 @@ func TestAuditCMP003OSSSignedDownloadCommitsCounterAndExistingActivityHTTPIntegr
 	for _, scope := range []string{"user", "admin"} {
 		t.Run(scope, func(t *testing.T) {
 			f := newTEST037Fixture(t)
-			grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "oss.read")
+			grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "oss.read", "oss.write")
 			source := []byte("owned atomic download ticket")
 			ticket := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "ticket.zip", "application/octet-stream", "test037-atomic", source)
 			f.put(t, ticket, source)
-			auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201)
+			receipt := decodeTEST022Data[struct{ ID string }](t, auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201))
+			if scope == "admin" {
+				auditOSSRequire(t, f, f.editor, http.MethodPatch, "/api/v1/admin/oss/files/"+receipt.ID+"/scan", map[string]any{"status": "clean"}, 200)
+			}
 			route := "/api/v1/users/me/files/presign"
 			if scope == "admin" {
 				route = "/api/v1/admin/oss/files/presign"
 			}
 			auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 			before := auditOSSAllFacts(t, f)
-			raw := auditOSSRequire(t, f, f.editor, http.MethodPost, route, map[string]any{"objectKey": ticket.ObjectKey}, 500)
-			if !strings.Contains(string(raw), "failed to persist OSS download") {
+			want, code := 503, "FILE_TICKET_UNAVAILABLE"
+			if scope == "admin" {
+				want, code = 500, "failed to persist OSS download"
+			}
+			raw := auditOSSRequire(t, f, f.editor, http.MethodPost, route, map[string]any{"objectKey": ticket.ObjectKey}, want)
+			if !strings.Contains(string(raw), code) {
 				t.Fatalf("unrelated download fault: %s", raw)
 			}
 			if after := auditOSSAllFacts(t, f); !reflect.DeepEqual(before, after) {

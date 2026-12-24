@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appconfig "mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/database"
+
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -131,6 +131,23 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 	}
 	grantTEST044Permissions(t, ctx, pool, senderID,
 		"shop.project_heat_boost.purchase", "shop.project_heat_boost.use")
+	for _, quantity := range []string{"0", "-1", "101", "null", "1.2", "true", "\"1\""} {
+		response := performTEST044Request(ctx, purchaseHandler, senderToken, http.MethodPost, "/api/v1/users/me/shop/purchase", fmt.Sprintf(`{"itemCode":"project_heat_boost","quantity":%s,"idempotencyKey":"purchase-boost"}`, quantity), nil)
+		if response.Code != 400 {
+			t.Fatalf("quantity=%s code=%d", quantity, response.Code)
+		}
+	}
+	assertTEST044Balances(t, ctx, pool, diamondID, map[int64]int64{senderID: 700, recipientID: 1270})
+	// A different buyer holding a shared catalog lock must allow purchases
+	// and uses. Admin edits require an exclusive lock until both finish.
+	peer, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Rollback(ctx)
+	if _, err = peer.Exec(ctx, "select id from shop_items where code='project_heat_boost' for share"); err != nil {
+		t.Fatal(err)
+	}
 	if response := performTEST044Request(ctx, purchaseHandler, senderToken, http.MethodPost,
 		"/api/v1/users/me/shop/purchase", `{"itemCode":"project_heat_boost","quantity":2,"idempotencyKey":"purchase-boost"}`, nil); response.Code != http.StatusOK {
 		t.Fatalf("purchase status=%d body=%s", response.Code, response.Body.String())
@@ -151,7 +168,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 		t.Fatal(err)
 	}
 	useHandler := server.requirePermission("shop.use", server.useShopItem)
-	useBody := `{"itemCode":"project_heat_boost","targetType":"mod","targetId":"t044mod01"}`
+	useBody := `{"idempotencyKey":"use-%d","itemCode":"project_heat_boost","targetType":"mod","targetId":"t044mod01"}`
 	var useWait sync.WaitGroup
 	startUses := make(chan struct{})
 	useStatuses := make(chan int, 2)
@@ -161,7 +178,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 			defer useWait.Done()
 			<-startUses
 			response := performTEST044Request(ctx, useHandler, senderToken, http.MethodPost,
-				"/api/v1/users/me/shop/use", useBody, nil)
+				"/api/v1/users/me/shop/use", fmt.Sprintf(useBody, index), nil)
 			useStatuses <- response.Code
 		}()
 	}
@@ -172,6 +189,15 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 		if status != http.StatusOK {
 			t.Fatalf("concurrent heat use status=%d want=200", status)
 		}
+	}
+	if replay := performTEST044Request(ctx, useHandler, senderToken, http.MethodPost, "/api/v1/users/me/shop/use", fmt.Sprintf(useBody, 0), nil); replay.Code != 200 {
+		t.Fatalf("lost use receipt %d: %s", replay.Code, replay.Body.String())
+	}
+	if err = peer.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if conflict := performTEST044Request(ctx, useHandler, senderToken, http.MethodPost, "/api/v1/users/me/shop/use", `{"idempotencyKey":"use-0","itemCode":"project_heat_boost","targetType":"mod","targetId":"t044mod02"}`, nil); conflict.Code != 409 {
+		t.Fatalf("changed target reused receipt status=%d body=%s", conflict.Code, conflict.Body.String())
 	}
 	assertTEST044Inventory(t, ctx, pool, senderID, heatItemID, 0)
 	var counter int64
@@ -203,13 +229,13 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 		t.Fatalf("heat facts counter=%d sequences=%v powers=%v", counter, sequences, powers)
 	}
 	if response := performTEST044Request(ctx, useHandler, senderToken, http.MethodPost,
-		"/api/v1/users/me/shop/use", useBody, nil); response.Code != http.StatusConflict {
+		"/api/v1/users/me/shop/use", fmt.Sprintf(useBody, 3), nil); response.Code != http.StatusConflict {
 		t.Fatalf("empty inventory use status=%d body=%s", response.Code, response.Body.String())
 	}
 
 	adjustHandler := server.requirePermission("economy.balance.write", server.adjustAdminUserBalance)
 	pathValues := map[string]string{"id": recipientPublicID}
-	adjustBody := `{"currencyCode":"diamond","mode":"adjust","amount":30,"reason":"TEST-044 adjustment"}`
+	adjustBody := `{"idempotencyKey":"test044-adjust","currencyCode":"diamond","mode":"adjust","amount":30,"reason":"TEST-044 adjustment"}`
 	if response := performTEST044Request(ctx, adjustHandler, adminToken, http.MethodPost,
 		"/api/v1/admin/users/recipient/balances", adjustBody, pathValues); response.Code != http.StatusForbidden {
 		t.Fatalf("admin adjustment without permission status=%d body=%s", response.Code, response.Body.String())
@@ -297,53 +323,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 
 func newTEST044IsolatedDatabase(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	baseConfig, err := pgxpool.ParseConfig(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminPool, err := pgxpool.NewWithConfig(ctx, baseConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := auditT002DatabaseScope{Prefix: "test044_economy_"}
-	identity, err := createAuditT002OwnedDatabase(ctx, adminPool, scope)
-	if err != nil {
-		adminPool.Close()
-		t.Fatalf("create isolated database %s: %v; no cleanup without original OID/owner/nonce", identity.Name, err)
-	}
-	databaseName := identity.Name
-	t.Logf("AUDIT_T002_OWNED_DATABASE name=%s oid=%d owner=%s nonce_marker=%s", identity.Name, identity.OID, identity.Owner, identity.Marker)
-	var pool *pgxpool.Pool
-	t.Cleanup(func() {
-		defer adminPool.Close()
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		if dropErr := cleanupAuditT002OwnedDatabase(cleanupCtx, adminPool, scope, identity, func(ctx context.Context) error {
-			if pool != nil {
-				if err := closeAuditT002OwnedPool(ctx, pool); err != nil {
-					return err
-				}
-				pool = nil
-			}
-			return nil
-		}); dropErr != nil {
-			t.Errorf("isolated database %s cleanup was not confirmed; retain scope for diagnosis: %v", identity.Name, dropErr)
-		}
-	})
-	scopedConfig, err := pgxpool.ParseConfig(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	scopedConfig.ConnConfig.Database = databaseName
-	scopedConfig.MaxConns, scopedConfig.MinConns = 8, 1
-	pool, err = pgxpool.NewWithConfig(ctx, scopedConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = database.Initialize(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	return pool
+	return newTEST018IsolatedDatabase(t, ctx)
 }
 
 func createTEST044User(

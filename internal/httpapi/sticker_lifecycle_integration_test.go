@@ -7,7 +7,7 @@ import (
 )
 
 func TestStickerImageTombstoneRequiresNoRemainingOwner(t *testing.T) {
-	db := openEconomySecurityTestDB(t)
+	db := openOSSDeletionStateTestDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	tx, err := db.Begin(ctx)
@@ -15,23 +15,13 @@ func TestStickerImageTombstoneRequiresNoRemainingOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	for _, statement := range []string{
-		`create temp table oss_files(
-			id bigint primary key,bucket text not null,endpoint text not null,region text not null,
-			object_key text not null,status text not null,updated_at timestamptz not null default now()
-		) on commit drop`,
-		`create temp table stickers(id bigint primary key,image_file_id bigint not null) on commit drop`,
-		`create temp table log_shares(
-			source_file_id bigint,status text not null,deleted_at timestamptz
-		) on commit drop`,
-		`insert into oss_files values(10,'bucket','https://oss-cn-test.aliyuncs.com','cn-test','stickers/derived/test.png','active',now())`,
-		`insert into stickers values(20,10)`,
-	} {
-		if _, err = tx.Exec(ctx, statement); err != nil {
-			t.Fatal(err)
-		}
+	if _, err = tx.Exec(ctx, `insert into oss_files(id,public_id,uploader_id,source,bucket,endpoint,region,object_key,status)
+ values(10,'f00000010',7001,'sticker_derived','bucket','https://oss-cn-test.aliyuncs.com','cn-test','stickers/derived/test.png','active');
+ insert into sticker_packs(id,code) values(50,'owned_sticker_pack');
+ insert into stickers(id,pack_id,code,image_file_id,mime_type,width,height,file_size,checksum)
+ values(20,50,'owned_image',10,'image/png',1,1,1,'synthetic-owned')`); err != nil {
+		t.Fatal(err)
 	}
-	installAccessCurrentOSSDeletionFixture(t, ctx, tx)
 	server := &Server{db: db}
 	if err = server.tombstoneUnreferencedStickerFileTx(ctx, tx, 10, "still_owned"); err != nil {
 		t.Fatal(err)

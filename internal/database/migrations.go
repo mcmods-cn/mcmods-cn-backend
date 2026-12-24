@@ -1,5 +1,7 @@
 package database
 
+import "strings"
+
 func baselineSchemaStatements() []string {
 	return baselineWithOutboxColumns(`
 			operation_id text not null check(operation_id<>''),
@@ -10,7 +12,25 @@ func baselineSchemaStatements() []string {
 }
 
 func baselineWithOutboxColumns(columns string) []string {
-	statements := []string{
+	// Released fragments are immutable. Keep their byte order for old definition digests.
+	var statements []string
+	statements = append(statements, releasedIdentity()...)
+	statements = append(statements, releasedAccounts()...)
+	statements = append(statements, releasedStorage()...)
+	statements = append(statements, releasedBlueprints()...)
+	statements = append(statements, releasedCollections()...)
+	statements = append(statements, releasedAudit()...)
+	statements = append(statements, releasedNotifications()...)
+	statements = append(statements, releasedAutomation()...)
+	statements = append(statements, releasedProjects()...)
+	statements = append(statements, releasedImports()...)
+	statements = append(statements, releasedOutbox(columns)...)
+	statements = append(statements, releasedMetadata()...)
+	return statements
+}
+
+func releasedIdentity() []string {
+	return []string{
 		`create table public_id_registry (
 			public_id varchar(16) primary key check (public_id ~ '^[a-z0-9]{9}$'),
 			created_at timestamptz not null default now()
@@ -67,6 +87,11 @@ func baselineWithOutboxColumns(columns string) []string {
 		$$ language plpgsql`,
 		`create trigger trg_public_routes_reserve_id before insert on public_routes
 		 for each row execute function reserve_public_route_id()`,
+	}
+}
+
+func releasedAccounts() []string {
+	return []string{
 		`create table if not exists users (
 			id bigserial primary key,
 			public_id text not null unique default new_public_id() check (public_id ~ '^[a-z0-9]{9}$'),
@@ -306,6 +331,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			unique (provider, provider_user_id)
 		)`,
 		`create index if not exists idx_oauth_accounts_user_id on oauth_accounts (user_id)`,
+	}
+}
+
+func releasedStorage() []string {
+	return []string{
 		`create table if not exists oss_files (
 			id bigserial primary key,
 			public_id text not null unique default new_public_id() check(public_id ~ '^[a-z0-9]{9}$'),
@@ -338,15 +368,8 @@ func baselineWithOutboxColumns(columns string) []string {
 		`create index if not exists idx_oss_files_sha256_source_size on oss_files (sha256, source_size_bytes) where sha256 <> ''`,
 		`create index if not exists idx_oss_files_scan_status on oss_files (scan_status, created_at desc) where status = 'active'`,
 		`create index if not exists idx_oss_files_site_logo_pending_expiry on oss_files(created_at,id) where source='site_logo_pending' and status='active'`,
-		`create or replace function register_oss_file_public_route() returns trigger as $$
-		begin
-			insert into public_routes(public_id,entity_type,internal_id)
-			values(new.public_id,'oss_file',new.id);
-			return new;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_oss_files_public_route after insert on oss_files
-			for each row execute function register_oss_file_public_route()`,
+		routeFor("oss_file", registerRoute),
+		routeFor("oss_file", onRegisterRoute),
 		`create table oss_user_quota_usage (
 			user_id bigint primary key references users(id) on delete cascade,
 			active_source_bytes bigint not null default 0,
@@ -456,14 +479,8 @@ func baselineWithOutboxColumns(columns string) []string {
 				calibrated_at=excluded.calibrated_at,updated_at=excluded.updated_at;
 		end;
 		$$ language plpgsql`,
-		`create or replace function remove_oss_file_public_route() returns trigger as $$
-		begin
-			delete from public_routes where public_id=old.public_id and entity_type='oss_file';
-			return old;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_oss_files_remove_public_route after delete on oss_files
-			for each row execute function remove_oss_file_public_route()`,
+		routeFor("oss_file", removeRoute),
+		routeFor("oss_file", onRemoveRoute),
 		`create table oss_object_deletion_outbox (
 			id bigserial primary key,
 			oss_file_id bigint references oss_files(id) on delete set null,
@@ -555,6 +572,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			on oss_multipart_sessions(updated_at,id) where status in ('active','completing','cleanup_pending','aborting') and attempts>=max_attempts`,
 		`create index idx_oss_multipart_sessions_dead
 			on oss_multipart_sessions(dead_at desc,id desc) where status='dead'`,
+	}
+}
+
+func releasedBlueprints() []string {
+	return []string{
 		`create table blueprints (
 			id bigserial primary key,
 			public_id text not null unique default new_public_id() check (public_id ~ '^[a-z0-9]{9}$'),
@@ -611,23 +633,10 @@ func baselineWithOutboxColumns(columns string) []string {
 			check (status in ('queued','processing','ready','failed'))
 		)`,
 		`create index idx_blueprint_variants_blueprint on blueprint_variants(blueprint_id, original desc, created_at)`,
-		`create or replace function register_blueprint_variant_public_route() returns trigger as $$
-		begin
-			insert into public_routes(public_id,entity_type,internal_id)
-			values(new.public_id,'blueprint_variant',new.id);
-			return new;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_blueprint_variants_public_route after insert on blueprint_variants
-			for each row execute function register_blueprint_variant_public_route()`,
-		`create or replace function remove_blueprint_variant_public_route() returns trigger as $$
-		begin
-			delete from public_routes where public_id=old.public_id and entity_type='blueprint_variant';
-			return old;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_blueprint_variants_remove_public_route after delete on blueprint_variants
-			for each row execute function remove_blueprint_variant_public_route()`,
+		routeFor("blueprint_variant", registerRoute),
+		routeFor("blueprint_variant", onRegisterRoute),
+		routeFor("blueprint_variant", removeRoute),
+		routeFor("blueprint_variant", onRemoveRoute),
 		`create table blueprint_materials (
 			blueprint_id bigint not null references blueprints(id) on delete cascade,
 			block_state text not null,
@@ -660,23 +669,10 @@ func baselineWithOutboxColumns(columns string) []string {
 			check (max_attempts between 1 and 20),
 			check (progress between 0 and 100)
 		)`,
-		`create or replace function register_blueprint_job_public_route() returns trigger as $$
-		begin
-			insert into public_routes(public_id,entity_type,internal_id)
-			values(new.public_id,'blueprint_job',new.id);
-			return new;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_blueprint_jobs_public_route after insert on blueprint_jobs
-			for each row execute function register_blueprint_job_public_route()`,
-		`create or replace function remove_blueprint_job_public_route() returns trigger as $$
-		begin
-			delete from public_routes where public_id=old.public_id and entity_type='blueprint_job';
-			return old;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_blueprint_jobs_remove_public_route after delete on blueprint_jobs
-			for each row execute function remove_blueprint_job_public_route()`,
+		routeFor("blueprint_job", registerRoute),
+		routeFor("blueprint_job", onRegisterRoute),
+		routeFor("blueprint_job", removeRoute),
+		routeFor("blueprint_job", onRemoveRoute),
 		`create index idx_blueprint_jobs_queue on blueprint_jobs(status, created_at)`,
 		`create index idx_blueprint_jobs_recovery on blueprint_jobs(lease_expires_at,id) where status='processing'`,
 		`create index idx_blueprint_jobs_creator_active on blueprint_jobs(created_by,id)
@@ -709,6 +705,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			on blueprint_job_artifacts(id,job_id,attempt) where status='pending'`,
 		`create index idx_blueprint_job_artifacts_active_orphan
 			on blueprint_job_artifacts(id) where status='active' and blueprint_id is null`,
+	}
+}
+
+func releasedCollections() []string {
+	return []string{
 		`create table favorite_collections (
 			id bigserial primary key,
 			public_id text not null unique default new_public_id() check(public_id ~ '^[a-z0-9]{9}$'),
@@ -822,6 +823,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			total_bytes bigint not null default 0,
 			last_download_at timestamptz
 		)`,
+	}
+}
+
+func releasedAudit() []string {
+	return []string{
 		`create table if not exists app_logs (
 			id bigserial primary key,
 			category text not null,
@@ -854,6 +860,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			for each row execute function populate_app_log_search_document()`,
 		`create index if not exists idx_app_logs_search_document on app_logs using gin(search_document)`,
 		`create index if not exists idx_app_logs_category_created_at on app_logs (category, created_at desc, id desc)`,
+	}
+}
+
+func releasedNotifications() []string {
+	return []string{
 		`create table if not exists user_notification_settings (
 			user_id bigint primary key references users(id) on delete cascade,
 			email_enabled boolean not null default false,
@@ -933,16 +944,9 @@ func baselineWithOutboxColumns(columns string) []string {
 			return new;
 		end;
 		$$ language plpgsql`,
-		`create trigger trg_notifications_public_route after insert on notifications
-			for each row execute function register_notification_public_route()`,
-		`create or replace function remove_notification_public_route() returns trigger as $$
-		begin
-			delete from public_routes where public_id=old.public_id and entity_type='notification';
-			return old;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_notifications_remove_public_route after delete on notifications
-			for each row execute function remove_notification_public_route()`,
+		routeFor("notification", onRegisterRoute),
+		routeFor("notification", removeRoute),
+		routeFor("notification", onRemoveRoute),
 		`create table if not exists notification_receipts (
 			notification_id bigint not null references notifications(id) on delete cascade,
 			user_id bigint not null references users(id) on delete cascade,
@@ -1043,6 +1047,11 @@ func baselineWithOutboxColumns(columns string) []string {
 		`create trigger trg_direct_messages_unread_count
 			after insert or delete or update of conversation_id,recipient_id,read_at on direct_messages
 			for each row execute function sync_direct_conversation_unread_count()`,
+	}
+}
+
+func releasedAutomation() []string {
+	return []string{
 		`create table if not exists ai_tasks (
 			id bigserial primary key,
 			task_uid text not null unique,
@@ -1080,6 +1089,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			created_at timestamptz not null default now()
 		)`,
 		`create index if not exists idx_ai_task_logs_task_created_at on ai_task_logs (task_id, created_at desc)`,
+	}
+}
+
+func releasedProjects() []string {
+	return []string{
 		`create table if not exists mods (
 			id bigserial primary key,
 			project_code text not null unique check (project_code ~ '^[a-z0-9]{9}$'),
@@ -1340,23 +1354,10 @@ func baselineWithOutboxColumns(columns string) []string {
 			on project_editor_applications(target_route_id,user_id) where status='pending'`,
 		`create index if not exists idx_project_editor_applications_review
 			on project_editor_applications(status,created_at,id)`,
-		`create or replace function register_project_editor_application_public_route() returns trigger as $$
-		begin
-			insert into public_routes(public_id,entity_type,internal_id)
-			values(new.public_id,'project_editor_application',new.id);
-			return new;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_project_editor_applications_public_route after insert on project_editor_applications
-			for each row execute function register_project_editor_application_public_route()`,
-		`create or replace function remove_project_editor_application_public_route() returns trigger as $$
-		begin
-			delete from public_routes where public_id=old.public_id and entity_type='project_editor_application';
-			return old;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_project_editor_applications_remove_public_route after delete on project_editor_applications
-			for each row execute function remove_project_editor_application_public_route()`,
+		routeFor("project_editor_application", registerRoute),
+		routeFor("project_editor_application", onRegisterRoute),
+		routeFor("project_editor_application", removeRoute),
+		routeFor("project_editor_application", onRemoveRoute),
 		`create table if not exists project_editor_application_attachments (
 			application_id bigint not null references project_editor_applications(id) on delete cascade,
 			oss_file_id bigint not null references oss_files(id) on delete restrict,
@@ -1375,6 +1376,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			updated_at timestamptz not null default now(),
 			primary key (target_route_id, user_id)
 		)`,
+	}
+}
+
+func releasedImports() []string {
+	return []string{
 		`create table if not exists catalog_import_packages (
 			id text primary key,
 			sha256 text not null check (sha256 ~ '^[0-9a-f]{64}$'),
@@ -1554,6 +1560,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			message text not null default '',
 			created_at timestamptz not null default now()
 		)`,
+	}
+}
+
+func releasedOutbox(columns string) []string {
+	return []string{
 		`create table if not exists nats_outbox (
 			id bigserial primary key,
 			event_id text not null unique,
@@ -1581,6 +1592,11 @@ func baselineWithOutboxColumns(columns string) []string {
 			where status in ('pending','failed') and published_at is null`,
 		`create index if not exists idx_nats_outbox_status_created on nats_outbox(status,created_at)`,
 		`create index if not exists idx_nats_outbox_aggregate on nats_outbox(aggregate_type,aggregate_id,id)`,
+	}
+}
+
+func releasedMetadata() []string {
+	return []string{
 		`create table if not exists mod_metadata_import_jobs (
 			id bigserial primary key,
 			public_id text not null unique default new_public_id() check(public_id ~ '^[a-z0-9]{9}$'),
@@ -1599,26 +1615,34 @@ func baselineWithOutboxColumns(columns string) []string {
 			check (status in ('queued','running','completed','failed')),
 			check (progress between 0 and 100)
 		)`,
-		`create or replace function register_mod_metadata_import_job_public_route() returns trigger as $$
-		begin
-			insert into public_routes(public_id,entity_type,internal_id)
-			values(new.public_id,'mod_metadata_import_job',new.id);
-			return new;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_mod_metadata_import_jobs_public_route after insert on mod_metadata_import_jobs
-			for each row execute function register_mod_metadata_import_job_public_route()`,
-		`create or replace function remove_mod_metadata_import_job_public_route() returns trigger as $$
-		begin
-			delete from public_routes where public_id=old.public_id and entity_type='mod_metadata_import_job';
-			return old;
-		end;
-		$$ language plpgsql`,
-		`create trigger trg_mod_metadata_import_jobs_remove_public_route after delete on mod_metadata_import_jobs
-			for each row execute function remove_mod_metadata_import_job_public_route()`,
+		routeFor("mod_metadata_import_job", registerRoute),
+		routeFor("mod_metadata_import_job", onRegisterRoute),
+		routeFor("mod_metadata_import_job", removeRoute),
+		routeFor("mod_metadata_import_job", onRemoveRoute),
 		`create index if not exists idx_mod_metadata_import_jobs_user_created on mod_metadata_import_jobs(user_id, created_at desc)`,
 		`create index if not exists idx_mod_metadata_import_jobs_queued on mod_metadata_import_jobs(created_at) where status='queued'`,
 	}
-
-	return statements
 }
+
+// The templates are fixed SQL. Only compile-time entity names are supplied.
+func routeFor(entity, template string) string { return strings.ReplaceAll(template, "$entity", entity) }
+
+const (
+	registerRoute = `create or replace function register_$entity_public_route() returns trigger as $$
+		begin
+			insert into public_routes(public_id,entity_type,internal_id)
+			values(new.public_id,'$entity',new.id);
+			return new;
+		end;
+		$$ language plpgsql`
+	onRegisterRoute = `create trigger trg_$entitys_public_route after insert on $entitys
+			for each row execute function register_$entity_public_route()`
+	removeRoute = `create or replace function remove_$entity_public_route() returns trigger as $$
+		begin
+			delete from public_routes where public_id=old.public_id and entity_type='$entity';
+			return old;
+		end;
+		$$ language plpgsql`
+	onRemoveRoute = `create trigger trg_$entitys_remove_public_route after delete on $entitys
+			for each row execute function remove_$entity_public_route()`
+)

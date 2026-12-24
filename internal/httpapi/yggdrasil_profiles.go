@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -110,7 +111,8 @@ func (s *Server) buildYggdrasilProfileRecord(ctx context.Context, profile yggdra
 	textureValue := base64.StdEncoding.EncodeToString(raw)
 	properties := []yggdrasilProperty{
 		{Name: "textures", Value: textureValue},
-		{Name: "uploadableTextures", Value: "skin,cape"},
+		// A new upload is private and cannot appear in a signed join.
+		{Name: "uploadableTextures", Value: ""},
 	}
 	if signed {
 		properties[0].Signature, err = service.signPropertyValue(properties[0].Value)
@@ -128,8 +130,8 @@ func (s *Server) yggdrasilProfileByUUID(w http.ResponseWriter, r *http.Request) 
 		writeYggdrasilNoContent(w)
 		return
 	}
-	var profileID int64
-	err := s.db.QueryRow(r.Context(), `select id from player_profiles where uuid=$1 and status='active' and visibility<>'private'`, databaseUUID).Scan(&profileID)
+	var record yggdrasilProfileRecord
+	err := s.db.QueryRow(r.Context(), `select id,uuid::text,name from player_profiles where uuid=$1 and status='active' and visibility<>'private'`, databaseUUID).Scan(&record.InternalID, &record.UUID, &record.Name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeYggdrasilNoContent(w)
 		return
@@ -139,7 +141,7 @@ func (s *Server) yggdrasilProfileByUUID(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	signed := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unsigned")), "false")
-	profile, err := s.buildPublicYggdrasilProfile(r.Context(), profileID, signed)
+	profile, err := s.buildYggdrasilProfileRecord(r.Context(), record, signed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeYggdrasilNoContent(w)
 		return
@@ -229,8 +231,16 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilError(w, http.StatusBadRequest, "IllegalArgumentException", "Invalid texture type.", "")
 		return
 	}
-	userID, profileID, ok := s.authorizeYggdrasilTextureChange(r, r.PathValue("uuid"))
-	if !ok {
+	userID, profileID, authErr := s.authorizeYggdrasilTextureChange(r, r.PathValue("uuid"))
+	if errors.Is(authErr, errTextureDenied) {
+		writeTextureDenied(w)
+		return
+	}
+	if authErr != nil && !errors.Is(authErr, pgx.ErrNoRows) {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	if authErr != nil {
 		writeYggdrasilError(w, http.StatusUnauthorized, "UnauthorizedException", "Invalid access token.", "")
 		return
 	}
@@ -249,36 +259,13 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 	if maximum <= 0 {
 		maximum = 2 * 1024 * 1024
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maximum+(1<<20))
-	if err := r.ParseMultipartForm(maximum); err != nil {
-		writeYggdrasilError(w, http.StatusBadRequest, "IllegalArgumentException", "Invalid texture upload.", "")
-		return
-	}
-	defer r.MultipartForm.RemoveAll()
-	file, _, err := r.FormFile("file")
+	texture, model, err := readLauncherTexture(w, r, kind, maximum)
 	if err != nil {
-		writeYggdrasilError(w, http.StatusBadRequest, "IllegalArgumentException", "Texture file is required.", "")
-		return
-	}
-	defer file.Close()
-	model := strings.ToLower(strings.TrimSpace(r.FormValue("model")))
-	if kind == "cape" {
-		model = "default"
-	} else if model == "" {
-		model = "default"
-	} else if model != "default" && model != "slim" {
-		writeYggdrasilError(w, http.StatusBadRequest, "IllegalArgumentException", "Invalid skin model.", "")
-		return
-	}
-	releaseTextureWorker, acquired := acquireMinecraftTextureProcessing(r.Context())
-	if !acquired {
-		writeYggdrasilError(w, http.StatusServiceUnavailable, "ServiceUnavailableException", "Texture processing service is busy.", "")
-		return
-	}
-	defer releaseTextureWorker()
-	texture, err := sanitizeMinecraftTexture(file, kind, maximum)
-	if err != nil {
-		writeYggdrasilError(w, http.StatusBadRequest, "IllegalArgumentException", "Invalid texture image.", "")
+		if errors.Is(err, errTextureCapacity) {
+			writeYggdrasilInternalError(w)
+		} else {
+			writeYggdrasilError(w, 400, "IllegalArgumentException", "Invalid texture upload.", "")
+		}
 		return
 	}
 	if preflightAssetCount >= assetLimit || preflightRecentCreates >= maximumSkinAssetCreatesPerDay {
@@ -294,15 +281,48 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Reusing an approved owned asset never requires upload authority.
+	var reusable bool
+	if err = s.db.QueryRow(r.Context(), `select exists(select from skin_assets where owner_id=$1 and blob_hash=$2 and kind=$3 and model=$4 and status='active' and review_status='approved')`, userID, texture.Hash, kind, model).Scan(&reusable); err != nil {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	var pendingTextureUpload *pendingTextureUpload
 	storageClient, storageConfig, storageErr := s.ossClient(r.Context())
-
+	if storageErr != nil {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	var inLocation bool
+	if reusable {
+		if err = s.db.QueryRow(r.Context(), `select exists(select 1`+textureLocationSQL+`)`, texture.Hash, storageConfig.Bucket, storageConfig.Endpoint, storageConfig.Region).Scan(&inLocation); err != nil {
+			writeYggdrasilInternalError(w)
+			return
+		}
+	}
+	defer func() { s.compensateUncommittedMinecraftTextureUpload(pendingTextureUpload) }()
+	if !reusable || !inLocation {
+		_, rules, e := s.resolveUserRootPermissions(r.Context(), userID)
+		if e != nil {
+			writeYggdrasilInternalError(w)
+			return
+		}
+		if !permissionRulesAllow(rules, "skin.library.upload") {
+			writeTextureDenied(w)
+			return
+		}
+		pendingTextureUpload, err = stageMinecraftTexture(r.Context(), s.db, storageClient, storageConfig, texture)
+		if err != nil {
+			writeYggdrasilInternalError(w)
+			return
+		}
+	}
+	adopted := false
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeYggdrasilInternalError(w)
 		return
 	}
-	var pendingTextureUpload *pendingTextureUpload
-	defer func() { s.compensateUncommittedMinecraftTextureUpload(pendingTextureUpload) }()
 	defer tx.Rollback(r.Context())
 	var userStatus string
 	if err = tx.QueryRow(r.Context(), `select status from users where id=$1 for update`, userID).Scan(&userStatus); err != nil {
@@ -320,6 +340,10 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 	var profileVisibility string
 	assetLimit, profileVisibility, err = authorizeYggdrasilTextureSessionTx(r.Context(), tx, yggdrasilBearerToken(r), userID, profileID)
 	if err != nil {
+		if errors.Is(err, errTextureDenied) {
+			writeTextureDenied(w)
+			return
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeYggdrasilError(w, http.StatusUnauthorized, "UnauthorizedException", "Invalid access token.", "")
 		} else {
@@ -328,10 +352,10 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var assetID int64
-	var assetVisibility string
-	err = tx.QueryRow(r.Context(), `select id,visibility from skin_assets
+	var assetVisibility, assetPublicID string
+	err = tx.QueryRow(r.Context(), `select id,visibility,public_id from skin_assets
 		where owner_id=$1 and blob_hash=$2 and kind=$3 and model=$4 and status='active' and review_status='approved'
-		order by (visibility='private' and $5<>'private'),id desc limit 1 for update`, userID, texture.Hash, kind, model, profileVisibility).Scan(&assetID, &assetVisibility)
+		order by (visibility='private' and $5<>'private'),id desc limit 1 for update`, userID, texture.Hash, kind, model, profileVisibility).Scan(&assetID, &assetVisibility, &assetPublicID)
 	createAsset := errors.Is(err, pgx.ErrNoRows)
 	if err != nil && !createAsset {
 		writeYggdrasilInternalError(w)
@@ -341,35 +365,49 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		assetVisibility = "private"
 	}
 	if !skinProfileAllowsTexture(profileVisibility, assetVisibility) {
+		texturePublicationHint(w, assetPublicID)
 		writeYggdrasilError(w, http.StatusConflict, "ForbiddenOperationException", errPrivateSkinProfileConflict.Error(), "")
 		return
 	}
-	if createAsset {
-		if storageErr != nil {
+	if createAsset || pendingTextureUpload != nil {
+		resolved, e := resolveUsersRootPermissionsQuery(r.Context(), tx, []int64{userID})
+		if e != nil {
 			writeYggdrasilInternalError(w)
 			return
 		}
+		rules := resolved[userID].Permissions
+		if !launcherRulesAllow(rules) || !permissionRulesAllow(rules, "skin.library.upload") || !permissionRulesAllow(rules, "skin.profile.write") {
+			writeTextureDenied(w)
+			return
+		}
+		assetLimit = skinAssetLimit(rules)
 		assetCount, recentCreates, usageErr := readSkinCreationUsage(r.Context(), tx, userID)
 		if usageErr != nil {
 			writeYggdrasilInternalError(w)
 			return
 		}
-		if assetCount >= assetLimit || recentCreates >= maximumSkinAssetCreatesPerDay {
+		if createAsset && (assetCount >= assetLimit || recentCreates >= maximumSkinAssetCreatesPerDay) {
 			writeYggdrasilError(w, http.StatusForbidden, "ForbiddenOperationException", "Skin library creation limit reached.", "")
 			return
 		}
-		blob, uploadedTexture, persistErr := persistSanitizedMinecraftTextureTx(r.Context(), tx, storageClient, storageConfig, texture)
-		pendingTextureUpload = uploadedTexture
-		if persistErr != nil {
-			log.Printf("persist launcher skin texture for user %d: %v", userID, persistErr)
-			writeYggdrasilInternalError(w)
-			return
-		}
+	}
+	if e := s.lockOSSSettingsRevision(r.Context(), tx, storageConfig); e != nil {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	blob, uploadedTexture, persistErr := persistSanitizedMinecraftTextureTx(r.Context(), tx, pendingTextureUpload, texture, storageConfig)
+	adopted = uploadedTexture != nil
+	if persistErr != nil {
+		log.Printf("persist launcher skin texture for user %d: %v", userID, persistErr)
+		writeYggdrasilInternalError(w)
+		return
+	}
+	if createAsset {
 		err = tx.QueryRow(r.Context(),
 			`insert into skin_assets
 			 (owner_id,blob_hash,kind,model,display_name,visibility,review_status,status)
 			 values ($1,$2,$3,$4,$5,'private','approved','active')
-			 returning id`, userID, blob.Hash, kind, model, "Launcher "+kind+" upload").Scan(&assetID)
+			 returning id,public_id`, userID, blob.Hash, kind, model, "Launcher "+kind+" upload").Scan(&assetID, &assetPublicID)
 	}
 	if err != nil {
 		writeYggdrasilInternalError(w)
@@ -407,7 +445,12 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilInternalError(w)
 		return
 	}
-	pendingTextureUpload = nil
+	if adopted {
+		pendingTextureUpload = nil
+	}
+	if assetVisibility == "private" {
+		texturePublicationHint(w, assetPublicID)
+	}
 	writeYggdrasilNoContent(w)
 }
 
@@ -417,8 +460,16 @@ func (s *Server) yggdrasilDeleteTexture(w http.ResponseWriter, r *http.Request) 
 		writeYggdrasilError(w, http.StatusBadRequest, "IllegalArgumentException", "Invalid texture type.", "")
 		return
 	}
-	userID, profileID, ok := s.authorizeYggdrasilTextureChange(r, r.PathValue("uuid"))
-	if !ok {
+	userID, profileID, authErr := s.authorizeYggdrasilTextureChange(r, r.PathValue("uuid"))
+	if errors.Is(authErr, errTextureDenied) {
+		writeTextureDenied(w)
+		return
+	}
+	if authErr != nil && !errors.Is(authErr, pgx.ErrNoRows) {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	if authErr != nil {
 		writeYggdrasilError(w, http.StatusUnauthorized, "UnauthorizedException", "Invalid access token.", "")
 		return
 	}
@@ -442,6 +493,10 @@ func (s *Server) yggdrasilDeleteTexture(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if _, _, err = authorizeYggdrasilTextureSessionTx(r.Context(), tx, yggdrasilBearerToken(r), userID, profileID); err != nil {
+		if errors.Is(err, errTextureDenied) {
+			writeTextureDenied(w)
+			return
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeYggdrasilError(w, http.StatusUnauthorized, "UnauthorizedException", "Invalid access token.", "")
 		} else {
@@ -518,14 +573,17 @@ func authorizeYggdrasilTextureSessionTx(ctx context.Context, tx pgx.Tx, token st
 	if !claimsAllow(actor, yggdrasilLoginPermission) || claimsExplicitlyAllow(actor, "account.banned") {
 		return 0, "", pgx.ErrNoRows
 	}
+	if !claimsAllow(actor, "skin.profile.write") {
+		return 0, "", errTextureDenied
+	}
 	return skinAssetLimit(actor.PermissionRules), visibility, nil
 }
 
-func (s *Server) authorizeYggdrasilTextureChange(r *http.Request, uuid string) (int64, int64, bool) {
+func (s *Server) authorizeYggdrasilTextureChange(r *http.Request, uuid string) (int64, int64, error) {
 	token := yggdrasilBearerToken(r)
 	databaseUUID, uuidOK := databaseYggdrasilUUID(uuid)
 	if token == "" || !uuidOK {
-		return 0, 0, false
+		return 0, 0, pgx.ErrNoRows
 	}
 	var userID, profileID int64
 	err := s.db.QueryRow(r.Context(),
@@ -537,7 +595,17 @@ func (s *Server) authorizeYggdrasilTextureChange(r *http.Request, uuid string) (
 		 where t.access_token_hash=$1 and t.status='active' and t.expires_at>now()
 		   and p.uuid=$2 and p.status='active'`, hashYggdrasilToken(token), databaseUUID).
 		Scan(&userID, &profileID)
-	return userID, profileID, err == nil && s.yggdrasilUserAllowed(r.Context(), userID)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, rules, err := s.resolveUserRootPermissions(r.Context(), userID)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !launcherRulesAllow(rules) || !permissionRulesAllow(rules, "skin.profile.write") {
+		return 0, 0, errTextureDenied
+	}
+	return userID, profileID, nil
 }
 
 func (s *Server) yggdrasilTextureContent(w http.ResponseWriter, r *http.Request) {
@@ -551,13 +619,15 @@ func (s *Server) yggdrasilTextureContent(w http.ResponseWriter, r *http.Request)
 	}
 	var objectKey string
 	var sizeBytes int64
-	err := s.db.QueryRow(r.Context(), `select blob.object_key,blob.size_bytes
-		from skin_texture_blobs blob join oss_files file on file.id=blob.oss_file_id and file.status='active'
-		where blob.hash=$1 and exists (
-            select 1 from skin_assets asset where asset.blob_hash=blob.hash and asset.status='active'
-            and ((asset.review_status='approved' and asset.visibility<>'private') or asset.owner_id=$2 or $3::boolean)
-        )`, hash, currentClaims(r).Subject, isSkinAdmin(currentClaims(r))).
-		Scan(&objectKey, &sizeBytes)
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if err != nil || !cfg.Enabled {
+		writeYggdrasilInternalError(w)
+		return
+	}
+	err = s.db.QueryRow(r.Context(), `select file.object_key,file.size_bytes`+textureLocationSQL+` and exists (
+ select 1 from skin_assets asset where asset.blob_hash=blob.hash and asset.status='active'
+ and ((asset.review_status='approved' and asset.visibility<>'private') or asset.owner_id=$5 or $6::boolean)
+ ) order by file.id desc limit 1`, hash, cfg.Bucket, cfg.Endpoint, cfg.Region, currentClaims(r).Subject, isSkinAdmin(currentClaims(r))).Scan(&objectKey, &sizeBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeYggdrasilError(w, http.StatusNotFound, "NotFoundException", "Texture not found.", "")
 		return
@@ -567,14 +637,24 @@ func (s *Server) yggdrasilTextureContent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	etag := `"` + hash + `"`
-	if r.Header.Get("If-None-Match") == etag {
-		w.Header().Set("ETag", etag)
+	for _, cond := range strings.Split(r.Header.Get("If-None-Match"), ",") {
+		if match := strings.TrimPrefix(strings.TrimSpace(cond), "W/"); match == etag || match == "*" {
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", "private, no-cache")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "private, no-cache")
-		w.WriteHeader(http.StatusNotModified)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Length", strconv.FormatInt(sizeBytes, 10))
+		w.WriteHeader(200)
 		return
 	}
-	cfg := s.ossConfigFromSettings(r.Context())
-	client, err := configuredOSSClient(cfg, false)
+	client, err := configuredOSSClient(cfg, cfg.UseCName)
 	if err != nil {
 		writeYggdrasilInternalError(w)
 		return
@@ -605,4 +685,85 @@ func yggdrasilTextureURL(baseURL, hash string) (string, error) {
 		return "", err
 	}
 	return normalizedYggdrasilBaseURL(baseURL) + hash, nil
+}
+
+var errTextureDenied = errors.New("texture permission denied")
+
+func writeTextureDenied(w http.ResponseWriter) {
+	writeYggdrasilError(w, 403, "ForbiddenOperationException", "Texture permission denied.", "")
+}
+func texturePublicationHint(w http.ResponseWriter, id string) {
+	if validCatalogPublicID(id) {
+		w.Header().Add("Link", `</api/v1/skins/`+id+`>; rel="edit"`)
+	}
+	w.Header().Set("X-Texture-Visibility", "private")
+	w.Header().Add("Link", `</api/v1/skins>; rel="collection"`)
+}
+
+var errTextureCapacity = errors.New("texture processing at capacity")
+var textureParsers = make(chan struct{}, 4)
+
+func readLauncherTexture(w http.ResponseWriter, r *http.Request, kind string, maximum int64) (sanitizedMinecraftTexture, string, error) {
+	var empty sanitizedMinecraftTexture
+	select {
+	case textureParsers <- struct{}{}:
+		defer func() { <-textureParsers }()
+	default:
+		return empty, "", errTextureCapacity
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maximum+(32<<10))
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return empty, "", err
+	}
+	var data []byte
+	model := "default"
+	seen := map[string]bool{}
+	invalid := errors.New("invalid texture form")
+	for {
+		p, e := mr.NextPart()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return empty, "", e
+		}
+		name := p.FormName()
+		if seen[name] {
+			return empty, "", invalid
+		}
+		seen[name] = true
+		switch name {
+		case "file":
+			data, e = io.ReadAll(io.LimitReader(p, maximum+1))
+			if e != nil || int64(len(data)) > maximum {
+				return empty, "", invalid
+			}
+		case "model":
+			v, e := io.ReadAll(io.LimitReader(p, 33))
+			if e != nil || len(v) > 32 || p.FileName() != "" {
+				return empty, "", invalid
+			}
+			model = strings.ToLower(strings.TrimSpace(string(v)))
+			if kind == "cape" || model == "" {
+				model = "default"
+			}
+			if model != "slim" && model != "default" {
+				return empty, "", invalid
+			}
+		default:
+			return empty, "", invalid
+		}
+		p.Close()
+	}
+	if len(data) == 0 {
+		return empty, "", invalid
+	}
+	release, ok := acquireMinecraftTextureProcessing(r.Context())
+	if !ok {
+		return empty, "", errTextureCapacity
+	}
+	defer release()
+	tex, e := sanitizeMinecraftTexture(bytes.NewReader(data), kind, maximum)
+	return tex, model, e
 }

@@ -18,6 +18,7 @@ import (
 )
 
 type ossObjectAccessOptions struct {
+	client             *aliyunoss.Client
 	Expires            time.Duration
 	NotAfter           time.Time
 	ContentDisposition string
@@ -37,9 +38,19 @@ func (s *Server) writeGeneratedOSSObject(ctx context.Context, objectKey, origina
 	if err != nil {
 		return 0, err
 	}
+	receipt, err := s.storeGeneratedObject(ctx, client, cfg, objectKey, originalName, contentType, data, uploaderID, source, nil)
+	return receipt.id, err
+}
+
+type generatedOSSReceipt struct {
+	id       int64
+	publicID string
+}
+
+func (s *Server) storeGeneratedObject(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey, originalName, contentType string, data []byte, uploaderID int64, source string, register func(pgx.Tx, generatedOSSReceipt) error) (generatedOSSReceipt, error) {
 	expiry, err := scheduleOSSUploadExpiry(ctx, s.db, cfg, objectKey, "generated-candidate", nil)
 	if err != nil {
-		return 0, err
+		return generatedOSSReceipt{}, err
 	}
 	digest := sha256.Sum256(data)
 	sha := hex.EncodeToString(digest[:])
@@ -48,36 +59,42 @@ func (s *Server) writeGeneratedOSSObject(ctx context.Context, objectKey, origina
 		ContentLength: aliyunoss.Ptr(int64(len(data))), Body: bytes.NewReader(data), Metadata: map[string]string{"sha256": sha},
 	})
 	if err != nil {
-		return 0, err
+		return generatedOSSReceipt{}, err
 	}
 	// A successful PUT or caller-supplied metadata is not proof of the
 	// stored bytes. Leave the precommitted cleanup intent on any failure.
 	if err = verifyOSSUploadedSourceBytes(ctx, client, cfg, objectKey, int64(len(data)), sha); err != nil {
-		return 0, fmt.Errorf("verify generated OSS bytes: %w", err)
+		if errors.Is(err, errOSSByteMismatch) {
+			return generatedOSSReceipt{}, fmt.Errorf("generated OSS length or hash mismatch: %w", err)
+		}
+		return generatedOSSReceipt{}, fmt.Errorf("verify generated OSS bytes: %w", err)
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return 0, err
+		return generatedOSSReceipt{}, err
 	}
 	defer tx.Rollback(ctx)
 	if err = adoptOSSCandidate(ctx, tx, expiry, objectKey); err != nil {
-		return 0, err
+		return generatedOSSReceipt{}, err
 	}
-	var fileID int64
-	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,uploader_id,status,scan_status)
-		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$10,$11,'active','trusted_generated')
-		returning id`,
-		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, uploaderID).Scan(&fileID)
+	var receipt generatedOSSReceipt
+	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
+		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$10,$11,'active','trusted_generated',$12,$13)
+		returning id,public_id`,
+		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, uploaderID, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&receipt.id, &receipt.publicID)
+	if err == nil && register != nil {
+		err = register(tx, receipt)
+	}
 	if err == nil {
-		return fileID, tx.Commit(ctx)
+		return receipt, tx.Commit(ctx)
 	}
 	_ = tx.Rollback(ctx)
 	registrationErr := fmt.Errorf("record generated OSS object: %w", err)
 	cleanupErr := s.deleteOSSObjectIfUnregistered(ctx, cfg, objectKey, "generated-object-registration-failed")
 	if cleanupErr != nil {
-		return 0, errors.Join(registrationErr, fmt.Errorf("queue generated OSS cleanup: %w", cleanupErr))
+		return generatedOSSReceipt{}, errors.Join(registrationErr, fmt.Errorf("queue generated OSS cleanup: %w", cleanupErr))
 	}
-	return 0, registrationErr
+	return generatedOSSReceipt{}, registrationErr
 }
 
 // resolveOSSObjectAccess is the single policy boundary for URLs that read an
@@ -114,7 +131,11 @@ func (s *Server) resolveOSSObjectAccessWithConfig(
 	if !options.NotAfter.IsZero() && options.NotAfter.Before(access.ExpiresAt) {
 		access.ExpiresAt = options.NotAfter
 	}
-	client, err := configuredOSSClient(cfg, false)
+	client := options.client
+	var err error
+	if client == nil {
+		client, err = configuredOSSClient(cfg, cfg.UseCName)
+	}
 	if err != nil {
 		return ossObjectAccess{}, err
 	}
@@ -124,6 +145,9 @@ func (s *Server) resolveOSSObjectAccessWithConfig(
 	}
 	if options.ContentDisposition != "" {
 		request.ResponseContentDisposition = aliyunoss.Ptr(options.ContentDisposition)
+		if strings.HasPrefix(options.ContentDisposition, "attachment") {
+			request.ResponseContentType = aliyunoss.Ptr("application/octet-stream")
+		}
 	}
 	result, err := client.Presign(ctx, request, aliyunoss.PresignExpiration(access.ExpiresAt))
 	if err != nil {
@@ -212,11 +236,24 @@ func (s *Server) publicInlineOSSFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "OSS file ID is invalid")
 		return
 	}
-	var objectKey, source string
-	err := s.db.QueryRow(r.Context(), `select object_key,source from oss_files
-		where public_id=$1 and status='active' and scan_status in ('clean','trusted_generated')`, publicID).
-		Scan(&objectKey, &source)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !isPublicInlineOSSFileSource(source)) {
+	cfg, cfgErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if cfgErr != nil {
+		writeError(w, http.StatusInternalServerError, "storage unavailable")
+		return
+	}
+	var objectKey string
+	err := s.db.QueryRow(r.Context(), `select file.object_key from oss_files file where file.public_id=$1
+ and `+trustedRasterFileSQL+` and file.bucket=$2 and file.region=$3 and `+userFileStorageEndpoint+`=$4 and (
+ exists(select from stickers st join sticker_packs p on p.id=st.pack_id where st.image_file_id=file.id and st.status='active' and p.status='active' and file.source='sticker_derived' and file.scan_status='trusted_generated')
+ or exists(select from community_posts post where post.cover_file_id=file.id and post.status='active' and post.review_status='approved')
+ or exists(select from mod_gallery_images g join mods m on m.id=g.mod_id where g.oss_file_id=file.id and m.review_status='approved')
+ or exists(select from content_localizations l join mods m on l.subject_id=m.id and l.subject_type='mod'
+ where l.review_status='approved' and m.review_status='approved' and starts_with(lower(file.source),'mod_text:'||lower(m.slug)||':')
+ and strpos(l.content_markdown,'](/api/v1/oss/files/'||file.public_id||'/content)')>0)
+ or exists(select from community_posts post where post.status='active' and post.review_status='approved' and post.author_id=file.uploader_id and starts_with(lower(file.source),'community')
+ and strpos(post.body_markdown,'](/api/v1/oss/files/'||file.public_id||'/content)')>0)
+ )`, publicID, cfg.Bucket, cfg.Region, cfg.Endpoint).Scan(&objectKey)
+	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "public OSS file does not exist")
 		return
 	}
@@ -224,14 +261,13 @@ func (s *Server) publicInlineOSSFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load public OSS file")
 		return
 	}
-	s.redirectOSSObjectAccess(w, r, objectKey, ossObjectAccessOptions{})
-}
-
-func isPublicInlineOSSFileSource(source string) bool {
-	source = strings.ToLower(strings.TrimSpace(source))
-	return source == "playground" || source == "server-content" ||
-		source == "sticker_derived" ||
-		strings.Contains(source, "_text:") || strings.HasPrefix(source, "mod_text:")
+	access, err := s.resolveOSSObjectAccessWithConfig(r.Context(), cfg, objectKey, ossObjectAccessOptions{})
+	if err != nil {
+		writeError(w, 502, "image unavailable")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.Redirect(w, r, access.URL, http.StatusFound)
 }
 
 // ossStoredObjectURL is only a stable storage reference. Code serving or
@@ -246,4 +282,34 @@ func ossStoredObjectURL(cfg ossConfigPayload, objectKey string) string {
 		return strings.TrimLeft(objectKey, "/")
 	}
 	return endpoint + "/" + strings.TrimLeft(objectKey, "/")
+}
+
+// One memo per authorized page. Neither credentials nor capabilities are
+// reused across requests, viewers, options or configuration revisions.
+func (s *Server) pageImageSigner(ctx context.Context, cfg ossConfigPayload) func(string) string {
+	var client *aliyunoss.Client
+	done := false
+	urls := map[string]string{}
+	return func(key string) string {
+		if key == "" {
+			return ""
+		}
+		if value, ok := urls[key]; ok {
+			return value
+		}
+		if !done {
+			client, _ = configuredOSSClient(cfg, cfg.UseCName)
+			done = true
+		}
+		if client == nil {
+			return ""
+		}
+		access, err := s.resolveOSSObjectAccessWithConfig(ctx, cfg, key, ossObjectAccessOptions{client: client})
+		if err == nil {
+			urls[key] = access.URL
+		} else {
+			urls[key] = ""
+		}
+		return urls[key]
+	}
 }

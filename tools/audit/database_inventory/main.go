@@ -10,11 +10,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/database"
 )
+
+type catalogReader interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
 
 type column struct {
 	table, name, dataType, nullable, defaultValue string
@@ -25,18 +30,26 @@ type namedDefinition struct {
 	table, name, definition string
 }
 
+func beginInventory(ctx context.Context, db *pgxpool.Pool) (pgx.Tx, error) {
+	return db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+}
+
 func main() {
 	output := flag.String("output", "docs/audit/full-project-audit/database/SCHEMA_CATALOG.md", "output path")
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	pool, err := database.Connect(ctx, config.Load())
+	db, err := database.ConnectMaintenance(ctx, config.Load())
 	must(err)
-	defer pool.Close()
-
-	var version string
-	must(pool.QueryRow(ctx, `select current_setting('server_version')`).Scan(&version))
+	defer db.Close()
+	pool, err := beginInventory(ctx, db)
+	must(err)
+	defer pool.Rollback(ctx)
+	var version, dbName, schema string
+	var sampled time.Time
+	var generation int
+	must(pool.QueryRow(ctx, "select current_setting('server_version'),current_database(),current_schema(),generation,transaction_timestamp() from public.schema_metadata where singleton").Scan(&version, &dbName, &schema, &generation, &sampled))
 
 	columns := queryColumns(ctx, pool)
 	constraints := queryDefinitions(ctx, pool, `select relation.relname,constraint_name.conname,pg_get_constraintdef(constraint_name.oid,true)
@@ -53,10 +66,12 @@ func main() {
 	sequences := queryNames(ctx, pool, `select sequence_name from information_schema.sequences where sequence_schema='public' order by sequence_name`)
 	functions := queryNames(ctx, pool, `select distinct routine_name from information_schema.routines where specific_schema='public' order by routine_name`)
 	tableStats := queryStats(ctx, pool)
+	must(pool.Commit(ctx))
 
 	var out strings.Builder
 	out.WriteString("# PostgreSQL Schema 目录\n\n")
-	fmt.Fprintf(&out, "生成时间：%s  \nPostgreSQL：`%s`\n\n", time.Now().UTC().Format(time.RFC3339), escape(version))
+	fmt.Fprintf(&out, "生成时间：%s  \nPostgreSQL：`%s`\n\n", sampled.UTC().Format(time.RFC3339), escape(version))
+	fmt.Fprintf(&out, "数据库 %s · schema %s · generation %d · REPEATABLE READ 只读快照\n\n", escape(dbName), escape(schema), generation)
 	out.WriteString("本目录通过只读系统目录查询生成，不包含连接地址、凭据或业务数据。`估算行数` 来自 PostgreSQL 统计信息，不是精确 COUNT。\n\n")
 
 	tables := make([]string, 0)
@@ -91,7 +106,7 @@ func main() {
 	must(os.WriteFile(*output, []byte(out.String()), 0o644))
 }
 
-func queryColumns(ctx context.Context, pool *pgxpool.Pool) []column {
+func queryColumns(ctx context.Context, pool catalogReader) []column {
 	rows, err := pool.Query(ctx, `select column_info.table_name,column_info.ordinal_position,column_info.column_name,
 		case when column_info.data_type='USER-DEFINED' then column_info.udt_name else column_info.data_type end,
 		column_info.is_nullable,coalesce(column_info.column_default,'')
@@ -111,7 +126,7 @@ func queryColumns(ctx context.Context, pool *pgxpool.Pool) []column {
 	return result
 }
 
-func queryDefinitions(ctx context.Context, pool *pgxpool.Pool, query string) []namedDefinition {
+func queryDefinitions(ctx context.Context, pool catalogReader, query string) []namedDefinition {
 	rows, err := pool.Query(ctx, query)
 	must(err)
 	defer rows.Close()
@@ -125,7 +140,7 @@ func queryDefinitions(ctx context.Context, pool *pgxpool.Pool, query string) []n
 	return result
 }
 
-func queryPairs(ctx context.Context, pool *pgxpool.Pool, query string) [][2]string {
+func queryPairs(ctx context.Context, pool catalogReader, query string) [][2]string {
 	rows, err := pool.Query(ctx, query)
 	must(err)
 	defer rows.Close()
@@ -139,7 +154,7 @@ func queryPairs(ctx context.Context, pool *pgxpool.Pool, query string) [][2]stri
 	return result
 }
 
-func queryNames(ctx context.Context, pool *pgxpool.Pool, query string) []string {
+func queryNames(ctx context.Context, pool catalogReader, query string) []string {
 	rows, err := pool.Query(ctx, query)
 	must(err)
 	defer rows.Close()
@@ -153,7 +168,7 @@ func queryNames(ctx context.Context, pool *pgxpool.Pool, query string) []string 
 	return result
 }
 
-func queryStats(ctx context.Context, pool *pgxpool.Pool) map[string]int64 {
+func queryStats(ctx context.Context, pool catalogReader) map[string]int64 {
 	rows, err := pool.Query(ctx, `select relname,greatest(n_live_tup,0)::bigint from pg_stat_user_tables where schemaname='public'`)
 	must(err)
 	defer rows.Close()

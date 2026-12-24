@@ -111,7 +111,7 @@ func (f test022Fixture) start(t *testing.T, index int, token, target string) str
 }
 func (f test022Fixture) send(t *testing.T, index int, token, conversation, body string) map[string]json.RawMessage {
 	t.Helper()
-	raw := f.requireAt(t, index, token, http.MethodPost, "/api/v1/messages/conversations/"+conversation, sendDirectMessageRequest{Body: body}, http.StatusCreated)
+	raw := f.requireAt(t, index, token, http.MethodPost, "/api/v1/messages/conversations/"+conversation, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: body}, http.StatusCreated)
 	return decodeTEST022Data[map[string]json.RawMessage](t, raw)
 }
 func (f test022Fixture) unread(t *testing.T, index int, token string, want int64) {
@@ -168,7 +168,7 @@ func TestTEST022ConversationMembershipPermissionsAndBlocksFullHTTPIntegration(t 
 	f.requireAt(t, 0, f.editor, http.MethodPost, endpoint, map[string]string{"userId": f.publicIDs[f.denied]}, 403)
 	unknownConversation := endpoint + "/" + randomCatalogPublicID()
 	f.requireAt(t, 0, f.editor, http.MethodGet, unknownConversation, nil, 404)
-	f.requireAt(t, 0, f.editor, http.MethodPost, unknownConversation, sendDirectMessageRequest{Body: "unknown conversation"}, 404)
+	f.requireAt(t, 0, f.editor, http.MethodPost, unknownConversation, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "unknown conversation"}, 404)
 	f.requireAt(t, 0, f.editor, http.MethodPut, unknownConversation+"/presence", nil, 404)
 	f.unchanged(t, before)
 	conversation := f.start(t, 0, f.editor, f.otherEditor)
@@ -178,15 +178,15 @@ func TestTEST022ConversationMembershipPermissionsAndBlocksFullHTTPIntegration(t 
 	path := endpoint + "/" + conversation
 	before = f.facts(t)
 	f.requireAt(t, 1, f.reviewer, http.MethodGet, path, nil, 403)
-	f.requireAt(t, 1, f.reviewer, http.MethodPost, path, sendDirectMessageRequest{Body: "foreign"}, 403)
+	f.requireAt(t, 1, f.reviewer, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "foreign"}, 403)
 	f.requireAt(t, 1, f.reviewer, http.MethodPut, path+"/presence", nil, 403)
-	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{Body: "  "}, 400)
-	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{Body: strings.Repeat("界", 4001)}, 400)
+	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "  "}, 400)
+	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: strings.Repeat("界", 4001)}, 400)
 	f.unchanged(t, before)
 	f.requireAt(t, 1, f.otherEditor, http.MethodPut, "/api/v1/users/"+f.publicIDs[f.editor]+"/block", nil, 200)
 	before = f.facts(t)
-	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{Body: "blocked"}, 403)
-	f.requireAt(t, 1, f.otherEditor, http.MethodPost, path, sendDirectMessageRequest{Body: "reverse blocked"}, 403)
+	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "blocked"}, 403)
+	f.requireAt(t, 1, f.otherEditor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "reverse blocked"}, 403)
 	f.requireAt(t, 0, f.editor, http.MethodPost, endpoint, map[string]string{"userId": f.publicIDs[f.otherEditor]}, 403)
 	f.unchanged(t, before)
 	list := f.requireAt(t, 0, f.editor, http.MethodGet, endpoint, nil, 200)
@@ -202,7 +202,7 @@ func TestTEST022ConversationMembershipPermissionsAndBlocksFullHTTPIntegration(t 
 	f.requireAt(t, 1, f.otherEditor, http.MethodDelete, "/api/v1/users/"+f.publicIDs[f.editor]+"/block", nil, 200)
 	f.requireAt(t, 1, f.otherEditor, http.MethodPut, "/api/v1/users/me/profile-settings", map[string]bool{"messageReceive": false}, 200)
 	before = f.facts(t)
-	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{Body: "disabled receive"}, 403)
+	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "disabled receive"}, 403)
 	f.requireAt(t, 0, f.editor, http.MethodPost, endpoint, map[string]string{"userId": f.publicIDs[f.otherEditor]}, 403)
 	f.unchanged(t, before)
 }
@@ -221,26 +221,24 @@ func TestTEST022PresenceSuppressionAndReadReceiptPrivacyFullHTTPIntegration(t *t
 				t.Fatalf("inactive message=%v item=%#v", response, item)
 			}
 			f.emailCount(t, 1)
-			var preview string
-			if err := f.db.QueryRow(f.ctx, "select payload#>>'{templateValues,preview}' from nats_outbox where aggregate_id=$1", item.ID).Scan(&preview); err != nil {
-				t.Fatal(err)
-			}
-			if preview != strings.Repeat("界", 160)+"..." {
-				t.Fatalf("unicode preview len=%d", len([]rune(preview)))
+			var reference string
+			var leaked bool
+			if err := f.db.QueryRow(f.ctx, `select payload->>'messageId',payload?'templateValues' or payload::text like '%界%' from nats_outbox where aggregate_id=$1`, item.ID).Scan(&reference, &leaked); err != nil || leaked || reference != item.ID {
+				t.Fatalf("message reference=%q leaked=%v err=%v", reference, leaked, err)
 			}
 			f.unread(t, 0, f.otherEditor, 1)
-			// Same replica works locally; shared mode must suppress across replicas.
+			// Local and cross-replica presence are both independent of delivery.
 			presencePeer := 0
 			if shared {
 				presencePeer = 1
 			}
 			f.requireAt(t, presencePeer, f.otherEditor, http.MethodPut, path+"/presence", nil, 200)
 			response = f.send(t, 0, f.editor, conversation, "active visible")
-			if string(response["notificationQueued"]) != "false" || string(response["suppressed"]) != "true" || !bytes.Contains(response["message"], []byte(`"readAt"`)) {
+			if string(response["notificationQueued"]) != "true" || string(response["suppressed"]) != "false" || bytes.Contains(response["message"], []byte(`"readAt"`)) {
 				t.Fatalf("active contract=%v", response)
 			}
-			f.emailCount(t, 1)
-			f.unread(t, 0, f.otherEditor, 1)
+			f.emailCount(t, 2)
+			f.unread(t, 0, f.otherEditor, 2)
 			f.requireAt(t, 1, f.otherEditor, http.MethodPut, "/api/v1/users/me/profile-settings", map[string]bool{"showOnlineStatus": false}, 200)
 			response = f.send(t, 0, f.editor, conversation, "active hidden")
 			if _, ok := response["notificationQueued"]; ok {
@@ -249,13 +247,28 @@ func TestTEST022PresenceSuppressionAndReadReceiptPrivacyFullHTTPIntegration(t *t
 			if _, ok := response["suppressed"]; ok || bytes.Contains(response["message"], []byte(`"readAt"`)) {
 				t.Fatalf("hidden recipient reveals presence: %v", response)
 			}
-			f.emailCount(t, 1)
+			f.emailCount(t, 3)
 			history := f.requireAt(t, 0, f.editor, http.MethodGet, path, nil, 200)
 			if bytes.Contains(history, []byte(`"readAt"`)) {
 				t.Fatalf("hidden read receipts in history: %s", history)
 			}
-			// Recipient opening marks all own unread messages, independently of privacy.
-			f.requireAt(t, 0, f.otherEditor, http.MethodGet, path, nil, 200)
+			page := decodeTEST022Data[test022MessagePage](t, f.requireAt(t, 0, f.otherEditor, http.MethodGet, path, nil, 200))
+			f.unread(t, 0, f.otherEditor, 3)
+			if len(page.Items) != 3 {
+				t.Fatal(len(page.Items))
+			}
+			ack := func(token string, want int, ids ...string) {
+				t.Helper()
+				result := decodeTEST022Data[struct{ Updated int }](t, f.requireAt(t, 0, token, http.MethodPost, path+"/read", map[string]any{"messageIds": ids}, 200))
+				if result.Updated != want {
+					t.Fatal(result.Updated, want)
+				}
+			}
+			ack(f.editor, 0, item.ID)
+			ack(f.otherEditor, 1, item.ID, item.ID)
+			ack(f.otherEditor, 0, item.ID)
+			f.unread(t, 0, f.otherEditor, 2)
+			ack(f.otherEditor, 2, page.Items[0].ID, page.Items[1].ID, page.Items[2].ID)
 			f.unread(t, 0, f.otherEditor, 0)
 		})
 	}
@@ -269,7 +282,7 @@ func TestTEST022OfflineMailFailureRollsBackMessageAnchorAndUnreadFullHTTPIntegra
 	if _, err := f.db.Exec(f.ctx, "alter table nats_outbox add constraint test022_reject_email check(event_type<>'notification.direct_message_email.requested') not valid"); err != nil {
 		t.Fatal(err)
 	}
-	f.requireAt(t, 0, f.editor, http.MethodPost, "/api/v1/messages/conversations/"+conversation, sendDirectMessageRequest{Body: "must rollback"}, 500)
+	f.requireAt(t, 0, f.editor, http.MethodPost, "/api/v1/messages/conversations/"+conversation, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "must rollback"}, 500)
 	f.unchanged(t, before)
 	f.unread(t, 0, f.otherEditor, 0)
 	if _, err := f.db.Exec(f.ctx, "alter table nats_outbox drop constraint test022_reject_email"); err != nil {
@@ -308,7 +321,7 @@ func TestTEST022ConcurrentMessagesPreserveAnchorHistoryUnreadAndCalibrationFullH
 		go func(index int) {
 			defer group.Done()
 			<-start
-			body, _ := json.Marshal(sendDirectMessageRequest{Body: fmt.Sprintf("parallel-%02d", index)})
+			body, _ := json.Marshal(sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: fmt.Sprintf("parallel-%02d", index)})
 			origin := f.origins[index%2]
 			request, err := http.NewRequestWithContext(f.ctx, http.MethodPost, origin.URL+path, bytes.NewReader(body))
 			if err != nil {
@@ -414,7 +427,15 @@ func TestTEST022ConcurrentMessagesPreserveAnchorHistoryUnreadAndCalibrationFullH
 	f.requireAt(t, 1, f.otherEditor, http.MethodGet, path+"?after="+foreignMessage.ID, nil, 400)
 	f.requireAt(t, 1, f.otherEditor, http.MethodGet, path+"?after="+randomCatalogPublicID(), nil, 400)
 	f.unchanged(t, before)
-	f.requireAt(t, 0, f.otherEditor, http.MethodGet, path+"?limit=2", nil, 200)
+	page := decodeTEST022Data[test022MessagePage](t, f.requireAt(t, 0, f.otherEditor, http.MethodGet, path+"?limit=2", nil, 200))
+	f.unread(t, 0, f.otherEditor, sends)
+	f.requireAt(t, 0, f.otherEditor, "POST", path+"/read", map[string]any{"messageIds": []string{page.Items[0].ID, page.Items[1].ID, foreignMessage.ID}}, 200)
+	f.unread(t, 0, f.otherEditor, sends-2)
+	remaining := make([]string, 0, len(seen))
+	for id := range seen {
+		remaining = append(remaining, id)
+	}
+	f.requireAt(t, 0, f.otherEditor, "POST", path+"/read", map[string]any{"messageIds": remaining}, 200)
 	f.unread(t, 0, f.otherEditor, 0)
 	if err := f.db.QueryRow(f.ctx, "select count(*) from direct_messages where conversation_id=(select id from direct_conversations where public_id=$1) and read_at is null", conversation).Scan(&unread); err != nil || unread != 0 {
 		t.Fatalf("read-all truth=%d err=%v", unread, err)
@@ -569,13 +590,16 @@ func TestTEST022ReadFailureDoesNotCommitReceiptsOrCacheChangesFullHTTPIntegratio
  for each row execute function test022_fail_read_update()`); err != nil {
 		t.Fatal(err)
 	}
-	f.requireAt(t, 0, f.otherEditor, http.MethodGet, "/api/v1/messages/conversations/"+conversation, nil, 500)
+	path := "/api/v1/messages/conversations/" + conversation
+	page := decodeTEST022Data[test022MessagePage](t, f.requireAt(t, 0, f.otherEditor, "GET", path, nil, 200))
+	ids := map[string]any{"messageIds": []string{page.Items[0].ID}}
+	f.requireAt(t, 0, f.otherEditor, "POST", path+"/read", ids, 500)
 	f.unchanged(t, before)
 	f.unread(t, 0, f.otherEditor, 1)
 	if _, err := f.db.Exec(f.ctx, "drop trigger test022_fail_read on direct_messages; drop function test022_fail_read_update()"); err != nil {
 		t.Fatal(err)
 	}
-	f.requireAt(t, 0, f.otherEditor, http.MethodGet, "/api/v1/messages/conversations/"+conversation, nil, 200)
+	f.requireAt(t, 0, f.otherEditor, "POST", path+"/read", ids, 200)
 	f.unread(t, 0, f.otherEditor, 0)
 }
 
@@ -616,7 +640,7 @@ func TestTEST022ConversationDatabaseFailureIsNotMisreportedAsForbiddenFullHTTPIn
 	path := "/api/v1/messages/conversations/" + conversation
 	f.requireAt(t, 0, f.editor, http.MethodGet, path, nil, 500)
 	f.requireAt(t, 0, f.editor, http.MethodPut, path+"/presence", nil, 500)
-	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{Body: "membership SQL failed"}, 500)
+	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "membership SQL failed"}, 500)
 	if err := restore(); err != nil {
 		t.Fatal(err)
 	}
@@ -664,10 +688,14 @@ func TestTEST022ChatPresenceExpiresAtOriginalThirtySecondFullHTTPIntegration(t *
 	f.requireAt(t, 1, f.otherEditor, http.MethodPut, path+"/presence", nil, 200)
 	startedAt := time.Now()
 	response := f.send(t, 0, f.editor, conversation, "before original expiry")
-	if string(response["suppressed"]) != "true" {
-		t.Fatalf("cross-replica chat presence not active: %v", response)
+	if _, ok := f.servers[0].cache.ChatPresence(f.ctx, f.userIDs[f.otherEditor]); !ok {
+		t.Fatal("cross-replica chat presence not active")
 	}
-	f.emailCount(t, 0)
+	if string(response["suppressed"]) != "false" || bytes.Contains(response["message"], []byte(`"readAt"`)) {
+		t.Fatal("heartbeat changed read state")
+	}
+	f.emailCount(t, 1)
+	f.unread(t, 0, f.otherEditor, 1)
 	timer := time.NewTimer(30*time.Second + 250*time.Millisecond)
 	defer timer.Stop()
 	select {
@@ -682,8 +710,11 @@ func TestTEST022ChatPresenceExpiresAtOriginalThirtySecondFullHTTPIntegration(t *
 	if string(response["notificationQueued"]) != "true" || string(response["suppressed"]) != "false" || bytes.Contains(response["message"], []byte(`"readAt"`)) {
 		t.Fatalf("expired chat presence still suppresses: %v", response)
 	}
-	f.emailCount(t, 1)
-	f.unread(t, 0, f.otherEditor, 1)
+	if _, ok := f.servers[0].cache.ChatPresence(f.ctx, f.userIDs[f.otherEditor]); ok {
+		t.Fatal("chat presence did not expire")
+	}
+	f.emailCount(t, 2)
+	f.unread(t, 0, f.otherEditor, 2)
 }
 
 func TestTEST022ConcurrentConversationCreationDeduplicatesBothMemberOrdersFullHTTPIntegration(t *testing.T) {

@@ -12,9 +12,10 @@ import (
 )
 
 type indexedSearchPage struct {
-	IDs   []int64
-	Total int
-	Used  bool
+	IDs     []int64
+	Total   int
+	HasMore bool
+	Used    bool
 }
 
 func (s *Server) searchProjectPage(ctx context.Context, query, projectType, category, version, loader string,
@@ -38,10 +39,10 @@ func (s *Server) searchProjectPage(ctx context.Context, query, projectType, cate
 		Infix:    []string{"fallback", "always", "always", "always", "fallback", "fallback", "off"},
 		FilterBy: strings.Join(filters, " && "), SortBy: "_text_match:desc,updated_at:desc",
 		Page: 1, PerPage: 250,
-	}, projectType, claims.Subject, limit, offset)
+	}, liveIndexFilters{kind: projectType, viewer: claims.Subject, category: category, version: version, loader: loader, exact: true}, limit, offset)
 }
 
-func (s *Server) searchResourcePage(ctx context.Context, query, kindCode, namespace string, limit, offset int) indexedSearchPage {
+func (s *Server) searchResourcePage(ctx context.Context, query, kindCode, namespace string, limit, offset int, includeTotal ...bool) indexedSearchPage {
 	if strings.TrimSpace(query) == "" || !searchPageSupported(s.search, limit, offset) {
 		return indexedSearchPage{}
 	}
@@ -57,10 +58,11 @@ func (s *Server) searchResourcePage(ctx context.Context, query, kindCode, namesp
 		Infix:    []string{"always", "fallback", "always"},
 		FilterBy: strings.Join(filters, " && "), SortBy: "_text_match:desc,updated_at:desc",
 		Page: 1, PerPage: 250,
-	}, "resource", 0, limit, offset)
+	}, liveIndexFilters{kind: "resource", resourceKind: kindCode, namespace: namespace, exact: len(includeTotal) == 0 || includeTotal[0]}, limit, offset)
 }
 
 type indexedServerPage struct {
+	Items   []minecraftServerListItem
 	Hits    []searchindex.SearchHit
 	HasMore bool
 	Used    bool
@@ -77,21 +79,53 @@ func (s *Server) searchServerPage(ctx context.Context, request serverCatalogPage
 	if strings.TrimSpace(query) == "" {
 		query = "*"
 	}
-	result, err := s.search.Search(ctx, searchindex.SearchRequest{
-		Collection: "servers", Query: query, QueryBy: []string{"name", "text", "mods", "public_id"},
-		Infix: []string{"fallback", "off", "fallback", "always"}, FilterBy: serverCatalogIndexFilter(request),
-		SortBy: serverCatalogIndexSort(request), Page: 1, PerPage: request.Limit + 1,
-	})
-	if err != nil {
+	page := indexedServerPage{Used: true, Items: []minecraftServerListItem{}}
+	if s.db == nil {
 		return indexedServerPage{}
 	}
-	hits := result.Hits
-	hasMore := false
-	if len(hits) > request.Limit {
-		hasMore = true
-		hits = hits[:request.Limit]
+	chunk := request.Limit + 1
+	seen := map[int64]bool{}
+	for scanned := 0; scanned < maximumVisibilitySearchCandidates; scanned += chunk {
+		result, err := s.search.Search(ctx, searchindex.SearchRequest{
+			Collection: "servers", Query: query, QueryBy: []string{"name", "text", "mods", "public_id"},
+			Infix: []string{"fallback", "off", "fallback", "always"}, FilterBy: serverCatalogIndexFilter(request), SortBy: serverCatalogIndexSort(request), Page: 1, PerPage: chunk})
+		if err != nil {
+			return indexedServerPage{}
+		}
+		if len(result.Hits) == 0 {
+			return page
+		}
+		ids := make([]int64, 0, len(result.Hits))
+		byID := map[int64]searchindex.SearchHit{}
+		for _, hit := range result.Hits {
+			if seen[hit.InternalID] {
+				return indexedServerPage{}
+			}
+			seen[hit.InternalID] = true
+			ids = append(ids, hit.InternalID)
+			byID[hit.InternalID] = hit
+		}
+		rows, _, err := s.loadServerPage(ctx, request, ids)
+		if err != nil {
+			return indexedServerPage{}
+		}
+		for _, row := range rows {
+			if len(page.Items) == request.Limit {
+				page.HasMore = true
+				return page
+			}
+			page.Items = append(page.Items, row.Item)
+			page.Hits = append(page.Hits, byID[row.InternalID])
+		}
+		if len(result.Hits) < chunk || len(result.Hits) >= result.Found {
+			return page
+		}
+		request.Cursor, err = decodeServerCatalogPageCursor(serverCatalogNextCursor(request, result.Hits[len(result.Hits)-1]), request)
+		if err != nil {
+			return indexedServerPage{}
+		}
 	}
-	return indexedServerPage{Hits: hits, HasMore: hasMore, Used: true}
+	return indexedServerPage{}
 }
 
 func searchPageSupported(client *searchindex.Client, limit, offset int) bool {
@@ -100,98 +134,6 @@ func searchPageSupported(client *searchindex.Client, limit, offset int) bool {
 
 func typesenseFilterValue(value string) string {
 	return "`" + strings.ReplaceAll(strings.TrimSpace(value), "`", "\\`") + "`"
-}
-
-// A stale index ranks candidates; it never supplies an authorization count.
-// Revalidate the complete bounded match set before counting and paging. If the
-// set exceeds the fixed work budget, use the existing SQL search fallback.
-const maximumVisibilitySearchCandidates = 5000
-
-func (s *Server) boundedSearchCandidateIDs(ctx context.Context, request searchindex.SearchRequest) ([]int64, bool) {
-	ids := make([]int64, 0)
-	seen := map[int64]bool{}
-	expected := -1
-	for page := 1; page <= maximumVisibilitySearchCandidates/250; page++ {
-		request.Page, request.PerPage = page, 250
-		result, err := s.search.Search(ctx, request)
-		if err != nil || result.Found > maximumVisibilitySearchCandidates {
-			return nil, false
-		}
-		if expected < 0 {
-			expected = result.Found
-		} else if expected != result.Found {
-			return nil, false
-		}
-		for _, id := range result.IDs {
-			if !seen[id] {
-				ids = append(ids, id)
-				seen[id] = true
-			}
-		}
-		if len(ids) >= expected {
-			break
-		}
-		if len(result.IDs) == 0 {
-			return nil, false
-		}
-	}
-	if len(ids) != expected {
-		return nil, false
-	}
-	return ids, true
-}
-
-func (s *Server) currentVisibleIndexPage(ctx context.Context, request searchindex.SearchRequest, entityType string, viewerID int64, limit, offset int) indexedSearchPage {
-	if s.db == nil {
-		return indexedSearchPage{}
-	}
-	ids, ok := s.boundedSearchCandidateIDs(ctx, request)
-	if !ok {
-		return indexedSearchPage{}
-	}
-	var query string
-	args := []any{ids, viewerID}
-	switch entityType {
-	case "mod":
-		query = `select id from mods where id=any($1::bigint[]) and (review_status='approved' or submitted_by=$2)`
-	case "modpack":
-		query = `select id from modpacks where id=any($1::bigint[]) and (review_status='approved' or submitted_by=$2)`
-	case "plugin", "map", "resource_pack", "shader_pack", "datapack", "addon":
-		query = `select id from simple_projects where id=any($1::bigint[]) and (review_status='approved' or submitted_by=$2) and project_type=$3`
-		args = append(args, entityType)
-	case "resource":
-		query = `select entity.id from catalog_entities entity where entity.id=any($1::bigint[]) and entity.status='active' and entity.archived_at is null and ` + publicCatalogEntitySQL("entity", "resource") + ` and $2::bigint>=0`
-	default:
-		return indexedSearchPage{}
-	}
-	rows, err := s.db.Query(ctx, query, args...)
-	if err != nil {
-		return indexedSearchPage{}
-	}
-	visible := map[int64]bool{}
-	for rows.Next() {
-		var id int64
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
-			return indexedSearchPage{}
-		}
-		visible[id] = true
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return indexedSearchPage{}
-	}
-	ordered := make([]int64, 0, len(visible))
-	for _, id := range ids {
-		if visible[id] {
-			ordered = append(ordered, id)
-		}
-	}
-	total := len(ordered)
-	start := min(offset, total)
-	end := min(start+limit, total)
-	return indexedSearchPage{IDs: ordered[start:end], Total: total, Used: true}
 }
 
 // One budget covers every catalogue and includes pool waits, count, page and

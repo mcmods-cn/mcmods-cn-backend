@@ -1,9 +1,7 @@
 package httpapi
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,7 +11,7 @@ import (
 	"time"
 )
 
-const serverReviewCursorVersion = 1
+const serverReviewCursorVersion = 2
 
 type serverReviewPageRequest struct {
 	Status string
@@ -54,40 +52,19 @@ func serverReviewPageScope(status string, limit int) string {
 		Version int    `json:"version"`
 		Status  string `json:"status"`
 		Limit   int    `json:"limit"`
-	}{serverReviewCursorVersion, status, limit})
+	}{serverReviewCursorVersion, "server-review/created-asc/" + status, limit})
 	digest := sha256.Sum256(material)
 	return hex.EncodeToString(digest[:16])
 }
 
 func encodeServerReviewPageCursor(cursor serverReviewPageCursor) string {
-	raw, _ := json.Marshal(cursor)
-	return base64.RawURLEncoding.EncodeToString(raw)
+	return encodeTimeCursor(cursor)
 }
 
 func decodeServerReviewPageCursor(raw, scope string) (*serverReviewPageCursor, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	if len(raw) > 2048 {
-		return nil, errors.New("服务器审核游标不正确")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return nil, errors.New("服务器审核游标不正确")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(decoded))
-	decoder.DisallowUnknownFields()
-	var cursor serverReviewPageCursor
-	if err = decoder.Decode(&cursor); err != nil {
-		return nil, errors.New("服务器审核游标不正确")
-	}
-	if ensureJSONEOF(decoder) != nil || cursor.Version != serverReviewCursorVersion ||
-		cursor.Scope != scope || cursor.CreatedAt.IsZero() || cursor.ID <= 0 {
-		return nil, errors.New("服务器审核游标不正确")
-	}
-	cursor.CreatedAt = cursor.CreatedAt.UTC()
-	return &cursor, nil
+	return decodeTimeCursor(raw, scope, serverReviewCursorVersion, "服务器审核游标不正确", func(c *serverReviewPageCursor) (int, string, *time.Time, int64) {
+		return c.Version, c.Scope, &c.CreatedAt, c.ID
+	})
 }
 
 const minecraftServerReviewPageQuery = `with review_page as materialized (

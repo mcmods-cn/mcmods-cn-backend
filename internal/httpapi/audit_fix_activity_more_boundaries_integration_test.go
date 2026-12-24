@@ -38,7 +38,7 @@ func TestAuditFixCMP003ServerCreateUpdateActivityIsAtomic(t *testing.T) {
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], false)
 	internalID, publicID := f.create(t, f.editor, request)
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.edit."+publicID)
-	update := updateMinecraftServerRequest{Name: "Atomic updated server", ShortDescription: "summary", BodyMarkdown: "An updated server body with additional words", MinecraftVersions: []string{"1.21.1"}, Languages: []string{"en-US"}, PrimaryTag: "survival", OnlineMode: true, Links: []createServerLinkRequest{{Kind: "website", URL: "https://updated.example.invalid"}}, Mods: []createServerModRequest{{ID: "atomic_updated_mod", Version: "v2"}}}
+	update := updateMinecraftServerRequest{BaseProfileVersion: 1, serverProfile: serverProfile{Name: "Atomic updated server", ShortDescription: "summary", BodyMarkdown: "An updated server body with additional words", MinecraftVersions: []string{"1.21.1"}, Languages: []string{"en-US"}, PrimaryTag: "survival", OnlineMode: true, Links: []createServerLinkRequest{{Kind: "website", URL: "https://updated.example.invalid"}}, Mods: []createServerModRequest{{ID: "atomic_updated_mod", Version: "v2"}}}}
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 	before = f.serverFacts(t)
 	raw = f.require(t, f.editor, http.MethodPatch, "/api/v1/servers/"+publicID, update, 500)
@@ -66,7 +66,7 @@ func TestAuditFixCMP003AdminBalanceAdjustmentActivityAndLedgerAreAtomic(t *testi
 		t.Fatal(err)
 	}
 	path := "/api/v1/admin/users/" + target + "/balances"
-	request := adminBalanceAdjustmentRequest{CurrencyCode: "diamond", Mode: "adjust", Amount: 30, Reason: "owned atomic activity fixture"}
+	request := adminBalanceAdjustmentRequest{CurrencyCode: "diamond", Mode: "adjust", Amount: new(int64(30)), IdempotencyKey: "adjust-30", Reason: "owned atomic activity fixture"}
 	facts := func() (balance, ledgers int) {
 		t.Helper()
 		if err := f.db.QueryRow(f.ctx, `select coalesce((select balance.balance from user_currency_balances balance join currencies currency on currency.id=balance.currency_id where balance.user_id=$1 and currency.code='diamond'),0),(select count(*) from currency_transactions where user_id=$1)`, f.userIDs[f.denied]).Scan(&balance, &ledgers); err != nil {
@@ -81,23 +81,43 @@ func TestAuditFixCMP003AdminBalanceAdjustmentActivityAndLedgerAreAtomic(t *testi
 		t.Fatalf("failed activity changed balance/ledger=%d/%d", b, l)
 	}
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.reviewer], false)
-	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
+	statuses := runTEST048ConcurrentRequests(t, f.ctx, f.origin.Client(), f.origin.URL, []string{f.reviewer, f.reviewer}, path, `{"currencyCode":"diamond","mode":"adjust","amount":30,"idempotencyKey":"adjust-30","reason":"owned atomic activity fixture"}`)
+	if statuses[0] != 200 || statuses[1] != 200 {
+		t.Fatalf("idempotent concurrent adjustment: %v", statuses)
+	}
 	if b, l := facts(); b != 30 || l != 1 {
 		t.Fatalf("recovered balance/ledger=%d/%d", b, l)
 	}
-	request.Mode = "set" // Preserve the legacy no-op activity semantics, with zero extra money movement.
+	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
+	request.Amount = new(int64(40))
+	f.require(t, f.reviewer, http.MethodPost, path, request, 409)
+	request.Mode, request.IdempotencyKey = "set", "set-30"
+	request.Amount = new(int64(30))
+	request.ExpectedBalance = new(int64(0))
+	f.require(t, f.reviewer, http.MethodPost, path, request, 409)
+	request.ExpectedBalance = request.Amount
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.reviewer], true)
-	raw = f.require(t, f.reviewer, http.MethodPost, path, request, 500)
-	auditFixRequireSpecificActivityError(t, raw, "failed to persist balance activity")
+	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.reviewer], false)
 	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
 	if b, l := facts(); b != 30 || l != 1 {
 		t.Fatalf("set-to-current changed financial facts=%d/%d", b, l)
 	}
 	var intents int
-	if err := f.db.QueryRow(f.ctx, `select count(*) from activity_event_outbox where user_id=$1`, f.userIDs[f.reviewer]).Scan(&intents); err != nil || intents != 2 {
-		t.Fatalf("balance activity intents=%d want2 err=%v", intents, err)
+	if err := f.db.QueryRow(f.ctx, `select count(*) from activity_event_outbox where user_id=$1`, f.userIDs[f.reviewer]).Scan(&intents); err != nil || intents != 1 {
+		t.Fatalf("balance activity intents=%d want1 err=%v", intents, err)
 	}
+	for _, fields := range []map[string]any{{"mode": "set"}, {"mode": "set", "amount": nil}, {"mode": "set", "amount": -1}, {"amount": 0}} {
+		fields["currencyCode"], fields["reason"], fields["expectedBalance"], fields["idempotencyKey"] = "diamond", "explicit zero", 30, "set-zero"
+		f.require(t, f.reviewer, http.MethodPost, path, fields, 400)
+	}
+	request.IdempotencyKey = "set-zero"
+	request.Amount = new(int64(0))
+	f.require(t, f.reviewer, http.MethodPost, path, request, 200)
+	if b, l := facts(); b != 0 || l != 2 {
+		t.Fatalf("zero balance/ledger=%d/%d", b, l)
+	}
+
 }
 
 func TestAuditFixCMP003RatingCreateUpdateDeleteActivityIsAtomic(t *testing.T) {
@@ -117,6 +137,21 @@ func TestAuditFixCMP003RatingCreateUpdateDeleteActivityIsAtomic(t *testing.T) {
 	}
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], false)
 	f.require(t, f.editor, http.MethodPut, path, request, 200)
+	// An identical PUT must not touch the rating, its dimensions, or the activity outbox.
+	versions := func() string {
+		var v string
+		if err := f.db.QueryRow(f.ctx, `select xmin::text||':'||updated_at::text||':'||(select string_agg(xmin::text,',' order by dimension_code) from content_rating_scores) from content_ratings where author_id=$1`, f.userIDs[f.editor]).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	original := versions()
+	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], true)
+	f.require(t, f.editor, http.MethodPut, path, request, 200)
+	if versions() != original {
+		t.Fatal("identical submission wrote rating rows")
+	}
+	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], false)
 	request.OverallScore = 4
 	for code := range request.Scores {
 		request.Scores[code] = 4

@@ -28,7 +28,7 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	pool, err := database.Connect(ctx, cfg)
+	pool, err := database.ConnectMaintenance(ctx, cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "could not connect to the audit database")
 		os.Exit(1)

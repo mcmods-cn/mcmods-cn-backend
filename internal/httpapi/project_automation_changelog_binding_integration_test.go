@@ -70,7 +70,7 @@ func TestProjectChangelogAutomationRetainsIndependentHistoryWhenSourceReboundInt
 	}
 	run := func(token, projectID, outcome string) {
 		t.Helper()
-		raw := f.require(t, token, http.MethodPost, restPath+projectID+"/automation/runs", map[string]string{"kind": "changelog"}, http.StatusAccepted)
+		raw := f.require(t, token, http.MethodPost, restPath+projectID+"/automation/runs", map[string]string{"kind": "changelog", "revision": automationRevision(t, f.require(t, token, "GET", restPath+projectID+"/automation", nil, 200), "changelog")}, http.StatusAccepted)
 		var submitted struct {
 			Data struct{ ID, Status string }
 		}

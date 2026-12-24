@@ -35,7 +35,7 @@ func TestSiteChangelogHandlersFailClosedOnSchemaErrorsIntegration(t *testing.T) 
 			id bigint primary key,public_id text not null,change_date date not null,status text not null,updated_at timestamptz not null
 		);
 		create temporary table site_changelog_translations(
-			changelog_id bigint not null,locale text not null,title text not null,body_markdown text not null,status text not null
+			changelog_id bigint not null,locale text not null,title text not null,body_markdown text not null,status text not null,revision bigint default 1,published_revision bigint default 1,published_title text default 'Title',published_summary text default 'Summary'
 		);
 		insert into site_changelogs values(1,'arch029',date '2026-08-23','published',now());
 		insert into site_changelog_translations values(1,'zh-CN','标题','正文','published')
@@ -56,7 +56,7 @@ func TestSiteChangelogHandlersFailClosedOnSchemaErrorsIntegration(t *testing.T) 
 		server.adminSiteChangelogList(response, httptest.NewRequest(http.MethodGet, "/api/v1/admin/site-affairs/changelogs", nil).WithContext(ctx))
 	})
 
-	if _, err = pool.Exec(ctx, `alter table site_changelog_translations rename column body_markdown to arch029_broken_body`); err != nil {
+	if _, err = pool.Exec(ctx, `alter table site_changelog_translations rename column published_revision to arch029_broken_version`); err != nil {
 		t.Fatal(err)
 	}
 	assertHandlerStatus(t, http.StatusInternalServerError, func(response *httptest.ResponseRecorder) {

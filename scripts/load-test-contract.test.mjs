@@ -102,3 +102,11 @@ test("request pools are built once and SQL plans require explicit representative
     assert.ok(documentation.includes(required), `load-test documentation is missing ${required}`);
   }
 });
+
+test("body streaming reports invalid and over-budget JSON without parsing it", async () => {
+  const { readLoadBody } = await import("./load-test-lib.mjs");
+  const make = () => new Response("{bad", {headers: {"Content-Type": "application/json"}});
+  assert.equal((await readLoadBody(make(), true, 3)).oversized, true);
+  assert.equal((await readLoadBody(make(), true)).malformed, true);
+  assert.equal((await readLoadBody(make(), false)).malformed, false);
+});

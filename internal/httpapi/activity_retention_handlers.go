@@ -46,6 +46,7 @@ type activityRetentionPolicy struct {
 }
 
 type activityRetentionConfig struct {
+	Version            int64                              `json:"version"`
 	Enabled            bool                               `json:"enabled"`
 	RunIntervalMinutes int                                `json:"runIntervalMinutes"`
 	Default            activityRetentionPolicy            `json:"default"`
@@ -177,12 +178,15 @@ func (s *Server) getActivityRetentionConfig(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) updateActivityRetentionConfig(w http.ResponseWriter, r *http.Request) {
-	var config activityRetentionConfig
-	if err := decodeJSON(r, &config); err != nil {
+	var request struct {
+		activityRetentionConfig
+		ExpectedVersion *int64 `json:"expectedVersion"`
+	}
+	if err := decodeJSON(r, &request); err != nil || request.ExpectedVersion == nil || *request.ExpectedVersion < 0 {
 		writeError(w, http.StatusBadRequest, "invalid activity retention configuration")
 		return
 	}
-	config, err := normalizeActivityRetentionConfig(config)
+	config, err := normalizeActivityRetentionConfig(request.activityRetentionConfig)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -197,12 +201,29 @@ func (s *Server) updateActivityRetentionConfig(w http.ResponseWriter, r *http.Re
 		writeError(w, 500, "failed to lock activity retention policy")
 		return
 	}
+	if _, allowed := requireCurrentWritePermission(w, r, tx, "log.write"); !allowed {
+		return
+	}
+	previous, err := loadActivityRetentionConfig(r.Context(), tx)
+	if err != nil {
+		writeError(w, 500, "failed to read retention policy")
+		return
+	}
+	if previous.Version != *request.ExpectedVersion {
+		writeAPIError(w, 409, "RETENTION_VERSION_CONFLICT", "retention policy changed", 0, map[string]any{"config": previous})
+		return
+	}
+	config.Version = previous.Version + 1
 	raw, _ := json.Marshal(config)
 	_, err = tx.Exec(r.Context(), `insert into system_settings(key,value,updated_by,updated_at) values($1,$2::jsonb,$3,now())
 		on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`,
 		activityRetentionSettingKey, raw, currentClaims(r).Subject)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save activity retention configuration")
+		return
+	}
+	if err = recordAdminOperation(r, tx, "update_activity_retention", activityRetentionSettingKey, http.StatusOK, map[string]any{"before": previous, "after": config}); err != nil {
+		writeError(w, 500, "failed to record retention policy change")
 		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
@@ -220,7 +241,8 @@ func lockActivityRetentionPolicyTx(ctx context.Context, tx pgx.Tx) error {
 
 func loadActivityRetentionConfig(ctx context.Context, db activityRetentionQueryer) (activityRetentionConfig, error) {
 	var raw []byte
-	err := db.QueryRow(ctx, `select value from system_settings where key=$1`, activityRetentionSettingKey).Scan(&raw)
+	var version int64
+	err := db.QueryRow(ctx, `select value,revision from system_settings where key=$1`, activityRetentionSettingKey).Scan(&raw, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return defaultActivityRetentionConfig(), nil
 	}
@@ -235,6 +257,7 @@ func loadActivityRetentionConfig(ctx context.Context, db activityRetentionQuerye
 	if config == nil {
 		return activityRetentionConfig{}, errors.New("activity retention configuration must be an object")
 	}
+	config.Version = version
 	return normalizeActivityRetentionConfig(*config)
 }
 
@@ -562,10 +585,27 @@ func (s *Server) executeActivityCleanup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	request.PreviewID = strings.ToLower(strings.TrimSpace(request.PreviewID))
+	started := false
+	err := database.WithAdvisoryLock(r.Context(), s.db, activityRetentionLock, false, func(conn *pgxpool.Conn) error {
+		started = true
+		executeLockedActivityCleanup(w, r, conn, request)
+		return nil
+	})
+	if err != nil {
+		if !started {
+			writeError(w, 503, "cannot acquire cleanup lock")
+		}
+		log.Printf("manual cleanup lock: %v", err)
+	} else if !started {
+		writeAPIError(w, 409, "ACTIVITY_CLEANUP_BUSY", "another cleanup is running", 0, nil)
+	}
+}
+
+func executeLockedActivityCleanup(w http.ResponseWriter, r *http.Request, conn *pgxpool.Conn, request activityCleanupExecuteRequest) {
 	var rawFilter []byte
 	var expectedHash, status string
 	var matched int64
-	tx, err := s.db.Begin(r.Context())
+	tx, err := conn.Begin(r.Context())
 	if err != nil {
 		writeError(w, 500, "failed to start activity cleanup")
 		return
@@ -584,6 +624,9 @@ func (s *Server) executeActivityCleanup(w http.ResponseWriter, r *http.Request) 
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load activity cleanup preview")
+		return
+	}
+	if _, allowed := requireCurrentWritePermission(w, r, tx, "log.write"); !allowed {
 		return
 	}
 	if status != "preview" || !cleanupTokenMatches(request.ConfirmationToken, expectedHash) || request.Confirmation != "DELETE "+strconv.FormatInt(matched, 10) {
@@ -615,8 +658,8 @@ func (s *Server) executeActivityCleanup(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	tag, err := tx.Exec(r.Context(), `update activity_cleanup_runs set status='running',started_at=clock_timestamp()
-		where public_id=$1 and status='preview' and expires_at>clock_timestamp()`, request.PreviewID)
+	tag, err := tx.Exec(r.Context(), `update activity_cleanup_runs set status='running',started_at=clock_timestamp(),policy_version=$2
+		where public_id=$1 and status='preview' and expires_at>clock_timestamp()`, request.PreviewID, config.Version)
 	if err != nil {
 		writeError(w, 500, "failed to claim activity cleanup")
 		return
@@ -629,13 +672,13 @@ func (s *Server) executeActivityCleanup(w http.ResponseWriter, r *http.Request) 
 		writeError(w, 500, "failed to claim activity cleanup")
 		return
 	}
-	deleted, cleanupErr := deleteActivityEventsInBatches(r.Context(), s.db, request.PreviewID, filter)
+	deleted, cleanupErr := deleteActivityEventsInBatches(r.Context(), conn, request.PreviewID, filter)
 	finalStatus, finalMessage := "completed", ""
 	if cleanupErr != nil {
 		finalStatus, finalMessage = "failed", cleanupErr.Error()
 	}
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	totalDeleted, finalErr := finalizeActivityCleanupRun(finalCtx, s.db, request.PreviewID, finalStatus, finalMessage)
+	totalDeleted, finalErr := finalizeActivityCleanupRun(finalCtx, conn, request.PreviewID, finalStatus, finalMessage)
 	finalCancel()
 	if finalErr != nil {
 		log.Printf("finalize manual activity cleanup %s after deleting %d events: %v", request.PreviewID, deleted, finalErr)
@@ -646,25 +689,78 @@ func (s *Server) executeActivityCleanup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if cleanupErr != nil {
-		writeError(w, http.StatusInternalServerError, "activity cleanup failed")
+		writeAPIError(w, 500, "ACTIVITY_CLEANUP_FAILED", "activity cleanup failed", 0, map[string]any{"previewId": request.PreviewID, "matchedCount": matched, "deletedCount": totalDeleted, "status": finalStatus})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"previewId": request.PreviewID, "matchedCount": matched, "deletedCount": totalDeleted, "status": "completed"})
 }
 
+func (s *Server) activityCleanupProgress(w http.ResponseWriter, r *http.Request) {
+	var matched, deleted, version int64
+	var status string
+	id := r.PathValue("previewId")
+	err := s.db.QueryRow(r.Context(), `select matched_count,deleted_count,status,policy_version from activity_cleanup_runs where public_id=$1 and initiated_by=$2 and source='manual'`, id, currentClaims(r).Subject).Scan(&matched, &deleted, &status, &version)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "cleanup not found")
+		return
+	}
+	if err != nil {
+		writeError(w, 500, "cleanup unavailable")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"previewId": id, "matchedCount": matched, "deletedCount": deleted, "status": status, "policyVersion": version})
+}
+
 type activityCleanupTransactionSource interface {
+	activityRetentionQueryer
 	Begin(context.Context) (pgx.Tx, error)
 }
 
 func deleteActivityEventsInBatches(ctx context.Context, db activityCleanupTransactionSource, runID string, filter normalizedActivityCleanupFilter) (int64, error) {
-	where, args := activityCleanupWhere(filter, 1)
-	args = append(args, filter.BatchSize)
-	limitPlaceholder := len(args)
 	var deleted int64
+	if filter.BatchSize <= 0 {
+		return 0, errors.New("invalid batch size")
+	}
+	manual := filter.MembershipVersion == 1
+	ids := filter.EventIDs
+	offset := 0
+	if manual {
+		if err := db.QueryRow(ctx, `select member_offset from activity_cleanup_runs where public_id=$1 and status='running'`, runID).Scan(&offset); err != nil {
+			return 0, err
+		}
+		if offset < 0 || offset > len(ids) {
+			return 0, errors.New("invalid member checkpoint")
+		}
+	}
 	for ctx.Err() == nil {
+		next := offset
+		if manual {
+			if offset == len(ids) {
+				return deleted, nil
+			}
+			next = min(len(ids), offset+filter.BatchSize)
+			filter.EventIDs = ids[offset:next]
+		}
+		where, args := activityCleanupWhere(filter, 1)
+		args = append(args, filter.BatchSize)
+		limitPlaceholder := len(args)
 		tx, err := db.Begin(ctx)
 		if err != nil {
 			return deleted, err
+		}
+		// Hold the settings row through each automatic batch, so a policy
+		// change fences both an old scheduler and a recovered run.
+		if !manual {
+			var version int64
+			if err = tx.QueryRow(ctx, `select setting.revision from system_settings setting
+ join activity_cleanup_runs run on run.policy_version=setting.revision
+ where setting.key=$1 and run.public_id=$2 and run.source='automatic' and run.status='running' for share of setting`, activityRetentionSettingKey, runID).Scan(&version); err != nil {
+				_ = tx.Rollback(ctx)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return deleted, errors.New("automatic retention policy changed")
+				}
+				return deleted, err
+			}
 		}
 		tag, err := tx.Exec(ctx, `delete from user_activity_events where id in (
 			select event.id from user_activity_events event where `+where+` order by event.occurred_at,event.id limit $`+strconv.Itoa(limitPlaceholder)+`)`, args...)
@@ -674,8 +770,8 @@ func deleteActivityEventsInBatches(ctx context.Context, db activityCleanupTransa
 		}
 		batchDeleted := tag.RowsAffected()
 		progressTag, progressErr := tx.Exec(ctx, `update activity_cleanup_runs
-			set deleted_count=activity_cleanup_runs.deleted_count+$2
-			where public_id=$1 and status='running'`, runID, batchDeleted)
+			set deleted_count=activity_cleanup_runs.deleted_count+$2,member_offset=$3
+ where public_id=$1 and status='running' and member_offset=$4`, runID, batchDeleted, next, offset)
 		if progressErr != nil || progressTag.RowsAffected() != 1 {
 			_ = tx.Rollback(ctx)
 			if progressErr != nil {
@@ -687,7 +783,8 @@ func deleteActivityEventsInBatches(ctx context.Context, db activityCleanupTransa
 			return deleted, err
 		}
 		deleted += batchDeleted
-		if batchDeleted < int64(filter.BatchSize) {
+		offset = next
+		if !manual && batchDeleted < int64(filter.BatchSize) {
 			return deleted, nil
 		}
 	}
@@ -703,7 +800,7 @@ func finalizeActivityCleanupRun(ctx context.Context, db activityRetentionQueryer
 		return 0, errors.New("invalid activity cleanup final status")
 	}
 	var deleted int64
-	err := db.QueryRow(ctx, `update activity_cleanup_runs set status=$2,finished_at=now(),confirmation_hash='',error_message=$3
+	err := db.QueryRow(ctx, `update activity_cleanup_runs set status=$2,finished_at=clock_timestamp(),confirmation_hash='',filters=filters-'eventIds',error_message=$3
 		where public_id=$1 and status='running' returning deleted_count`, runID, status, message).Scan(&deleted)
 	return deleted, err
 }
@@ -759,13 +856,6 @@ func pruneActivity(ctx context.Context, conn *pgxpool.Conn) error {
 	if !config.Enabled {
 		return nil
 	}
-	var recentlyRan bool
-	if err = conn.QueryRow(ctx, `select exists(select 1 from activity_cleanup_runs where source='automatic' and started_at>now()-make_interval(mins=>$1))`, config.RunIntervalMinutes).Scan(&recentlyRan); err != nil {
-		return fmt.Errorf("check recent automatic activity cleanup: %w", err)
-	}
-	if recentlyRan {
-		return nil
-	}
 	var failures []error
 	for action, id := range activityActionIDs {
 		if ctx.Err() != nil {
@@ -786,7 +876,14 @@ func pruneActivity(ctx context.Context, conn *pgxpool.Conn) error {
 			continue
 		}
 		var runID string
-		if err = conn.QueryRow(ctx, `insert into activity_cleanup_runs(source,status,filters) values('automatic','running',$1::jsonb) returning public_id`, rawFilter).Scan(&runID); err != nil {
+		if err = conn.QueryRow(ctx, `insert into activity_cleanup_runs(source,status,filters,policy_version,action_id)
+ select 'automatic','running',$1::jsonb,$2,$3
+ where exists(select 1 from system_settings where key=$4 and revision=$2)
+ and not exists(select 1 from activity_cleanup_runs where source='automatic' and policy_version=$2 and action_id=$3
+ and (status='running' or (status='completed' and started_at>now()-make_interval(mins=>$5))))
+ returning public_id`, rawFilter, config.Version, id, activityRetentionSettingKey, config.RunIntervalMinutes).Scan(&runID); errors.Is(err, pgx.ErrNoRows) {
+			continue
+		} else if err != nil {
 			failures = append(failures, fmt.Errorf("start automatic activity cleanup %s: %w", action, err))
 			continue
 		}
@@ -820,6 +917,12 @@ func repairActivityCleanupRuns(ctx context.Context, db *pgxpool.Pool) {
 }
 
 func repairActivityCleanupRunsLocked(ctx context.Context, db *pgxpool.Conn) error {
+	if _, err := db.Exec(ctx, `with expired as (select id from activity_cleanup_runs where status='preview' and expires_at<=now()
+ order by expires_at,id limit 100 for update skip locked)
+ update activity_cleanup_runs set filters=filters-'eventIds',confirmation_hash='',status='failed',finished_at=now(),error_message='expired'
+ where id in(select id from expired)`); err != nil {
+		return err
+	}
 	rows, err := db.Query(ctx, `select public_id,source,matched_count,filters from activity_cleanup_runs
 		where status='running' and started_at<now()-interval '1 minute'
 		order by started_at,id limit 20`)

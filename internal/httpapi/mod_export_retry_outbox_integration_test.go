@@ -79,7 +79,11 @@ func TestModExportRetryAndRecoveryCreateAtomicOutboxAttempts(t *testing.T) {
 	}
 	defer connection.Release()
 	if _, err = connection.Exec(ctx, `create temp table catalog_import_jobs(like public.catalog_import_jobs including all);
-		create temp table nats_outbox(
+		create temp table catalog_import_packages(id text primary key,archive_file_id bigint);
+ create temp table oss_files(id bigint primary key,status text);
+ insert into oss_files values(1,'active');
+ insert into catalog_import_packages values('retry',1),('stale',1),('fresh',1),('outbox-failure',1);
+ create temp table nats_outbox(
 		id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 		subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',
 		payload jsonb not null,occurred_at timestamptz not null default now(),status text not null default 'pending',

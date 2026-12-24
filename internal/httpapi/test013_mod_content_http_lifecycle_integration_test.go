@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -32,18 +31,8 @@ type test013Fixture struct {
 
 func newTEST013Fixture(t *testing.T) test013Fixture {
 	t.Helper()
-	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" && os.Getenv("MCMODS_TEST_DATABASE_URL") == "" {
-		t.Skip("set MCMODS_RUN_DB_INTEGRATION=1 with an owned loopback database to run the full HTTP lifecycle")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
-	connection, err := pgxpool.ParseConfig(config.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if connection.ConnConfig.Host != "127.0.0.1" && connection.ConnConfig.Host != "localhost" && connection.ConnConfig.Host != "::1" {
-		t.Fatal("TEST013 requires an explicitly configured owned loopback PostgreSQL server; refusing a non-loopback fallback")
-	}
 	db := newTEST018IsolatedDatabase(t, ctx)
 	cfg := config.Load()
 	cfg.JWTSecret = "test013-only-signing-secret-at-least-32-characters"
@@ -108,6 +97,11 @@ func newTEST013Fixture(t *testing.T) test013Fixture {
 
 func (f test013Fixture) require(t *testing.T, token, method, path string, body any, want int) []byte {
 	t.Helper()
+	return f.requireWithKey(t, token, method, path, body, want, "")
+}
+
+func (f test013Fixture) requireWithKey(t *testing.T, token, method, path string, body any, want int, key string) []byte {
+	t.Helper()
 	raw, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +111,9 @@ func (f test013Fixture) require(t *testing.T, token, method, path string, body a
 		t.Fatal(err)
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		request.Header.Set("Idempotency-Key", key)
+	}
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -194,6 +191,14 @@ func (f test013Fixture) review(t *testing.T, result modContentMutationResult, to
 	}
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
 		t.Fatal(err)
+	}
+	var batches int
+	if err := f.db.QueryRow(f.ctx, `select count(*) from project_update_batches batch
+	join public_routes route on route.id=batch.project_route_id and route.entity_type='mod'
+	join content_revisions revision on revision.id=batch.revision_id
+	where route.public_id=$1 and revision.public_id=$2 and batch.publication_batch_id='review:'||$3`,
+		snapshot.ModPublicID, result.RevisionID, result.ChangeRequestID).Scan(&batches); err != nil || batches != 1 {
+		t.Fatalf("expected one project publication for approved mod content, batches=%d err=%v", batches, err)
 	}
 	table := map[string]string{"version": "mod_content_versions", "template": "mod_content_templates", "section": "mod_content_sections", "layout": "mod_content_sections"}[snapshot.Kind]
 	var publishedID string
@@ -375,8 +380,14 @@ func TestTEST013CustomTemplateDestructiveHTTPReviewLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	before = f.facts(t)
-	f.require(t, f.reviewer, http.MethodPatch, "/api/v1/content-revisions/"+rollback.RevisionID, map[string]any{"status": "approved"}, http.StatusInternalServerError)
+	// Storage errors during resolution use the shared review error contract.
+	failure := f.require(t, f.reviewer, http.MethodPatch, "/api/v1/content-revisions/"+rollback.RevisionID, map[string]any{"status": "approved"}, http.StatusServiceUnavailable)
+	var envelope apiResponse
+	if err := json.Unmarshal(failure, &envelope); err != nil || envelope.Code != "HTTP_503" || bytes.Contains(failure, []byte("test013_reject_publication")) {
+		t.Fatalf("unexpected review storage error %s", failure)
+	}
 	f.unchanged(t, before)
+	f.assertReviewFacts(t, rollback, f.editor, "pending")
 	if _, err := f.db.Exec(f.ctx, `alter table review_events drop constraint test013_reject_publication`); err != nil {
 		t.Fatal(err)
 	}

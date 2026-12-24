@@ -44,6 +44,16 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 	providerPayload = append(providerPayload, '\n')
 	providerDigest := sha256.Sum256(providerPayload)
 	providerSHA := hex.EncodeToString(providerDigest[:])
+	// The fault injection needs three *new* artifacts. The same project,
+	// uploader and pixels would instead reuse the committed derivatives.
+	changed := entry
+	changed.SmallIcon = embeddedIconTestPNG(t, 48, 48)
+	changed.LargeIcon = changed.SmallIcon
+	changedPayload, err := json.Marshal(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedPayload = append(changedPayload, '\n')
 	var providerMu sync.Mutex
 	providerGets, providerPuts, providerDeletes := 0, 0, 0
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -59,10 +69,14 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 		providerMu.Unlock()
 		switch request.Method {
 		case http.MethodGet:
-			response.Header().Set("Content-Length", fmt.Sprintf("%d", len(providerPayload)))
+			payload := providerPayload
+			if strings.Contains(request.URL.Path, "/test008/retry-") {
+				payload = changedPayload
+			}
+			response.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
 			response.Header().Set("ETag", `"test008-source"`)
 			response.WriteHeader(http.StatusOK)
-			_, _ = response.Write(providerPayload)
+			_, _ = response.Write(payload)
 		case http.MethodPut:
 			response.Header().Set("ETag", `"test008-derived"`)
 			response.WriteHeader(http.StatusOK)
@@ -184,7 +198,7 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select count(*) from oss_object_deletion_outbox
-		where oss_file_id=$1 and reason='catalog-import-consumed'`, sourceFileID).Scan(&sourceDeletions); err != nil {
+		where oss_file_id=$1 and reason='mod-export-import-consumed'`, sourceFileID).Scan(&sourceDeletions); err != nil {
 		t.Fatal(err)
 	}
 	providerMu.Lock()
@@ -208,7 +222,7 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 	}
 	cancelAsset := modExportUploadAsset{
 		ObjectKey: "mcmods/test008/cancel-" + nonce + ".png", Original: "cancel.png",
-		Digest: strings.Repeat("c", 64), ContentType: "image/png", ByteLength: 3, Data: []byte("png"),
+		Digest: sha256Hex([]byte("png")), ContentType: "image/png", ByteLength: 3, Data: []byte("png"),
 	}
 	if _, err = server.registerCatalogImportArtifacts(
 		ctx, cancelJobID, cancelRunToken, ossConfig, actorID, iconRendererImportSource, []modExportUploadAsset{cancelAsset},
@@ -245,9 +259,13 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 		t.Fatal(err)
 	}
 	err = server.compensateCatalogImportArtifactsTx(ctx, cancelTx, cancelJobID, cancelRunToken, "test008-concurrent-cancel")
+	var guarded bool
+	if err == nil {
+		err = cancelTx.QueryRow(ctx, `select a.cleanup_reason='test008-concurrent-cancel' and a.status='planned' and f.status='pending' and not exists(select from oss_object_deletion_outbox where oss_file_id=f.id)
+ from catalog_import_job_artifacts a join oss_files f on f.id=a.oss_file_id where a.job_id=$1`, cancelJobID).Scan(&guarded)
+	}
 	_ = cancelTx.Rollback(ctx)
-	var lockError *pgconn.PgError
-	if !errors.As(err, &lockError) || lockError.Code != "55P03" {
+	if err != nil || !guarded {
 		t.Fatalf("compensation overtook an in-flight PUT: %v", err)
 	}
 	release()
@@ -293,39 +311,43 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 	// Fail after every provider PUT but inside final activation. Existing
 	// active artifacts remain valid; NOT VALID applies the injected check to
 	// new writes only, in this automatically dropped test database.
-	failedJobID := newExportID()
-	var failedVersionID int64
-	if err = pool.QueryRow(ctx, `insert into mod_content_versions(mod_id,label,status,created_by,updated_by)
-		values($1,'TEST-008 failure','active',$2,$2) returning id`, modID, actorID).Scan(&failedVersionID); err != nil {
-		t.Fatal(err)
-	}
 	// A new upload gets a fresh key. Re-activating the consumed source
 	// would cause the deletion worker to protect it as a live reference.
-	var retrySourceID int64
-	if err = pool.QueryRow(ctx, `insert into oss_files(
+	queueVersion := func(label string, payload []byte) string {
+		t.Helper()
+		nextJob, nextPackage := newExportID(), newExportID()
+		var nextVersion, nextSource int64
+		if err := pool.QueryRow(ctx, `insert into mod_content_versions(mod_id,label,status,created_by,updated_by)
+			values($1,$2,'active',$3,$3) returning id`, modID, "TEST-008 "+label, actorID).Scan(&nextVersion); err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256Hex(payload)
+		if err := pool.QueryRow(ctx, `insert into oss_files(
 		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
 		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
 		select bucket,endpoint,region,$2,category,source,original_name,source_original_name,
-			content_type,size_bytes,source_size_bytes,sha256,uploader_id,'active','clean'
+			content_type,$3,$3,$4,uploader_id,'active','clean'
 		from oss_files where id=$1 and status='deleted' returning id`,
-		sourceFileID, "mcmods/test008/retry-"+nonce+".json").Scan(&retrySourceID); err != nil {
-		t.Fatal(err)
-	}
-	retryPackageID := newExportID()
-	if _, err = pool.Exec(ctx, `insert into catalog_import_packages(
+			sourceFileID, "mcmods/test008/"+label+"-"+nonce+".json", len(payload), digest).Scan(&nextSource); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `insert into catalog_import_packages(
 		id,sha256,archive_file_id,archive_name,schema_version,exporter_version,minecraft_version,loader,
 		manifest,namespaces,profile,uploaded_by)
-		select $1,sha256,$2,archive_name,schema_version,exporter_version,minecraft_version,loader,
+		select $1,$4,$2,archive_name,schema_version,exporter_version,minecraft_version,loader,
 			manifest,namespaces,profile,uploaded_by from catalog_import_packages
-		where id=(select package_id from catalog_import_jobs where id=$3)`, retryPackageID, retrySourceID, jobID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = pool.Exec(ctx, `insert into catalog_import_jobs(
+		where id=(select package_id from catalog_import_jobs where id=$3)`, nextPackage, nextSource, jobID, digest); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `insert into catalog_import_jobs(
 		id,mod_id,package_id,target_version_id,importer_version,status,progress,current_stage,created_by,requested_publication_mode)
 		select $1,mod_id,$4,$3,importer_version,'queued',0,'queued',created_by,requested_publication_mode
-		from catalog_import_jobs where id=$2`, failedJobID, jobID, failedVersionID, retryPackageID); err != nil {
-		t.Fatal(err)
+		from catalog_import_jobs where id=$2`, nextJob, jobID, nextVersion, nextPackage); err != nil {
+			t.Fatal(err)
+		}
+		return nextJob
 	}
+	failedJobID := queueVersion("retry", changedPayload)
 	if _, err = pool.Exec(ctx, `alter table catalog_import_job_artifacts add constraint test008_reject_activation
 		check(status<>'active') not valid`); err != nil {
 		t.Fatal(err)
@@ -376,5 +398,27 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 	providerMu.Unlock()
 	if completedDeletions != 3 || deletes != 5 {
 		t.Fatalf("provider compensation completed=%d DELETE=%d, want 3/5", completedDeletions, deletes)
+	}
+	// The original files must still be usable after another attempt failed
+	// and was compensated. No new artifact is allowed through the check.
+	reuseJob := queueVersion("reuse", providerPayload)
+	reuseMessage, _ := json.Marshal(modExportJobMessage{JobID: reuseJob})
+	if err := worker.handle(ctx, reuseMessage); err != nil {
+		t.Fatal(err)
+	}
+	var reused bool
+	if err := pool.QueryRow(ctx, `select count(distinct m.oss_file_id)=3 and bool_and(f.status='active')
+		and not exists(select from catalog_media_holds where job_id=$1)
+		and not exists(select from catalog_import_job_artifacts where job_id=$1)
+		from catalog_import_revisions r join catalog_import_media m on m.revision_id=r.id
+		join oss_files f on f.id=m.oss_file_id
+		join catalog_import_job_artifacts a on a.oss_file_id=f.id and a.job_id=$2 and a.status='active'
+		where r.job_id=$1 and r.status='ready'`, reuseJob, jobID).Scan(&reused); err != nil || !reused {
+		t.Fatalf("reused revision lost original files or retained temporary references: %v", err)
+	}
+	providerMu.Lock()
+	defer providerMu.Unlock()
+	if providerGets != 3 || providerPuts != 6 || providerDeletes != 5 {
+		t.Fatalf("unexpected provider requests after reuse: %d GET, %d PUT, %d DELETE", providerGets, providerPuts, providerDeletes)
 	}
 }

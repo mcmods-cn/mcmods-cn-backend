@@ -132,7 +132,7 @@ func installDraftListingTempTables(t *testing.T, ctx context.Context, tx pgx.Tx)
 		id bigint primary key,public_id text not null,submitted_by bigint,status text not null,resolved_at timestamptz) on commit drop;
 		create temp table minecraft_servers(
 		id bigint primary key,public_id text not null,submitted_by bigint,review_status text not null) on commit drop;
-		create temp table user_drafts(
+		create temp table user_drafts(generation bigint default 1,revision bigint default 1,client_sequence bigint default 1,
 		id bigint primary key,public_id text not null,user_id bigint not null,draft_key text not null,
 		project_key text not null,project_title text not null,kind text not null,title text not null,
 		edit_url text not null,target_url text not null,payload jsonb not null,change_request_id bigint,

@@ -175,7 +175,19 @@ class MinioAdapter:
     def delete(self, key, expected):
         self._op("DELETE", key, extra={"if-match": etag(expected)})
 
-    def check_lifecycle(self, max_days):
+    def configure_lifecycle(self):
+        import base64
+        xml = (b'<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+               b'<Rule><ID>lab-retry</ID><Filter><Prefix>retry-</Prefix></Filter><Status>Enabled</Status>'
+               b'<AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation>'
+               b'</AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>')
+        checksum = base64.b64encode(hashlib.md5(xml, usedforsecurity=False).digest()).decode()
+        status, _, _ = self.request("PUT", BUCKET, xml, {"lifecycle": ""}, {"content-md5": checksum})
+        if status not in (200, 204) or not self.check_lifecycle(1, "retry-"):
+            raise StorageError(status)
+
+    def check_lifecycle(self, max_days, upload_prefix):
+        object_path(upload_prefix + "scope")
         status, _, xml = self.request("GET", BUCKET, fields={"lifecycle": ""})
         if status != 200:
             raise StorageError(status)
@@ -187,6 +199,6 @@ class MinioAdapter:
                 continue
             prefix = rule.findtext("{*}Filter/{*}Prefix") or rule.findtext("{*}Prefix") or ""
             days = int(rule.findtext("{*}AbortIncompleteMultipartUpload/{*}DaysAfterInitiation", "0"))
-            if "synthetic-".startswith(prefix) and 0 < days <= max_days:
+            if upload_prefix.startswith(prefix) and 0 < days <= max_days:
                 return True
         return False

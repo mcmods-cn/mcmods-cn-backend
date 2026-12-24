@@ -8,7 +8,9 @@ import (
 
 // Shared by every Server and worker created from one application Config.
 type OSSAvailability struct {
-	Check    sync.Mutex
+	Check sync.Mutex
+	// Switch only spans commit and publication. Readers never wait for network checks or pool acquisition.
+	Switch   sync.RWMutex
 	snapshot atomic.Pointer[OSSHealth]
 }
 type OSSHealth struct {

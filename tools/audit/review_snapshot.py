@@ -157,12 +157,14 @@ def evaluate(records, commit, oid, sha256, lines, roots, *, reread=False, inspec
                         "declared_status": record.get("status", "reviewing"),
                         "semantic_basis": safe_text(basis.strip(), roots) if has_review_note(basis) else "",
                         "inspection": safe_text(method.strip(), roots) if has_review_note(method) else ""})
-    ranges = sorted({tuple(interval) for record in current for interval in record["read_ranges"]})
-    read_complete = lines is not None and bool(current) and covered({"read_ranges": ranges}, lines)
-    inspected = inspection_allowed and any(record["inspection"] for record in current)
-    signed_off = any(record["declared_status"] == "reviewed" for record in current)
-    declared = any(record["semantic_basis"] for record in current)
-    if signed_off and (read_complete and declared or inspected):
+    signed = [r for r in current if r["declared_status"] == "reviewed"]
+    ranges = sorted({tuple(interval) for record in signed for interval in record["read_ranges"]})
+    read_complete = lines is not None and bool(signed) and covered({"read_ranges": ranges}, lines)
+    inspected = inspection_allowed and any(record["inspection"] for record in signed)
+    declared = any(record["semantic_basis"] for record in signed)
+    # A final signoff must bind its own conclusion to all lines.
+    complete = lines is not None and any(record["semantic_basis"] and covered(record, lines) for record in signed)
+    if complete or inspected:
         status = "reviewed"
     elif current:
         status = "reviewing"

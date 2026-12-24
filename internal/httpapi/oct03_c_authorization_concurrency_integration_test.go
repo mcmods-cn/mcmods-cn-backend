@@ -159,9 +159,9 @@ func TestOCT03CBUG004ConcurrentRoleTrackReadsCommittedManualBindingIntegration(t
 	defer barrier.allowFirst()
 	handler := server.requirePermission("permission.write", server.upgradeUserRoleTrack)
 	paths := map[string]string{"id": targetPublicID, "code": "oct03_track"}
-	first := oct03CStartAuthorizationRequest(ctx, "first", handler, f.reviewer, http.MethodPost, `{}`, paths)
+	first := oct03CStartAuthorizationRequest(ctx, "first", handler, f.reviewer, http.MethodPost, `{"operationId":"concurrent_first"}`, paths)
 	oct03CWaitForAuthorizationBarrier(t, ctx, barrier.firstReached, first)
-	second := oct03CStartAuthorizationRequest(ctx, "second", handler, f.reviewer, http.MethodPost, `{}`, paths)
+	second := oct03CStartAuthorizationRequest(ctx, "second", handler, f.reviewer, http.MethodPost, `{"operationId":"concurrent_second"}`, paths)
 	oct03CWaitForAuthorizationLock(t, f, barrier)
 	barrier.allowFirst()
 	oct03CRequireAuthorizationResponse(t, ctx, first, http.StatusOK)
@@ -203,7 +203,7 @@ func TestOCT03CBUG004ConcurrentRoleTrackReadsCommittedManualBindingIntegration(t
 			t.Fatal(err)
 		}
 		path := "/api/v1/admin/users/" + targetPublicID + "/role-tracks/oct03_track/upgrade"
-		body := f.require(t, f.reviewer, http.MethodPost, path, nil, http.StatusOK)
+		body := f.require(t, f.reviewer, http.MethodPost, path, map[string]string{"operationId": "boundary_attempt_01"}, http.StatusOK)
 		result := decodeTEST022Data[struct {
 			Changed bool
 			Roles   []string

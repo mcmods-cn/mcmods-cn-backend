@@ -45,8 +45,9 @@ func TestProjectRevisionPreviewUsesExactReviewScopeAndTypedSnapshotIntegration(t
  (99380001,'preview-owner','preview-owner@example.invalid','test-only'),
  (99380002,'preview-reviewer','preview-reviewer@example.invalid','test-only'),
  (99380003,'preview-other','preview-other@example.invalid','test-only');
- insert into oss_files(bucket,endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
- values('preview-test','https://preview-storage.invalid','private/preview.png','user/private','user','preview.png','image/png',128,repeat('a',64),99380001,'active','clean')`); err != nil {
+ insert into oss_files(bucket,endpoint,api_endpoint,region,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
+	values('preview-test','https://preview-storage.invalid','https://oss-cn-hangzhou.aliyuncs.com','cn-hangzhou','private/preview.png','user/private','user','preview.png','image/png',128,repeat('a',64),99380001,'active','clean'),
+	('preview-test','https://preview-storage.invalid','https://oss-cn-shanghai.aliyuncs.com','cn-shanghai','private/mismatched.png','user/private','user','mismatched.png','image/png',128,repeat('b',64),99380001,'active','clean')`); err != nil {
 		t.Fatal(err)
 	}
 	cfg := ossConfigPayload{Enabled: true, Region: "cn-hangzhou", Bucket: "preview-test", Endpoint: "https://oss-cn-hangzhou.aliyuncs.com", PublicEndpoint: "https://preview-storage.invalid", AccessKeyID: "synthetic-key", AccessKeySecret: "synthetic-test-secret"}
@@ -98,12 +99,12 @@ func TestProjectRevisionPreviewUsesExactReviewScopeAndTypedSnapshotIntegration(t
 			if err != nil {
 				t.Fatal(err)
 			}
-			createRevision := func(actorID int64, version int) string {
+			createRevision := func(actorID int64, version int, imageURL string) string {
 				t.Helper()
 				var internalID int64
 				var revisionID string
 				if err := pool.QueryRow(ctx, `insert into content_revisions(entity_type,entity_id,aggregate_type,aggregate_key,revision_no,snapshot,snapshot_hash,created_by)
-    values($1,$2,$3,$4,$5,jsonb_build_object('projectType',$1::text,'primaryName','Visible title','iconUrl',$6::text,'privateInternalMetadata','must-be-omitted'),'synthetic-hash',$7) returning id,public_id`, kind, targetID, aggregate, publicID, version, icon, actorID).Scan(&internalID, &revisionID); err != nil {
+    values($1,$2,$3,$4,$5,jsonb_build_object('projectType',$1::text,'primaryName','Visible title','iconUrl',$6::text,'privateInternalMetadata','must-be-omitted'),'synthetic-hash',$7) returning id,public_id`, kind, targetID, aggregate, publicID, version, imageURL, actorID).Scan(&internalID, &revisionID); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := pool.Exec(ctx, `insert into change_requests(entity_type,entity_id,aggregate_type,aggregate_key,proposed_revision_id,status,submitted_by) values($1,$2,$3,$4,$5,'pending',$6)`, kind, targetID, aggregate, publicID, internalID, actorID); err != nil {
@@ -111,7 +112,7 @@ func TestProjectRevisionPreviewUsesExactReviewScopeAndTypedSnapshotIntegration(t
 				}
 				return revisionID
 			}
-			revisionID := createRevision(99380001, 1)
+			revisionID := createRevision(99380001, 1, icon)
 			lastRevision = revisionID
 			lastTargetID = targetID
 			request := httptest.NewRequest(http.MethodGet, "/api/v1/content-revisions/"+revisionID, nil)
@@ -156,7 +157,7 @@ func TestProjectRevisionPreviewUsesExactReviewScopeAndTypedSnapshotIntegration(t
 			if _, err = pool.Exec(ctx, `update change_requests set status='rejected' where proposed_revision_id=(select id from content_revisions where public_id=$1)`, revisionID); err != nil {
 				t.Fatal(err)
 			}
-			malicious := createRevision(99380003, 2)
+			malicious := createRevision(99380003, 2, icon)
 			response = invoke(malicious, reviewer(publicID))
 			if response.Code != http.StatusOK {
 				t.Fatalf("malicious proposal preview returned %d", response.Code)
@@ -172,6 +173,15 @@ func TestProjectRevisionPreviewUsesExactReviewScopeAndTypedSnapshotIntegration(t
 			}
 			if response = invoke(malicious, reviewer(publicID)); response.Code != http.StatusNotFound {
 				t.Fatalf("closed revision returned %d", response.Code)
+			}
+			// A matching public hostname alone cannot bind an object to this API endpoint.
+			mismatched := createRevision(99380001, 3, "https://preview-storage.invalid/private/mismatched.png")
+			response = invoke(mismatched, reviewer(publicID))
+			if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &envelope) != nil || string(envelope.Data.Snapshot["iconUrl"]) != `""` {
+				t.Fatal("preview signed a different storage endpoint")
+			}
+			if _, err = pool.Exec(ctx, `update change_requests set status='rejected' where proposed_revision_id=(select id from content_revisions where public_id=$1)`, mismatched); err != nil {
+				t.Fatal(err)
 			}
 			if _, err = pool.Exec(ctx, `update change_requests set status='pending' where proposed_revision_id=(select id from content_revisions where public_id=$1)`, revisionID); err != nil {
 				t.Fatal(err)

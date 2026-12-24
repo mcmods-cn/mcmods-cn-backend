@@ -140,10 +140,16 @@ func minimizeAdvancementDisplay(value any) any {
 // The advancement UI looks up the catalog item. An entire runtime item
 // stack can include block-entity or player data unrelated to that lookup.
 func projectAdvancementIconTag(icon map[string]any) {
-	if tag, ok := icon["nbt_snbt"].(string); ok {
-		icon["has_stack_tag"] = tag != ""
+	for _, key := range []string{"nbt", "nbt_snbt"} {
+		if tag, ok := icon[key].(string); ok {
+			if tag != "" {
+				icon["has_stack_tag"] = true
+			} else if icon["has_stack_tag"] == nil {
+				icon["has_stack_tag"] = false
+			}
+		}
+		delete(icon, key)
 	}
-	delete(icon, "nbt_snbt")
 }
 
 func minimizeMinecraftTextComponent(value any) any {

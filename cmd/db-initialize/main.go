@@ -33,7 +33,7 @@ func main() {
 // normal application startup, so a verify-only deployment can still install.
 func run(parent context.Context, args []string) error {
 	flags := flag.NewFlagSet("db-initialize", flag.ContinueOnError)
-	bootstrapAdmin := flags.Bool("bootstrap-admin", false, "create the initial administrator if it has never been bootstrapped")
+	bootstrapAdmin := flags.Bool("bootstrap-admin", false, "create the initial administrator on a verified installation only. Run db-initialize separately to install or upgrade")
 	verify := flags.Bool("verify", false, "check the installed schema in a read-only transaction without installing or upgrading")
 	timeout := flags.Duration("timeout", 2*time.Minute, "maximum time for connection, schema checks and data migration")
 	if err := flags.Parse(args); err != nil {
@@ -49,8 +49,8 @@ func run(parent context.Context, args []string) error {
 		return errors.New("timeout must be positive")
 	}
 	cfg := config.Load()
-	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("invalid application configuration: %w", err)
+	if _, err := cfg.DB.EffectiveName(); err != nil {
+		return fmt.Errorf("invalid database configuration: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(parent, *timeout)
 	defer cancel()
@@ -59,11 +59,22 @@ func run(parent context.Context, args []string) error {
 		return fmt.Errorf("connect database: %w", err)
 	}
 	defer db.Close()
+	var installed bool
+	if err = db.QueryRow(ctx, "select to_regclass('public.schema_metadata') is not null").Scan(&installed); err != nil {
+		return database.RedactedError("inspect baseline", err)
+	}
+	var generation int
+	if installed {
+		if err = db.QueryRow(ctx, "select generation from public.schema_metadata where singleton").Scan(&generation); err != nil {
+			return database.RedactedError("read baseline", err)
+		}
+	}
+	log.Printf("database generation %d, target %d", generation, database.SchemaGeneration())
 	switch {
 	case *verify:
 		err = database.VerifySchema(ctx, db)
 	case *bootstrapAdmin:
-		err = database.BootstrapAdmin(ctx, db)
+		err = database.BootstrapInstalledAdmin(ctx, db)
 	default:
 		err = database.InitializeOrUpgrade(ctx, db)
 	}

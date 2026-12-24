@@ -65,7 +65,9 @@ spec:
         - configMapRef:
             name: backend-config
         - secretRef:
-            name: backend-runtime
+            name: backend-common
+        - secretRef:
+            name: backend-search-worker
         env:
         - name: APP_ROLE
           value: worker

@@ -131,11 +131,11 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 	request(t, reviewers[0], http.MethodPost, "/api/v1/reports/evidence/"+evidence+"/access", `{}`, http.StatusForbidden)
 	grantTEST044Permissions(t, ctx, pool, reviewerIDs[0], "report.evidence.view")
 	request(t, reviewers[0], http.MethodPost, "/api/v1/reports/evidence/"+evidence+"/access", `{}`, http.StatusOK)
-	resolveBody := `{"conclusion":"invalid","note":"not upheld","idempotencyKey":"048resolve"}`
+	resolveBody := `{"expectedVersion":3,"conclusion":"invalid","note":"not upheld","idempotencyKey":"048resolve"}`
 	request(t, reviewers[0], http.MethodPost, path+"/resolve", resolveBody, http.StatusConflict)
-	request(t, reporter, http.MethodPost, path+"/claim", `{}`, http.StatusForbidden)
+	request(t, reporter, http.MethodPost, path+"/claim", `{"expectedVersion":1}`, http.StatusForbidden)
 	t.Run("two reviewers race and only claimant may resolve", func(t *testing.T) {
-		statuses := runTEST048ConcurrentRequests(t, ctx, client, httpServer.URL, reviewers, path+"/claim", `{}`)
+		statuses := runTEST048ConcurrentRequests(t, ctx, client, httpServer.URL, reviewers, path+"/claim", `{"expectedVersion":1}`)
 		if fmt.Sprint(statuses) != "[200 409]" {
 			t.Fatalf("claim statuses=%v", statuses)
 		}
@@ -149,20 +149,21 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		}
 		assertCount(t, `select count(*) from report_assignment_events where report_id=(select id from reports where public_id=$1)`, 1, reportPublicID)
 		request(t, reviewers[1], http.MethodPost, path+"/resolve", resolveBody, http.StatusConflict)
-		request(t, reviewers[1], http.MethodPost, path+"/takeover", `{"reason":"audited handoff"}`, http.StatusForbidden)
+		request(t, reviewers[1], http.MethodPost, path+"/takeover", `{"expectedVersion":2,"reason":"audited handoff"}`, http.StatusForbidden)
 		grantTEST044Permissions(t, ctx, pool, reviewerIDs[1], "report.action.takeover", "report.action.reopen", "report.action.delete", "report.action.ban")
 		request(t, reviewers[1], http.MethodPost, path+"/takeover", `{"reason":""}`, http.StatusBadRequest)
-		request(t, reviewers[1], http.MethodPost, path+"/takeover", `{"reason":"audited handoff"}`, http.StatusOK)
+		request(t, reviewers[1], http.MethodPost, path+"/takeover", `{"expectedVersion":2,"reason":"audited handoff"}`, http.StatusOK)
 		request(t, reviewers[0], http.MethodPost, path+"/resolve", resolveBody, http.StatusConflict)
+		request(t, reviewers[1], http.MethodPost, path+"/resolve", strings.Replace(resolveBody, `"expectedVersion":3`, `"expectedVersion":2`, 1), 409)
 		assertCount(t, `select count(*) from report_assignment_events where report_id=(select id from reports where public_id=$1)
 			and action='takeover' and previous_assignee_id=$2 and assignee_id=$3 and reason='audited handoff'`, 1, reportPublicID, reviewerIDs[0], reviewerIDs[1])
 	})
 	t.Run("invalid punishments and failed outbox roll the whole transaction back", func(t *testing.T) {
-		request(t, reviewers[1], http.MethodPost, path+"/resolve", `{"conclusion":"invalid","deleteTarget":true,"idempotencyKey":"invalid-hide"}`, http.StatusBadRequest)
-		request(t, reviewers[1], http.MethodPost, path+"/resolve", fmt.Sprintf(`{"conclusion":"invalid","banUserId":%q,"idempotencyKey":"invalid-ban"}`, authorPublicID), http.StatusBadRequest)
-		request(t, reviewers[0], http.MethodPost, path+"/resolve", `{"conclusion":"valid","deleteTarget":true,"idempotencyKey":"unprivileged-hide"}`, http.StatusForbidden)
+		request(t, reviewers[1], http.MethodPost, path+"/resolve", `{"expectedVersion":3,"conclusion":"invalid","deleteTarget":true,"idempotencyKey":"invalid-hide"}`, http.StatusBadRequest)
+		request(t, reviewers[1], http.MethodPost, path+"/resolve", fmt.Sprintf(`{"expectedVersion":3,"conclusion":"invalid","banUserId":%q,"idempotencyKey":"invalid-ban"}`, authorPublicID), http.StatusBadRequest)
+		request(t, reviewers[0], http.MethodPost, path+"/resolve", `{"expectedVersion":3,"conclusion":"valid","deleteTarget":true,"idempotencyKey":"unprivileged-hide"}`, http.StatusForbidden)
 		past := time.Now().Add(-time.Hour).Format(time.RFC3339Nano)
-		request(t, reviewers[1], http.MethodPost, path+"/resolve", fmt.Sprintf(`{"conclusion":"valid","banUserId":%q,"banEndsAt":%q,"idempotencyKey":"elapsed-ban"}`, authorPublicID, past), http.StatusBadRequest)
+		request(t, reviewers[1], http.MethodPost, path+"/resolve", fmt.Sprintf(`{"expectedVersion":3,"conclusion":"valid","banUserId":%q,"banEndsAt":%q,"idempotencyKey":"elapsed-ban"}`, authorPublicID, past), http.StatusBadRequest)
 		if _, err := pool.Exec(ctx, `alter table nats_outbox add constraint test048_reject_notification check(event_type <> 'report.resolved') not valid`); err != nil {
 			t.Fatal(err)
 		}
@@ -184,11 +185,11 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		assertCount(t, `select count(*) from report_reviews`, 1)
 		assertCount(t, `select count(*) from nats_outbox where event_type='report.resolved'`, 1)
 		assertCount(t, `select count(*) from report_evidence where public_id=$1 and status='pending_delete' and cleanup_after>now()`, 1, evidence)
-		request(t, reviewers[0], http.MethodPost, path+"/reopen", `{"reason":"new evidence","idempotencyKey":"reopen-no-permission"}`, http.StatusForbidden)
-		request(t, reviewers[1], http.MethodPost, path+"/reopen", `{"reason":"new evidence","idempotencyKey":"048reopen"}`, http.StatusOK)
+		request(t, reviewers[0], http.MethodPost, path+"/reopen", `{"expectedVersion":4,"reason":"new evidence","idempotencyKey":"reopen-no-permission"}`, http.StatusForbidden)
+		request(t, reviewers[1], http.MethodPost, path+"/reopen", `{"expectedVersion":4,"reason":"new evidence","idempotencyKey":"048reopen"}`, http.StatusOK)
 		assertCount(t, `select count(*) from report_evidence where public_id=$1 and status='bound' and cleanup_after='infinity'`, 1, evidence)
-		request(t, reviewers[1], http.MethodPost, path+"/claim", `{}`, http.StatusOK)
-		request(t, reviewers[1], http.MethodPost, path+"/resolve", strings.ReplaceAll(resolveBody, "048resolve", "048resolve-again"), http.StatusOK)
+		request(t, reviewers[1], http.MethodPost, path+"/claim", `{"expectedVersion":5}`, http.StatusOK)
+		request(t, reviewers[1], http.MethodPost, path+"/resolve", strings.NewReplacer("048resolve", "048resolve-again", `"expectedVersion":3`, `"expectedVersion":6`).Replace(resolveBody), http.StatusOK)
 		if _, err := pool.Exec(ctx, `update report_evidence set cleanup_after=now()-interval '1 hour' where public_id=$1`, evidence); err != nil {
 			t.Fatal(err)
 		}
@@ -210,7 +211,7 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		}
 		reopened := make(chan reopenedResult, 1)
 		go func() {
-			status, raw, requestErr := test048HTTPRequest(ctx, client, httpServer.URL, reviewers[1], http.MethodPost, path+"/reopen", `{"reason":"metadata review","idempotencyKey":"048reopen-deleted"}`)
+			status, raw, requestErr := test048HTTPRequest(ctx, client, httpServer.URL, reviewers[1], http.MethodPost, path+"/reopen", `{"expectedVersion":7,"reason":"metadata review","idempotencyKey":"048reopen-deleted"}`)
 			reopened <- reopenedResult{status, raw, requestErr}
 		}()
 		waitTEST048ReopenLock(t, ctx, pool)
@@ -244,8 +245,8 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 			t.Fatalf("new report response=%s err=%v", created, err)
 		}
 		punitivePath := "/api/v1/admin/reports/" + response.Data.ID
-		request(t, reviewers[1], http.MethodPost, punitivePath+"/claim", `{}`, http.StatusOK)
-		body := fmt.Sprintf(`{"conclusion":"valid","deleteTarget":true,"banUserId":%q,"banReasonCode":"malware","banEndsAt":%q,"idempotencyKey":"048punishment"}`, punishedPublicID, time.Now().Add(2*time.Hour).UTC().Format(time.RFC3339Nano))
+		request(t, reviewers[1], http.MethodPost, punitivePath+"/claim", `{"expectedVersion":1}`, http.StatusOK)
+		body := fmt.Sprintf(`{"expectedVersion":2,"conclusion":"valid","deleteTarget":true,"banUserId":%q,"banReasonCode":"malware","banEndsAt":%q,"idempotencyKey":"048punishment"}`, punishedPublicID, time.Now().Add(2*time.Hour).UTC().Format(time.RFC3339Nano))
 		if _, err := pool.Exec(ctx, `alter table nats_outbox add constraint test048_reject_punishment check(event_type <> 'report.resolved') not valid`); err != nil {
 			t.Fatal(err)
 		}
@@ -273,7 +274,16 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		future := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339Nano)
 		banBody := fmt.Sprintf(`{"userId":%q,"reasonCode":"harassment","endsAt":%q,"publicRecordMarkdown":"Public sanction","internalNote":"TEST048-CONFIDENTIAL"}`, authorPublicID, future)
 		request(t, reporter, http.MethodPost, "/api/v1/admin/bans", banBody, http.StatusForbidden)
-		request(t, reviewers[1], http.MethodPost, "/api/v1/admin/bans", banBody, http.StatusCreated)
+		if _, err := pool.Exec(ctx, `update ban_reasons set active=false where code='harassment'`); err != nil {
+			t.Fatal(err)
+		}
+		if reply := request(t, reviewers[1], http.MethodPost, "/api/v1/admin/bans", banBody, 409); !bytes.Contains(reply, []byte("BAN_REASON_INACTIVE")) {
+			t.Fatal(string(reply))
+		}
+		if _, err := pool.Exec(ctx, `update ban_reasons set active=true where code='harassment'`); err != nil {
+			t.Fatal(err)
+		}
+		receipt := request(t, reviewers[1], http.MethodPost, "/api/v1/admin/bans", banBody, http.StatusCreated)
 		request(t, author, http.MethodGet, "/api/v1/users/me/profile-settings", "", http.StatusUnauthorized)
 		fresh := mintTEST048Token(t, ctx, pool, cfg, authorID)
 		request(t, fresh, http.MethodGet, "/api/v1/users/me/profile-settings", "", http.StatusOK)
@@ -282,6 +292,19 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		var banID int64
 		if err := pool.QueryRow(ctx, `select id,public_id from ban_records where user_id=$1`, authorID).Scan(&banID, &banPublicID); err != nil {
 			t.Fatal(err)
+		}
+		type banReceipt struct {
+			PublicID, Status, URL string
+			Created               bool
+			EndsAt                time.Time
+		}
+		created := decodeTEST022Data[banReceipt](t, receipt)
+		if !created.Created || created.PublicID != banPublicID || created.Status != "temporary" || created.URL != "/site-affairs/blackroom/"+banPublicID || created.EndsAt.UTC().Format(time.RFC3339Nano) != future {
+			t.Fatal(created)
+		}
+		filtered := request(t, reviewers[1], http.MethodGet, "/api/v1/admin/bans?userId="+authorPublicID+"&id="+banPublicID, "", 200)
+		if !bytes.Contains(filtered, []byte(banPublicID)) || !bytes.Contains(filtered, []byte(`"status":"temporary"`)) {
+			t.Fatalf("created ban missing from filtered list: %s", filtered)
 		}
 		publicList := request(t, "", http.MethodGet, "/api/v1/site-affairs/blackroom", "", http.StatusOK)
 		publicDetail := request(t, "", http.MethodGet, "/api/v1/site-affairs/blackroom/"+banPublicID, "", http.StatusOK)
@@ -307,6 +330,15 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		worker := NewMaintenanceWorker(server)
 		worker.expireBans(ctx)
 		worker.expireBans(ctx)
+		assertCount(t, `select count(*) from expired_ban_publications where user_id=$1`, 1, authorID)
+		broken := NewMaintenanceWorker(&Server{db: pool})
+		broken.publishExpiredBanVersions(ctx)
+		assertCount(t, `select count(*) from expired_ban_publications where user_id=$1 and attempts=1 and available_at>now()`, 1, authorID)
+		if _, err := pool.Exec(ctx, `update expired_ban_publications set available_at=now() where user_id=$1`, authorID); err != nil {
+			t.Fatal(err)
+		}
+		worker.publishExpiredBanVersions(ctx)
+		assertCount(t, `select count(*) from expired_ban_publications where user_id=$1`, 0, authorID)
 		assertCount(t, `select count(*) from ban_records where id=$1 and status='expired'`, 1, banID)
 		assertCount(t, `select count(*) from user_role_bindings where user_id=$1 and source='governance_ban'`, 0, authorID)
 		assertCount(t, `select count(*) from user_role_bindings where user_id=$1 and source='manual' and role_id=(select id from roles where code='banned')`, 1, authorID)
@@ -317,6 +349,22 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		if !bytes.Contains(publicDetail, []byte(`"status":"released"`)) {
 			t.Fatalf("expired ban not released: %s", publicDetail)
 		}
+		// Neither replacing nor trying to revoke an elapsed sanction should
+		// require a maintenance tick. Manual grants must survive both paths.
+		var replacement banReceipt
+		for range 2 {
+			replacement = decodeTEST022Data[banReceipt](t, request(t, reviewers[1], http.MethodPost, "/api/v1/admin/bans", banBody, 201))
+			if _, err := pool.Exec(ctx, `update ban_records set starts_at=now()-interval '2 hours',ends_at=now()-interval '1 hour' where public_id=$1`, replacement.PublicID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		expired := request(t, reviewers[1], http.MethodPost, "/api/v1/admin/bans/"+replacement.PublicID+"/revoke", `{"reason":"already elapsed"}`, 409)
+		if !bytes.Contains(expired, []byte("BAN_EXPIRED")) {
+			t.Fatal(string(expired))
+		}
+		assertCount(t, `select count(*) from ban_records where user_id=$1 and status='expired' and revoked_at is null`, 3, authorID)
+		assertCount(t, `select count(*) from user_role_bindings where user_id=$1 and source='governance_ban'`, 0, authorID)
+		assertCount(t, `select count(*) from user_role_bindings where user_id=$1 and source='manual' and role_id=(select id from roles where code='banned')`, 1, authorID)
 	})
 }
 

@@ -96,6 +96,10 @@ func TestTemporaryBanPersistenceAndExpirationLifecycleIntegration(t *testing.T) 
 			auth_version bigint not null default 1,permission_version bigint not null default 1,updated_at timestamptz not null default now()
 		);
 		create temporary table roles(id bigint primary key,code text not null);
+		create temporary table ban_reasons(code text primary key,active boolean not null);
+		insert into ban_reasons values ('spam',true);
+		create temporary table expired_ban_publications(user_id bigint primary key,
+			generation bigint not null default 1,attempts integer not null default 0,available_at timestamptz not null default now());
 		create temporary table ban_records(
 			id bigserial primary key,public_id text not null unique default ('b'||lpad(nextval('pg_temp.bug111_ban_public_id')::text,8,'0')),
 			user_id bigint not null,moderator_id bigint not null,report_id bigint,reason_code text not null,custom_reason text not null default '',
@@ -119,6 +123,7 @@ func TestTemporaryBanPersistenceAndExpirationLifecycleIntegration(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback(ctx)
 	target, err := lockBanSubjectTx(ctx, tx, "user00001", 99)
 	if err != nil {
 		t.Fatal(err)
@@ -159,5 +164,9 @@ func TestTemporaryBanPersistenceAndExpirationLifecycleIntegration(t *testing.T) 
 	}
 	if expiredStatus != "expired" || bindings != 0 {
 		t.Fatalf("elapsed ban cleanup status=%s bindings=%d", expiredStatus, bindings)
+	}
+	var pending int
+	if err = pool.QueryRow(ctx, `select count(*) from expired_ban_publications where user_id=2`).Scan(&pending); err != nil || pending != 1 {
+		t.Fatalf("permission publications=%d err=%v", pending, err)
 	}
 }

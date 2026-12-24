@@ -103,7 +103,7 @@ func TestTemplateSchemaGuardDistinguishesDisableDeleteAndReferencesIntegration(t
 			and relation='mod_content_sections'::regclass),
 		exists (select 1 from pg_locks where pid=pg_backend_pid() and granted and mode='ShareRowExclusiveLock'
 			and relation in ('mod_content_section_resources'::regclass,'mod_resource_version_details'::regclass))`).
-		Scan(&sectionLocked, &unrelatedLocked); err != nil || !sectionLocked || unrelatedLocked {
+		Scan(&sectionLocked, &unrelatedLocked); err != nil || sectionLocked || unrelatedLocked {
 		t.Fatalf("template deployment locks: sections=%t unrelated writes blocked=%t err=%v", sectionLocked, unrelatedLocked, err)
 	}
 	disabled := templateSchemaGuardFixture(true, "number")

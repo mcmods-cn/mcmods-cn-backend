@@ -165,3 +165,15 @@ func writeAvailabilityJSON(w http.ResponseWriter, status int, value any) {
 		log.Printf("write availability status: %v", err)
 	}
 }
+
+// Initialization stops at the first failed dependency. Only this attempt's
+// failure belongs to the new probe snapshot.
+func (h *availabilityHandler) replaceStartupIssue(component, code, message string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	since := time.Now().UTC()
+	if old, ok := h.issues[component]; ok && old.Code == code {
+		since = old.Since
+	}
+	h.issues = map[string]runtimeHealthIssue{component: {Component: component, Code: code, Message: message, Since: since}}
+}

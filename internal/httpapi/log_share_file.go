@@ -23,6 +23,7 @@ type preparedFileLogShare struct {
 	Entries            []logShareEntryWrite
 	TextPaths          []string
 	AlreadyReady       bool
+	Skipped            []skippedLogEntry
 }
 
 type publishedLogShare struct {
@@ -40,6 +41,8 @@ type logShareQueryRower interface {
 }
 
 const eligibleLogShareSourceSQL = `status='active' and (scan_status in ('clean','trusted_generated') or (source in ('log_share','comment') and scan_status='pending'))`
+
+type permanentLogInputError struct{ error }
 
 type logSourceReader func(context.Context, string, int64, string) ([]byte, error)
 
@@ -60,7 +63,17 @@ func (b *logExpansionBudget) prepareFileLogShare(ctx context.Context, db logShar
 		return p, errors.New("读取日志文件记录失败，请稍后重试")
 	}
 	if p.SourceSize <= 0 || p.SourceSize > maxLogSourceBytes {
-		return p, fmt.Errorf("文件超过 %d MiB 限制", maxLogSourceBytes>>20)
+		return p, permanentLogInputError{fmt.Errorf("文件超过 %d MiB 限制", maxLogSourceBytes>>20)}
+	}
+	var processing bool
+	err = db.QueryRow(ctx, `with expired as (update log_shares set status='expired',title='',original_name=''
+ where not $4::boolean and owner_user_id=$1 and source_file_id=$2 and comment_scope_id is not distinct from $3 and deleted_at is null and status in ('processing','ready') and expires_at<=now())
+ select exists(select 1 from log_shares where owner_user_id=$1 and source_file_id=$2 and comment_scope_id is not distinct from $3 and deleted_at is null and status='processing' and expires_at>now())`, ownerID, p.FileID, p.CommentScopeID, b.preview).Scan(&processing)
+	if err != nil {
+		return p, err
+	}
+	if processing {
+		return p, fileLogShareConflict("该日志正在处理，请稍后重试")
 	}
 	_, err = readyLogShareForSource(ctx, db, ownerID, p.FileID, p.CommentScopeID)
 	if err == nil {
@@ -75,18 +88,24 @@ func (b *logExpansionBudget) prepareFileLogShare(ctx context.Context, db logShar
 		return p, err
 	}
 	p.Entries, p.Counts, err = b.sanitizeLogFile(p.Name, contentType, raw)
+	p.Skipped = b.skipped
+	if err != nil {
+		return p, permanentLogInputError{err}
+	}
 	return p, err
 }
 
 func readyLogShareForSource(ctx context.Context, db logShareQueryRower, ownerID, fileID int64, commentScopeID *int64) (publishedLogShare, error) {
 	var share publishedLogShare
 	var code string
-	err := db.QueryRow(ctx, `select id,public_code from log_shares
-		where owner_user_id=$1 and source_file_id=$2 and redaction_version=$3 and status='ready'
-		and comment_scope_id is not distinct from $4 and deleted_at is null and expires_at>now() for share`,
-		ownerID, fileID, logRedactionVersion, commentScopeID).Scan(&share.id, &code)
+	var created, expires time.Time
+	var skipped []skippedLogEntry
+	err := db.QueryRow(ctx, `select id,public_code,created_at,expires_at,skipped_entries from log_shares
+		where owner_user_id=$1 and source_file_id=$2 and greatest(redaction_version,redaction_applied_version)=$3 and status='ready'
+		and comment_scope_id is not distinct from $4 and deleted_at is null and expires_at>now() order by (redaction_version=$3) desc,id desc limit 1 for share`,
+		ownerID, fileID, logRedactionVersion, commentScopeID).Scan(&share.id, &code, &created, &expires, &skipped)
 	if err == nil {
-		share.response = map[string]any{"publicCode": code, "url": "/log/s/" + code, "status": "ready", "reused": true}
+		share.response = map[string]any{"publicCode": code, "url": "/log/s/" + code, "status": "ready", "reused": true, "createdAt": created, "expiresAt": expires, "retentionUnchanged": true, "redactionVersion": logRedactionVersion, "skippedEntries": skipped, "skippedCount": len(skipped), "partial": len(skipped) > 0}
 	}
 	return share, err
 }
@@ -110,15 +129,15 @@ func publishFileLogShareTx(ctx context.Context, tx pgx.Tx, ownerID int64, p prep
 	if p.AlreadyReady {
 		return publishedLogShare{}, fileLogShareConflict("已有日志分享状态已变化，请重试")
 	}
-	entries, err := p.loadEntries(ctx)
-	if err != nil {
-		return publishedLogShare{}, err
+	if len(p.TextPaths) > 0 {
+		return publishedLogShare{}, errors.New("log staging was not verified before publication")
 	}
+	entries := p.Entries
 	savepoint, err := tx.Begin(ctx)
 	if err != nil {
 		return publishedLogShare{}, err
 	}
-	share, persistErr := persistReadyLogShareTx(ctx, savepoint, ownerID, "file", p.FileID, p.CommentScopeID, p.Name, p.Name, expiresAt, p.Counts, entries)
+	share, persistErr := persistReadyLogShareTx(ctx, savepoint, ownerID, "file", p.FileID, p.CommentScopeID, p.Name, p.Name, expiresAt, p.Counts, entries, p.Skipped)
 	if persistErr == nil {
 		return share, savepoint.Commit(ctx)
 	}
@@ -150,9 +169,18 @@ func (p preparedFileLogShare) loadEntries(ctx context.Context) ([]logShareEntryW
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		info, err := os.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != entries[i].Size {
+			return nil, errors.New("invalid log stage file")
+		}
 		file, err := os.Open(name)
 		if err != nil {
 			return nil, err
+		}
+		opened, err := file.Stat()
+		if err != nil || !os.SameFile(opened, info) {
+			file.Close()
+			return nil, errors.New("log staging identity changed")
 		}
 		data, readErr := io.ReadAll(io.LimitReader(file, entries[i].Size+1))
 		closeErr := file.Close()

@@ -263,3 +263,68 @@ func TestFavoriteExportOrphanRecoverySerializesWithPublication(t *testing.T) {
 		t.Fatalf("history expired and notified after file removal = %v, %v", expiredAndNotified, err)
 	}
 }
+
+func TestWave06ExportRecoveryDeadlinesIntegration(t *testing.T) {
+	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
+		t.Skip("requires owned PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	db, owner := newPostgresUserFixture(t, ctx, "wave06-expiry")
+	cfg := config.Load()
+	cfg.FavoriteExport.MaxBuildAttempts = 2
+	worker := NewFavoriteModpackExportWorker(cfg, db, nil)
+	var collection int64
+	if err := db.QueryRow(ctx, `insert into favorite_collections(user_id,name) values($1,'Expiration') returning id`, owner).Scan(&collection); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `insert into favorite_modpack_export_tasks(owner_user_id,collection_id,collection_public_id_snapshot,pack_name,pack_version_id,
+ minecraft_version,loader_type,loader_version,status,attempt_count,lease_expires_at)
+ select $1,id,public_id,'Recovery','1','1.21.1','fabric','1','pending',attempts,now()+delta
+ from favorite_collections cross join (values(2,interval '-1 minute'),(3,interval '1 hour'),(1,interval '-1 minute')) v(attempts,delta) where id=$2`, owner, collection); err != nil {
+		t.Fatal(err)
+	}
+	var second int64
+	if err := db.QueryRow(ctx, `insert into users(username,email,password_hash,status)values('wave06_other','wave06_other@example.invalid','x','active') returning id`).Scan(&second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `insert into favorite_modpack_export_previews(owner_user_id,collection_public_id_snapshot,minecraft_version,loader_type,loader_version,preview_snapshot,content_hash,created_at,expires_at)
+ select uid,'abc123def','1.21.1','fabric','1','{}',repeat('a',64),now()-interval '1 day',now()+delta
+ from (values($1::bigint,interval '-2 hours'),($2::bigint,interval '-1 hour'),($2::bigint,interval '1 hour')) v(uid,delta)`, owner, second); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var locked int64
+	if err = tx.QueryRow(ctx, `select id from favorite_modpack_export_previews where owner_user_id=$1 for update`, owner).Scan(&locked); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err = worker.expirePreviews(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err = worker.failExhaustedLeases(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var failed, pending, notices, expired, live int
+		if err = db.QueryRow(ctx, `select
+ (select count(*) from favorite_modpack_export_tasks where status='failed' and attempt_count=2),
+ (select count(*) from favorite_modpack_export_tasks where status='pending'),
+ (select count(*) from nats_outbox where payload->>'templateKey'='modpack_export_failed'),
+ (select count(*) from favorite_modpack_export_previews where expires_at<=now()),
+ (select count(*) from favorite_modpack_export_previews where expires_at>now())`).Scan(&failed, &pending, &notices, &expired, &live); err != nil || failed != 1 || pending != 2 || notices != 1 || expired != 1-i || live != 1 {
+			t.Fatalf("pass=%d failed/pending/events/expired/live=%d/%d/%d/%d/%d err=%v", i, failed, pending, notices, expired, live, err)
+		}
+		if i == 0 {
+			if err = markFavoriteModpackExportPreviewConsumed(ctx, tx, locked); !errors.Is(err, errFavoriteModpackExportPreviewExpired) {
+				t.Fatalf("expired consumption %v", err)
+			}
+			if err = tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

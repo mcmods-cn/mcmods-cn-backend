@@ -183,3 +183,18 @@ func TestLoadObserverConfigurationAndFailureExitAreDocumented(t *testing.T) {
 		}
 	}
 }
+
+func TestObserverDurationFromDotenv(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("MCMODS_SKIP_DOTENV", "false")
+	t.Setenv("MCMODS_OBSERVER_SECONDS", "")
+	if err := os.Unsetenv("MCMODS_OBSERVER_SECONDS"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".env", []byte("MCMODS_OBSERVER_SECONDS=37\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultObserverRuntime().getenv("MCMODS_OBSERVER_SECONDS"); got != "37" {
+		t.Fatalf("dotenv duration %q", got)
+	}
+}

@@ -21,6 +21,8 @@ var errOSSByteBindingPersistence = errors.New("persist OSS byte-binding state")
 var errOSSSealedReplayIdentity = errors.New("sealed object is not this user completed upload")
 
 type ossUploadByteBinding struct {
+	raster                                     []byte
+	pngAnimated                                *bool
 	Owner                                      int64
 	ID, Token, UploadKey, SourceKey, StoredKey string
 	cfg                                        ossConfigPayload
@@ -52,11 +54,23 @@ func (s *Server) sealOSSUploadedSource(ctx context.Context, client *aliyunoss.Cl
 	}
 	b.ctx, b.stop = s.startOSSByteBindingHeartbeat(ctx, b)
 	err := copyOSSUploadToSealedKey(b.ctx, client, cfg, req.ObjectKey, b.SourceKey, head)
-	if err == nil {
-		err = verifyOSSUploadedSourceBytes(b.ctx, client, cfg, b.SourceKey, head.ContentLength, req.SHA256)
+	if errors.Is(err, errUnconfirmedVersion) {
+		err = verifyOSSUploadedSourceBytes(b.ctx, client, cfg, req.ObjectKey, head.ContentLength, req.SHA256)
+		if err != nil {
+			err = fmt.Errorf("%w: %w", errOSSReadFailed, err)
+		}
+	}
+	verifying := err == nil
+	if err == nil && requiresSynchronousCatalogImageValidation(req.Source) {
+		b.raster, err = readOSSUploadedRaster(b.ctx, client, cfg, b.SourceKey, head.ContentLength, req.SHA256)
+	} else if err == nil {
+		err = verifyOSSUploadedSourceBytes(b.ctx, client, cfg, b.SourceKey, head.ContentLength, req.SHA256, &b.pngAnimated)
 	}
 	if err != nil {
 		s.discardOSSByteBinding(b)
+		if verifying {
+			err = fmt.Errorf("%w: %w", errOSSReadFailed, err)
+		}
 		return nil, fmt.Errorf("seal and verify source bytes: %w", err)
 	}
 	return b, nil

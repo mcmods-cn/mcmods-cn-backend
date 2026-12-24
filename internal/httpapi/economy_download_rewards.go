@@ -2,6 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -15,61 +18,87 @@ func (s *Server) recordOwnedContentDownloadTx(ctx context.Context, tx pgx.Tx, ob
 	if err != nil {
 		return err
 	}
-	rules := make([]economyDownloadReward, 0)
+	// The counter measures committed ticket intents, not bytes transferred.
+	// The first ticket under each policy starts at one, even after a pause.
+	versions := map[string]string{}
+	codes := []string{}
+	byCode := map[string]economyDownloadReward{}
 	for _, rule := range config.DownloadRewards {
 		if rule.ObjectType == objectType {
-			rules = append(rules, rule)
+			codes = append(codes, rule.Currency)
+			byCode[rule.Currency] = rule
+			versions[rule.Currency] = strconv.FormatInt(rule.Version, 10)
 		}
 	}
-	var objectRouteID int64
-	if err = tx.QueryRow(ctx, `select id from public_routes where entity_type=$1 and public_id=$2`,
-		objectType, objectPublicID).Scan(&objectRouteID); err != nil {
+	var objectRouteID, downloads int64
+	var bases map[string]int64
+	err = tx.QueryRow(ctx, `insert into content_download_counters as c(object_route_id,owner_id,downloads,last_download_at,reward_baselines)
+ select id,$3,1,now(),(select coalesce(jsonb_object_agg(value,0),'{}') from jsonb_each_text($4::jsonb))
+ from public_routes where entity_type=$1 and public_id=$2
+ on conflict(object_route_id,owner_id) do update set downloads=c.downloads+1,last_download_at=now(),
+ reward_baselines=(select coalesce(jsonb_object_agg(value,coalesce((c.reward_baselines->>value)::bigint,c.downloads)),'{}')
+ from jsonb_each_text($4::jsonb))
+ returning object_route_id,downloads,reward_baselines`, objectType, objectPublicID, ownerID, versions).Scan(&objectRouteID, &downloads, &bases)
+	if err != nil {
 		return err
 	}
-	var downloads int64
-	if err = tx.QueryRow(ctx, `insert into content_download_counters(
-		object_route_id,owner_id,downloads,last_download_at
-	) values($1,$2,1,now())
-		on conflict(object_route_id,owner_id) do update
-		set downloads=content_download_counters.downloads+1,last_download_at=now()
-		where content_download_counters.downloads<$3
-		returning downloads`, objectRouteID, ownerID, maxCurrencyBalance).Scan(&downloads); err != nil {
+	due := []string{}
+	for _, code := range codes {
+		if (downloads-bases[versions[code]])%byCode[code].DownloadsPerReward == 0 {
+			due = append(due, code)
+		}
+	}
+	if len(due) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `insert into content_download_reward_counters as c(object_route_id,owner_id,currency_id,rewarded_steps)
+ select $1,$2,id,1 from currencies where status='active' and code=any($3) order by code for share
+ on conflict(object_route_id,owner_id,currency_id) do update set rewarded_steps=c.rewarded_steps+1,updated_at=now()
+ returning currency_id,(select code from currencies where id=c.currency_id)`, objectRouteID, ownerID, due)
+	if err != nil {
 		return err
 	}
-	for _, rule := range rules {
-		var currencyID int64
-		if err = tx.QueryRow(ctx, `select id from currencies where code=$1 and status='active'`, rule.Currency).
-			Scan(&currencyID); err != nil {
+	coins, err := pgx.CollectRows(rows, pgx.RowToStructByPos[struct {
+		ID   int64
+		Code string
+	}])
+	if err != nil {
+		return err
+	}
+	if len(coins) != len(due) {
+		return errInactiveEconomyCurrency
+	}
+	for _, coin := range coins {
+		rule := byCode[coin.Code]
+		_, err = tx.Exec(ctx, `select credit_currency_reward($1,$2,$3,'content_download_reward',$4,$5,$6,null,
+ jsonb_build_object('downloads',$7::bigint,'steps',1,'ruleVersion',$8::bigint))`,
+			ownerID, coin.ID, rule.Amount, objectType, objectPublicID, fmt.Sprintf("%d:%d", objectRouteID, downloads), downloads, rule.Version)
+		if err != nil {
 			return err
 		}
-		var rewardedSteps int64
-		if err = tx.QueryRow(ctx, `insert into content_download_reward_counters(
-			object_route_id,owner_id,currency_id,rewarded_steps
-		) values($1,$2,$3,0)
-		on conflict(object_route_id,owner_id,currency_id) do update
-		set updated_at=content_download_reward_counters.updated_at
-		returning rewarded_steps`, objectRouteID, ownerID, currencyID).Scan(&rewardedSteps); err != nil {
-			return err
+	}
+	return nil
+}
+
+// Only a changed or newly enabled rule starts a new earning period.
+func assignDownloadVersions(ctx context.Context, tx pgx.Tx, payload *economyConfigPayload) error {
+	old, err := loadEconomyConfig(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for i := range payload.DownloadRewards {
+		rule := &payload.DownloadRewards[i]
+		rule.Version = 0
+		for _, prev := range old.DownloadRewards {
+			if prev.Currency == rule.Currency && prev.ObjectType == rule.ObjectType && prev.Amount == rule.Amount && prev.DownloadsPerReward == rule.DownloadsPerReward {
+				rule.Version = prev.Version
+				break
+			}
 		}
-		targetSteps := downloads / rule.DownloadsPerReward
-		if targetSteps <= rewardedSteps {
-			continue
-		}
-		deltaSteps := targetSteps - rewardedSteps
-		rewardAmount, amountErr := checkedNonNegativeCurrencyProduct(deltaSteps, rule.Amount)
-		if amountErr != nil {
-			return amountErr
-		}
-		if _, err = changeCurrencyBalanceByIDTx(
-			ctx, tx, ownerID, currencyID, rewardAmount, "content_download_reward", nil,
-			objectType, objectPublicID, map[string]any{"downloads": downloads, "steps": deltaSteps},
-		); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `update content_download_reward_counters set rewarded_steps=$4,updated_at=now()
-			where object_route_id=$1 and owner_id=$2 and currency_id=$3`,
-			objectRouteID, ownerID, currencyID, targetSteps); err != nil {
-			return err
+		if rule.Version == 0 {
+			if err = tx.QueryRow(ctx, `select nextval('download_rule_version')`).Scan(&rule.Version); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

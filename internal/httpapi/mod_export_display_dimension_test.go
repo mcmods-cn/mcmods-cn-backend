@@ -30,8 +30,8 @@ func TestImportedAdvancementIconPublishesStackIdentityAndTagPresence(t *testing.
 	}
 	legacy := map[string]any{"icon": map[string]any{"item": "minecraft:stick", "nbt": "{}"}}
 	got, err := exportDisplayJSONRule().project(legacy)
-	if err != nil || !reflect.DeepEqual(got, legacy) {
-		t.Fatal("legacy icon changed")
+	if err != nil || !reflect.DeepEqual(got, map[string]any{"icon": map[string]any{"item": "minecraft:stick", "has_stack_tag": true}}) {
+		t.Fatal("legacy stack tag was not minimized")
 	}
 }
 

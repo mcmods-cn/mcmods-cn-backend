@@ -91,7 +91,7 @@ func TestEconomyCurrencyReferencesRequireActiveCurrencies(t *testing.T) {
 		`create temp table shop_items(id bigint primary key,price_currency_id bigint not null,status text not null) on commit drop`,
 		`insert into currencies values(1,'gold','active'),(2,'diamond','disabled')`,
 		`insert into system_settings values('economy.config',
-			'{"checkin":{"enabled":true,"currency":"gold","amount":1,"minimumHours":20},"downloadRewards":[{"objectType":"mod","currency":"diamond","downloadsPerReward":10,"amount":1}]}'::jsonb)`,
+			'{"checkin":{"enabled":true,"currency":"gold","amount":1,"minimumHours":20},"downloadRewards":[{"objectType":"blueprint","currency":"diamond","downloadsPerReward":10,"amount":1}]}'::jsonb)`,
 		`insert into shop_items values(1,1,'active')`,
 	} {
 		if _, err = tx.Exec(ctx, statement); err != nil {
@@ -102,7 +102,7 @@ func TestEconomyCurrencyReferencesRequireActiveCurrencies(t *testing.T) {
 	payload := economyConfigPayload{
 		Checkin: economyCheckinConfig{Enabled: true, Currency: "gold", Amount: 1, MinimumHours: 20},
 		DownloadRewards: []economyDownloadReward{{
-			ObjectType: "mod", Currency: "diamond", DownloadsPerReward: 10, Amount: 1,
+			ObjectType: "blueprint", Currency: "diamond", DownloadsPerReward: 10, Amount: 1,
 		}},
 	}
 	if err = validateActiveEconomyCurrencyCodesTx(ctx, tx, referencedEconomyCurrencyCodes(payload)); !errors.Is(err, errInactiveEconomyCurrency) {

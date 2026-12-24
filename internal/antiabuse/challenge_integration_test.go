@@ -64,7 +64,7 @@ func TestFormAndHumanChallengesAreBoundAndSingleUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	scopedInput := Evaluation{UserID: userID, Action: "comment.create", ObjectKey: longScope, FormToken: scoped.Token, Now: time.Now()}
-	if _, ok := service.consumeFormToken(ctx, scopedInput, service.privateHash("session", sessionID), service.privateHash("ip", ip)); !ok {
+	if _, ok, storageErr := service.consumeFormToken(ctx, scopedInput, service.privateHash("session", sessionID), service.privateHash("ip", ip)); storageErr != nil || !ok {
 		t.Fatal("issued UTF-8 scope did not match its submitted object")
 	}
 	base := Evaluation{UserID: userID, SessionID: sessionID, IP: ip, DeviceID: "integration-device", UserAgent: "Mozilla/5.0", Action: "comment.create", ObjectKey: objectKey, Now: time.Now()}
@@ -98,7 +98,7 @@ func TestFormAndHumanChallengesAreBoundAndSingleUse(t *testing.T) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			if _, ok := service.consumeFormToken(ctx, input, service.privateHash("session", sessionID), service.privateHash("ip", ip)); ok {
+			if _, ok, storageErr := service.consumeFormToken(ctx, input, service.privateHash("session", sessionID), service.privateHash("ip", ip)); storageErr != nil || ok {
 				successes.Add(1)
 			}
 		}()
@@ -135,7 +135,10 @@ func TestFormAndHumanChallengesAreBoundAndSingleUse(t *testing.T) {
 	defer slowProvider.Close()
 	turnstile.cfg.TurnstileVerifyURL = slowProvider.URL
 	proof := withEvaluation(base, "", "", challenge.ID+":provider-token")
-	passedLate, available := turnstile.verifyChallenge(ctx, proof, turnstile.privateHash("session", sessionID), turnstile.privateHash("ip", ip))
+	passedLate, available, storageErr := turnstile.verifyChallenge(ctx, proof, turnstile.privateHash("session", sessionID), turnstile.privateHash("ip", ip))
+	if storageErr != nil {
+		t.Fatal(storageErr)
+	}
 	var consumed bool
 	if err := pool.QueryRow(ctx, `select consumed_at is not null from anti_abuse_challenges where public_id=$1`, challenge.ID).Scan(&consumed); err != nil {
 		t.Fatal(err)

@@ -2,7 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appconfig "mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/database"
+
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -377,6 +380,44 @@ func TestTEST034FavoriteExportArtifactCommitCompensationAndRecoveryIntegration(t
 	if got := putRequests.Load(); got != 4 {
 		t.Fatalf("fake OSS PUT requests=%d want 4 (success, compensated, retry, recovered orphan)", got)
 	}
+	// Re-running a verified upload with a new live lease must not produce
+	// another object, even if the previous worker disappeared before publication.
+	insertTEST034ExportTask(t, ctx, pool, ownerID, "t034reuse")
+	if _, err = pool.Exec(ctx, `update favorite_modpack_export_tasks set status='processing',lease_token='first',lease_expires_at=now()+interval '5 minutes' where public_id='t034reuse'`); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte("owned candidate bytes")
+	sum := sha256.Sum256(raw)
+	candidate := mrpackBuildResult{Data: raw, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(raw))}
+	firstID, _, err := worker.prepareExportArtifact(ctx, "t034reuse", "first", ownerID, "test.mrpack", candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `update favorite_modpack_export_tasks set lease_token='next' where public_id='t034reuse'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = worker.prepareExportArtifact(ctx, "t034reuse", "first", ownerID, "test.mrpack", candidate); !errors.Is(err, errFavoriteExportLeaseLost) {
+		t.Fatalf("expired lease attempted upload %v", err)
+	}
+	secondID, storage, err := worker.prepareExportArtifact(ctx, "t034reuse", "next", ownerID, "test.mrpack", candidate)
+	if err != nil || secondID != firstID || putRequests.Load() != 5 {
+		t.Fatalf("reuse %d/%d puts=%d err=%v", firstID, secondID, putRequests.Load(), err)
+	}
+	if published, err := worker.finalizeFavoriteExportArtifact(ctx, "t034reuse", "next", secondID, candidate.Size, candidate.SHA256, time.Now().Add(time.Hour), storage); err != nil || !published {
+		t.Fatalf("candidate publish=%t err=%v", published, err)
+	}
+	if _, err = pool.Exec(ctx, `update favorite_modpack_export_tasks set expires_at=now()-interval '1 hour' where public_id in ('t034cmp01','t034reuse');
+ create function w06_reject_expiry() returns trigger language plpgsql as $$begin if new.public_id='t034cmp01' and new.status='expired' then raise exception 'expiry fault'; end if;return new;end$$;
+ create trigger w06_reject_expiry before update on favorite_modpack_export_tasks for each row execute function w06_reject_expiry()`); err != nil {
+		t.Fatal(err)
+	}
+	if err = worker.expireCompleted(ctx); err == nil || !strings.Contains(err.Error(), "expiry fault") {
+		t.Fatalf("isolated expiry fault %v", err)
+	}
+	var isolated bool
+	if err = pool.QueryRow(ctx, `select exists(select 1 from favorite_modpack_export_tasks where public_id='t034cmp01' and status='ready' and lease_expires_at>now()) and exists(select 1 from favorite_modpack_export_tasks where public_id='t034reuse' and status='expired')`).Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("expiry isolation %t %v", isolated, err)
+	}
 	var reportSnapshotColumns int
 	if err = pool.QueryRow(ctx, `select count(*) from information_schema.columns
 		where table_schema='public' and table_name='favorite_modpack_export_tasks' and column_name='report_snapshot'`).Scan(&reportSnapshotColumns); err != nil {
@@ -410,51 +451,5 @@ func insertTEST034ExportTask(t *testing.T, ctx context.Context, pool *pgxpool.Po
 
 func newTEST034IsolatedDatabase(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	baseConfig, err := pgxpool.ParseConfig(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminPool, err := pgxpool.NewWithConfig(ctx, baseConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := auditT002DatabaseScope{Prefix: "test034_mrpack_"}
-	identity, err := createAuditT002OwnedDatabase(ctx, adminPool, scope)
-	if err != nil {
-		adminPool.Close()
-		t.Fatalf("create isolated database %s: %v; no cleanup without original OID/owner/nonce", identity.Name, err)
-	}
-	databaseName := identity.Name
-	t.Logf("AUDIT_T002_OWNED_DATABASE name=%s oid=%d owner=%s nonce_marker=%s", identity.Name, identity.OID, identity.Owner, identity.Marker)
-	var pool *pgxpool.Pool
-	t.Cleanup(func() {
-		defer adminPool.Close()
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		if dropErr := cleanupAuditT002OwnedDatabase(cleanupCtx, adminPool, scope, identity, func(ctx context.Context) error {
-			if pool != nil {
-				if err := closeAuditT002OwnedPool(ctx, pool); err != nil {
-					return err
-				}
-				pool = nil
-			}
-			return nil
-		}); dropErr != nil {
-			t.Errorf("isolated database %s cleanup was not confirmed; retain scope for diagnosis: %v", identity.Name, dropErr)
-		}
-	})
-	scopedConfig, err := pgxpool.ParseConfig(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	scopedConfig.ConnConfig.Database = databaseName
-	scopedConfig.MaxConns, scopedConfig.MinConns = 8, 1
-	pool, err = pgxpool.NewWithConfig(ctx, scopedConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = database.Initialize(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	return pool
+	return newTEST018IsolatedDatabase(t, ctx)
 }

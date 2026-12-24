@@ -22,6 +22,7 @@ type Claims struct {
 	ProjectACLVersion int64            `json:"-"`
 	Username          string           `json:"username"`
 	Email             string           `json:"email"`
+	RoleCodes         []string         `json:"-"`
 	PermissionRules   []PermissionRule `json:"-"`
 	IssuedAt          int64            `json:"iat"`
 	ExpiresAt         int64            `json:"exp"`
@@ -44,7 +45,14 @@ func SignToken(secret string, claims Claims) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	payloadBytes, err := json.Marshal(claims)
+	// Use a positive wire allowlist. ParseToken still accepts older profiles.
+	payloadBytes, err := json.Marshal(struct {
+		PublicSubject string `json:"sub"`
+		SessionID     string `json:"sid"`
+		AuthVersion   int64  `json:"ver"`
+		IssuedAt      int64  `json:"iat"`
+		ExpiresAt     int64  `json:"exp"`
+	}{claims.PublicSubject, claims.SessionID, claims.AuthVersion, claims.IssuedAt, claims.ExpiresAt})
 	if err != nil {
 		return "", err
 	}
@@ -123,11 +131,9 @@ func NewClaims(publicUserID string, username string, email string, authVersion i
 	return Claims{
 		PublicSubject: publicUserID,
 		SessionID:     base64.RawURLEncoding.EncodeToString(sessionBytes),
-		AuthVersion:   authVersion,
-		Username:      username,
-		Email:         email,
-		IssuedAt:      now.Unix(),
-		ExpiresAt:     now.Add(ttl).Unix(),
+		AuthVersion:   authVersion, Username: username, Email: email,
+		IssuedAt:  now.Unix(),
+		ExpiresAt: now.Add(ttl).Unix(),
 	}, nil
 }
 

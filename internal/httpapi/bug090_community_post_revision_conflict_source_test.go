@@ -18,7 +18,11 @@ func TestCommunityPostRevisionBaselineIsLockedBeforeSideEffectsSource(t *testing
 		t.Fatal("community post update source bounds were not found")
 	}
 	handler := source[start:end]
-	lockAt := strings.Index(handler, "lockCommunityPostRevisionBaseTx(")
+	baseline := goFunctionBody(t, source, "communityEditBaseline")
+	if !strings.Contains(baseline, "lockCommunityPostRevisionBaseTx(") || !strings.Contains(baseline, "tx.Rollback(") || strings.Index(baseline, "tx.Rollback(") > strings.Index(baseline, "s.db.QueryRow(") {
+		t.Fatal("baseline helper must lock and release failed snapshot before rereading")
+	}
+	lockAt := strings.Index(handler, "s.communityEditBaseline(")
 	resolveAt := strings.Index(handler, "s.resolveCommunityPostSnapshot(")
 	bountyAt := strings.Index(handler, "validateCommunityPostBountyEditTx(")
 	revisionAt := strings.Index(handler, "createContentRevisionTx(")

@@ -48,12 +48,13 @@ func TestRecipeResourcesBatchAndTagMemberSourcesIntegration(t *testing.T) {
 	}
 	var canonical map[string]any
 	for _, imported := range []bool{false, true} {
-		rows, err := tx.Query(f.ctx, `select 1::bigint,'aaaaaaaaa','minecraft.item','game:block','game','',3,'zh-CN','icon','rev','path','source-mod','{"zh-CN":"名字","en-US":"Name"}'::jsonb`)
+		rows, err := tx.Query(f.ctx, `select 1::bigint,'aaaaaaaaa','minecraft.item','game:block','game','',3,'zh-CN','icon','rev','path','source-mod','{"zh-CN":"名字","en-US":"Name"}'::jsonb,$1::boolean,1`, imported)
 		if err != nil {
 			t.Fatal(err)
 		}
-		items, err := collectCatalogTagMembers(rows, "en-US", "zh-CN", imported)
-		if err != nil || len(items) != 1 {
+		var count int
+		items, err := collectCatalogTagMembers(rows, "en-US", "zh-CN", &count)
+		if err != nil || len(items) != 1 || count != 1 {
 			t.Fatalf("items=%d err=%v", len(items), err)
 		}
 		item := items[0]

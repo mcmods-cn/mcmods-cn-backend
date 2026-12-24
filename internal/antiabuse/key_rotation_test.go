@@ -78,10 +78,10 @@ func TestAntiAbuseKeyRotationIntegration(t *testing.T) {
 	tryBoth := func(in Evaluation, want bool) {
 		t.Helper()
 		session, ip := next.privateHash("session", in.SessionID), next.privateHash("ip", in.IP)
-		if _, ok := next.consumeFormToken(ctx, in, session, ip); ok != want {
+		if _, ok, storageErr := next.consumeFormToken(ctx, in, session, ip); storageErr != nil || ok != want {
 			t.Fatalf("bound single-use form accepted=%v want=%v", ok, want)
 		}
-		if ok, available := next.verifyChallenge(ctx, in, session, ip); ok != want || !available {
+		if ok, available, storageErr := next.verifyChallenge(ctx, in, session, ip); storageErr != nil || ok != want || !available {
 			t.Fatalf("bound single-use challenge accepted=%v available=%v want=%v", ok, available, want)
 		}
 	}
@@ -107,10 +107,10 @@ func TestAntiAbuseKeyRotationIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	input.FormToken = newForm.Token
-	if _, ok := old.consumeFormToken(ctx, input, old.privateHash("session", input.SessionID), previousIP); ok {
+	if _, ok, storageErr := old.consumeFormToken(ctx, input, old.privateHash("session", input.SessionID), previousIP); storageErr != nil || ok {
 		t.Fatal("form persisted with previous hashes")
 	}
-	if _, ok := next.consumeFormToken(ctx, input, next.privateHash("session", input.SessionID), next.privateHash("ip", input.IP)); !ok {
+	if _, ok, storageErr := next.consumeFormToken(ctx, input, next.privateHash("session", input.SessionID), next.privateHash("ip", input.IP)); storageErr != nil || !ok {
 		t.Fatal("new form failed")
 	}
 }

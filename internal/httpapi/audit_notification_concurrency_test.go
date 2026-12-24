@@ -205,7 +205,7 @@ func TestAuditNotificationLateAggregationRemainsUnreadAfterWatermark(t *testing.
 	f := newTEST022Fixture(t, false)
 	worker := auditNotifyWorker(f)
 	user := f.userIDs[f.editor]
-	first := notificationEvent{Action: "comment_watch", RecipientID: user, ActorID: f.userIDs[f.otherEditor], Title: "Audit existing watch", Body: "First visible reply", Data: map[string]any{"watchId": "audit-owned-watch", "replyCount": 1}}
+	first := notificationEvent{Action: "comment_watch", RecipientID: user, ActorID: f.userIDs[f.otherEditor], Title: "Audit existing watch", Body: "First visible reply", Data: map[string]any{"watchId": int64(9007199254741099), "replyCount": 1}}
 	if err := auditDeliver(worker, f.ctx, "audit-watch-first", first); err != nil {
 		t.Fatal(err)
 	}

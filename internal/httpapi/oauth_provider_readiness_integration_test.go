@@ -25,6 +25,9 @@ func TestOAuthEndpointsAgreeOnProviderReadinessIntegration(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx, server, _ := oct02OAuthFixture(t)
+			if _, err := server.db.Exec(ctx, `create table oauth_flows(flow_hash text primary key,provider text,client_id text,browser_hash text,next_path text,profile jsonb,expires_at timestamptz)`); err != nil {
+				t.Fatal(err)
+			}
 			raw, err := server.sealSystemSetting(oauthConfigPayload{Providers: map[string]oauthProviderConfig{"github": scenario.config}})
 			if err != nil {
 				t.Fatal(err)

@@ -28,15 +28,16 @@ type ossRasterBindingScope struct {
 }
 
 type trustedRasterOSSFile struct {
-	ID           int64
-	PublicID     string
-	UploaderID   int64
-	ObjectKey    string
-	OriginalName string
-	ContentType  string
-	SizeBytes    int64
-	Status       string
-	ScanStatus   string
+	Bucket, Endpoint, Region, StoredSHA string
+	ID                                  int64
+	PublicID                            string
+	UploaderID                          int64
+	ObjectKey                           string
+	OriginalName                        string
+	ContentType                         string
+	SizeBytes                           int64
+	Status                              string
+	ScanStatus                          string
 }
 
 // resolveTrustedRasterOSSFilePublicID is the single binding boundary for OSS
@@ -59,8 +60,8 @@ func resolveTrustedRasterOSSFilePublicID(
 		return file, fmt.Errorf("%w: uploader is required", errOSSFileNotBindable)
 	}
 	err := query.QueryRow(ctx, `select id,public_id,coalesce(uploader_id,0),object_key,original_name,
-		content_type,size_bytes,status,scan_status
-		from oss_files
+		content_type,size_bytes,status,scan_status,bucket,`+userFileStorageEndpoint+`,region,stored_sha256
+		from oss_files file
 		where public_id=$1 and status='active'
 		  and scan_status in ('clean','trusted_generated')
 		  and lower(trim(split_part(content_type,';',1)))=any($4::text[])
@@ -75,7 +76,7 @@ func resolveTrustedRasterOSSFilePublicID(
 		&file.ContentType,
 		&file.SizeBytes,
 		&file.Status,
-		&file.ScanStatus,
+		&file.ScanStatus, &file.Bucket, &file.Endpoint, &file.Region, &file.StoredSHA,
 	)
 	if err != nil {
 		return trustedRasterOSSFile{}, err

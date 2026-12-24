@@ -105,7 +105,7 @@ func TestSiteAffairsEditsRequireCurrentAboutRevisionAndChangelogTimestampIntegra
 		t.Fatal(err)
 	}
 	firstChangelog := invokeBUG104Mutation(t, ctx, claims, http.MethodPut, "/api/v1/admin/site-affairs/changelogs/"+changelogPublicID, map[string]any{
-		"changeDate": "2026-08-02", "locale": "zh-CN", "title": "first log", "bodyMarkdown": "first log body", "publish": true, "baseUpdatedAt": changelogBaseline,
+		"changeDate": "2026-08-02", "locale": "zh-CN", "title": "first log", "bodyMarkdown": "first log body", "publish": true, "baseRevision": 1, "baseUpdatedAt": changelogBaseline,
 	}, func(response *httptest.ResponseRecorder, request *http.Request) {
 		request.SetPathValue("id", changelogPublicID)
 		server.adminSiteChangelogDetail(response, request)
@@ -114,26 +114,37 @@ func TestSiteAffairsEditsRequireCurrentAboutRevisionAndChangelogTimestampIntegra
 		t.Fatalf("first changelog edit status=%d body=%s", firstChangelog.Code, firstChangelog.Body.String())
 	}
 	firstChangelogUpdatedAt := BUG104TimeDataField(t, firstChangelog, "updatedAt")
-	if !firstChangelogUpdatedAt.After(changelogBaseline) {
+	if !firstChangelogUpdatedAt.Equal(changelogBaseline) || BUG104Int64DataField(t, firstChangelog, "revision") != 2 {
 		t.Fatalf("first changelog updatedAt=%s baseline=%s", firstChangelogUpdatedAt, changelogBaseline)
 	}
 	staleChangelog := invokeBUG104Mutation(t, ctx, claims, http.MethodPut, "/api/v1/admin/site-affairs/changelogs/"+changelogPublicID, map[string]any{
-		"changeDate": "2026-08-03", "locale": "zh-CN", "title": "stale log", "bodyMarkdown": "stale log body", "publish": false, "baseUpdatedAt": changelogBaseline,
+		"changeDate": "2026-08-03", "locale": "zh-CN", "title": "stale log", "bodyMarkdown": "stale log body", "publish": false, "baseRevision": 1, "baseUpdatedAt": changelogBaseline,
 	}, func(response *httptest.ResponseRecorder, request *http.Request) {
 		request.SetPathValue("id", changelogPublicID)
 		server.adminSiteChangelogDetail(response, request)
 	})
 	assertBUG104Conflict(t, staleChangelog, "SITE_CHANGELOG_EDIT_CONFLICT", 0, "first log")
-	assertBUG104ChangelogContent(t, ctx, pool, changelogID, "2026-08-02", "first log", "first log body", "published", firstChangelogUpdatedAt)
+	assertBUG104ChangelogContent(t, ctx, pool, changelogID, "2026-08-01", "first log", "first log body", "published", firstChangelogUpdatedAt)
 	retryChangelog := invokeBUG104Mutation(t, ctx, claims, http.MethodPut, "/api/v1/admin/site-affairs/changelogs/"+changelogPublicID, map[string]any{
-		"changeDate": "2026-08-04", "locale": "zh-CN", "title": "retry log", "bodyMarkdown": "retry log body", "publish": false, "baseUpdatedAt": firstChangelogUpdatedAt,
+		"changeDate": "2026-08-04", "locale": "zh-CN", "title": "retry log", "bodyMarkdown": "retry log body", "publish": false, "baseRevision": 2, "baseUpdatedAt": firstChangelogUpdatedAt,
 	}, func(response *httptest.ResponseRecorder, request *http.Request) {
 		request.SetPathValue("id", changelogPublicID)
 		server.adminSiteChangelogDetail(response, request)
 	})
-	if retryChangelog.Code != http.StatusOK || !BUG104TimeDataField(t, retryChangelog, "updatedAt").After(firstChangelogUpdatedAt) {
+	if retryChangelog.Code != http.StatusOK || !BUG104TimeDataField(t, retryChangelog, "updatedAt").Equal(firstChangelogUpdatedAt) || BUG104Int64DataField(t, retryChangelog, "revision") != 3 {
 		t.Fatalf("changelog retry status=%d body=%s", retryChangelog.Code, retryChangelog.Body.String())
 	}
+	reschedule := func() *httptest.ResponseRecorder {
+		return invokeBUG104Mutation(t, ctx, claims, http.MethodPut, "/api/v1/admin/site-affairs/changelogs/"+changelogPublicID, map[string]any{"reschedule": true, "changeDate": "2026-08-05", "baseUpdatedAt": firstChangelogUpdatedAt}, func(w *httptest.ResponseRecorder, r *http.Request) {
+			r.SetPathValue("id", changelogPublicID)
+			server.adminSiteChangelogDetail(w, r)
+		})
+	}
+	changed := reschedule()
+	if changed.Code != 200 || !BUG104TimeDataField(t, changed, "updatedAt").After(firstChangelogUpdatedAt) || reschedule().Code != 409 {
+		t.Fatalf("reschedule CAS: %s", changed.Body.String())
+	}
+	assertBUG104ChangelogContent(t, ctx, pool, changelogID, "2026-08-05", "retry log", "retry log body", "draft", BUG104TimeDataField(t, changed, "updatedAt"))
 }
 
 func invokeBUG104Mutation(t *testing.T, ctx context.Context, claims security.Claims, method, path string, payload map[string]any, handler func(*httptest.ResponseRecorder, *http.Request)) *httptest.ResponseRecorder {

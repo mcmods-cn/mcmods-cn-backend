@@ -11,7 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+
 	"regexp"
 	"strings"
 	"sync"
@@ -143,7 +143,7 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 		}
 		defer response.Body.Close()
 		raw, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024+1))
-		if err != nil || response.StatusCode != want {
+		if err != nil || (response.StatusCode != want && !(want == 0 && (response.StatusCode == 200 || response.StatusCode == 409))) {
 			t.Fatalf("%s %s status=%d want=%d err=%v body=%s", method, path, response.StatusCode, want, err, raw)
 		}
 		return raw
@@ -193,24 +193,28 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 		if response.StatusCode != want {
 			t.Fatalf("public logo status=%d want=%d", response.StatusCode, want)
 		}
-		if want != http.StatusTemporaryRedirect {
+		if want != 200 {
 			return
 		}
-		location, err := url.Parse(response.Header.Get("Location"))
-		if err != nil || location.Scheme+"://"+location.Host != provider.URL || !strings.Contains(response.Header.Get("Cache-Control"), "no-store") || !strings.Contains(location.RawQuery, "x-oss-signature=") {
-			t.Fatalf("unsafe/non-shared logo redirect: %v headers=%v", err, response.Header)
+		if response.Header.Get("Location") != "" || response.Header.Get("ETag") == "" || !strings.Contains(response.Header.Get("Cache-Control"), "must-revalidate") {
+			t.Fatalf("unsafe published logo headers %v", response.Header)
 		}
-		asset, err := client.Get(location.String())
-		if err != nil {
-			t.Fatal(err)
+		decoded, format, err := image.Decode(io.LimitReader(response.Body, siteLogoMaximumOutputBytes+1))
+		if err != nil || format != "png" || decoded.Bounds() != raster.Bounds() {
+			t.Fatalf("shared PNG derivative: %s %v", format, err)
 		}
-		defer asset.Body.Close()
-		decoded, format, err := image.Decode(io.LimitReader(asset.Body, siteLogoMaximumOutputBytes+1))
-		if err != nil || asset.StatusCode != http.StatusOK || format != "png" || decoded.Bounds() != raster.Bounds() {
-			t.Fatalf("shared PNG derivative: status=%d format=%s error=%v", asset.StatusCode, format, err)
+		req.Header.Set("If-None-Match", response.Header.Get("ETag"))
+		revalidated, e := client.Do(req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer revalidated.Body.Close()
+		if revalidated.StatusCode != 304 {
+			t.Fatalf("revalidation: %d", revalidated.StatusCode)
 		}
 	}
-	publicAsset(1, first, http.StatusTemporaryRedirect)
+	publicAsset(1, first, 404)
+	request(1, token, http.MethodGet, "/api/v1/admin/config/general/logo/"+publicID(first), "", nil, 200)
 	request(0, "", http.MethodPost, "/api/v1/admin/config/general/logo", "image/png", pngBody.Bytes(), http.StatusUnauthorized)
 	_, _, denied := createTEST044User(t, ctx, pool, cfg, "ops008-denied", "UTC")
 	request(0, denied, http.MethodPost, "/api/v1/admin/config/general/logo", "image/png", pngBody.Bytes(), http.StatusForbidden)
@@ -232,12 +236,18 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 	if unchangedPuts != 1 {
 		t.Fatalf("denied/invalid input reached shared storage: PUT=%d", unchangedPuts)
 	}
+	revision := int64(1)
 	save := func(logo string, want int) {
 		t.Helper()
-		body := fmt.Sprintf(`{"siteName":"Shared Brand","logoUrl":%q}`, logo)
+		body := fmt.Sprintf(`{"siteName":"Shared Brand","logoUrl":%q,"revision":%d}`, logo, revision)
 		request(0, token, http.MethodPut, "/api/v1/admin/config/general", "application/json", []byte(body), want)
+		if want == 200 {
+			revision++
+		}
 	}
 	save(first, http.StatusOK)
+	request(0, token, http.MethodPut, "/api/v1/admin/config/general", "application/json", []byte(`{"siteName":"stale","logoUrl":"","revision":1}`), 409)
+	publicAsset(1, first, 200)
 	if raw := request(1, "", http.MethodGet, "/api/v1/site/config", "", nil, http.StatusOK); !bytes.Contains(raw, []byte(first)) || !bytes.Contains(raw, []byte("Shared Brand")) {
 		t.Fatalf("warm peer did not observe authoritative shared brand: %s", raw)
 	}
@@ -280,7 +290,7 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 	}
 	save(second, http.StatusOK)
 	publicAsset(0, first, http.StatusNotFound)
-	publicAsset(0, second, http.StatusTemporaryRedirect)
+	publicAsset(0, second, http.StatusOK)
 	var tombstones, queued int
 	if err = pool.QueryRow(ctx, `select count(*) from oss_files where source='site_logo' and status='deleted'`).Scan(&tombstones); err != nil || tombstones != 1 {
 		t.Fatalf("old logo tombstones=%d err=%v", tombstones, err)
@@ -312,7 +322,14 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 	if err = pool.QueryRow(ctx, `select count(*) from oss_files where public_id=$1 and status='deleted'`, thirdID).Scan(&tombstones); err != nil || tombstones != 1 {
 		t.Fatalf("abandoned shared logo remained active: count=%d err=%v", tombstones, err)
 	}
-	publicAsset(1, second, http.StatusTemporaryRedirect) // bound logos are not staging TTL victims
+	publicAsset(1, second, http.StatusOK) // bound logos are not staging TTL victims
+	advanceLogoGrace := func(want int64) {
+		t.Helper()
+		if tag, e := pool.Exec(ctx, `update oss_object_deletion_outbox set next_attempt_at=now() where reason='site_logo_replaced' and next_attempt_at>now()+interval '3 minutes' and status='pending'`); e != nil || tag.RowsAffected() != want {
+			t.Fatalf("replacement grace: %v, %v", tag, e)
+		}
+	}
+	advanceLogoGrace(1)
 	// Provider outage leaves durable retryable jobs; a fresh worker resumes them.
 	storageMu.Lock()
 	failDeletes = true
@@ -377,6 +394,7 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 	NewOSSDeletionWorker(cfg, pool).drain(ctx)
 	save("", http.StatusOK)
 	publicAsset(1, second, http.StatusNotFound)
+	advanceLogoGrace(1)
 	if raw := request(1, "", http.MethodGet, "/api/v1/site/config", "", nil, http.StatusOK); !bytes.Contains(raw, []byte(`"logoUrl":""`)) {
 		t.Fatalf("peer kept removed logo: %s", raw)
 	}
@@ -391,16 +409,22 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 	// Competing administrators are serialized by the authoritative setting,
 	// without leaving two bound objects or resurrecting the replaced version.
 	fourth, fifth := upload(0), upload(1)
+	outcomes := make(chan bool, 2)
 	var concurrent sync.WaitGroup
 	for origin, logo := range []string{fourth, fifth} {
 		concurrent.Add(1)
 		go func() {
 			defer concurrent.Done()
-			body := fmt.Sprintf(`{"siteName":"Concurrent Brand","logoUrl":%q}`, logo)
-			request(origin, token, http.MethodPut, "/api/v1/admin/config/general", "application/json", []byte(body), http.StatusOK)
+			body := fmt.Sprintf(`{"siteName":"Concurrent Brand","logoUrl":%q,"revision":%d}`, logo, revision)
+			raw := request(origin, token, http.MethodPut, "/api/v1/admin/config/general", "application/json", []byte(body), 0)
+			outcomes <- bytes.Contains(raw, []byte("SITE_GENERAL_CONFLICT"))
 		}()
 	}
 	concurrent.Wait()
+	if (<-outcomes) == (<-outcomes) {
+		t.Fatal("expected one success and one CAS conflict")
+	}
+	revision++
 	var final struct {
 		Data siteGeneralConfig `json:"data"`
 	}
@@ -413,13 +437,13 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 	if err = pool.QueryRow(ctx, `select count(*) from oss_files where source='site_logo' and status='active'`).Scan(&remaining); err != nil || remaining != 1 {
 		t.Fatalf("concurrent binding leaked active versions: %d %v", remaining, err)
 	}
-	publicAsset(0, final.Data.LogoURL, http.StatusTemporaryRedirect)
+	publicAsset(0, final.Data.LogoURL, http.StatusOK)
 	loser := fourth
 	if loser == final.Data.LogoURL {
 		loser = fifth
 	}
 	publicAsset(0, loser, http.StatusNotFound)
-	save(loser, http.StatusUnprocessableEntity)
+	request(0, token, http.MethodGet, "/api/v1/admin/config/general/logo/"+publicID(loser), "", nil, 200)
 	// Construct a new application after mutation. It has no warmed peer state
 	// or Next instance directory and still sees the persisted shared reference.
 	freshQueue := queue.New(ctx, cfg.NATS)
@@ -444,7 +468,9 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 	if err != nil || restartResponse.StatusCode != http.StatusOK || !bytes.Contains(restartBody, []byte(final.Data.LogoURL)) {
 		t.Fatalf("restart lost shared brand: status=%d error=%v body=%s", restartResponse.StatusCode, err, restartBody)
 	}
+	save(loser, http.StatusOK)
 	save("", http.StatusOK)
+	advanceLogoGrace(2)
 	NewOSSDeletionWorker(cfg, pool).drain(ctx)
 	storageMu.Lock()
 	remaining, actualPuts, actualDeletes = len(objects), puts, deletes

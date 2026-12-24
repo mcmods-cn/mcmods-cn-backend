@@ -70,13 +70,9 @@ func (s *Server) persistFavoriteModpackExportPreview(ctx context.Context, ownerI
 		return preview, fmt.Errorf("%w: begin snapshot: %v", errFavoriteModpackExportPreviewAuthority, err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `delete from favorite_modpack_export_previews
-		where owner_user_id=$1 and (expires_at<=now() or consumed_at<now()-interval '1 hour')`, ownerID); err != nil {
-		return preview, fmt.Errorf("%w: expire old snapshots: %v", errFavoriteModpackExportPreviewAuthority, err)
-	}
 	err = tx.QueryRow(ctx, `insert into favorite_modpack_export_previews(owner_user_id,collection_id,collection_public_id_snapshot,
 		source_mode,minecraft_version,loader_type,loader_version,preview_snapshot,content_hash,expires_at)
-		values($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,now()+make_interval(secs=>$10)) returning public_id,expires_at`, ownerID,
+		values($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,clock_timestamp()+make_interval(secs=>$10)) returning public_id,expires_at`, ownerID,
 		nullableFavoriteCollectionID(preview.CollectionID), preview.CollectionPublicID, preview.RebuildSource, preview.MinecraftVersion,
 		preview.Loader, preview.LoaderVersion, string(raw), contentHash, int(favoriteModpackExportPreviewTTL/time.Second)).
 		Scan(&preview.PreviewID, &preview.ExpiresAt)
@@ -116,7 +112,11 @@ func loadFavoriteModpackExportPreviewForCreate(ctx context.Context, tx pgx.Tx, o
 	if consumedAt != nil {
 		return preview, 0, errFavoriteModpackExportPreviewConsumed
 	}
-	if !preview.ExpiresAt.After(time.Now()) {
+	var expired bool
+	if err = tx.QueryRow(ctx, `select $1::timestamptz<=clock_timestamp()`, preview.ExpiresAt).Scan(&expired); err != nil {
+		return preview, 0, err
+	}
+	if expired {
 		return preview, 0, errFavoriteModpackExportPreviewExpired
 	}
 	var stored favoriteModpackExportStoredPreview
@@ -149,13 +149,13 @@ func loadFavoriteModpackExportPreviewForCreate(ctx context.Context, tx pgx.Tx, o
 }
 
 func markFavoriteModpackExportPreviewConsumed(ctx context.Context, tx pgx.Tx, previewRowID int64) error {
-	tag, err := tx.Exec(ctx, `update favorite_modpack_export_previews set consumed_at=now()
-		where id=$1 and consumed_at is null and expires_at>now()`, previewRowID)
+	tag, err := tx.Exec(ctx, `update favorite_modpack_export_previews set consumed_at=clock_timestamp()
+		where id=$1 and consumed_at is null and expires_at>clock_timestamp()`, previewRowID)
 	if err != nil {
 		return fmt.Errorf("%w: consume snapshot: %v", errFavoriteModpackExportPreviewAuthority, err)
 	}
 	if tag.RowsAffected() != 1 {
-		return errFavoriteModpackExportPreviewConsumed
+		return errFavoriteModpackExportPreviewExpired
 	}
 	return nil
 }

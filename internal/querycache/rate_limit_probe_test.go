@@ -2,6 +2,7 @@ package querycache
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -137,5 +138,33 @@ func TestRateLimitRotationPreservesReservationsAndLocalFallback(t *testing.T) {
 		if _, claimed, err = cache.ClaimThrottleLeaseWithKeys(ctx, old, time.Minute); err != nil || claimed {
 			t.Fatalf("old primary bypassed current reservation: claimed=%t err=%v", claimed, err)
 		}
+	}
+}
+
+func TestRateWindowsChargeAllDimensionsAcrossBatchesAndRotation(t *testing.T) {
+	store := miniredis.RunT(t)
+	cache := newSEC003SharedRateLimitCache(t, store.Addr(), "dimensions", true)
+	checks := make([]RateWindow, 19)
+	for i := range checks {
+		key := strconv.Itoa(i)
+		checks[i] = RateWindow{Key: QuotaKey{Current: "old" + key, Previous: "new" + key}, Limit: 1, Window: time.Minute}
+	}
+	for i, r := range cache.ConsumeRateWindows(t.Context(), checks) {
+		if !r.Allowed {
+			t.Fatal(i, r)
+		}
+	}
+	store.FastForward(12 * time.Second)
+	for i := range checks {
+		key := &checks[i].Key
+		key.Current, key.Previous = key.Previous, key.Current
+	}
+	for i, r := range cache.ConsumeRateWindows(t.Context(), checks) {
+		if r.Allowed || r.Unavailable || r.RetryAfter <= 0 {
+			t.Fatal(i, r)
+		}
+	}
+	if r := cache.ConsumeRateLimit(t.Context(), checks[18].Key.Current, 1, time.Minute); r.Allowed || r.Unavailable {
+		t.Fatal("last dimension was skipped after denial", r)
 	}
 }

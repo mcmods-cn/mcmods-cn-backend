@@ -50,7 +50,7 @@ func (s *Server) projectAutomationTarget(w http.ResponseWriter, r *http.Request)
 }
 
 func projectAutomationAllowed(claims security.Claims, permission, projectID string) bool {
-	return claimsAllow(claims, permission) || claimsAllow(claims, "project.edit."+projectID) || claimsAllow(claims, "admin.*")
+	return claimsAllow(claims, permission) || projectPermission(claims, "project.edit", projectID) || claimsAllow(claims, "admin.*")
 }
 
 type projectAutomationSetting struct {
@@ -91,9 +91,13 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var request struct {
-			Items []projectAutomationSetting `json:"items"`
+			Items []struct {
+				projectAutomationSetting
+				Override *bool  `json:"licenseOverride"`
+				Revision string `json:"revision"`
+			} `json:"items"`
 		}
-		if decodeJSON(r, &request) != nil || len(request.Items) != 3 {
+		if decodeJSON(r, &request) != nil || len(request.Items) == 0 || len(request.Items) > 3 {
 			writeError(w, 400, "自动更新配置不完整")
 			return
 		}
@@ -144,13 +148,28 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "无权配置项目自动更新")
 			return
 		}
+		versions, err := automationVersions(r.Context(), tx, target)
+		if err != nil {
+			writeError(w, 500, "读取自动更新版本失败")
+			return
+		}
 		seen := map[string]bool{}
-		for _, item := range request.Items {
+		for _, input := range request.Items {
+			item := input.projectAutomationSetting
 			item.Kind = strings.ToLower(strings.TrimSpace(item.Kind))
 			item.SourceType = strings.ToLower(strings.TrimSpace(item.SourceType))
 			item.Interval = strings.ToLower(strings.TrimSpace(item.Interval))
 			item.LicenseOverrideReason = strings.TrimSpace(item.LicenseOverrideReason)
 			item.LicenseOverrideSource = strings.TrimSpace(item.LicenseOverrideSource)
+			old, exists := previous[item.Kind]
+			if input.Override != nil {
+				item.LicenseOverride = *input.Override
+			} else {
+				item.LicenseOverride = old.LicenseOverride
+			}
+			if item.LicenseOverride == old.LicenseOverride && item.LicenseOverrideReason == "" && item.LicenseOverrideSource == "" {
+				item.LicenseOverrideReason, item.LicenseOverrideSource = old.LicenseOverrideReason, old.LicenseOverrideSource
+			}
 			if !autoUpdateKinds[item.Kind] || seen[item.Kind] || !autoUpdateIntervals[item.Interval] ||
 				!stringSet("", "modrinth", "curseforge", "github")[item.SourceType] || item.Kind == "minecraft_versions" && item.SourceType == "github" ||
 				item.LicenseOverride && (item.SourceType == "" || item.LicenseOverrideReason == "" || item.LicenseOverrideSource == "") {
@@ -160,13 +179,17 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 			if item.Interval == "never" {
 				item.Enabled = false
 			}
-			old, exists := previous[item.Kind]
+
 			changedLicense := item.changesLicenseDecision(old)
 			if changedLicense && !claimsAllow(actor, "project.auto_update.redistribution_override") {
 				writeError(w, http.StatusForbidden, "无权更改再分发许可例外")
 				return
 			}
 			seen[item.Kind] = true
+			if (input.Revision != "" && input.Revision != versions[item.Kind]) || (input.Revision == "" && exists && old != item) {
+				writeAPIError(w, 409, "AUTOMATION_CHANGED", "配置或来源已变更，请重新核对", 0, nil)
+				return
+			}
 			if exists && old == item {
 				continue
 			}
@@ -204,7 +227,11 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		response, err := loadProjectAutomation(r.Context(), tx, target)
+		if err = cancelStaleAutomationRuns(r.Context(), tx, target.RouteID); err != nil {
+			reviewReadError(w, err, "automation runs")
+			return
+		}
+		response, err := loadProjectAutomation(r.Context(), tx, target, claimsAllow(actor, "project.auto_update.redistribution_override"))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "读取自动更新配置失败")
 			return
@@ -217,7 +244,7 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, response)
 		return
 	}
-	response, err := loadProjectAutomation(r.Context(), s.db, target)
+	response, err := loadProjectAutomation(r.Context(), s.db, target, claimsAllow(currentClaims(r), "project.auto_update.redistribution_override"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取自动更新配置失败")
 		return
@@ -268,14 +295,14 @@ func autoUpdateNextRun(interval string, now time.Time) *time.Time {
 	return &next
 }
 
-func loadProjectAutomation(ctx context.Context, query simpleRowQueryer, target projectAutomationTarget) (map[string]any, error) {
-	sources, err := querySimpleRowsWithContext(ctx, query, `select source_type,external_project_id,external_project_url,verified_at from project_external_sources where project_route_id=$1 order by source_type`, target.RouteID)
+func loadProjectAutomation(ctx context.Context, query simpleRowQueryer, target projectAutomationTarget, evidence bool) (map[string]any, error) {
+	sources, err := querySimpleRowsWithContext(ctx, query, `select source_type,external_project_id,external_project_url,verified_at,game_versions from project_external_sources where project_route_id=$1 order by source_type`, target.RouteID)
 	if err != nil {
 		return nil, err
 	}
 	sources = renameProjectAutomationFields(sources, map[string]string{
 		"source_type": "sourceType", "external_project_id": "externalProjectId",
-		"external_project_url": "externalProjectUrl", "verified_at": "verifiedAt",
+		"external_project_url": "externalProjectUrl", "verified_at": "verifiedAt", "game_versions": "gameVersions",
 	})
 	settings, err := querySimpleRowsWithContext(ctx, query, `select update_kind,coalesce(source_type,'') as source_type,interval_code,enabled,next_run_at,last_run_at,last_status,last_error_code,last_error,
 		license_override,license_override_reason,license_override_source,updated_at from project_auto_update_settings where project_route_id=$1 order by update_kind`, target.RouteID)
@@ -290,7 +317,31 @@ func loadProjectAutomation(ctx context.Context, query simpleRowQueryer, target p
 		"updated_at": "updatedAt",
 	})
 	settings = completeProjectAutomationSettings(settings, sources)
+	for _, item := range settings {
+		// Bind each kind separately, including the possible new provider's
+		// identity. Never include run history or confidential license evidence.
+		item["revision"] = sha256Hex(catalogJSON([]any{target.RouteID, item["updateKind"], item["updatedAt"], item["sourceType"], item["interval"], item["enabled"], item["licenseOverride"], sources}))
+	}
+	if !evidence {
+		for _, setting := range settings {
+			delete(setting, "licenseOverrideReason")
+			delete(setting, "licenseOverrideSource")
+		}
+	}
 	return map[string]any{"project": map[string]any{"id": target.PublicID, "type": target.ProjectType, "url": target.CanonicalURL}, "sources": sources, "settings": settings}, nil
+}
+
+// Caller holds the same route lock used for setting changes and rebinding.
+func automationVersions(ctx context.Context, tx pgx.Tx, target projectAutomationTarget) (map[string]string, error) {
+	data, err := loadProjectAutomation(ctx, tx, target, false)
+	if err != nil {
+		return nil, err
+	}
+	versions := map[string]string{}
+	for _, item := range data["settings"].([]map[string]any) {
+		versions[item["updateKind"].(string)] = item["revision"].(string)
+	}
+	return versions, nil
 }
 
 func renameProjectAutomationFields(rows []map[string]any, names map[string]string) []map[string]any {
@@ -358,8 +409,9 @@ func projectRedistributionPolicy(ctx context.Context, db databaseQuery, projectT
 }
 
 type bindProjectSourceRequest struct {
-	SourceType string `json:"sourceType"`
-	URL        string `json:"url"`
+	GameVersions []string `json:"gameVersions,omitempty"`
+	SourceType   string   `json:"sourceType"`
+	URL          string   `json:"url"`
 }
 
 func (s *Server) bindProjectAutomationSource(w http.ResponseWriter, r *http.Request) {
@@ -407,6 +459,21 @@ func (s *Server) bindProjectAutomationSource(w http.ResponseWriter, r *http.Requ
 		writeError(w, 403, "无权绑定项目来源")
 		return
 	}
+	if request.GameVersions != nil {
+		if request.SourceType != "github" {
+			writeError(w, 400, "only GitHub bindings accept gameVersions")
+			return
+		}
+		request.GameVersions, err = authoritativeMinecraftVersionCodes(r.Context(), tx, request.GameVersions, 100)
+		if err != nil {
+			if errors.Is(err, errUnknownMinecraftVersionCodes) || errors.Is(err, errInvalidMinecraftVersionCodes) {
+				writeError(w, 400, err.Error())
+			} else {
+				reviewReadError(w, err, "game versions")
+			}
+			return
+		}
+	}
 	var wouldReplaceApprovedSource bool
 	if err = tx.QueryRow(r.Context(), `select exists(select 1 from project_external_sources source
 		join project_auto_update_settings setting on setting.project_route_id=source.project_route_id and setting.source_type=source.source_type
@@ -419,9 +486,10 @@ func (s *Server) bindProjectAutomationSource(w http.ResponseWriter, r *http.Requ
 		writeError(w, 409, "请先撤销现有来源的再分发许可例外，再绑定新项目")
 		return
 	}
-	_, err = tx.Exec(r.Context(), `insert into project_external_sources(project_route_id,source_type,external_project_id,external_project_url,verified_at,verified_by)
-		values($1,$2,$3,$4,now(),$5) on conflict(project_route_id,source_type) do update set external_project_id=excluded.external_project_id,
-		external_project_url=excluded.external_project_url,verified_at=now(),verified_by=excluded.verified_by`, target.RouteID, request.SourceType, reference, canonicalURL, actor.Subject)
+	_, err = tx.Exec(r.Context(), `insert into project_external_sources(project_route_id,source_type,external_project_id,external_project_url,verified_at,verified_by,game_versions)
+ values($1,$2,$3,$4,now(),$5,coalesce($6::text[],'{}')) on conflict(project_route_id,source_type) do update set external_project_id=excluded.external_project_id,
+		external_project_url=excluded.external_project_url,verified_at=now(),verified_by=excluded.verified_by,
+        game_versions=case when $6::text[] is null and excluded.external_project_id=project_external_sources.external_project_id then project_external_sources.game_versions else excluded.game_versions end`, target.RouteID, request.SourceType, reference, canonicalURL, actor.Subject, request.GameVersions)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -429,6 +497,10 @@ func (s *Server) bindProjectAutomationSource(w http.ResponseWriter, r *http.Requ
 		} else {
 			writeError(w, 500, "保存来源失败")
 		}
+		return
+	}
+	if err = cancelStaleAutomationRuns(r.Context(), tx, target.RouteID); err != nil {
+		reviewReadError(w, err, "automation runs")
 		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
@@ -497,15 +569,19 @@ func (s *Server) verifyProjectExternalSource(ctx context.Context, projectType, s
 	if project.Data.ID <= 0 || strconv.FormatInt(project.Data.ID, 10) != numericID {
 		return "", "", errors.New("CurseForge returned a different project identity")
 	}
-	_, _, slug, err := parseProjectImportSource(projectType, provider, project.Data.Links.WebsiteURL)
+	_, verifiedURL, slug, err := parseProjectImportSource(projectType, provider, project.Data.Links.WebsiteURL)
 	_, numericReferenceErr := strconv.ParseInt(reference, 10, 64)
 	if err != nil || (numericReferenceErr != nil && !strings.EqualFold(slug, reference)) {
 		return "", "", errInvalidAutomationSource
 	}
-	return numericID, canonicalURL, nil
+	return numericID, verifiedURL, nil
 }
 
 func verifiedModrinthAutomationID(ctx context.Context, cfg modImportConfig, projectType, reference string) (string, error) {
+	return verifyModrinthBinding(ctx, cfg, projectType, reference, nil)
+}
+
+func verifyModrinthBinding(ctx context.Context, cfg modImportConfig, projectType, reference string, manifest *modrinthProjectFileManifest) (string, error) {
 	client, err := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.Modrinth.BaseURL)
 	if err != nil {
 		return "", err
@@ -517,22 +593,39 @@ func verifiedModrinthAutomationID(ctx context.Context, cfg modImportConfig, proj
 	if !publicModrinthProjectStatus(project.Status) || strings.TrimSpace(project.ID) == "" {
 		return "", errProviderSourceNotPublic
 	}
+	if manifest != nil {
+		*manifest = modrinthProjectFileManifest{Status: project.Status, ID: project.ID, Versions: project.Versions}
+		if err = validateModrinthProjectFileManifest(*manifest); err != nil {
+			return "", err
+		}
+	}
 	if modrinthAutomationProjectMatches(projectType, project) {
 		return project.ID, nil
 	}
 	// Modrinth also represents some plugins and data packs as mods. The
 	// loader identifying a supported type can appear only on a release.
 	if project.ProjectType == "mod" && (projectType == "plugin" || projectType == "datapack") {
-		var releases []modrinthProjectVersion
-		if err := getProviderJSON(ctx, client, cfg.Modrinth.BaseURL+"/project/"+url.PathEscape(project.ID)+"/version",
-			publicProviderHeaders(cfg.UserAgent), &releases); err != nil {
+		m := modrinthProjectFileManifest{ID: project.ID, Status: project.Status, Versions: project.Versions}
+		if err = validateModrinthProjectFileManifest(m); err != nil {
 			return "", err
 		}
-		for _, release := range releases {
-			if release.ProjectID == project.ID && publicModrinthVersionStatus(release.Status) &&
-				modrinthProjectMatchesSimpleType(projectType, project.ProjectType, release.Loaders) {
-				return project.ID, nil
+		worker := ProjectAutomationWorker{server: &Server{}}
+		job := projectAutomationJob{Manifest: m, ExternalID: m.ID}
+		for {
+			job.Next = &automationCheckpoint{}
+			releases, e := worker.loadModrinthBatch(ctx, job, cfg)
+			if e != nil {
+				return "", e
 			}
+			for _, release := range releases {
+				if release.ProjectID == project.ID && publicModrinthVersionStatus(release.Status) && modrinthProjectMatchesSimpleType(projectType, project.ProjectType, release.Loaders) {
+					return project.ID, nil
+				}
+			}
+			if !job.Next.more() {
+				break
+			}
+			job.Checkpoint = *job.Next
 		}
 	}
 	return "", errInvalidAutomationSource
@@ -555,7 +648,8 @@ func (s *Server) runProjectAutomation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Kind string `json:"kind"`
+		Kind     string `json:"kind"`
+		Revision string `json:"revision"`
 	}
 	if decodeJSON(r, &request) != nil || !autoUpdateKinds[strings.ToLower(strings.TrimSpace(request.Kind))] {
 		writeError(w, 400, "更新类型不正确")
@@ -563,8 +657,44 @@ func (s *Server) runProjectAutomation(w http.ResponseWriter, r *http.Request) {
 	}
 	request.Kind = strings.ToLower(strings.TrimSpace(request.Kind))
 	var runID string
-	err := s.db.QueryRow(r.Context(), `insert into project_auto_update_runs(setting_id)
-		select id from project_auto_update_settings where project_route_id=$1 and update_kind=$2 and source_type is not null returning public_id`, target.RouteID, request.Kind).Scan(&runID)
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "创建自动更新任务失败")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err = lockProjectAutomationConfiguration(r.Context(), tx, target.RouteID); err != nil {
+		writeError(w, 500, "读取来源配置失败")
+		return
+	}
+	actor, ok := requireCurrentWriteActor(w, r, tx)
+	if !ok {
+		return
+	}
+	if !projectAutomationAllowed(actor, "project.auto_update.run", target.PublicID) {
+		writeError(w, 403, "无权运行项目自动更新")
+		return
+	}
+	// Run-only principals do not receive a settings snapshot. Editors must
+	// submit the version they reviewed, including on save-and-run.
+	if request.Revision != "" || projectAutomationAllowed(actor, "project.auto_update.view", target.PublicID) {
+		versions, err := automationVersions(r.Context(), tx, target)
+		if err != nil {
+			writeError(w, 500, "读取自动更新版本失败")
+			return
+		}
+		if request.Revision != versions[request.Kind] {
+			writeAPIError(w, 409, "AUTOMATION_CHANGED", "配置或来源已变更，请重新核对", 0, nil)
+			return
+		}
+	}
+	if err = cancelStaleAutomationRuns(r.Context(), tx, target.RouteID); err != nil {
+		writeError(w, 500, "清理过期任务失败")
+		return
+	}
+	err = tx.QueryRow(r.Context(), `insert into project_auto_update_runs(setting_id)
+		select s.id from project_auto_update_settings s join project_external_sources b on b.project_route_id=s.project_route_id and b.source_type=s.source_type
+        where s.project_route_id=$1 and s.update_kind=$2 returning public_id`, target.RouteID, request.Kind).Scan(&runID)
 	var conflict *pgconn.PgError
 	if errors.Is(err, pgx.ErrNoRows) || errors.As(err, &conflict) && conflict.Code == "23505" && conflict.ConstraintName == "uq_project_auto_update_active_run" {
 		writeError(w, http.StatusConflict, "该类型未绑定来源、已有任务运行或配置不存在")
@@ -572,6 +702,10 @@ func (s *Server) runProjectAutomation(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建自动更新任务失败")
+		return
+	}
+	if err = tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "创建自动更新任务失败")
 		return
 	}
 	writeJSON(w, 202, map[string]any{"id": runID, "status": "pending"})
@@ -586,57 +720,110 @@ func (s *Server) projectAutomationRuns(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 403, "无权查看自动更新记录")
 		return
 	}
-	items, err := s.querySimpleRows(r, `select run.public_id,setting.update_kind,run.status,run.attempts,run.result,run.last_error_code,run.last_error,
-		run.created_at,run.started_at,run.finished_at from project_auto_update_runs run join project_auto_update_settings setting on setting.id=run.setting_id
-		where setting.project_route_id=$1 order by run.created_at desc,run.id desc limit 100`, target.RouteID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取自动更新记录失败")
-		return
-	}
-	items = renameProjectAutomationFields(items, map[string]string{
-		"public_id": "id", "update_kind": "updateKind", "last_error_code": "lastErrorCode",
-		"last_error": "lastError", "created_at": "createdAt", "started_at": "startedAt", "finished_at": "finishedAt",
-	})
-	writeJSON(w, 200, map[string]any{"items": items})
+	s.automationHistory(w, r, &target)
 }
 
 func (s *Server) adminProjectAutomationOverview(w http.ResponseWriter, r *http.Request) {
-	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
-	if status != "" && !stringSet("pending", "running", "completed", "dead_letter")[status] {
-		writeError(w, http.StatusBadRequest, "自动更新任务状态不正确")
+	s.automationHistory(w, r, nil)
+}
+
+func (s *Server) automationHistory(w http.ResponseWriter, r *http.Request, target *projectAutomationTarget) {
+	q := r.URL.Query()
+	status := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	project := strings.ToLower(strings.TrimSpace(q.Get("projectId")))
+	route := int64(0)
+	scope := "admin"
+	if target != nil {
+		project = target.PublicID
+		route = target.RouteID
+		scope = "project"
+	}
+	if status != "" && !stringSet("pending", "running", "completed", "dead_letter")[status] || project != "" && !validCatalogPublicID(project) {
+		writeError(w, 400, "invalid automation filter")
 		return
 	}
-	limit := boundedLimit(r.URL.Query().Get("limit"), 100, 200)
-	items, err := s.querySimpleRows(r, `select run.public_id,route.entity_type as project_type,route.public_id as project_id,route.canonical_path,
-		setting.update_kind,setting.source_type,run.status,run.attempts,run.result,run.last_error_code,run.last_error,
-		run.created_at,run.started_at,run.finished_at
-		from project_auto_update_runs run
-		join project_auto_update_settings setting on setting.id=run.setting_id
-		join public_routes route on route.id=setting.project_route_id
-		where ($1='' or run.status=$1) order by run.created_at desc,run.id desc limit $2`, status, limit)
+	limit, ok := parsePageLimit(q.Get("limit"), 100, 200)
+	runScope := strings.Join([]string{"runs", scope, project, status, strconv.Itoa(limit)}, "/")
+	runCursor, err := decodeCreatedCursor(q.Get("cursor"), runScope, 1, "invalid run cursor")
+	if !ok || err != nil {
+		writeError(w, 400, "invalid automation page")
+		return
+	}
+	settingLimit, ok := parsePageLimit(q.Get("settingsLimit"), 200, 200)
+	settingScope := "settings/" + project + "/" + strconv.Itoa(settingLimit)
+	settingCursor, err := decodeCreatedCursor(q.Get("settingsCursor"), settingScope, 1, "invalid settings cursor")
+	if !ok || err != nil {
+		writeError(w, 400, "invalid settings page")
+		return
+	}
+	if runCursor == nil {
+		runCursor = &createdTimeCursor{}
+	}
+	if settingCursor == nil {
+		settingCursor = &createdTimeCursor{}
+	}
+	items, err := s.querySimpleRows(r, `select run.id as cursor_id,run.public_id,route.entity_type as project_type,route.public_id as project_id,route.canonical_path,
+ setting.update_kind,run.source_type,run.external_id,run.trigger_kind,run.completed_batches,run.status,run.attempts,run.result,run.last_error_code,run.last_error,
+ run.created_at,run.started_at,run.finished_at from project_auto_update_runs run join project_auto_update_settings setting on setting.id=run.setting_id
+ join public_routes route on route.id=setting.project_route_id where ($1='' or run.status=$1)
+ and ($2='' or route.public_id=$2) and ($3::bigint=0 or route.id=$3) and ($4::bigint=0 or (run.created_at,run.id)<($5,$4))
+ order by run.created_at desc,run.id desc limit $6`, status, project, route, runCursor.ID, runCursor.CreatedAt, limit+1)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取自动更新任务失败")
+		writeError(w, 500, "读取自动更新记录失败")
 		return
 	}
+	items, next := automationPage(items, limit, "created_at", runScope)
 	items = renameProjectAutomationFields(items, map[string]string{
-		"public_id": "id", "project_type": "projectType", "project_id": "projectId", "canonical_path": "canonicalPath",
-		"update_kind": "updateKind", "source_type": "sourceType", "last_error_code": "lastErrorCode",
-		"last_error": "lastError", "created_at": "createdAt", "started_at": "startedAt", "finished_at": "finishedAt",
+		"public_id": "id", "project_type": "projectType", "project_id": "projectId", "canonical_path": "canonicalPath", "update_kind": "updateKind",
+		"source_type": "sourceType", "external_id": "externalId", "trigger_kind": "triggerKind", "completed_batches": "completedBatches",
+		"last_error_code": "lastErrorCode", "last_error": "lastError", "created_at": "createdAt", "started_at": "startedAt", "finished_at": "finishedAt",
 	})
-	settings, err := s.querySimpleRows(r, `select route.entity_type as project_type,route.public_id as project_id,route.canonical_path,
-		setting.update_kind,setting.source_type,setting.interval_code,setting.enabled,setting.next_run_at,setting.last_run_at,
-		setting.last_status,setting.last_error_code,setting.last_error,setting.updated_at
-		from project_auto_update_settings setting join public_routes route on route.id=setting.project_route_id
-		order by setting.updated_at desc,setting.id desc limit 200`)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取自动更新配置失败")
+	if target != nil {
+		writeJSON(w, 200, map[string]any{"items": items, "limit": limit, "hasMore": next != "", "nextCursor": next})
 		return
 	}
+	settings, err := s.querySimpleRows(r, `select setting.id as cursor_id,route.entity_type as project_type,route.public_id as project_id,route.canonical_path,
+ setting.update_kind,setting.source_type,setting.interval_code,setting.enabled,setting.next_run_at,setting.last_run_at,
+ setting.last_status,setting.last_error_code,setting.last_error,setting.updated_at
+ from project_auto_update_settings setting join public_routes route on route.id=setting.project_route_id
+ where ($1='' or route.public_id=$1) and ($2::bigint=0 or (setting.updated_at,setting.id)<($3,$2))
+ order by setting.updated_at desc,setting.id desc limit $4`, project, settingCursor.ID, settingCursor.CreatedAt, settingLimit+1)
+	if err != nil {
+		writeError(w, 500, "读取自动更新配置失败")
+		return
+	}
+	settings, nextSetting := automationPage(settings, settingLimit, "updated_at", settingScope)
 	settings = renameProjectAutomationFields(settings, map[string]string{
-		"project_type": "projectType", "project_id": "projectId", "canonical_path": "canonicalPath",
-		"update_kind": "updateKind", "source_type": "sourceType", "interval_code": "interval",
-		"next_run_at": "nextRunAt", "last_run_at": "lastRunAt", "last_status": "lastStatus",
+		"project_type": "projectType", "project_id": "projectId", "canonical_path": "canonicalPath", "update_kind": "updateKind", "source_type": "sourceType",
+		"interval_code": "interval", "next_run_at": "nextRunAt", "last_run_at": "lastRunAt", "last_status": "lastStatus",
 		"last_error_code": "lastErrorCode", "last_error": "lastError", "updated_at": "updatedAt",
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"runs": items, "settings": settings})
+	writeJSON(w, 200, map[string]any{"runs": items, "settings": settings, "hasMore": next != "", "nextCursor": next, "limit": limit,
+		"settingsHasMore": nextSetting != "", "settingsNextCursor": nextSetting, "settingsLimit": settingLimit})
+}
+
+func automationPage(items []map[string]any, limit int, field, scope string) ([]map[string]any, string) {
+	next := ""
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[limit-1]
+		next = encodeTimeCursor(createdTimeCursor{Version: 1, Scope: scope, CreatedAt: last[field].(time.Time).UTC(), ID: last["cursor_id"].(int64)})
+	}
+	for _, item := range items {
+		delete(item, "cursor_id")
+	}
+	return items, next
+}
+
+// Reconfiguration and recovery share this terminal transition. The manual
+// trigger remains valid on a disabled schedule if the binding is unchanged.
+func cancelStaleAutomationRuns(ctx context.Context, tx pgx.Tx, route int64) error {
+	_, err := tx.Exec(ctx, `update project_auto_update_runs r set status='dead_letter',finished_at=now(),lease_owner='',lease_expires_at=null,
+        last_error_code='source_binding_invalid',last_error='source, permission or schedule changed'
+        from project_auto_update_settings s left join project_external_sources b on b.project_route_id=s.project_route_id and b.source_type=s.source_type
+        where s.id=r.setting_id and ($1::bigint=0 or s.project_route_id=$1) and r.status in ('pending','running') and (
+        b.id is null or (s.execution_generation,b.id,b.binding_generation,s.source_type,b.external_project_id)
+        is distinct from (r.execution_generation,r.source_id,r.binding_generation,r.source_type,r.external_id)
+        or (r.trigger_kind='scheduled' and not s.enabled))`, route)
+	return err
 }

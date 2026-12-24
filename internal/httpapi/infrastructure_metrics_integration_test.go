@@ -40,14 +40,17 @@ func TestAdminDeadLetterReplayRestoresPublishAndConsumerFailuresIntegration(t *t
 	}
 	var publishPayload struct {
 		Data struct {
-			Queued  bool   `json:"queued"`
-			EventID string `json:"eventId"`
+			Queued     bool   `json:"queued"`
+			EventID    string `json:"eventId"`
+			DeliveryID string `json:"deliveryId"`
+			Previous   string `json:"previousDeliveryId"`
+			Stage      string `json:"stage"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(publishResponse.Body.Bytes(), &publishPayload); err != nil {
 		t.Fatal(err)
 	}
-	if !publishPayload.Data.Queued || publishPayload.Data.EventID != "publish-event" {
+	if publishPayload.Data.Stage != "publish" || publishPayload.Data.DeliveryID != "publish-event" || publishPayload.Data.Previous != "publish-event" || !publishPayload.Data.Queued || publishPayload.Data.EventID != "publish-event" {
 		t.Fatalf("unexpected publish replay response: %#v", publishPayload)
 	}
 	var publishStatus, publishLockedBy, publishLastError string
@@ -62,7 +65,7 @@ func TestAdminDeadLetterReplayRestoresPublishAndConsumerFailuresIntegration(t *t
 		t.Fatalf("publish replay did not reset the authoritative outbox row: status=%q published=%v locked=%v/%q attempts=%d error=%q",
 			publishStatus, publishPublishedAt, publishLockedAt, publishLockedBy, publishAttempts, publishLastError)
 	}
-	assertDeadLetterReplayAudit(t, ctx, pool, publishDeadLetterID, 1001, "publish-event", "publish-event")
+	assertDeadLetterReplayAudit(t, ctx, pool, publishDeadLetterID, 1001, "publish-event", "publish-event", "publish-event", "publish-event", "publish")
 	conflictResponse := replayDeadLetter(t, server, publishDeadLetterID, 1001)
 	if conflictResponse.Code != http.StatusConflict {
 		t.Fatalf("second replay status = %d, want conflict; body = %s", conflictResponse.Code, conflictResponse.Body.String())
@@ -119,8 +122,11 @@ func TestAdminDeadLetterReplayRestoresPublishAndConsumerFailuresIntegration(t *t
 	}
 	var consumerPayload struct {
 		Data struct {
-			Queued  bool   `json:"queued"`
-			EventID string `json:"eventId"`
+			Queued     bool   `json:"queued"`
+			EventID    string `json:"eventId"`
+			DeliveryID string `json:"deliveryId"`
+			Previous   string `json:"previousDeliveryId"`
+			Stage      string `json:"stage"`
 		} `json:"data"`
 	}
 	if err = json.Unmarshal(consumerResponse.Body.Bytes(), &consumerPayload); err != nil {
@@ -130,7 +136,7 @@ func TestAdminDeadLetterReplayRestoresPublishAndConsumerFailuresIntegration(t *t
 		t.Fatalf("consumer replay must preserve the original event identity: %#v", consumerPayload)
 	}
 	var operation, delivery string
-	if err = pool.QueryRow(ctx, "select operation_id,delivery_id from nats_outbox where event_id=$1", originalEnvelope.EventID).Scan(&operation, &delivery); err != nil || operation != originalEnvelope.OperationID || delivery == "" || delivery == originalEnvelope.DeliveryID || delivery == originalEnvelope.EventID {
+	if err = pool.QueryRow(ctx, "select operation_id,delivery_id from nats_outbox where event_id=$1", originalEnvelope.EventID).Scan(&operation, &delivery); err != nil || consumerPayload.Data.Stage != "consumer:consumer_task" || consumerPayload.Data.Previous != originalEnvelope.DeliveryID || consumerPayload.Data.DeliveryID != delivery || operation != originalEnvelope.OperationID || delivery == "" || delivery == originalEnvelope.DeliveryID || delivery == originalEnvelope.EventID {
 		t.Fatalf("incorrect replay identity %q %q: %v", operation, delivery, err)
 	}
 	var eventType, subject, aggregateType, aggregateID, traceID, status string
@@ -149,7 +155,7 @@ func TestAdminDeadLetterReplayRestoresPublishAndConsumerFailuresIntegration(t *t
 		t.Fatalf("consumer replay outbox row lost envelope identity: event=%q subject=%q aggregate=%q/%q trace=%q payload=%s status=%q",
 			eventType, subject, aggregateType, aggregateID, traceID, payload, status)
 	}
-	assertDeadLetterReplayAudit(t, ctx, pool, consumerDeadLetterID, 1001, originalEnvelope.EventID, consumerPayload.Data.EventID)
+	assertDeadLetterReplayAudit(t, ctx, pool, consumerDeadLetterID, 1001, originalEnvelope.EventID, operation, originalEnvelope.DeliveryID, delivery, "consumer:consumer_task")
 }
 
 func TestDeadLetterReplayKeepsUnrecoverableEvidenceIntegration(t *testing.T) {
@@ -159,6 +165,14 @@ func TestDeadLetterReplayKeepsUnrecoverableEvidenceIntegration(t *testing.T) {
 	server := &Server{db: pool}
 	event := queue.EventEnvelope{SchemaVersion: 1, OccurredAt: time.Now().UTC(), EventID: "original",
 		EventType: "test.consume", AggregateType: "test", AggregateID: "fixture", Payload: json.RawMessage(`{"item":"sample"}`)}
+	var quarantined int64
+	if err := pool.QueryRow(ctx, `insert into dead_letter_events(event_id,event_type,subject,payload,failure_stage,attempts,last_error)
+		values('quarantine-1','broker.quarantined','quarantine','{"base64":"AA=="}','quarantine',1,'fixture') returning id`).Scan(&quarantined); err != nil {
+		t.Fatal(err)
+	}
+	if resp := replayDeadLetter(t, server, quarantined, 1001); resp.Code != http.StatusConflict || !strings.Contains(resp.Body.String(), `"code":"REPLAY_BLOCKED"`) {
+		t.Fatalf("quarantined delivery replay: HTTP %d %s", resp.Code, resp.Body.String())
+	}
 	for _, test := range []struct {
 		name    string
 		prepare func(*queue.EventEnvelope)
@@ -222,7 +236,7 @@ func replayDeadLetter(t *testing.T, server *Server, id, actor int64) *httptest.R
 	return response
 }
 
-func assertDeadLetterReplayAudit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id, actor int64, originalEventID, newEventID string) {
+func assertDeadLetterReplayAudit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id, actor int64, eventID, operation, previous, delivery, stage string) {
 	t.Helper()
 	var replayedAt *time.Time
 	if err := pool.QueryRow(ctx, `select replayed_at from dead_letter_events where id=$1`, id).Scan(&replayedAt); err != nil || replayedAt == nil {
@@ -234,14 +248,13 @@ func assertDeadLetterReplayAudit(t *testing.T, ctx context.Context, pool *pgxpoo
 		t.Fatal(err)
 	}
 	var audit struct {
-		ActorUserID     int64  `json:"actorUserId"`
-		OriginalEventID string `json:"originalEventId"`
-		NewEventID      string `json:"newEventId"`
+		ActorUserID                                                 int64 `json:"actorUserId"`
+		EventID, OperationID, PreviousDeliveryID, DeliveryID, Stage string
 	}
 	if err := json.Unmarshal(payload, &audit); err != nil {
 		t.Fatal(err)
 	}
-	if audit.ActorUserID != actor || audit.OriginalEventID != originalEventID || audit.NewEventID != newEventID {
+	if audit.ActorUserID != actor || audit.EventID != eventID || audit.OperationID != operation || audit.PreviousDeliveryID != previous || audit.DeliveryID != delivery || audit.Stage != stage {
 		t.Fatalf("unexpected replay audit: %#v", audit)
 	}
 }

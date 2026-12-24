@@ -2,7 +2,7 @@
 
 本站的 HTTP API、审核和后台任务使用 Go 与 PostgreSQL。玩家在游戏里生成资料包，编辑者在前端选定项目与资料版本，后端核验原包、保存修订并控制发布。涉及游戏对象的生产规则在 [exporter](https://github.com/mcmods-cn/mcmods_exporter)，页面与浏览器传输在 [frontend](https://github.com/mcmods-cn/mcmods-cn-frontend)。
 
-上线和回滚前，核对验收绑定的三仓提交、generation 175、发行产物及目标环境待验项。[当前版本与验收](docs/governance.md#当前版本与验收) · [系统与权限地图](docs/system-map.md) · [安全复核](docs/security-review-2026-11.md)
+上线和回滚前，核对验收绑定的三仓提交、下述数据库基线、发行产物及目标环境待验项。[当前版本与验收](docs/governance.md#当前版本与验收) · [系统与权限地图](docs/system-map.md) · [安全复核](docs/security-review-2026-11.md)
 
 ## 本地启动
 
@@ -63,11 +63,11 @@ go test -race -p 1 ./internal/queue ./internal/querycache -count=1
 
 ## 数据库安装、发布和恢复
 
-在已确认用途的 PostgreSQL 18.6 空库配置服务端环境。当前基线为 generation 175。从同一提交构建维护程序 `go build -o db-initialize ./cmd/db-initialize`。生产环境在单独的 Job 中使用具备 DDL 权限的账号执行 `./db-initialize -timeout 30m`，完成后再启动 API 与 Worker。命令沿用应用配置校验，默认时限为 2 分钟。首次安装 DDL、必需权限和禁用密码登录的系统身份共用一个事务。对同一代库重复执行会复核结构，保留账号、授权与业务数据。
+在已确认用途的 PostgreSQL 18.6 空库配置服务端环境。当前基线为 generation 180 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179)。[第 177 代历史操作说明](docs/database-177.md)。从同一提交构建维护程序 `go build -o db-initialize ./cmd/db-initialize`。生产环境在单独的 Job 中使用具备 DDL 权限的账号执行 `./db-initialize -timeout 30m`，完成后再启动 API 与 Worker。命令独立检查数据库配置，默认时限为 2 分钟。首次安装 DDL、必需权限和禁用密码登录的系统身份共用一个事务。对同一代库重复执行会复核结构，保留账号、授权与业务数据。
 
 服务设置 `DB_SCHEMA_MODE=verify` 时，启动过程在只读事务内检查 `public.schema_metadata` 唯一行、代际、DDL 定义指纹和实时目录指纹。空库或任一项不符时拒绝接流。单机开发默认 `auto`，允许在空库安装。两种启动模式都不会升级旧库。独立命令不继承服务启动模式，传 `-verify` 可仅做上述只读校验，此时禁止同时使用 `-bootstrap-admin`。活动清理、日志保留和搜索重建等任务需要 PostgreSQL 直连或能保持同一后端会话的连接代理。
 
-升级第 172、173 或 174 代库前，暂停扩缩容，排空所有区域的 API、Worker、定时任务、管理工具等写入方，收回旧进程的写权限，再冻结恢复点并备份。迁移锁仅协调使用该锁的操作。确认原版 DDL 和目录指纹匹配后，`db-initialize` 在一个事务内完成升级。中断后保持停写，核对原事务是否终止及是否已提交，再决定重试或恢复。其他旧版本的库用对应应用版本读取，只有已核实归属的开发库才可重建。[隔离环境重建](docs/testing-isolated-environment.md#重建任务自有环境)
+从支持的来源代际升级前，暂停扩缩容，排空所有区域的 API、Worker、定时任务、管理工具等写入方，收回旧进程的写权限，再冻结恢复点并备份。迁移锁仅协调使用该锁的操作。确认原版 DDL 和目录指纹匹配后，`db-initialize` 持有维护锁执行升级。早期来源需分批准备 Outbox，最终切换在事务内完成。中断后保持停写，核对原事务是否终止及是否已提交，再决定重试或恢复。其他旧版本的库用对应应用版本读取，只有已核实归属的开发库才可重建。[隔离环境重建](docs/testing-isolated-environment.md#重建任务自有环境)
 
 外部更新日志和镜像下载分别以所属项目及供应商身份定键。项目换来源后仍保留自己的已发布内容和人工修订。
 
@@ -82,9 +82,9 @@ go run ./cmd/db-initialize -verify
 go run ./cmd/db-initialize --bootstrap-admin
 ```
 
-`--bootstrap-admin` 可在空库直接执行，已有安装只能成功一次。部署配置在操作结束后撤掉初始密码。重启保留管理员变更过的权限、账号状态和站点设置。[功能与验证台账](docs/governance.md#当前版本与验收) · [数据库函数恢复](docs/database-function-repair.md)
+先执行 `db-initialize` 安装或升级，再使用 `--bootstrap-admin`。该选项只在已核验的当前代库上创建首位管理员，且只能成功一次。部署配置在操作结束后撤掉初始密码。重启保留管理员变更过的权限、账号状态和站点设置。[功能与验证台账](docs/governance.md#当前版本与验收) · [数据库函数恢复](docs/database-function-repair.md)
 
-将与源码配对的 PostgreSQL 备份恢复到隔离空库，再以目标库的 `DATABASE_URL` 运行配套版本的 `go run ./cmd/db-initialize -verify` 复核版本和结构指纹。备份和恢复的参数使用 `pg_dump --format=custom --no-owner --no-privileges` 和 `pg_restore --single-transaction --exit-on-error --no-owner --no-privileges`。恢复后核对样本业务记录，并校对独立托管的数据库授权、对象版本、密钥版本和队列进度，再接入应用。回退时保留与对应源码版本配套的镜像和快照。[实库恢复验收](docs/governance.md#当前版本与验收) · [对象生命周期](docs/oss-object-layout.md)
+将与源码配对的 PostgreSQL 备份恢复到隔离空库，先核对同一快照的行数和业务摘要，以目标库的 `DATABASE_URL` 运行同版本 `go run ./cmd/db-initialize` 重建恢复库事务标记，再用 `go run ./cmd/db-initialize -verify` 复核版本和结构指纹。备份和恢复的参数使用 `pg_dump --format=custom --no-owner --no-privileges` 和 `pg_restore --single-transaction --exit-on-error --no-owner --no-privileges`。恢复后核对样本业务记录，并校对独立托管的数据库授权、对象版本、密钥版本和队列进度，再接入应用。回退时保留与对应源码版本配套的镜像和快照。[实库恢复验收](docs/governance.md#当前版本与验收) · [对象生命周期](docs/oss-object-layout.md)
 
 准备数据库及已启用的依赖，再启动同时承载 API 和后台 Worker 的后端进程。`/live` 判断进程，`/ready` 返回依赖状态与初始化失败原因。启用 JetStream 时另核对实际 durable 的就绪、积压和消费进度。前端按目标公开域名与代理路径构建，API 信任的代理网段要与实际部署一致。[队列运维](docs/queue-recovery.md) · [前端部署配置](https://github.com/mcmods-cn/mcmods-cn-frontend#readme)
 

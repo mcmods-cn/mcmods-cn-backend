@@ -36,12 +36,12 @@ type test036CopyRequest struct {
 }
 type test036Fixture struct {
 	test013Fixture
-	server           *Server
-	provider         *httptest.Server
-	mu               *sync.Mutex
-	objects          map[string]test036Object
-	failGET, failPUT *atomic.Bool
-	copyRequests     *[]test036CopyRequest
+	server                                 *Server
+	provider                               *httptest.Server
+	mu                                     *sync.Mutex
+	objects                                map[string]test036Object
+	failGET, failPUT, corruptPUT, shortGET *atomic.Bool
+	copyRequests                           *[]test036CopyRequest
 }
 
 func TestTEST036LargeValidNormalizedArtifactStillConvertsAtOriginalBudgetsFullHTTPIntegration(t *testing.T) {
@@ -111,7 +111,7 @@ func TestTEST036LargeValidNormalizedArtifactStillConvertsAtOriginalBudgetsFullHT
 
 func newTEST036Fixture(t *testing.T) test036Fixture {
 	t.Helper()
-	f := test036Fixture{test013Fixture: newTEST013Fixture(t), mu: new(sync.Mutex), objects: make(map[string]test036Object), failGET: new(atomic.Bool), failPUT: new(atomic.Bool), copyRequests: &[]test036CopyRequest{}}
+	f := test036Fixture{test013Fixture: newTEST013Fixture(t), mu: new(sync.Mutex), objects: make(map[string]test036Object), failGET: new(atomic.Bool), failPUT: new(atomic.Bool), corruptPUT: new(atomic.Bool), shortGET: new(atomic.Bool), copyRequests: &[]test036CopyRequest{}}
 	f.server = f.origin.Config.Handler.(*Server)
 	f.provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if (r.Method == http.MethodGet && f.failGET.Load()) || (r.Method == http.MethodPut && f.failPUT.Load()) {
@@ -185,6 +185,9 @@ func newTEST036Fixture(t *testing.T) test036Fixture {
 				w.WriteHeader(409)
 				return
 			}
+			if f.corruptPUT.Load() && len(raw) > 0 {
+				raw[0] ^= 1
+			}
 			f.objects[objectPath] = test036Object{data: bytes.Clone(raw), contentType: r.Header.Get("Content-Type"), hash: r.Header.Get("x-oss-meta-sha256")}
 			w.Header().Set("ETag", `"test036-owned"`)
 			w.WriteHeader(200)
@@ -205,6 +208,11 @@ func newTEST036Fixture(t *testing.T) test036Fixture {
 		w.Header().Set("ETag", `"test036-owned"`)
 		w.Header().Set("Last-Modified", time.Date(2026, 9, 30, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat))
 		if r.Method == http.MethodGet {
+			if f.shortGET.Load() && len(object.data) > 0 {
+				w.WriteHeader(200)
+				_, _ = w.Write(object.data[:len(object.data)-1])
+				return
+			}
 			_, _ = w.Write(object.data)
 		}
 	}))
@@ -443,7 +451,7 @@ func TestTEST036GoldenUploadNormalizeReviewConvertAndDownloadFullHTTPIntegration
 			if err != nil || converted.Size != document.Size || !reflect.DeepEqual(converted.Blocks, document.Blocks) {
 				t.Fatalf("conversion lost bytes: document=%#v err=%v", converted, err)
 			}
-			download := f.require(t, "", http.MethodPost, path+"/variants/"+variantID+"/download", nil, 200)
+			download := f.requireWithKey(t, "", http.MethodPost, path+"/variants/"+variantID+"/download", nil, 200, newExportID())
 			access := decodeTEST022Data[map[string]any](t, download)
 			accessURL, _ := access["url"].(string)
 			if !strings.HasPrefix(accessURL, f.provider.URL+"/") {
@@ -471,15 +479,30 @@ func TestTEST036GoldenUploadNormalizeReviewConvertAndDownloadFullHTTPIntegration
 	}
 }
 
-func TestWithdrawnBlueprintConversionStopsBeforeCreatingArtifacts(t *testing.T) {
-	f := newTEST036Fixture(t)
-	var id int64
-	var publicID string
-	err := f.db.QueryRow(f.ctx, `insert into blueprints(owner_id,title,source_format,status,review_status)
-		values($1,'Withdrawn conversion','nbt','ready','approved') returning id,public_id`, f.userIDs[f.editor]).Scan(&id, &publicID)
+func (f test036Fixture) publishedSource(t *testing.T, version int) (int64, string) {
+	t.Helper()
+	doc := test036Document()
+	doc.DataVersion += version
+	encoded, _, err := encodeBlueprint(doc, "nbt")
 	if err != nil {
 		t.Fatal(err)
 	}
+	upload := f.upload(t, f.editor, fmt.Sprintf("published-%d.nbt", version), encoded)
+	if err = f.worker("normalize").processJob(f.ctx, upload.jobID); err != nil {
+		t.Fatal(err)
+	}
+	f.approve(t, upload.publicID)
+	var id int64
+	if err = f.db.QueryRow(f.ctx, "select id from blueprints where public_id=$1", upload.publicID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id, upload.publicID
+}
+
+func TestWithdrawnBlueprintConversionStopsBeforeCreatingArtifacts(t *testing.T) {
+	f := newTEST036Fixture(t)
+	id, publicID := f.publishedSource(t, 0)
+	var err error
 	raw := f.require(t, f.otherEditor, http.MethodPost, "/api/v1/blueprints/"+publicID+"/convert", map[string]string{"format": "schem"}, http.StatusAccepted)
 	result := decodeTEST022Data[struct {
 		JobID string `json:"jobId"`
@@ -498,8 +521,8 @@ func TestWithdrawnBlueprintConversionStopsBeforeCreatingArtifacts(t *testing.T) 
 	var attempts, artifacts, notifications int
 	err = f.db.QueryRow(f.ctx, `select j.status,j.attempts,
 		(select count(*) from blueprint_job_artifacts where job_id=j.id),
-		(select count(*) from nats_outbox o where o.aggregate_type='blueprint' and o.aggregate_id=$2 and o.event_type like 'blueprint.notification.%')
-		from blueprint_jobs j where j.id=$1`, jobID, publicID).Scan(&state, &attempts, &artifacts, &notifications)
+		(select count(*) from nats_outbox o where o.aggregate_type='blueprint' and o.aggregate_id=$2 and o.event_type like 'blueprint.notification.%' and (payload->>'recipientId')::bigint=$3)
+		from blueprint_jobs j where j.id=$1`, jobID, publicID, f.userIDs[f.otherEditor]).Scan(&state, &attempts, &artifacts, &notifications)
 	if err != nil || state != "failed" || attempts != 1 || artifacts != 0 || notifications != 0 {
 		t.Fatalf("withdrawn job status=%q attempts=%d artifacts=%d notifications=%d error=%v", state, attempts, artifacts, notifications, err)
 	}
@@ -507,16 +530,13 @@ func TestWithdrawnBlueprintConversionStopsBeforeCreatingArtifacts(t *testing.T) 
 
 func TestBlueprintFailureNotificationUsesCurrentVisibility(t *testing.T) {
 	f := newTEST036Fixture(t)
+	version := 0
 	for _, path := range []string{"worker", "recovery"} {
 		for _, visibility := range []string{"published", "withdrawn"} {
 			t.Run(path+"/"+visibility, func(t *testing.T) {
-				var id int64
-				var publicID string
-				err := f.db.QueryRow(f.ctx, `insert into blueprints(owner_id,title,source_format,status,review_status)
-					values($1,'Conversion notice test','nbt','ready','approved') returning id,public_id`, f.userIDs[f.editor]).Scan(&id, &publicID)
-				if err != nil {
-					t.Fatal(err)
-				}
+				version++
+				id, publicID := f.publishedSource(t, version)
+				var err error
 				raw := f.require(t, f.otherEditor, http.MethodPost, "/api/v1/blueprints/"+publicID+"/convert",
 					map[string]string{"format": "schem"}, http.StatusAccepted)
 				queued := decodeTEST022Data[map[string]string](t, raw)
@@ -638,10 +658,11 @@ func TestTEST036UnknownNBTStateCannotSilentlyPublishEmptyBlueprintFullHTTPIntegr
 	}
 	upload := f.upload(t, f.editor, "test036-invalid-palette.nbt", raw)
 	worker := f.worker("invalid-palette")
-	for attempt := 1; attempt <= 3; attempt++ {
-		if err = worker.processJob(f.ctx, upload.jobID); err == nil {
-			t.Fatal("invalid palette state was silently dropped and normalization succeeded")
-		}
+	if err = worker.processJob(f.ctx, upload.jobID); !errors.Is(err, errBlueprintInput) {
+		t.Fatalf("invalid palette not terminal: %v", err)
+	}
+	if err = worker.processJob(f.ctx, upload.jobID); err != nil {
+		t.Fatalf("terminal job ran twice: %v", err)
 	}
 	var status, key string
 	var attempts int
@@ -650,7 +671,7 @@ func TestTEST036UnknownNBTStateCannotSilentlyPublishEmptyBlueprintFullHTTPIntegr
   from blueprints blueprint join blueprint_jobs job on job.blueprint_id=blueprint.id where job.id=$1`, upload.jobID).Scan(&status, &key, &published, &attempts); err != nil {
 		t.Fatal(err)
 	}
-	if status != "failed" || key != "" || published || attempts != 3 {
+	if status != "failed" || key != "" || published || attempts != 1 {
 		t.Fatalf("invalid source status=%s key=%s published=%t attempts=%d", status, key, published, attempts)
 	}
 	f.require(t, "", http.MethodGet, "/api/v1/blueprints/"+upload.publicID, nil, 404)
@@ -1137,7 +1158,7 @@ func TestTEST036MaliciousPaletteAndGeometryCannotPublishFullHTTPIntegration(t *t
    from blueprints where public_id=$1`, upload.publicID).Scan(&status, &generated, &materials); err != nil {
 				t.Fatal(err)
 			}
-			if status != "queued" || generated != 0 || materials != 0 {
+			if status != "failed" || generated != 0 || materials != 0 {
 				t.Fatalf("malicious source left partial success: status=%s artifacts=%d materials=%d", status, generated, materials)
 			}
 			f.require(t, "", http.MethodGet, "/api/v1/blueprints/"+upload.publicID, nil, 404)

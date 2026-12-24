@@ -35,7 +35,7 @@ func TestSkinCreationReviewPolicyRequiresAnExplicitBypass(t *testing.T) {
 
 func TestSkinCreationUsesCatalogCreateRevisionWorkflow(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile("skin_handlers.go")
+	raw, err := os.ReadFile("skin_asset_revisions.go")
 	if err != nil {
 		t.Fatal(err)
 	}

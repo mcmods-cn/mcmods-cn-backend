@@ -25,12 +25,13 @@ type adminDashboardOverview struct {
 }
 
 type adminDashboardOSSStats struct {
-	ActiveFiles      int64 `json:"activeFiles"`
-	StoredBytes      int64 `json:"storedBytes"`
-	SourceBytes      int64 `json:"sourceBytes"`
-	PendingScans     int64 `json:"pendingScans"`
-	QuarantinedFiles int64 `json:"quarantinedFiles"`
-	UploadsToday     int64 `json:"uploadsToday"`
+	SampledAt        time.Time `json:"sampledAt"`
+	ActiveFiles      int64     `json:"activeFiles"`
+	StoredBytes      int64     `json:"storedBytes"`
+	SourceBytes      int64     `json:"sourceBytes"`
+	PendingScans     int64     `json:"pendingScans"`
+	QuarantinedFiles int64     `json:"quarantinedFiles"`
+	UploadsToday     int64     `json:"uploadsToday"`
 }
 
 type adminSiteMetricPoint struct {
@@ -76,9 +77,8 @@ func (s *Server) loadAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	overview.OnlineUsers = s.cache.OnlinePresenceCount(r.Context(), now)
 	err := s.db.QueryRow(r.Context(), `select
 		(select count(*) from users where status<>'deleted'),
-		(select count(*) from top_level_project_catalog),
-		(select count(*) from top_level_project_catalog where review_status='approved'),
-		((select count(*) from change_requests where status='pending')+
+		count(*),count(*) filter(where review_status='approved'),
+ ((select count(*) from change_requests where status='pending')+
 		 (select count(*) from minecraft_servers where review_status='pending')+
 		 (select count(*) from creator_claims where status='pending')+
 		 (select count(*) from reports where status in ('pending','in_review'))+
@@ -87,7 +87,7 @@ func (s *Server) loadAdminDashboard(w http.ResponseWriter, r *http.Request) {
 		coalesce((select actions from site_daily_metrics where metric_date=current_date),0),
 		(select count(*) from site_monthly_active_users active join users account on account.id=active.user_id
 		 where active.activity_month=date_trunc('month',current_date)::date and account.status<>'deleted'),
-		coalesce((select updated_at from site_daily_metrics where metric_date=current_date),now())`).
+		coalesce((select updated_at from site_daily_metrics where metric_date=current_date),now()) from top_level_project_catalog`).
 		Scan(&overview.TotalUsers, &overview.TotalProjects, &overview.ApprovedProjects, &overview.PendingReviews,
 			&overview.ViewsToday, &overview.ActionsToday, &overview.MonthlyActive, &overview.UpdatedAt)
 	if err != nil {
@@ -95,19 +95,15 @@ func (s *Server) loadAdminDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = s.db.QueryRow(r.Context(), `select
-		count(*) filter (where status='active'),
-		coalesce(sum(size_bytes) filter (where status='active'),0),
-		coalesce(sum(coalesce(nullif(source_size_bytes,0),size_bytes)) filter (where status='active'),0),
-		count(*) filter (where status='active' and scan_status='pending'),
-		count(*) filter (where status='quarantined'),
-		(select count(*) from oss_upload_logs where result='success' and created_at>=current_date)
-		from oss_files`).Scan(
+		active_files,stored_bytes,source_bytes,pending_scans,quarantined_files,sampled_at,
+ (select count(*) from oss_upload_logs where result='success' and created_at>=current_date)
+		from dashboard_oss_snapshot()`).Scan(
 		&overview.OSS.ActiveFiles,
 		&overview.OSS.StoredBytes,
 		&overview.OSS.SourceBytes,
 		&overview.OSS.PendingScans,
 		&overview.OSS.QuarantinedFiles,
-		&overview.OSS.UploadsToday,
+		&overview.OSS.SampledAt, &overview.OSS.UploadsToday,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load OSS overview")

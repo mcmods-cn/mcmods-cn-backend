@@ -3,7 +3,9 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"mcmods-cn-backend/internal/queue"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,15 +37,18 @@ func (s *Server) reviewLock(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	internalID, _, err := resolveReviewLockTarget(r.Context(), s.db, entityType, publicID)
 	if err != nil {
-		writeProjectReadError(w, err, "review target")
+		writeReviewLookupError(w, err)
 		return
 	}
-	if !canEditReviewTarget(r.Context(), s.db, currentClaims(r), entityType, internalID, publicID) {
+	if allowed, lookupErr := canEditReviewTarget(r.Context(), s.db, currentClaims(r), entityType, internalID, publicID); lookupErr != nil {
+		writeReviewLookupError(w, lookupErr)
+		return
+	} else if !allowed {
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
 	var response reviewLockResponse
-	response.CanSubscribe = claims.Subject > 0
+
 	err = s.db.QueryRow(r.Context(), `select request.public_id,request.submitted_at,
 		case when $3::bigint>0 then exists(select 1 from review_completion_subscriptions subscription
 			where subscription.change_request_id=request.id and subscription.user_id=$3) else false end
@@ -56,10 +61,11 @@ func (s *Server) reviewLock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to inspect review lock")
+		writeReviewLookupError(w, err)
 		return
 	}
 	response.Locked = true
+	response.CanSubscribe = claims.Subject > 0 && !response.Subscribed
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -78,10 +84,13 @@ func (s *Server) subscribeReviewCompletion(w http.ResponseWriter, r *http.Reques
 	defer tx.Rollback(r.Context())
 	internalID, canonicalPath, err := resolveReviewLockTarget(r.Context(), tx, entityType, publicID)
 	if err != nil {
-		writeProjectReadError(w, err, "review target")
+		writeReviewLookupError(w, err)
 		return
 	}
-	if !canEditReviewTarget(r.Context(), tx, currentClaims(r), entityType, internalID, publicID) {
+	if allowed, lookupErr := canEditReviewTarget(r.Context(), tx, currentClaims(r), entityType, internalID, publicID); lookupErr != nil {
+		writeReviewLookupError(w, lookupErr)
+		return
+	} else if !allowed {
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
@@ -92,10 +101,14 @@ func (s *Server) subscribeReviewCompletion(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusConflict, "review has already finished")
 		return
 	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to inspect review")
+		writeReviewLookupError(w, err)
 		return
 	}
-	targetLabel, targetURL := reviewTargetInfoTx(r.Context(), tx, entityType, internalID, publicID, canonicalPath)
+	targetLabel, targetURL, err := reviewTargetInfoTx(r.Context(), tx, entityType, internalID, publicID, canonicalPath)
+	if err != nil {
+		writeReviewLookupError(w, err)
+		return
+	}
 	inserted, err := tx.Exec(r.Context(), `insert into review_completion_subscriptions(
 		change_request_id,user_id,target_label,target_url) values($1,$2,$3,$4)
 		on conflict(change_request_id,user_id) do nothing`, requestID, currentClaims(r).Subject, targetLabel, targetURL)
@@ -148,71 +161,72 @@ func canEditProjectReviewTarget(claims security.Claims, entityType, publicID str
 	return canEditProjectRevision(claims, entityType, publicID)
 }
 
-func canEditReviewTarget(ctx context.Context, query databaseQuery, claims security.Claims, entityType string, internalID int64, publicID string) bool {
+func canEditReviewTarget(ctx context.Context, query databaseQuery, claims security.Claims, entityType string, internalID int64, publicID string) (bool, error) {
 	if claims.Subject <= 0 {
-		return false
+		return false, nil
 	}
 	if entityType == "community_post" {
 		var authorID int64
-		if query.QueryRow(ctx, `select author_id from community_posts where id=$1 and status='active'`, internalID).Scan(&authorID) != nil {
-			return false
+		if err := query.QueryRow(ctx, `select author_id from community_posts where id=$1 and status='active'`, internalID).Scan(&authorID); err != nil {
+			return false, err
 		}
-		return claims.Subject == authorID || claimsAllow(claims, "community.edit") || claimsAllow(claims, "admin.*")
+		return claims.Subject == authorID || claimsAllow(claims, "community.edit") || claimsAllow(claims, "admin.*"), nil
 	}
 	if entityType == "creator" {
 		var kind, status string
 		var creatorID *int64
-		if query.QueryRow(ctx, `select kind,review_status,created_by from creators where id=$1 and public_id=$2`, internalID, publicID).Scan(&kind, &status, &creatorID) != nil {
-			return false
+		if err := query.QueryRow(ctx, `select kind,review_status,created_by from creators where id=$1 and public_id=$2`, internalID, publicID).Scan(&kind, &status, &creatorID); err != nil {
+			return false, err
 		}
 		visible := status == "approved" || (creatorID != nil && *creatorID == claims.Subject) || claimsAllow(claims, "admin.*") || claimsAllow(claims, "content.review")
-		return visible && resolveCreatorCapabilities(claims, kind, publicID).EditProfile
+		return visible && resolveCreatorCapabilities(claims, kind, publicID).EditProfile, nil
 	}
 
 	if changelogTargetTypes[entityType] || entityType == "server" {
-		return canEditProjectReviewTarget(claims, entityType, publicID)
+		return canEditProjectReviewTarget(claims, entityType, publicID), nil
 	}
 	if canReviewAllProjects(claims) {
-		return true
+		return true, nil
 	}
 	switch entityType {
 	case "project_changelog":
 		var targetType, targetPublicID string
 		var targetInternalID int64
-		if query.QueryRow(ctx, `select target.entity_type,target.internal_id,target.public_id
+		if err := query.QueryRow(ctx, `select target.entity_type,target.internal_id,target.public_id
 			from project_changelogs entry join public_routes target on target.id=entry.object_route_id where entry.id=$1`, internalID).
-			Scan(&targetType, &targetInternalID, &targetPublicID) != nil {
-			return false
+			Scan(&targetType, &targetInternalID, &targetPublicID); err != nil {
+			return false, err
 		}
 		return canEditReviewTarget(ctx, query, claims, targetType, targetInternalID, targetPublicID)
 	case "blueprint":
-		return claimsAllow(claims, "project.edit."+publicID) || claimsAllow(claims, "blueprint.review")
+		return claimsAllow(claims, "project.edit."+publicID) || claimsAllow(claims, "blueprint.review"), nil
 	case "skin":
-		return claimsAllow(claims, "project.edit."+publicID) || claimsAllow(claims, "skin.review")
+		return claimsAllow(claims, "project.edit."+publicID) || claimsAllow(claims, "skin.review"), nil
 	default:
-		return false
+		return false, nil
 	}
 }
 
-func reviewTargetInfoTx(ctx context.Context, tx pgx.Tx, entityType string, internalID int64, publicID, canonicalPath string) (string, string) {
+func reviewTargetInfoTx(ctx context.Context, tx pgx.Tx, entityType string, internalID int64, publicID, canonicalPath string) (string, string, error) {
+	var err error
 	label := publicID
 	switch entityType {
 	case "mod":
-		_ = tx.QueryRow(ctx, `select primary_name from mods where id=$1`, internalID).Scan(&label)
+		err = tx.QueryRow(ctx, `select primary_name from mods where id=$1`, internalID).Scan(&label)
 	case "modpack":
-		_ = tx.QueryRow(ctx, `select primary_name from modpacks where id=$1`, internalID).Scan(&label)
+		err = tx.QueryRow(ctx, `select primary_name from modpacks where id=$1`, internalID).Scan(&label)
 	case "plugin", "map", "resource_pack", "shader_pack", "datapack", "addon":
-		_ = tx.QueryRow(ctx, `select primary_name from simple_projects where id=$1 and project_type=$2`, internalID, entityType).Scan(&label)
+		err = tx.QueryRow(ctx, `select primary_name from simple_projects where id=$1 and project_type=$2`, internalID, entityType).Scan(&label)
 	case "creator":
-		_ = tx.QueryRow(ctx, `select name from creators where id=$1`, internalID).Scan(&label)
+		err = tx.QueryRow(ctx, `select name from creators where id=$1`, internalID).Scan(&label)
 	case "community_post":
-		_ = tx.QueryRow(ctx, `select title from community_posts where id=$1`, internalID).Scan(&label)
+		err = tx.QueryRow(ctx, `select title from community_posts where id=$1`, internalID).Scan(&label)
 	case "blueprint":
-		_ = tx.QueryRow(ctx, `select title from blueprints where id=$1`, internalID).Scan(&label)
+		err = tx.QueryRow(ctx, `select title from blueprints where id=$1`, internalID).Scan(&label)
 	case "skin":
-		_ = tx.QueryRow(ctx, `select display_name from skin_assets where id=$1`, internalID).Scan(&label)
+		err = tx.QueryRow(ctx, `select display_name from skin_assets where id=$1`, internalID).Scan(&label)
 	case "project_changelog":
-		_ = tx.QueryRow(ctx, `select target_label from (
+		err = tx.QueryRow(ctx, `select target_label from (
 			select coalesce(mod.primary_name,modpack.primary_name,project.primary_name,server.name,target.public_id)||' - '||entry.project_version target_label
 			from project_changelogs entry join public_routes target on target.id=entry.object_route_id
 			left join mods mod on target.entity_type='mod' and mod.id=target.internal_id
@@ -224,7 +238,7 @@ func reviewTargetInfoTx(ctx context.Context, tx pgx.Tx, entityType string, inter
 	if strings.TrimSpace(canonicalPath) == "" {
 		canonicalPath = "/"
 	}
-	return label, canonicalPath
+	return label, canonicalPath, err
 }
 
 func reviewAggregateType(entityType string) string {
@@ -235,40 +249,41 @@ func reviewAggregateType(entityType string) string {
 }
 
 func createReviewCompletionNotificationsTx(ctx context.Context, tx pgx.Tx, requestID int64, status string) error {
-	rows, err := tx.Query(ctx, `select subscription.user_id,subscription.target_label,subscription.target_url,request.public_id
-		from review_completion_subscriptions subscription
-		join change_requests request on request.id=subscription.change_request_id
-		where subscription.change_request_id=$1 and subscription.notified_at is null
-		order by subscription.user_id for update of subscription`, requestID)
-	if err != nil {
-		return err
-	}
-	type subscriber struct {
-		userID                 int64
-		targetLabel, targetURL string
-		requestPublicID        string
-	}
-	subscribers := make([]subscriber, 0)
-	for rows.Next() {
-		var item subscriber
-		if err = rows.Scan(&item.userID, &item.targetLabel, &item.targetURL, &item.requestPublicID); err != nil {
-			rows.Close()
+	// The caller holds the request lock, fencing subscriptions until commit.
+	// Claim in user order and enqueue exactly those rows in the same transaction.
+	for {
+		rows, err := tx.Query(ctx, `with selected as (
+ select user_id from review_completion_subscriptions where change_request_id=$1 and notified_at is null
+ order by user_id limit 512 for update
+ )
+ update review_completion_subscriptions s set notified_at=now()
+ from selected,change_requests r where r.id=$1 and s.change_request_id=r.id and s.user_id=selected.user_id and s.notified_at is null
+ returning s.user_id,s.target_label,s.target_url,r.public_id`, requestID)
+		if err != nil {
 			return err
 		}
-		subscribers = append(subscribers, item)
-	}
-	rows.Close()
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	for _, item := range subscribers {
-		if err = enqueueTemplatedNotificationTx(ctx, tx, "review.completed", item.userID, 0, "review_completed",
-			map[string]string{"name": item.targetLabel},
-			map[string]any{"targetLabel": item.targetLabel, "url": item.targetURL, "reviewStatus": status, "changeRequestId": item.requestPublicID}, ""); err != nil {
+		batch, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queue.OutboxEntry, error) {
+			var userID int64
+			var label, url, publicID string
+			if err := row.Scan(&userID, &label, &url, &publicID); err != nil {
+				return queue.OutboxEntry{}, err
+			}
+			if userID <= 0 {
+				return queue.OutboxEntry{}, errors.New("invalid review recipient")
+			}
+			return queue.OutboxEntry{EventType: "review.completed", AggregateID: strconv.FormatInt(userID, 10), Payload: notificationEvent{
+				Action: "direct", RecipientID: userID, Kind: "system", TemplateKey: "review_completed", TemplateValues: map[string]string{"name": label},
+				Data: map[string]any{"targetLabel": label, "url": url, "reviewStatus": status, "changeRequestId": publicID},
+			}}, nil
+		})
+		if err != nil {
 			return err
 		}
+		if err = queue.EnqueueBatchTx(ctx, tx, notificationTaskCode, "user", batch); err != nil {
+			return err
+		}
+		if len(batch) < 512 {
+			return nil
+		}
 	}
-	_, err = tx.Exec(ctx, `update review_completion_subscriptions set notified_at=now()
-		where change_request_id=$1 and notified_at is null`, requestID)
-	return err
 }

@@ -4,22 +4,30 @@ import (
 	"context"
 	"net/http"
 	"time"
+
+	"mcmods-cn-backend/internal/activity"
 )
 
 func (s *Server) activityIngestionStatus(w http.ResponseWriter, r *http.Request) {
 	if s.activity == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "disabled"})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "disabled", "degraded": false, "backlogged": false})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	snapshot := s.activity.Snapshot(ctx)
+	status, degraded, backlogged := activityIngestionHealth(snapshot, time.Now())
+	writeJSON(w, http.StatusOK, map[string]any{"status": status, "ingestion": snapshot, "degraded": degraded, "backlogged": backlogged})
+}
+
+func activityIngestionHealth(snapshot activity.Snapshot, now time.Time) (string, bool, bool) {
 	status := "healthy"
-	if snapshot.BacklogQueryError != "" || snapshot.LastError != "" {
+	degraded := snapshot.BacklogQueryError != "" || snapshot.LastError != ""
+	backlogged := snapshot.OldestDurableAt != nil && now.Sub(*snapshot.OldestDurableAt) > 5*time.Minute
+	if degraded {
 		status = "degraded"
-	}
-	if snapshot.OldestDurableAt != nil && time.Since(*snapshot.OldestDurableAt) > 5*time.Minute {
+	} else if backlogged {
 		status = "backlogged"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": status, "ingestion": snapshot})
+	return status, degraded, backlogged
 }

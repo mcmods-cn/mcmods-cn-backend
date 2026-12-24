@@ -11,6 +11,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+const ossRehomeProjection = `select public_id,(select project_code from mods where id=mod_id),status,generation,claimed_generation,attempts,max_attempts,
+		failure_class,left(last_error,1000),created_at,updated_at,completed_at,dead_at,replay_count,last_replayed_at,(select public_id from users where id=last_replayed_by),id,next_attempt_at from oss_rehome_jobs`
+const ossRehomeReplaySQL = `update oss_rehome_jobs set status='queued',generation=generation+1,claimed_generation=null,
+        attempts=0,next_attempt_at=now(),locked_by='',lease_expires_at=null,last_error='',failure_class='',
+        completed_at=null,dead_at=null,replay_count=replay_count+1,last_replayed_at=now(),
+		last_replayed_by=$2,updated_at=now() where id=$1 and status='dead'`
+
 func (s *Server) adminOSSRehomeJobs(w http.ResponseWriter, r *http.Request) {
 	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 	if status == "" {
@@ -20,11 +27,14 @@ func (s *Server) adminOSSRehomeJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid OSS rehome status")
 		return
 	}
-	limit := boundedLimit(r.URL.Query().Get("limit"), 50, 100)
-	rows, err := s.db.Query(r.Context(), `select public_id,(select project_code from mods where id=mod_id),status,generation,claimed_generation,attempts,max_attempts,
-		failure_class,left(last_error,1000),created_at,updated_at,completed_at,dead_at,replay_count,last_replayed_at,(select public_id from users where id=last_replayed_by)
-		from oss_rehome_jobs where status=$1
-		order by case when status='dead' then dead_at else updated_at end desc nulls last,id desc limit $2`, status, limit)
+	const projection = ossRehomeProjection
+	page, ok := parseOSSQueuePage(w, r, "rehome", status)
+	if !ok {
+		return
+	}
+	limit := page.limit
+	query, args := page.query(projection)
+	rows, err := s.db.Query(r.Context(), query, args...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load OSS rehome jobs")
 		return
@@ -32,6 +42,10 @@ func (s *Server) adminOSSRehomeJobs(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	items := make([]map[string]any, 0, limit)
 	for rows.Next() {
+		if len(items) == limit {
+			page.next = page.last.encode(page.scope)
+			break
+		}
 		var id, modID string
 		var generation int64
 		var claimedGeneration *int64
@@ -41,11 +55,19 @@ func (s *Server) adminOSSRehomeJobs(w http.ResponseWriter, r *http.Request) {
 		var createdAt, updatedAt time.Time
 		var completedAt, deadAt, lastReplayedAt *time.Time
 		if err = rows.Scan(&id, &modID, &itemStatus, &generation, &claimedGeneration, &attempts, &maxAttempts,
-			&failureClass, &lastError, &createdAt, &updatedAt, &completedAt, &deadAt, &replayCount, &lastReplayedAt, &lastReplayedBy); err != nil {
+			&failureClass, &lastError, &createdAt, &updatedAt, &completedAt, &deadAt, &replayCount, &lastReplayedAt, &lastReplayedBy, &page.last.ID, &page.due); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to decode OSS rehome jobs")
 			return
 		}
-		items = append(items, map[string]any{
+		page.last.At = updatedAt
+		if status == "dead" {
+			if deadAt != nil {
+				page.last.At = *deadAt
+			} else {
+				page.last.Kind = "undated"
+			}
+		}
+		items = append(items, map[string]any{"nextAttemptAt": page.due,
 			"id": id, "modId": modID, "status": itemStatus, "generation": generation, "claimedGeneration": claimedGeneration,
 			"attempts": attempts, "maxAttempts": maxAttempts, "failureClass": failureClass, "lastError": lastError,
 			"createdAt": createdAt, "updatedAt": updatedAt, "completedAt": completedAt, "deadAt": deadAt,
@@ -56,7 +78,7 @@ func (s *Server) adminOSSRehomeJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load OSS rehome jobs")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "hasMore": page.next != "", "nextCursor": page.next})
 }
 
 func (s *Server) adminReplayOSSRehome(w http.ResponseWriter, r *http.Request) {
@@ -99,10 +121,7 @@ func (s *Server) adminReplayOSSRehome(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "OSS rehome job is not dead")
 		return
 	}
-	tag, err := tx.Exec(ctx, `update oss_rehome_jobs set status='queued',generation=generation+1,claimed_generation=null,
-        attempts=0,next_attempt_at=now(),locked_by='',lease_expires_at=null,last_error='',failure_class='',
-        completed_at=null,dead_at=null,replay_count=replay_count+1,last_replayed_at=now(),
-		last_replayed_by=$2,updated_at=now() where id=$1 and status='dead'`, id, actor.Subject)
+	tag, err := tx.Exec(ctx, ossRehomeReplaySQL, id, actor.Subject)
 	if err != nil {
 		fail(err)
 		return

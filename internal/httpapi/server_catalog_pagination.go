@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
@@ -201,28 +200,12 @@ func serverCatalogNextCursor(request serverCatalogPageRequest, hit searchindex.S
 		Version: serverCatalogCursorVersion, Scope: request.Scope, Sort: request.Sort,
 		Direction: request.Direction, Mode: serverCatalogCursorIndexKeyset, ID: hit.InternalID,
 	}
-	switch request.Sort {
-	case catalogSortPublished:
-		cursor.Primary, cursor.Secondary = hit.CreatedAt, hit.UpdatedAt
-	case catalogSortUpdated, catalogSortCollected:
-		cursor.Primary = hit.UpdatedAt
-	case catalogSortDownloads:
-		cursor.Primary, cursor.Secondary = hit.DownloadCount, hit.UpdatedAt
-	case catalogSortFavorites:
-		cursor.Primary, cursor.Secondary = hit.FavoriteCount, hit.UpdatedAt
-	case catalogSortRating:
-		cursor.Primary, cursor.Secondary = hit.RatingScore, hit.RatingCount
-	case catalogSortViews:
-		cursor.Primary, cursor.Secondary = hit.ViewCount, hit.UpdatedAt
-	case catalogSortComments:
-		cursor.Primary, cursor.Secondary = hit.CommentCount, hit.UpdatedAt
-	default:
-		if request.Direction == catalogSortAscending {
-			cursor.Primary = hit.HeatSortAsc
+	for i, k := range serverOrderKeys(request, nil, &hit) {
+		if i == 0 {
+			cursor.Primary = k.hit
 		} else {
-			cursor.Primary = hit.HeatSortDesc
+			cursor.Secondary = k.hit
 		}
-		cursor.Secondary = hit.UpdatedAt
 	}
 	return encodeServerCatalogPageCursor(cursor)
 }
@@ -236,36 +219,13 @@ func serverCatalogCursorFilter(request serverCatalogPageRequest) string {
 	if request.Cursor == nil || request.Cursor.Mode != serverCatalogCursorIndexKeyset {
 		return ""
 	}
-	fields := make([]serverCatalogCursorField, 0, 3)
-	switch request.Sort {
-	case catalogSortPublished:
-		fields = append(fields,
-			serverCatalogCursorField{"created_at", request.Cursor.Primary},
-			serverCatalogCursorField{"updated_at", request.Cursor.Secondary})
-	case catalogSortUpdated, catalogSortCollected:
-		fields = append(fields, serverCatalogCursorField{"updated_at", request.Cursor.Primary})
-	case catalogSortDownloads:
-		fields = append(fields, serverCatalogCursorField{"download_count", request.Cursor.Primary},
-			serverCatalogCursorField{"updated_at", request.Cursor.Secondary})
-	case catalogSortFavorites:
-		fields = append(fields, serverCatalogCursorField{"favorite_count", request.Cursor.Primary},
-			serverCatalogCursorField{"updated_at", request.Cursor.Secondary})
-	case catalogSortRating:
-		fields = append(fields, serverCatalogCursorField{"rating_score", request.Cursor.Primary},
-			serverCatalogCursorField{"rating_count", request.Cursor.Secondary})
-	case catalogSortViews:
-		fields = append(fields, serverCatalogCursorField{"view_count", request.Cursor.Primary},
-			serverCatalogCursorField{"updated_at", request.Cursor.Secondary})
-	case catalogSortComments:
-		fields = append(fields, serverCatalogCursorField{"comment_count", request.Cursor.Primary},
-			serverCatalogCursorField{"updated_at", request.Cursor.Secondary})
-	default:
-		field := "heat_sort_desc"
-		if request.Direction == catalogSortAscending {
-			field = "heat_sort_asc"
+	var fields []serverCatalogCursorField
+	for i, k := range serverOrderKeys(request, nil, nil) {
+		value := request.Cursor.Primary
+		if i == 1 {
+			value = request.Cursor.Secondary
 		}
-		fields = append(fields, serverCatalogCursorField{field, request.Cursor.Primary},
-			serverCatalogCursorField{"updated_at", request.Cursor.Secondary})
+		fields = append(fields, serverCatalogCursorField{k.index, value})
 	}
 	fields = append(fields, serverCatalogCursorField{"internal_id", request.Cursor.ID})
 	operator := ">"
@@ -285,32 +245,12 @@ func serverCatalogCursorFilter(request serverCatalogPageRequest) string {
 }
 
 func serverCatalogIndexSort(request serverCatalogPageRequest) string {
-	direction := string(request.Direction)
-	stable := func(primary string) string {
-		return fmt.Sprintf("%s:%s,updated_at:%s,internal_id:%s", primary, direction, direction, direction)
+	var fields []string
+	direction := ":" + string(request.Direction)
+	for _, key := range serverOrderKeys(request, nil, nil) {
+		fields = append(fields, key.index+direction)
 	}
-	switch request.Sort {
-	case catalogSortPublished:
-		return stable("created_at")
-	case catalogSortUpdated, catalogSortCollected:
-		return fmt.Sprintf("updated_at:%s,internal_id:%s", direction, direction)
-	case catalogSortDownloads:
-		return stable("download_count")
-	case catalogSortFavorites:
-		return stable("favorite_count")
-	case catalogSortRating:
-		return fmt.Sprintf("rating_score:%s,rating_count:%s,internal_id:%s", direction, direction, direction)
-	case catalogSortViews:
-		return stable("view_count")
-	case catalogSortComments:
-		return stable("comment_count")
-	default:
-		field := "heat_sort_desc"
-		if request.Direction == catalogSortAscending {
-			field = "heat_sort_asc"
-		}
-		return stable(field)
-	}
+	return strings.Join(append(fields, "internal_id"+direction), ",")
 }
 
 func serverCatalogIndexFilter(request serverCatalogPageRequest) string {

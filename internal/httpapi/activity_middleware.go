@@ -41,73 +41,54 @@ func markActivityUser(r *http.Request, userID int64) {
 	annotation.mu.Unlock()
 }
 
-func annotateActivity(r *http.Request, actionID, objectTypeID int16, publicID string, markdownAddedBytes int) {
-	annotation, _ := r.Context().Value(requestActivityContextKey).(*requestActivity)
-	if annotation == nil {
+type activityPatch struct {
+	actionID, objectTypeID int16
+	publicID, entityType   string
+	internalID             int64
+	added, deleted         int
+}
+
+func applyActivityPatch(r *http.Request, p activityPatch) {
+	a, _ := r.Context().Value(requestActivityContextKey).(*requestActivity)
+	if a == nil {
 		return
 	}
-	annotation.mu.Lock()
-	defer annotation.mu.Unlock()
-	if actionID > 0 {
-		annotation.actionID = actionID
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if p.actionID > 0 {
+		a.actionID = p.actionID
 	}
-	if objectTypeID > 0 {
-		annotation.objectTypeID = objectTypeID
+	if p.objectTypeID > 0 {
+		a.objectTypeID = p.objectTypeID
 	}
-	if publicID != "" {
-		annotation.objectPublicID = publicID
+	if p.publicID != "" {
+		a.objectPublicID, a.objectInternalID, a.objectEntityType = p.publicID, 0, ""
 	}
-	if markdownAddedBytes > 0 {
-		annotation.markdownAddedBytes = markdownAddedBytes
+	if p.internalID > 0 && p.entityType != "" {
+		a.objectPublicID, a.objectInternalID, a.objectEntityType = "", p.internalID, p.entityType
 	}
+	if p.added > 0 {
+		a.markdownAddedBytes = p.added
+	}
+	if p.deleted > 0 {
+		a.markdownDeletedBytes = p.deleted
+	}
+}
+
+func annotateActivity(r *http.Request, actionID, objectTypeID int16, publicID string, markdownAddedBytes int) {
+	applyActivityPatch(r, activityPatch{actionID: actionID, objectTypeID: objectTypeID, publicID: publicID, added: markdownAddedBytes})
 }
 
 func annotateActivityID(r *http.Request, actionID, objectTypeID int16, entityType string, internalID int64, markdownAddedBytes int) {
-	annotation, _ := r.Context().Value(requestActivityContextKey).(*requestActivity)
-	if annotation == nil {
-		return
-	}
-	annotation.mu.Lock()
-	defer annotation.mu.Unlock()
-	if actionID > 0 {
-		annotation.actionID = actionID
-	}
-	if objectTypeID > 0 {
-		annotation.objectTypeID = objectTypeID
-	}
-	if internalID > 0 && entityType != "" {
-		annotation.objectEntityType = entityType
-		annotation.objectInternalID = internalID
-	}
-	if markdownAddedBytes > 0 {
-		annotation.markdownAddedBytes = markdownAddedBytes
-	}
+	applyActivityPatch(r, activityPatch{actionID: actionID, objectTypeID: objectTypeID, entityType: entityType, internalID: internalID, added: markdownAddedBytes})
 }
 
 func annotateActivityDelta(r *http.Request, actionID, objectTypeID int16, publicID string, markdownAddedBytes, markdownDeletedBytes int) {
-	annotateActivity(r, actionID, objectTypeID, publicID, markdownAddedBytes)
-	annotation, _ := r.Context().Value(requestActivityContextKey).(*requestActivity)
-	if annotation == nil {
-		return
-	}
-	annotation.mu.Lock()
-	if markdownDeletedBytes > 0 {
-		annotation.markdownDeletedBytes = markdownDeletedBytes
-	}
-	annotation.mu.Unlock()
+	applyActivityPatch(r, activityPatch{actionID: actionID, objectTypeID: objectTypeID, publicID: publicID, added: markdownAddedBytes, deleted: markdownDeletedBytes})
 }
 
 func annotateActivityIDDelta(r *http.Request, actionID, objectTypeID int16, entityType string, internalID int64, markdownAddedBytes, markdownDeletedBytes int) {
-	annotateActivityID(r, actionID, objectTypeID, entityType, internalID, markdownAddedBytes)
-	annotation, _ := r.Context().Value(requestActivityContextKey).(*requestActivity)
-	if annotation == nil {
-		return
-	}
-	annotation.mu.Lock()
-	if markdownDeletedBytes > 0 {
-		annotation.markdownDeletedBytes = markdownDeletedBytes
-	}
-	annotation.mu.Unlock()
+	applyActivityPatch(r, activityPatch{actionID: actionID, objectTypeID: objectTypeID, entityType: entityType, internalID: internalID, added: markdownAddedBytes, deleted: markdownDeletedBytes})
 }
 
 func skipRequestActivity(r *http.Request) {
@@ -386,7 +367,7 @@ func matchedActivityPublicID(r *http.Request) string {
 
 func activityObjectTypeForEntityType(entityType string) int16 {
 	switch strings.ToLower(strings.TrimSpace(entityType)) {
-	case "recipe", "recipe_type", "recipe_layout_template":
+	case "recipe", "recipe_type", "recipe_layout_template", "recipe_template":
 		return activity.ObjectRecipe
 	case "mod":
 		return activity.ObjectMod

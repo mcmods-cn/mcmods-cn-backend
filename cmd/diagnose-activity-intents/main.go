@@ -8,11 +8,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"mcmods-cn-backend/internal/database"
 	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+
 	"mcmods-cn-backend/internal/activity"
 	"mcmods-cn-backend/internal/config"
 )
@@ -52,6 +53,10 @@ func run() error {
 	limit := flag.Int("limit", 1000, "maximum candidates, 1..10000")
 	showSQL := flag.Bool("sql", false, "print query for review without connecting")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
 	if *showSQL {
 		fmt.Println(missingSQL)
 		return nil
@@ -82,7 +87,7 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, config.Load().DB.ConnString())
+	pool, err := database.ConnectMaintenance(ctx, config.Load())
 	if err != nil {
 		return fmt.Errorf("database configuration unavailable")
 	}

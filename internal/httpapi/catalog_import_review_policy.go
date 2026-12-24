@@ -39,7 +39,7 @@ func cancelArchivedImportReviewTx(ctx context.Context, tx pgx.Tx, revisionID str
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `update catalog_import_revisions set status='rejected'
+	if _, err = tx.Exec(ctx, `update catalog_import_revisions set status='rejected',retired_at=now()
  where job_id=$1 and not is_active and status in ('ready','partial')`, jobID); err != nil {
 		return err
 	}

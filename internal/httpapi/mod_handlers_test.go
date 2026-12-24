@@ -57,7 +57,7 @@ func TestNormalizeAndValidateModRequest(t *testing.T) {
 		RelationshipGroups: []modRelationshipGroupPayload{{
 			Loader:            "Forge",
 			MinecraftVersions: []string{"1.20.1"},
-			Relationships:     []modRelationshipPayload{{Type: "dependency", RelatedModName: "Flywheel"}},
+			Relationships:     []modRelationshipPayload{{Type: "dependency", RelatedModName: "Flywheel", RelatedModIdentifier: "flywheel"}},
 		}},
 	}
 	if err := normalizeAndValidateModRequest(&req); err != nil {

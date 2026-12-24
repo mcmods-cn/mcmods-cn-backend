@@ -75,7 +75,8 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("if-match", self.transport.call_args_list[3].args[4]["Authorization"])
 
     def test_fail_closed_lifecycle(self):
-        for prefix, status, days, expected in [("synthetic-", "Enabled", 1, True),
+        for prefix, status, days, expected in [("retry-", "Enabled", 1, True),
+                                                ("synthetic-", "Enabled", 1, False),
                                                 ("", "Disabled", 1, False),
                                                 ("else", "Enabled", 1, False),
                                                 ("", "Enabled", 3, False)]:
@@ -84,4 +85,4 @@ class AdapterTests(unittest.TestCase):
                 f'<Prefix>{prefix}</Prefix></Filter><AbortIncompleteMultipartUpload>'
                 f'<DaysAfterInitiation>{days}</DaysAfterInitiation></AbortIncompleteMultipartUpload>'
                 '</Rule></LifecycleConfiguration>')
-            self.assertEqual(self.driver.check_lifecycle(1), expected)
+            self.assertEqual(self.driver.check_lifecycle(1, "retry-"), expected)

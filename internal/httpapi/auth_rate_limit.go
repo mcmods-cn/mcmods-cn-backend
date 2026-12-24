@@ -80,6 +80,7 @@ func (s *Server) registrationRateLimit(ctx context.Context, ip, clientID string)
 func (s *Server) emailCodeRateLimit(ctx context.Context, email, purpose, ip, clientID string) querycache.RateLimitResult {
 	ip = normalizeIPAddress(ip)
 	return s.authenticationRateLimit(ctx, "email-code:"+purpose,
+		authLimitDimension{"cooldown", authRateDigest(email), 1, 1, 30 * time.Second},
 		authLimitDimension{"email", authRateDigest(email), 3, 2, 10 * time.Minute},
 		authLimitDimension{"ip", ip, 20, 8, 10 * time.Minute},
 		authLimitDimension{"network", authRateNetwork(ip), 30, 12, 10 * time.Minute},
@@ -89,7 +90,7 @@ func (s *Server) emailCodeRateLimit(ctx context.Context, email, purpose, ip, cli
 
 func (s *Server) storeEmailVerificationCode(ctx context.Context, email, purpose, codeHash, ip string, expiresAt time.Time) (int64, error) {
 	var codeID int64
-	err := s.db.QueryRow(ctx, `insert into email_verification_codes(email,purpose,code_hash,request_ip,expires_at)
-		values($1,$2,$3,$4,$5) returning id`, email, purpose, codeHash, normalizeIPAddress(ip), expiresAt).Scan(&codeID)
+	err := s.db.QueryRow(ctx, `insert into email_verification_codes(email,purpose,code_hash,request_ip,expires_at,delivery)
+		values($1,$2,$3,$4,$5,'pending') returning id`, normalizeEmail(email), purpose, codeHash, normalizeIPAddress(ip), expiresAt).Scan(&codeID)
 	return codeID, err
 }

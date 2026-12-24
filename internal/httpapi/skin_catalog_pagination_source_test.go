@@ -14,7 +14,7 @@ func TestPublicSkinCatalogUsesBoundedProjectionCursorPage(t *testing.T) {
 	}
 	source := string(sourceBytes)
 	_, tail, foundStart := strings.Cut(source, "func (s *Server) listPublicSkins")
-	body, _, foundEnd := strings.Cut(tail, "func (s *Server) createSkin")
+	body, _, foundEnd := strings.Cut(tail, "\n}")
 	if !foundStart || !foundEnd {
 		t.Fatal("public skin handler bounds missing")
 	}

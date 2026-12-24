@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -20,7 +22,7 @@ type stagedFileLogShare struct {
 // Every existing per-file bound is retained. Stage only already-redacted text
 // privately, so ten accepted ZIPs do not multiply the live in-memory payload.
 // Provider reads/redaction finish before the single business transaction begins.
-func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, expiresAt time.Time) ([]map[string]any, error) {
+func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, expiresAt time.Time, preview ...bool) ([]map[string]any, error) {
 	owner := currentClaims(r).Subject
 	items := make([]map[string]any, len(publicIDs))
 	prepared := make([]stagedFileLogShare, 0, len(publicIDs))
@@ -56,12 +58,55 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 			slog.Error("sanitized log stage cleanup failed")
 		}
 	}()
-	var budget logExpansionBudget
+	budget := logExpansionBudget{preview: len(preview) > 0 && preview[0]}
+	reader := s.batchLogReader()
+	unique := map[string]int{}
+	copyReceipts := func() []map[string]any {
+		for i, id := range publicIDs {
+			first := unique[strings.ToLower(strings.TrimSpace(id))]
+			if first != i {
+				items[i] = maps.Clone(items[first])
+				items[i]["fileId"] = id
+				items[i]["duplicateOf"] = first
+				if items[i]["status"] == "ready" {
+					items[i]["reused"] = true
+				}
+			}
+		}
+		return items
+	}
+
 	for index, publicID := range publicIDs {
+		key := strings.ToLower(strings.TrimSpace(publicID))
+		if _, ok := unique[key]; ok {
+			continue
+		}
+		unique[key] = index
 		items[index] = map[string]any{"fileId": publicID, "status": "failed"}
-		p, err := budget.prepareFileLogShare(r.Context(), s.db, s.readLogOSSObject, owner, publicID, nil)
+		p, err := budget.prepareFileLogShare(r.Context(), s.db, reader, owner, publicID, nil)
 		if err != nil {
 			items[index]["error"] = err.Error()
+			continue
+		}
+		if budget.preview {
+			if p.AlreadyReady {
+				share, readErr := readyLogShareForSource(r.Context(), s.db, owner, p.FileID, nil)
+				if readErr != nil {
+					items[index]["error"] = "分享状态已变化"
+					continue
+				}
+				meta, _, readErr := s.loadLogShareMetadata(r.Context(), share.response["publicCode"].(string), currentClaims(r))
+				if readErr != nil {
+					items[index]["error"] = "分享状态已变化"
+					continue
+				}
+				items[index] = share.response
+				items[index]["metadata"] = meta
+				items[index]["preview"] = true
+			} else {
+				items[index] = logMetadataPreview(p.Name, p.Name, p.Counts, p.Entries, p.Skipped)
+			}
+			items[index]["fileId"] = publicID
 			continue
 		}
 		staged := stagedFileLogShare{preparedFileLogShare: p, Index: index, PublicFileID: publicID}
@@ -111,11 +156,21 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 	}
 	if len(prepared) == 0 {
 		skipRequestActivity(r)
-		return items, nil
+		return copyReceipts(), nil
 	}
 	// All batches acquire source/unique-share locks in the same order, independent
 	// of input order. Result slots retain the caller's original order and aliases.
 	sort.SliceStable(prepared, func(i, j int) bool { return prepared[i].FileID < prepared[j].FileID })
+	// Size is bounded across the batch, and no filesystem reads occur after Begin.
+	for i := range prepared {
+		p := &prepared[i]
+		loaded, err := p.loadEntries(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		p.Entries = loaded
+		p.TextPaths = nil
+	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		return nil, err
@@ -146,5 +201,5 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 	if err = tx.Commit(r.Context()); err != nil {
 		return nil, err
 	}
-	return items, nil
+	return copyReceipts(), nil
 }

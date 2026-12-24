@@ -43,15 +43,30 @@ func resolveTransferRecipient(ctx context.Context, tx pgx.Tx, value string) (int
 // Acquire wallet locks in user ID order and return balances in caller order.
 func lockCurrencyBalancesTx(ctx context.Context, tx pgx.Tx, currencyID, senderID, recipientID int64) (int64, int64, error) {
 	first, second := min(senderID, recipientID), max(senderID, recipientID)
-	firstBalance, err := lockCurrencyBalanceTx(ctx, tx, first, currencyID)
+	if _, err := tx.Exec(ctx, `insert into user_currency_balances(user_id,currency_id,balance)
+ values($1,$3,0),($2,$3,0) on conflict do nothing`, first, second, currencyID); err != nil {
+		return 0, 0, err
+	}
+	rows, err := tx.Query(ctx, `select user_id,balance from user_currency_balances where currency_id=$1 and user_id in ($2,$3) order by user_id for update`, currencyID, first, second)
 	if err != nil {
 		return 0, 0, err
 	}
-	secondBalance, err := lockCurrencyBalanceTx(ctx, tx, second, currencyID)
-	if senderID == first {
-		return firstBalance, secondBalance, err
+	defer rows.Close()
+	balances := map[int64]int64{}
+	for rows.Next() {
+		var id, balance int64
+		if err = rows.Scan(&id, &balance); err != nil {
+			return 0, 0, err
+		}
+		balances[id] = balance
 	}
-	return secondBalance, firstBalance, err
+	if err = rows.Err(); err != nil {
+		return 0, 0, err
+	}
+	if len(balances) != 2 {
+		return 0, 0, pgx.ErrNoRows
+	}
+	return balances[senderID], balances[recipientID], nil
 }
 
 func lockCurrencyBalanceTx(ctx context.Context, tx pgx.Tx, userID, currencyID int64) (int64, error) {

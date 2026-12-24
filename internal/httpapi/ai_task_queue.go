@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -30,9 +31,16 @@ var errAIExecutionPolicy = errors.New("AI task requester or translation source i
 
 func claimAITaskExecution(ctx context.Context, db databaseQuery, taskID int64) (aiTaskExecution, error) {
 	run := aiTaskExecution{ID: taskID}
-	err := db.QueryRow(ctx, `update ai_tasks
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	err := db.QueryRow(ctx, `with claimed as (update ai_tasks
 		set status='running',started_at=clock_timestamp(),finished_at=null,error='',updated_at=now()
-		where id=$1 and status in ('queued','retrying') returning started_at`, taskID).Scan(&run.Started)
+		where id=$1 and status in ('queued','retrying') returning id,started_at), recorded as(
+ insert into ai_task_logs(task_id,level,event,message) select id,'info','task_started','AI task claimed' from claimed)
+ select started_at from claimed`, taskID).Scan(&run.Started)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		countAIAuditFailure("task_started")
+	}
 	return run, err
 }
 
@@ -47,7 +55,7 @@ func authorizeAITaskExecutionTx(ctx context.Context, tx pgx.Tx) (security.Claims
 	var started *time.Time
 	var status, taskType string
 	var reserved int64
-	if err := tx.QueryRow(ctx, `select status,started_at,task_type,quota_reserved_tokens,coalesce(created_by,0)
+	if err := tx.QueryRow(ctx, `select status,started_at,task_type,case when quota_channel='user' then greatest(quota_reserved_tokens,1) else 0 end,coalesce(created_by,0)
 		from ai_tasks where id=$1 for update`, run.ID).Scan(&status, &started, &taskType, &reserved, &actor.Subject); err != nil {
 		return actor, err
 	}
@@ -103,6 +111,9 @@ func authorizeAIRequesterTx(ctx context.Context, tx pgx.Tx, actorID int64, taskT
 }
 
 func enqueueAITaskTx(ctx context.Context, tx pgx.Tx, eventType string, taskID int64, taskUID, taskType, traceID string) error {
+	if err := recordAITaskTx(ctx, tx, taskID, "info", "task_queued", "AI task queued in reliable outbox", aiTaskMessage{TaskID: taskID, TaskUID: taskUID, TaskType: taskType}); err != nil {
+		return err
+	}
 	_, err := queue.EnqueueTx(ctx, tx, "ai", eventType, "ai_task", taskUID, traceID, aiTaskMessage{
 		TaskID: taskID, TaskUID: taskUID, TaskType: taskType,
 	})
@@ -148,12 +159,15 @@ func recoverAITaskOutboxTx(ctx context.Context, tx pgx.Tx, staleAfter time.Durat
 	rows.Close()
 	for _, task := range tasks {
 		if task.Status == "running" {
-			tag, closeErr := tx.Exec(ctx, `update ai_tasks set status='failed',error='provider outcome unknown; explicit retry required',finished_at=now(),updated_at=now()
-				where id=$1 and (input_tokens+output_tokens>0 or exists(select 1 from ai_task_logs where event=$2 and payload->>'taskId'=$1::bigint::text))`, task.ID, aiRequestBudgetEvent)
+			tag, closeErr := tx.Exec(ctx, `update ai_tasks set status='failed',error='interrupted provider request; explicit retry required',finished_at=now(),updated_at=now(),quota_reserved_tokens=`+aiTerminalReservationSQL+`
+				where id=$1 and (input_tokens+output_tokens>0 or exists(select 1 from ai_task_logs where request_task_id=$1))`, task.ID)
 			if closeErr != nil {
 				return 0, closeErr
 			}
 			if tag.RowsAffected() == 1 {
+				if err = recordAITaskTx(ctx, tx, task.ID, "warn", "task_failed", "interrupted provider request", nil); err != nil {
+					return 0, err
+				}
 				continue
 			}
 			if _, err = tx.Exec(ctx, `update ai_tasks set status='retrying',started_at=null,finished_at=null,
@@ -166,4 +180,59 @@ func recoverAITaskOutboxTx(ctx context.Context, tx pgx.Tx, staleAfter time.Durat
 		}
 	}
 	return len(tasks), nil
+}
+
+// A claimed request cannot be inferred from the error class. No durable
+// admission means no send. Absent metering after admission remains reserved.
+const aiTerminalReservationSQL = `case when input_tokens+output_tokens>0 or not exists(
+ select from ai_task_logs where request_task_id=ai_tasks.id) then 0 else quota_reserved_tokens end`
+
+// The event names are internal constants. Keep the failure metric bounded.
+var aiAuditFailures = map[string]*atomic.Uint64{
+	"task_started": {}, "task_queued": {}, "task_failed": {}, "task_completed": {}, "provider_request_usage": {}, "other": {},
+}
+
+func countAIAuditFailure(event string) {
+	counter := aiAuditFailures[event]
+	if counter == nil {
+		counter = aiAuditFailures["other"]
+	}
+	counter.Add(1)
+}
+func aiAuditFailureCounts() map[string]uint64 {
+	out := make(map[string]uint64, len(aiAuditFailures))
+	for k, v := range aiAuditFailures {
+		out[k] = v.Load()
+	}
+	return out
+}
+
+func recordAITaskTx(ctx context.Context, tx pgx.Tx, id int64, level, event, message string, data any) error {
+	c, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if data == nil {
+		data = map[string]any{}
+	}
+	_, err := tx.Exec(c, `insert into ai_task_logs(task_id,level,event,message,payload)values($1,$2,$3,$4,$5)`, id, level, event, message, data)
+	if err != nil {
+		countAIAuditFailure(event)
+		logAITranslationFailure(event, fmt.Sprint(id), err)
+	}
+	return err
+}
+
+func (w *AIWorker) deferForCapacity(ctx context.Context, run aiTaskExecution, uid, kind string) error {
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return pgx.BeginFunc(c, w.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(c, `update ai_tasks set status='retrying',started_at=null,updated_at=now(),queued_at=now()
+ where id=$1 and started_at=$2 and status='running' and not exists(select from ai_task_logs where request_task_id=$1)`, run.ID, run.Started)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errAITaskExecutionLost
+		}
+		return enqueueAITaskTx(c, tx, "ai.task.capacity_deferred", run.ID, uid, kind, "")
+	})
 }

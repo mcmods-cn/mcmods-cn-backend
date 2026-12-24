@@ -24,7 +24,8 @@ func lockProjectAutomationRunTx(ctx context.Context, tx pgx.Tx, job projectAutom
 		select run.id,run.lease_expires_at from project_auto_update_runs run
 		join project_auto_update_settings setting on setting.id=run.setting_id
 		join project_external_sources source on source.project_route_id=setting.project_route_id and source.source_type=setting.source_type
-		where run.id=$1 and run.status='running' and run.lease_owner=$2
+		where run.source_id=source.id and run.binding_generation=source.binding_generation and run.execution_generation=setting.execution_generation
+        and (run.trigger_kind='manual' or setting.enabled) and run.id=$1 and run.status='running' and run.lease_owner=$2
 		and setting.id=$3 and setting.project_route_id=$4 and setting.update_kind=$5 and setting.source_type=$6
 		and source.external_project_id=$7 and setting.license_override=$8
 		and setting.license_override_reason=$9 and setting.license_override_source=$10
@@ -133,7 +134,7 @@ func (worker *ProjectAutomationWorker) startLeaseHeartbeat(parent context.Contex
 				renew, stop := context.WithTimeout(ctx, ttl/3)
 				tag, err := worker.mutateProjectAutomationRun(renew, job, `update project_auto_update_runs run
 					set lease_expires_at=clock_timestamp()+$2::interval from project_auto_update_settings setting
-					where run.id=$1 and setting.id=run.setting_id and setting.updated_at=run.leased_configured_at`, job.RunID, pgInterval(ttl))
+					where run.id=$1 and setting.id=run.setting_id and setting.execution_generation=run.execution_generation`, job.RunID, pgInterval(ttl))
 				stop()
 				if err == nil && tag.RowsAffected() != 1 {
 					err = errProjectAutomationLeaseLost

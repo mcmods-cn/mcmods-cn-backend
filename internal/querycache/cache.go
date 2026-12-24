@@ -1,10 +1,12 @@
 package querycache
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"sort"
 	"strconv"
@@ -21,6 +23,8 @@ import (
 
 const (
 	maxLocalEntries          = 512
+	maxLocalValueBytes       = 256 << 10
+	maxLocalBytes            = 8 << 20
 	maxLocalClaims           = 4096
 	maxLocalLimits           = 8192
 	maxLocalPresenceEntries  = 4096
@@ -66,28 +70,34 @@ type chatPresenceEntry struct {
 }
 
 type Metrics struct {
-	Requests            uint64        `json:"requests"`
-	Hits                uint64        `json:"hits"`
-	Misses              uint64        `json:"misses"`
-	RedisHits           uint64        `json:"redisHits"`
-	RedisMisses         uint64        `json:"redisMisses"`
-	CacheHitRate        float64       `json:"cacheHitRate"`
-	RedisHitRate        float64       `json:"redisHitRate"`
-	Errors              uint64        `json:"errors"`
-	Timeouts            uint64        `json:"timeouts"`
-	LocalFallbacks      uint64        `json:"localFallbacks"`
-	PostgresLoads       uint64        `json:"postgresLoads"`
-	RateLimitFalls      uint64        `json:"rateLimitFallbacks"`
-	RateLimitFailClosed uint64        `json:"rateLimitFailClosed"`
-	PresenceWrites      uint64        `json:"presenceWrites"`
-	UnreadRebuilds      uint64        `json:"unreadRebuilds"`
-	UnreadCalibrations  uint64        `json:"unreadCalibrations"`
-	UnreadDrifts        uint64        `json:"unreadDrifts"`
-	AverageLatency      time.Duration `json:"averageLatency"`
-	P95Latency          time.Duration `json:"p95Latency"`
+	QueryCircuitOpens          uint64        `json:"queryCircuitOpens"`
+	QueryCircuitCloses         uint64        `json:"queryCircuitCloses"`
+	FillWaitHits               uint64        `json:"fillWaitHits"`
+	FillContendedLoads         uint64        `json:"fillContendedLoads"`
+	UnreadInvalidationFailures uint64        `json:"unreadInvalidationFailures"`
+	Requests                   uint64        `json:"requests"`
+	Hits                       uint64        `json:"hits"`
+	Misses                     uint64        `json:"misses"`
+	RedisHits                  uint64        `json:"redisHits"`
+	RedisMisses                uint64        `json:"redisMisses"`
+	CacheHitRate               float64       `json:"cacheHitRate"`
+	RedisHitRate               float64       `json:"redisHitRate"`
+	Errors                     uint64        `json:"errors"`
+	Timeouts                   uint64        `json:"timeouts"`
+	LocalFallbacks             uint64        `json:"localFallbacks"`
+	PostgresLoads              uint64        `json:"postgresLoads"`
+	RateLimitFalls             uint64        `json:"rateLimitFallbacks"`
+	RateLimitFailClosed        uint64        `json:"rateLimitFailClosed"`
+	PresenceWrites             uint64        `json:"presenceWrites"`
+	UnreadRebuilds             uint64        `json:"unreadRebuilds"`
+	UnreadCalibrations         uint64        `json:"unreadCalibrations"`
+	UnreadDrifts               uint64        `json:"unreadDrifts"`
+	AverageLatency             time.Duration `json:"averageLatency"`
+	P95Latency                 time.Duration `json:"p95Latency"`
 }
 
 type metricCounters struct {
+	opens, closes, waitHits, contended, unreadFailures               atomic.Uint64
 	requests, hits, misses, errors, timeouts                         atomic.Uint64
 	redisHits, redisMisses                                           atomic.Uint64
 	localFallbacks, postgresLoads, rateLimitFallbacks                atomic.Uint64
@@ -97,33 +107,49 @@ type metricCounters struct {
 }
 
 type Cache struct {
-	redis              redis.UniversalClient
-	loads              chan struct{}
-	queryRetryAt       atomic.Int64
-	unreadGroup        singleflight.Group
-	cfg                config.RedisConfig
-	prefix             string
-	ttl                time.Duration
-	mu                 sync.Mutex
-	local              map[string]localEntry
-	presence           map[string]time.Time
-	userPresence       map[int64]map[string]time.Time
-	chatPresence       map[int64]chatPresenceEntry
-	unread             map[int64]unreadEntry
-	unreadEpoch        int64
-	unreadSampleCursor int64
-	unreadLoadID       uint64
-	claims             map[string]time.Time
-	claimOwners        map[string]string
-	limitMu            sync.Mutex
-	limits             map[string]*localLimit
-	limitExpirations   localLimitHeap
-	realtimeLeases     map[string]localRealtimeLease
-	group              singleflight.Group
-	metrics            metricCounters
-	latencyMu          sync.Mutex
-	latencies          []time.Duration
-	latencyIndex       int
+	redis                     redis.UniversalClient
+	loads                     chan struct{}
+	circuitMu                 sync.Mutex
+	queryRetryAt              time.Time
+	failures                  int
+	probe                     bool
+	cacheMu                   sync.Mutex
+	revision                  uint64
+	localBytes                int
+	samples                   map[string]time.Time
+	unmirroredUntil           time.Time
+	presenceMu                sync.Mutex
+	visitors, sessions, chats presenceIndex
+	repairMu                  sync.Mutex
+	dirty                     map[int64]uint64
+	sequence                  uint64
+	repairing, closed         bool
+	stopRepair                chan struct{}
+	repairs                   sync.WaitGroup
+	unreadGroup               singleflight.Group
+	cfg                       config.RedisConfig
+	prefix                    string
+	ttl                       time.Duration
+	mu                        sync.Mutex
+	local                     map[string]localEntry
+	presence                  map[string]time.Time
+	userPresence              map[int64]map[string]time.Time
+	chatPresence              map[int64]chatPresenceEntry
+	unread                    map[int64]unreadEntry
+	unreadEpoch               int64
+	unreadSampleCursor        int64
+	unreadLoadID              uint64
+	claims                    map[string]time.Time
+	claimOwners               map[string]string
+	limitMu                   sync.Mutex
+	limits                    map[string]*localLimit
+	limitExpirations          localLimitHeap
+	realtimeLeases            map[string]localRealtimeLease
+	group                     singleflight.Group
+	metrics                   metricCounters
+	latencyMu                 sync.Mutex
+	latencies                 []time.Duration
+	latencyIndex              int
 }
 
 func UserPermissionVersionKey(userID int64) string {
@@ -151,7 +177,7 @@ func NewChecked(cfg config.RedisConfig) (*Cache, error) {
 		namespace = "development"
 	}
 	cache := &Cache{
-		loads: make(chan struct{}, cfg.LoadConcurrency), cfg: cfg, prefix: basePrefix + ":" + namespace + ":", ttl: cfg.TTL,
+		samples: make(map[string]time.Time), dirty: make(map[int64]uint64), stopRepair: make(chan struct{}), loads: make(chan struct{}, cfg.LoadConcurrency), cfg: cfg, prefix: basePrefix + ":" + namespace + ":", ttl: cfg.TTL,
 		local: make(map[string]localEntry), presence: make(map[string]time.Time), userPresence: make(map[int64]map[string]time.Time),
 		chatPresence: make(map[int64]chatPresenceEntry), unread: make(map[int64]unreadEntry), claims: make(map[string]time.Time),
 		claimOwners: make(map[string]string),
@@ -162,9 +188,11 @@ func NewChecked(cfg config.RedisConfig) (*Cache, error) {
 	}
 	if cfg.Enabled {
 		if cfg.Mode == "cluster" {
-			// Deliberately one slot per data domain. Every Lua key, WATCH and
-			// batched DEL shares this tag, even when a suffix contains braces.
-			cache.prefix = "{" + basePrefix + ":" + namespace + "}:"
+			// Version the cluster layout. Only the atomic families share a tag.
+			if strings.ContainsAny(cache.prefix, "{}") {
+				return nil, errors.New("Redis cluster prefix and namespace must not contain hash tags")
+			}
+			cache.prefix += "v2:"
 		}
 		client, err := redisClient(cfg)
 		if err != nil {
@@ -188,6 +216,13 @@ func (c *Cache) Close() error {
 	if c == nil || c.redis == nil {
 		return nil
 	}
+	c.repairMu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.stopRepair)
+	}
+	c.repairMu.Unlock()
+	c.repairs.Wait()
 	return c.redis.Close()
 }
 
@@ -207,6 +242,7 @@ func (c *Cache) Metrics() Metrics {
 	}
 	requests := c.metrics.requests.Load()
 	result := Metrics{
+		QueryCircuitOpens: c.metrics.opens.Load(), QueryCircuitCloses: c.metrics.closes.Load(), FillWaitHits: c.metrics.waitHits.Load(), FillContendedLoads: c.metrics.contended.Load(), UnreadInvalidationFailures: c.metrics.unreadFailures.Load(),
 		Requests: requests, Hits: c.metrics.hits.Load(), Misses: c.metrics.misses.Load(),
 		RedisHits: c.metrics.redisHits.Load(), RedisMisses: c.metrics.redisMisses.Load(),
 		Errors: c.metrics.errors.Load(), Timeouts: c.metrics.timeouts.Load(),
@@ -264,10 +300,23 @@ func (c *Cache) recordRedisResult(started time.Time, err error) {
 
 func (c *Cache) redisKey(key string) (string, bool) {
 	key = strings.TrimSpace(key)
-	if key == "" || len(key) > 512 {
+	if key == "" || len(key) > 512 || strings.ContainsRune(key, 0) {
 		return "", false
 	}
+	if c.cfg.Mode == "cluster" {
+		family, _, _ := strings.Cut(key, ":")
+		switch family {
+		case "unread", "realtime", "presence":
+			return c.prefix + "{" + family + "}:" + key, true
+		default:
+			return c.bucketKey(key, key), true
+		}
+	}
 	return c.prefix + key, true
+}
+
+func (c *Cache) bucketKey(key, identity string) string {
+	return fmt.Sprintf("%s{%04x}:%s", c.prefix, crc32.ChecksumIEEE([]byte(c.prefix+identity))%4096, key)
 }
 
 // ConsumeRateLimit atomically consumes one slot from a bounded fixed window.
@@ -284,29 +333,70 @@ func (c *Cache) ConsumeRateLimit(ctx context.Context, key string, limit int, win
 // single-replica deployments when shared Redis state is unavailable. A cache
 // configured with RateLimitFailClosed never enters that local branch.
 func (c *Cache) ConsumeRateLimitPolicy(ctx context.Context, key string, redisLimit, localFallbackLimit int, window time.Duration) RateLimitResult {
-	return c.ConsumeRateLimitPolicyWithKeys(ctx, QuotaKey{Current: key}, redisLimit, localFallbackLimit, window)
+	return c.ConsumeRateLimitPolicyWithKeys(ctx, QuotaKey{Current: key}.WithBucket(key), redisLimit, localFallbackLimit, window)
 }
 
 // ConsumeRateLimitPolicyWithKeys reads both active windows atomically during
 // rotation. Switching the signing key cannot replenish the remaining quota.
 func (c *Cache) ConsumeRateLimitPolicyWithKeys(ctx context.Context, key QuotaKey, redisLimit, localFallbackLimit int, window time.Duration) RateLimitResult {
-	if c == nil || key.Current == "" {
-		return unavailableRateLimit(window)
-	}
-	if redisLimit <= 0 || window <= 0 {
-		return RateLimitResult{Allowed: true, Remaining: max(redisLimit-1, 0), Backend: "disabled"}
-	}
-	var localResult RateLimitResult
-	if !c.cfg.RateLimitFailClosed {
-		if localFallbackLimit <= 0 || localFallbackLimit > redisLimit {
-			localFallbackLimit = redisLimit
+	return c.ConsumeRateWindows(ctx, []RateWindow{{key, redisLimit, localFallbackLimit, window}})[0]
+}
+
+type RateWindow struct {
+	Key               QuotaKey
+	Limit, LocalLimit int
+	Window            time.Duration
+}
+
+// Charge every applicable dimension for each attempt, even on rejection.
+// Redis Cluster pipelines group commands by node. Each command keeps the
+// rotation pair atomic and uses the same slot validation as a single check.
+func (c *Cache) ConsumeRateWindows(ctx context.Context, checks []RateWindow) []RateLimitResult {
+	results := make([]RateLimitResult, len(checks))
+	for offset := 0; offset < len(checks); offset += 16 {
+		batch := checks[offset:min(offset+16, len(checks))]
+		var pipe redis.Pipeliner
+		if c != nil && c.redis != nil {
+			pipe = c.redis.Pipeline()
 		}
-		// A Redis outage must not reset attempts already seen on this replica.
-		localResult = c.consumeLocalRateLimitWithKeys(key, localFallbackLimit, window)
-	}
-	if redisKeys, valid := c.quotaRedisKeys("limit:", key); c.redis != nil && valid {
+		var commands [16]*redis.Cmd
 		started := time.Now()
-		result, err := c.redis.Eval(ctx, rateLimitWindow+"return {count,ttl}", redisKeys, max(1, window.Milliseconds())).Int64Slice()
+		for i, check := range batch {
+			key, window, limit := check.Key, check.Window, check.Limit
+			if c == nil || key.Current == "" {
+				results[offset+i] = unavailableRateLimit(window)
+				continue
+			}
+			if limit <= 0 || window <= 0 {
+				results[offset+i] = RateLimitResult{Allowed: true, Remaining: max(limit-1, 0), Backend: "disabled"}
+				continue
+			}
+			if !c.cfg.RateLimitFailClosed {
+				local := check.LocalLimit
+				if local <= 0 || local > limit {
+					local = limit
+				}
+				results[offset+i] = c.consumeLocalRateLimitWithKeys(key, local, window)
+			}
+			if keys, valid := c.quotaRedisKeys("limit:", key); pipe != nil && valid {
+				commands[i] = pipe.Eval(ctx, rateLimitWindow+"return {count,ttl}", keys, max(1, window.Milliseconds()))
+			}
+		}
+		if pipe != nil {
+			_, _ = pipe.Exec(ctx)
+		}
+		for i, check := range batch {
+			if c != nil && check.Key.Current != "" && check.Limit > 0 && check.Window > 0 {
+				results[offset+i] = c.windowResult(commands[i], started, check.Limit, check.Window, results[offset+i])
+			}
+		}
+	}
+	return results
+}
+
+func (c *Cache) windowResult(cmd *redis.Cmd, started time.Time, redisLimit int, window time.Duration, localResult RateLimitResult) RateLimitResult {
+	if cmd != nil {
+		result, err := cmd.Int64Slice()
 		// A missing expiry or corrupt counter cannot establish a known quota.
 		if err == nil && (len(result) != 2 || result[0] < 1 || result[1] < 0 || result[1] > maxRateLimitMillis) {
 			err = errors.New("invalid Redis rate limit window")
@@ -358,35 +448,46 @@ func (c *Cache) ClaimThrottle(ctx context.Context, key string, window time.Durat
 	c.metrics.localFallbacks.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if expiresAt, exists := c.claims[key]; exists && now.Before(expiresAt) {
+	if expiresAt, exists := c.samples[key]; exists && now.Before(expiresAt) {
 		return false
 	}
-	c.pruneClaimsLocked(now)
-	if len(c.claims) >= maxLocalClaims {
-		for existingKey := range c.claims {
-			delete(c.claims, existingKey)
-			delete(c.claimOwners, existingKey)
+	c.pruneSamplesLocked(now)
+	if len(c.samples) >= maxLocalClaims {
+		for existingKey := range c.samples {
+			delete(c.samples, existingKey)
+
 			break
 		}
 	}
-	c.claims[key] = now.Add(window)
-	delete(c.claimOwners, key)
+	c.samples[key] = now.Add(window)
+
 	return true
 }
 
 func (c *Cache) recordLocalClaim(key string, expiresAt, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pruneClaimsLocked(now)
-	if len(c.claims) >= maxLocalClaims {
-		for existingKey := range c.claims {
-			delete(c.claims, existingKey)
-			delete(c.claimOwners, existingKey)
+	c.pruneSamplesLocked(now)
+	if len(c.samples) >= maxLocalClaims {
+		for existingKey := range c.samples {
+			delete(c.samples, existingKey)
+
 			break
 		}
 	}
-	c.claims[key] = expiresAt
-	delete(c.claimOwners, key)
+	c.samples[key] = expiresAt
+
+}
+
+func (c *Cache) pruneSamplesLocked(now time.Time) {
+	if len(c.samples) < maxLocalClaims {
+		return
+	}
+	for k, t := range c.samples {
+		if !now.Before(t) {
+			delete(c.samples, k)
+		}
+	}
 }
 
 func (c *Cache) pruneClaimsLocked(now time.Time) {
@@ -515,6 +616,7 @@ return 1
 	defer lease.cache.mu.Unlock()
 	existing, ok := lease.cache.realtimeLeases[lease.id]
 	if !ok || !now.Before(existing.expiresAt) {
+		lease.released.Store(true)
 		delete(lease.cache.realtimeLeases, lease.id)
 		return false
 	}
@@ -524,7 +626,7 @@ return 1
 }
 
 func (lease *RealtimeLease) Release(ctx context.Context) {
-	if lease == nil || lease.cache == nil || !lease.released.CompareAndSwap(false, true) {
+	if lease == nil || lease.cache == nil || lease.released.Load() {
 		return
 	}
 	if lease.shared && lease.cache.redis != nil {
@@ -532,25 +634,29 @@ func (lease *RealtimeLease) Release(ctx context.Context) {
 		userKey, userOK := lease.cache.redisKey("realtime:leases:user:" + strconv.FormatInt(lease.userID, 10))
 		sessionKey, sessionOK := lease.cache.redisKey("realtime:leases:session:" + lease.sessionID)
 		if allOK && userOK && sessionOK {
-			if ctx == nil || ctx.Err() != nil {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(context.Background(), time.Second)
-				defer cancel()
+			// Validate all types before the first mutation (Lua has no rollback).
+			const release = `for _,k in ipairs(KEYS) do redis.call('ZSCORE',k,ARGV[1]) end
+ for _,k in ipairs(KEYS) do redis.call('ZREM',k,ARGV[1]) end
+ return 1`
+			work, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			for range 2 {
+				started := time.Now()
+				err := lease.cache.redis.Eval(work, release, []string{allKey, userKey, sessionKey}, lease.id).Err()
+				lease.cache.recordRedisResult(started, err)
+				if err == nil {
+					lease.released.Store(true)
+					break
+				}
+				if work.Err() != nil {
+					break
+				}
 			}
-			started := time.Now()
-			err := lease.cache.redis.ZRem(ctx, allKey, lease.id).Err()
-			if err == nil {
-				_, err = lease.cache.redis.Pipelined(ctx, func(pipeline redis.Pipeliner) error {
-					pipeline.ZRem(ctx, userKey, lease.id)
-					pipeline.ZRem(ctx, sessionKey, lease.id)
-					return nil
-				})
-			}
-			lease.cache.recordRedisResult(started, err)
 		}
 		return
 	}
 	lease.cache.mu.Lock()
+	lease.released.Store(true)
 	delete(lease.cache.realtimeLeases, lease.id)
 	lease.cache.mu.Unlock()
 }
@@ -570,24 +676,14 @@ func (c *Cache) TouchPresence(ctx context.Context, visitor string, now time.Time
 	if c == nil || visitor == "" {
 		return
 	}
-	c.mu.Lock()
-	c.prunePresenceLocked(now.Add(-5 * time.Minute))
-	if _, exists := c.presence[visitor]; !exists && len(c.presence) >= maxLocalPresenceEntries {
-		oldestKey := ""
-		var oldest time.Time
-		for key, seenAt := range c.presence {
-			if oldestKey == "" || seenAt.Before(oldest) {
-				oldestKey, oldest = key, seenAt
-			}
-		}
-		delete(c.presence, oldestKey)
-	}
+	c.presenceMu.Lock()
+	c.visitors.touch(presenceKey{token: visitor}, now, now.Add(-5*time.Minute), c.dropVisitor)
 	c.presence[visitor] = now
-	c.mu.Unlock()
+	c.presenceMu.Unlock()
 	if c.redis == nil {
 		return
 	}
-	key := c.prefix + "presence:online"
+	key, _ := c.redisKey("presence:online")
 	started := time.Now()
 	err := c.redis.Eval(ctx, `
 redis.call('ZADD',KEYS[1],ARGV[1],ARGV[2])
@@ -611,7 +707,7 @@ func (c *Cache) OnlinePresenceCount(ctx context.Context, now time.Time) int64 {
 	}
 	cutoff := now.Add(-5 * time.Minute)
 	if c.redis != nil {
-		key := c.prefix + "presence:online"
+		key, _ := c.redisKey("presence:online")
 		pipeline := c.redis.Pipeline()
 		pipeline.ZRemRangeByScore(ctx, key, "-inf", formatUnix(cutoff.Unix()))
 		count := pipeline.ZCount(ctx, key, formatUnix(cutoff.Unix()), "+inf")
@@ -619,18 +715,10 @@ func (c *Cache) OnlinePresenceCount(ctx context.Context, now time.Time) int64 {
 			return count.Val()
 		}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.prunePresenceLocked(cutoff)
+	c.presenceMu.Lock()
+	defer c.presenceMu.Unlock()
+	c.visitors.prune(cutoff, maxLocalPresenceEntries, c.dropVisitor)
 	return int64(len(c.presence))
-}
-
-func (c *Cache) prunePresenceLocked(cutoff time.Time) {
-	for visitor, seenAt := range c.presence {
-		if seenAt.Before(cutoff) {
-			delete(c.presence, visitor)
-		}
-	}
 }
 
 func formatUnix(value int64) string {
@@ -654,29 +742,40 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 	if ttl <= 0 {
 		ttl = c.ttl
 	}
-	if value, ok := c.getLocal(key); ok {
-		c.metrics.hits.Add(1)
-		return value, nil
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
+	// Shared mutable keys must be validated at the shared store on every
+	// lookup. A replica-local TTL cannot establish absence of a peer delete.
+	if c.redis == nil {
+		if value, ok := c.getLocal(key); ok {
+			c.metrics.hits.Add(1)
+			return value, nil
+		}
+	}
+	c.cacheMu.Lock()
+	revision := c.revision
+	c.cacheMu.Unlock()
 	ttl = jitterTTL(ttl)
 	type lookupOnly []byte
 	ranLoader := false
-	loaded, err, _ := c.group.Do(key, func() (any, error) {
+	flight := strconv.FormatUint(revision, 10) + ":" + key
+	loaded, err := coalesce(ctx, &c.group, flight, func(ctx context.Context) (any, error) {
 		ranLoader = true
-		if value, ok := c.getLocal(key); ok {
-			return value, nil
-		}
-		if redisKey, valid := c.redisKey(key); c.canQueryRedis() && valid {
-			value, ok, lease := c.sharedFill(ctx, redisKey, ttl)
-			if ok {
-				c.metrics.hits.Add(1)
-				if lease > 0 {
-					c.setLocalTTL(key, value, lease)
-				}
+		var reservation *fillReservation
+		if c.redis == nil {
+			if value, ok := c.getLocal(key); ok {
 				return value, nil
 			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		} else if k, valid := c.redisKey(key); valid && c.canQueryRedis() {
+			value, hit, r := c.sharedFill(ctx, k)
+			if hit {
+				c.metrics.hits.Add(1)
+				return value, nil
+			}
+			reservation = r
+			if r != nil {
+				defer r.release()
 			}
 		}
 		c.metrics.misses.Add(1)
@@ -685,40 +784,44 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 		}
 		defer c.releaseLoad()
 		c.metrics.postgresLoads.Add(1)
-		value, cacheable, loadErr := loader(ctx)
-		if loadErr != nil {
-			return nil, loadErr
+		value, cacheable, err := loader(ctx)
+		if err != nil {
+			return nil, err
 		}
 		if !cacheable {
 			return lookupOnly(value), nil
 		}
-		c.setLocalTTL(key, value, ttl)
-		if redisKey, valid := c.redisKey(key); c.canQueryRedis() && valid {
-			started := time.Now()
-			setErr := c.redis.Set(ctx, redisKey, value, ttl).Err()
-			c.recordRedisResult(started, setErr)
-			c.pauseQueries(setErr)
+		if c.redis == nil {
+			if !c.storeLocal(key, value, ttl, revision, true) {
+				return lookupOnly(value), nil
+			}
+		} else if reservation != nil && !reservation.commit(ctx, value, ttl) {
+			return lookupOnly(value), nil
 		}
 		return value, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if one, ok := loaded.(lookupOnly); ok {
-		if ranLoader {
-			return one, nil
-		}
-		// A result valid only for its originating request may have expired while
-		// this caller waited. Obtain a fresh answer outside that singleflight.
-		c.metrics.postgresLoads.Add(1)
-		if err := c.acquireLoad(ctx); err != nil {
-			return nil, err
-		}
-		defer c.releaseLoad()
-		fresh, _, loadErr := loader(ctx)
-		return fresh, loadErr
+	if _, private := loaded.(lookupOnly); private && ranLoader {
+		return []byte(loaded.(lookupOnly)), nil
 	}
-	return loaded.([]byte), nil
+	if value, ok := loaded.([]byte); ok {
+		if ranLoader || c.redis == nil {
+			return bytes.Clone(value), nil
+		}
+		// A late joiner may have arrived after a peer's invalidation.
+		if current, hit := c.Get(ctx, key); hit {
+			return current, nil
+		}
+	}
+	if err := c.acquireLoad(ctx); err != nil {
+		return nil, err
+	}
+	defer c.releaseLoad()
+	c.metrics.postgresLoads.Add(1)
+	fresh, _, err := loader(ctx)
+	return fresh, err
 }
 
 // PublishSecurityVersion updates the compatibility hint for a committed change.
@@ -760,10 +863,7 @@ func (c *Cache) SetShared(ctx context.Context, key string, value []byte, ttl tim
 	if !valid {
 		return false
 	}
-	started := time.Now()
-	err := c.redis.Set(ctx, redisKey, value, ttl).Err()
-	c.recordRedisResult(started, err)
-	return err == nil
+	return c.replaceShared(ctx, redisKey, value, ttl)
 }
 
 func (c *Cache) Get(ctx context.Context, key string) ([]byte, bool) {
@@ -781,7 +881,7 @@ func (c *Cache) get(ctx context.Context, key string, warmLocal bool) ([]byte, bo
 	if c == nil {
 		return nil, false
 	}
-	if value, ok := c.getLocal(key); ok {
+	if value, ok := c.getLocal(key); ok && (c.redis == nil || !warmLocal) {
 		c.metrics.hits.Add(1)
 		return value, true
 	}
@@ -805,9 +905,7 @@ func (c *Cache) get(ctx context.Context, key string, warmLocal bool) ([]byte, bo
 	}
 	c.metrics.redisHits.Add(1)
 	c.metrics.hits.Add(1)
-	if warmLocal {
-		c.setLocal(key, value)
-	}
+
 	return value, true
 }
 
@@ -824,14 +922,20 @@ func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 		c.metrics.localFallbacks.Add(1)
 		return false
 	}
-	started := time.Now()
-	err := c.redis.Set(ctx, redisKey, value, ttl).Err()
-	c.recordRedisResult(started, err)
-	return err == nil
+	return c.replaceShared(ctx, redisKey, value, ttl)
 }
 
 func (c *Cache) Delete(ctx context.Context, keys ...string) {
 	_ = c.DeleteShared(ctx, keys...)
+}
+
+// An explicit write supersedes any loader that observed an earlier miss.
+func (c *Cache) replaceShared(ctx context.Context, key string, value []byte, ttl time.Duration) bool {
+	started := time.Now()
+	err := c.redis.Eval(ctx, `redis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2])
+		return redis.call('DEL',KEYS[2])`, []string{key, fillKey(key)}, value, max(1, ttl.Milliseconds())).Err()
+	c.recordRedisResult(started, err)
+	return err == nil
 }
 
 // DeleteShared removes exact coordination keys from both the local map and
@@ -842,53 +946,88 @@ func (c *Cache) DeleteShared(ctx context.Context, keys ...string) error {
 	if c == nil || len(keys) == 0 {
 		return nil
 	}
-	c.mu.Lock()
-	for _, key := range keys {
-		delete(c.local, key)
+	c.cacheMu.Lock()
+	c.revision++
+	for _, k := range keys {
+		c.removeLocalLocked(k)
 	}
-	c.mu.Unlock()
+	c.cacheMu.Unlock()
 	if c.redis == nil {
 		return nil
 	}
-	redisKeys := make([]string, 0, len(keys))
+	var targets []string
 	for _, key := range keys {
-		if value, valid := c.redisKey(key); valid {
-			redisKeys = append(redisKeys, value)
-		} else {
+		k, valid := c.redisKey(key)
+		if !valid {
 			return fmt.Errorf("invalid shared cache key %q", key)
 		}
-	}
-	if len(redisKeys) == 0 {
-		return nil
+		targets = append(targets, k, fillKey(k))
 	}
 	started := time.Now()
-	err := c.redis.Del(ctx, redisKeys...).Err()
+	err := c.deleteGroups(ctx, targets)
 	c.recordRedisResult(started, err)
 	return err
 }
 
+func (c *Cache) deleteGroups(ctx context.Context, keys []string) error {
+	if c.cfg.Mode != "cluster" {
+		return c.redis.Del(ctx, keys...).Err()
+	}
+	groups := make(map[string][]string)
+	for _, key := range keys {
+		tag, _, _ := strings.Cut(key, "}")
+		groups[tag] = append(groups[tag], key)
+	}
+	pipe := c.redis.Pipeline()
+	for _, batch := range groups {
+		pipe.Del(ctx, batch...)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
 func (c *Cache) InvalidatePrefix(ctx context.Context, prefix string) {
-	c.mu.Lock()
+	c.cacheMu.Lock()
+	c.revision++
 	for key := range c.local {
 		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
-			delete(c.local, key)
+			c.removeLocalLocked(key)
 		}
 	}
-	c.mu.Unlock()
+	c.cacheMu.Unlock()
 	if c.redis == nil {
 		return
 	}
 	scan := func(ctx context.Context, node *redis.Client) error {
 		var cursor uint64
-		literal := c.prefix + prefix
+		literal := c.prefix
+		if c.cfg.Mode != "cluster" {
+			literal += prefix
+		}
 		pattern := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[").Replace(literal) + "*"
 		for {
 			keys, next, err := node.Scan(ctx, cursor, pattern, 100).Result()
 			if err != nil {
 				return err
 			}
+			if c.cfg.Mode == "cluster" {
+				matched := keys[:0]
+				for _, k := range keys {
+					_, logical, tagged := strings.Cut(strings.TrimPrefix(k, c.prefix), "}:")
+					if tagged && strings.HasPrefix(logical, prefix) || !tagged && strings.HasPrefix(strings.TrimPrefix(k, c.prefix), prefix) {
+						matched = append(matched, k)
+					}
+				}
+				keys = matched
+			}
 			if len(keys) > 0 {
-				if err = c.redis.Del(ctx, keys...).Err(); err != nil {
+				// A reservation may turn into a value between SCAN and DEL.
+				pairs := make([]string, 0, 2*len(keys))
+				for _, k := range keys {
+					k = strings.TrimSuffix(k, "\x00fill")
+					pairs = append(pairs, k, fillKey(k))
+				}
+				if err = c.deleteGroups(ctx, pairs); err != nil {
 					return err
 				}
 			}
@@ -909,37 +1048,53 @@ func (c *Cache) InvalidatePrefix(ctx context.Context, prefix string) {
 	c.recordRedisResult(started, err)
 }
 
-func (c *Cache) getLocal(key string) ([]byte, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.local[key]
-	if !ok || time.Now().After(entry.expiresAt) {
-		delete(c.local, key)
-		return nil, false
-	}
-	return append([]byte(nil), entry.value...), true
+func (c *Cache) removeLocalLocked(key string) {
+	c.localBytes -= len(c.local[key].value)
+	delete(c.local, key)
 }
 
-func (c *Cache) setLocal(key string, value []byte) {
-	c.setLocalTTL(key, value, c.ttl)
+func (c *Cache) getLocal(key string) ([]byte, bool) {
+	c.cacheMu.Lock()
+	entry, ok := c.local[key]
+	if ok && !time.Now().Before(entry.expiresAt) {
+		c.removeLocalLocked(key)
+		ok = false
+	}
+	c.cacheMu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(entry.value), true
 }
 
 func (c *Cache) setLocalTTL(key string, value []byte, ttl time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, exists := c.local[key]; !exists && len(c.local) >= maxLocalEntries {
-		now := time.Now()
-		for existingKey, entry := range c.local {
-			if now.After(entry.expiresAt) {
-				delete(c.local, existingKey)
-			}
-		}
-		if len(c.local) >= maxLocalEntries {
-			for existingKey := range c.local {
-				delete(c.local, existingKey)
-				break
-			}
+	c.storeLocal(key, value, ttl, 0, false)
+}
+
+func (c *Cache) storeLocal(key string, value []byte, ttl time.Duration, revision uint64, check bool) bool {
+	fits := len(value) <= maxLocalValueBytes && len(key) <= 512
+	if fits {
+		value = bytes.Clone(value)
+	}
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if !check && c.redis == nil {
+		c.revision++
+	}
+	if check && revision != c.revision {
+		return false
+	}
+	c.removeLocalLocked(key)
+	if !fits {
+		return true
+	}
+	for len(c.local) >= maxLocalEntries || c.localBytes+len(value) > maxLocalBytes {
+		for k := range c.local {
+			c.removeLocalLocked(k)
+			break
 		}
 	}
-	c.local[key] = localEntry{value: append([]byte(nil), value...), expiresAt: time.Now().Add(ttl)}
+	c.localBytes += len(value)
+	c.local[key] = localEntry{value: value, expiresAt: time.Now().Add(ttl)}
+	return true
 }

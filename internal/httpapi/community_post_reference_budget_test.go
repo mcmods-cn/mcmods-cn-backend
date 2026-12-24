@@ -85,7 +85,7 @@ func TestCommunityPostReferenceResolutionAndReplacementAreBatched(t *testing.T) 
 		"maximumCommunityPostResourceReferences = 64",
 		"loadFollowProjectTargetsWithQueryer(ctx, tx, publicIDs, claims)",
 		"entity.public_id=any($1::text[])",
-		"from unnest($2::text[],$3::bigint[],$4::text[],$5::integer[])",
+		"unnest($2::text[],$3::bigint[],$4::text[]) with ordinality",
 		"returning id,display_order",
 	} {
 		if !strings.Contains(source, required) {

@@ -58,7 +58,7 @@ func TestRatingReviewHandlerBoundsMillionRowsWithStableCursorIntegration(t *test
 	create index idx_content_ratings_target
 		on content_ratings(object_route_id,status,updated_at desc,id desc);
 	create temporary table content_rating_scores(
-		rating_id bigint not null,dimension_code text not null,score integer not null);
+		rating_id bigint not null,dimension_code text not null,score integer not null,primary key(rating_id,dimension_code));
 	create temporary table system_settings(key text primary key,value jsonb not null)`); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,8 @@ func TestRatingReviewHandlerBoundsMillionRowsWithStableCursorIntegration(t *test
 		from generate_series(1,1000000) value`, base); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `analyze content_ratings; analyze users`); err != nil {
+	if _, err = pool.Exec(ctx, `insert into content_rating_scores select id,'overall',overall_score from content_ratings where id>=990000;
+ analyze content_rating_scores;analyze content_ratings; analyze users`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -94,8 +95,8 @@ func TestRatingReviewHandlerBoundsMillionRowsWithStableCursorIntegration(t *test
 		if response.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 		}
-		if queries := counter.queries.Load(); queries != 5 {
-			t.Fatalf("rating review queries=%d want=5 (target=2,page=1,scores=1,settings=1)", queries)
+		if queries := counter.queries.Load(); queries != 4 {
+			t.Fatalf("rating review queries=%d want=4 (target=2,page with scores=1,settings=1)", queries)
 		}
 		if response.Body.Len() > 128<<10 {
 			t.Fatalf("rating review page is unexpectedly large: %d bytes", response.Body.Len())
@@ -152,5 +153,5 @@ func TestRatingReviewHandlerBoundsMillionRowsWithStableCursorIntegration(t *test
 		strings.Contains(plan, "sort  (") || wall > 2*time.Second {
 		t.Fatalf("PERF050 deep rating page lost bounded index access in %s:\n%s", wall, plan)
 	}
-	t.Logf("PERF050 million-row handler uses five queries; deepPlanWall=%s", wall)
+	t.Logf("PERF050 million-row handler uses four queries; deepPlanWall=%s", wall)
 }

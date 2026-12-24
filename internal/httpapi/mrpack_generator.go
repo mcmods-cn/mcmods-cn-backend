@@ -83,10 +83,7 @@ func buildMRPack(input mrpackBuildInput) (mrpackBuildResult, error) {
 	seenPaths := make(map[string]string, len(input.Files))
 	files := append([]mrpackFile(nil), input.Files...)
 	for index := range files {
-		if err = validateMRPackFile(&files[index]); err != nil {
-			return mrpackBuildResult{}, fmt.Errorf("file %d: %w", index+1, err)
-		}
-		portablePath, pathErr := portableMRPackFilePathKey(files[index].Path)
+		portablePath, pathErr := validateMRPackFile(&files[index])
 		if pathErr != nil {
 			return mrpackBuildResult{}, fmt.Errorf("file %d portable path: %w", index+1, pathErr)
 		}
@@ -146,35 +143,39 @@ func mrpackLoaderDependencyKey(loader string) (string, error) {
 	}
 }
 
-func validateMRPackFile(file *mrpackFile) error {
+func validateMRPackFile(file *mrpackFile) (string, error) {
 	var err error
 	file.Path, err = normalizeMRPackFilePath(file.Path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if file.FileSize <= 0 {
-		return errors.New("fileSize must be a positive byte count")
+		return "", errors.New("fileSize must be a positive byte count")
 	}
 	if !validHexDigest(file.Hashes["sha1"], 40) {
-		return errors.New("valid SHA-1 is required")
+		return "", errors.New("valid SHA-1 is required")
 	}
 	if !validHexDigest(file.Hashes["sha512"], 128) {
-		return errors.New("valid SHA-512 is required")
+		return "", errors.New("valid SHA-512 is required")
 	}
 	if len(file.Downloads) == 0 {
-		return errors.New("an HTTPS Modrinth download is required")
+		return "", errors.New("an HTTPS Modrinth download is required")
 	}
 	if _, _, ok := consistentModrinthDownloadIdentity(file.Downloads); !ok {
-		return errors.New("downloads must use one consistent official Modrinth CDN identity over HTTPS")
+		return "", errors.New("downloads must use one consistent official Modrinth CDN identity over HTTPS")
 	}
 	if !validMRPackEnvironment(file.Env.Client) || !validMRPackEnvironment(file.Env.Server) {
-		return errors.New("invalid client or server environment")
+		return "", errors.New("invalid client or server environment")
 	}
-	return nil
+	return normalizedMRPackPathKey(file.Path)
 }
 
 func normalizeMRPackFilePath(value string) (string, error) {
-	value = norm.NFC.String(strings.TrimSpace(strings.ReplaceAll(value, "\\", "/")))
+	clean, ok := portableArchiveEntryName(value, 1)
+	if !ok || strings.HasSuffix(value, "/") {
+		return "", errors.New("nonportable mrpack path")
+	}
+	value = clean
 	if !strings.HasPrefix(value, "mods/") || path.Clean(value) != value || strings.Contains(value, "../") {
 		return "", errors.New("file path must be a clean relative mods/ path")
 	}
@@ -190,6 +191,9 @@ func portableMRPackFilePathKey(value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return normalizedMRPackPathKey(normalized)
+}
+func normalizedMRPackPathKey(normalized string) (string, error) {
 	compatible, err := normalizeMRPackFilePath(norm.NFKC.String(normalized))
 	if err != nil {
 		return "", fmt.Errorf("Unicode compatibility normalization is unsafe: %w", err)
@@ -198,7 +202,6 @@ func portableMRPackFilePathKey(value string) (string, error) {
 }
 
 func validHexDigest(value string, length int) bool {
-	value = strings.TrimSpace(value)
 	if len(value) != length {
 		return false
 	}

@@ -102,6 +102,7 @@ type ossMaintenanceRun struct {
 	opts       OSSByteMaintenanceOptions
 	read       int64
 	hasJournal bool
+	preflight  map[ossReferenceTarget]ossMaintenanceReferences
 }
 
 var ossMaintenanceTablePattern = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
@@ -203,6 +204,11 @@ func RunOSSByteMaintenance(ctx context.Context, pool *pgxpool.Pool, cfg config.C
 	run := ossMaintenanceRun{s: &Server{db: pool, cfg: cfg}, plan: plan, opts: opts}
 	if err := pool.QueryRow(ctx, `select to_regclass('public.oss_upload_maintenance_actions') is not null`).Scan(&run.hasJournal); err != nil {
 		return report, err
+	}
+	if len(plan.Entries) > 1 {
+		if err := run.loadReferenceBatch(ctx); err != nil {
+			return report, err
+		}
 	}
 	for _, e := range plan.Entries {
 		entryCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)

@@ -92,7 +92,7 @@ func TestBUG041SeedCrawlerCandidateTracksCurrentObservationRunIntegration(t *tes
 	if err = pool.QueryRow(ctx, seedCrawlerCandidateDetailSQL, "bug041-project").Scan(
 		&detail.ExternalProjectID, &detail.ProjectType, &detail.Downloads, &detail.Status,
 		&detail.FirstSeenRunID, &detail.LastSeenRunID, &detail.Payload, &detail.LastError,
-		&detail.CreatedAt, &detail.UpdatedAt, &detail.DraftID,
+		&detail.CreatedAt, &detail.UpdatedAt, &detail.DraftID, &detail.DraftState,
 	); err != nil {
 		t.Fatal(err)
 	}

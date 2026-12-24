@@ -3,11 +3,15 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      measure_cache:
+        type: boolean
+        default: false
+        description: Measure clean and repeated native Go builds in a disposable builder
 
 permissions:
   contents: read
   actions: read
-  packages: write
 
 concurrency:
   group: backend-release-${{ github.sha }}
@@ -23,16 +27,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for workflow in ci.yml dependency-audit.yml real-services.yml; do
-            for attempt in {1..150}; do
-              result=$(gh run list -R "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --workflow "$workflow" --event push --limit 1 --json conclusion --jq '.[0].conclusion // ""')
-              if [[ -n "$result" ]]; then break; fi
-              sleep 30
+          deadline=$((SECONDS + 4200))
+          pending=(ci.yml dependency-audit.yml real-services.yml)
+          while (( ${#pending[@]} && SECONDS < deadline )); do
+            next=()
+            for workflow in "${pending[@]}"; do
+              runs=$(timeout 30 gh run list -R "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --workflow "$workflow" \
+                --limit 20 --json status,conclusion,url,headSha,event |
+                jq '[.[] | select(.event=="push" or .event=="workflow_dispatch")]')
+              url=$(jq -r '.[0].url // empty' <<<"$runs")
+              if [[ -z "$url" ]]; then
+                echo "$workflow not triggered for $GITHUB_SHA. Inspect https://github.com/$GITHUB_REPOSITORY/actions/workflows/$workflow"
+              else
+                jq -e --arg sha "$GITHUB_SHA" '.[0].headSha==$sha' <<<"$runs" >/dev/null
+                status=$(jq -r '.[0].status' <<<"$runs")
+                echo "$workflow $status $url"
+                if [[ "$status" == completed ]]; then
+                  if [[ $(jq -r '.[0].conclusion' <<<"$runs") != success ]]; then
+                    echo "::error::Review and rerun failed checks at $url"
+                    exit 1
+                  fi
+                  continue
+                fi
+              fi
+              next+=("$workflow")
             done
-            echo "$workflow $GITHUB_SHA $result"
-            test "$result" = success
+            pending=("${next[@]}")
+            if (( ${#pending[@]} )); then sleep 20; fi
           done
+          if (( ${#pending[@]} )); then
+            echo "::error::Gate deadline reached for ${pending[*]} at $GITHUB_SHA"
+            exit 1
+          fi
   native:
+    permissions:
+      contents: read
+      packages: write
     needs: gates
     strategy:
       fail-fast: false
@@ -58,9 +88,16 @@ jobs:
           docker buildx create --driver docker-container --use
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           mkdir evidence
-          docker buildx build --platform "$PLATFORM" --pull --push --sbom=true --provenance=mode=max \
+          cache="$image:trusted-buildcache-$ARCH"
+          started=$SECONDS
+          cache_args=(--cache-from "type=registry,ref=$cache")
+          if [[ "$GITHUB_REF_PROTECTED" == true ]]; then
+            cache_args+=(--cache-to "type=registry,ref=$cache,mode=max")
+          fi
+          docker buildx build "${cache_args[@]}" --progress=plain --platform "$PLATFORM" --pull --push --sbom=true --provenance=mode=max \
             --metadata-file evidence/build.json --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag "$image:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH" .
+          echo "elapsed_seconds=$((SECONDS-started)) arch=$ARCH" > evidence/build-time.txt
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' evidence/build.json)
           ref="$image@$digest"
           echo "$ref" > evidence/ref
@@ -68,6 +105,38 @@ jobs:
           docker buildx imagetools inspect "$ref" --raw > evidence/index.json
           docker buildx imagetools inspect "$ref" --format '{{ json .SBOM }}' | jq -e 'select(. != null and . != {})' > evidence/sbom.json
           docker buildx imagetools inspect "$ref" --format '{{ json .Provenance }}' | jq -e 'select(. != null and . != {})' > evidence/provenance.json
+      - name: Compare native cold and warm compiler caches
+        if: github.event_name == 'workflow_dispatch' && inputs.measure_cache
+        run: |
+          set -euo pipefail
+          probe="measure-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+          docker buildx create --name "$probe" --driver docker-container
+          trap 'docker buildx rm "$probe"' EXIT
+          for phase in cold warm; do
+            start=$SECONDS
+            docker buildx build --builder "$probe" --platform "$PLATFORM" --target build --progress=plain \
+              --no-cache-filter build --output type=cacheonly . 2>&1 | tee "evidence/compiler-$phase.log"
+            echo "$phase seconds=$((SECONDS-start)) arch=$ARCH" >> evidence/build-time.txt
+          done
+      - name: Build and scan the matching maintenance tools
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-maintenance"
+          cache="$image:trusted-buildcache-$ARCH"
+          cache_args=(--cache-from "type=registry,ref=$cache")
+          if [[ "$GITHUB_REF_PROTECTED" == true ]]; then
+            cache_args+=(--cache-to "type=registry,ref=$cache,mode=max")
+          fi
+          docker buildx build "${cache_args[@]}" --platform "$PLATFORM" --target maintenance --pull --push --sbom=true --provenance=mode=max \
+            --metadata-file evidence/maintenance.json --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH" .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' evidence/maintenance.json)
+          echo "$image@$digest" > evidence/maintenance-ref
+          docker pull "$image@$digest"
+          docker save "$image@$digest" -o "$RUNNER_TEMP/tools.tar"
+          docker run --rm -v "$RUNNER_TEMP/tools.tar:/tools.tar:ro" aquasec/trivy:0.69.3 image \
+            --input /tools.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --format json > evidence/maintenance-scan.json
       - name: Verify read-only runtime and database commands
         env:
           REF: ${{ steps.candidate.outputs.ref }}
@@ -123,7 +192,27 @@ jobs:
           jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' release/index.json
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
-          jq -n --arg commit "$GITHUB_SHA" --arg api "$image@$digest" '{commit:$commit,api:$api}' > release/backend.json
+          tools="$image-maintenance"
+          stage="$tools:index-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          for arch in amd64 arm64; do
+            ref=$(cat "$arch/maintenance-ref")
+            [[ "$ref" == "$tools@sha256:"* && "${ref##*@}" =~ ^sha256:[a-f0-9]{64}$ ]]
+          done
+          docker buildx imagetools create -t "$stage" "$(cat amd64/maintenance-ref)" "$(cat arm64/maintenance-ref)"
+          tools_digest=$(docker buildx imagetools inspect "$stage" | awk '/^Digest:/ {print $2}')
+          [[ "$tools_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect --raw "$tools@$tools_digest" > release/maintenance.json
+          jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' release/maintenance.json
+          echo "tools=$tools" >> "$GITHUB_OUTPUT"
+          echo "tools_digest=$tools_digest" >> "$GITHUB_OUTPUT"
+          jq -n --arg commit "$GITHUB_SHA" --arg api "$image@$digest" --arg maintenance "$tools@$tools_digest" \
+            '{commit:$commit,api:$api,maintenance:$maintenance}' > release/backend.json
+      - name: Sign maintenance index
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: ${{ steps.index.outputs.tools }}
+          subject-digest: ${{ steps.index.outputs.tools_digest }}
+          push-to-registry: true
       - name: Sign the release digest
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:

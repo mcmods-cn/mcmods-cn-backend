@@ -38,22 +38,13 @@ spec:
               claimName: backup-vault
           containers:
           - name: backup-objects
-            image: amazon/aws-cli:2.22.35
+            image: ghcr.io/mcmods-cn/mcmods-cn-backend-maintenance:release-required
             command:
-            - /bin/sh
-            - -ec
-            - |
-              umask 077
-              stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-              cd /vault
-              test "$(aws s3api get-bucket-versioning --bucket "$SOURCE_BUCKET" --query Status --output text)" = Enabled
-              test "$SOURCE_BUCKET" != "$BACKUP_BUCKET"
-              test "$(aws s3api get-bucket-versioning --bucket "$BACKUP_BUCKET" --query Status --output text)" = Enabled
-              aws s3api list-object-versions --bucket "$SOURCE_BUCKET" --output json > "versions-$stamp.partial"
-              aws s3api list-multipart-uploads --bucket "$SOURCE_BUCKET" --output json > "parts-$stamp.json"
-              aws s3 sync "s3://$SOURCE_BUCKET" "s3://$BACKUP_BUCKET/current" --only-show-errors
-              mv "versions-$stamp.partial" "versions-$stamp.json"
-              sha256sum "versions-$stamp.json" "parts-$stamp.json" > "objects-$stamp.sha256"
+            - /usr/bin/python3
+            - -B
+            - /app/archive.py
+            - backup
+            - objects
             securityContext:
               allowPrivilegeEscalation: false
               readOnlyRootFilesystem: true
@@ -75,8 +66,6 @@ spec:
             env:
             - name: HOME
               value: /tmp
-            - name: AWS_PAGER
-              value: ''
             volumeMounts:
             - name: tmp
               mountPath: /tmp

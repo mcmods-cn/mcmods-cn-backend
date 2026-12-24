@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/sync/errgroup"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -31,15 +32,24 @@ func loadModrinthProviderSnapshot(ctx context.Context, client *http.Client, cfg 
 	if !publicModrinthProjectStatus(result.Project.Status) {
 		return modrinthProviderSnapshot{}, errProviderSourceNotPublic
 	}
-	if err := getProviderJSON(ctx, client, cfg.Modrinth.BaseURL+"/project/"+url.PathEscape(result.Project.ID)+"/version", headers, &result.Versions); err != nil {
-		return modrinthProviderSnapshot{}, fmt.Errorf("read Modrinth project versions: %w", err)
-	}
-	if result.Project.Team == "" {
-		return result, nil
-	}
 	var members []modrinthTeamMember
-	if err := getProviderJSON(ctx, client, cfg.Modrinth.BaseURL+"/team/"+url.PathEscape(result.Project.Team)+"/members", headers, &members); err != nil {
-		return modrinthProviderSnapshot{}, fmt.Errorf("read Modrinth project team: %w", err)
+	group, requestCtx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		if err := getProviderJSON(requestCtx, client, cfg.Modrinth.BaseURL+"/project/"+url.PathEscape(result.Project.ID)+"/version", headers, &result.Versions); err != nil {
+			return fmt.Errorf("read Modrinth project versions: %w", err)
+		}
+		return nil
+	})
+	if result.Project.Team != "" {
+		group.Go(func() error {
+			if err := getProviderJSON(requestCtx, client, cfg.Modrinth.BaseURL+"/team/"+url.PathEscape(result.Project.Team)+"/members", headers, &members); err != nil {
+				return fmt.Errorf("read Modrinth project team: %w", err)
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return modrinthProviderSnapshot{}, err
 	}
 	result.Authors = modrinthAuthorsFromMembers(members)
 	return result, nil

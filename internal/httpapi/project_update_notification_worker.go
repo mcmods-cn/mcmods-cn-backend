@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strconv"
 	"strings"
 	"time"
 
@@ -28,10 +27,11 @@ type ProjectUpdateNotificationWorker struct {
 	db    *pgxpool.Pool
 	queue *queue.Client
 	cache *querycache.Cache
+	slots chan struct{}
 }
 
 func NewProjectUpdateNotificationWorker(db *pgxpool.Pool, queueClient *queue.Client, cache *querycache.Cache) *ProjectUpdateNotificationWorker {
-	return &ProjectUpdateNotificationWorker{db: db, queue: queueClient, cache: cache}
+	return &ProjectUpdateNotificationWorker{db: db, queue: queueClient, cache: cache, slots: make(chan struct{}, 4)}
 }
 
 func (worker *ProjectUpdateNotificationWorker) Start(ctx context.Context) error {
@@ -117,30 +117,51 @@ func (worker *ProjectUpdateNotificationWorker) handle(ctx context.Context, raw [
 	return nil
 }
 
-func (worker *ProjectUpdateNotificationWorker) process(ctx context.Context, eventID int64) error {
+type updateBatchError struct {
+	error
+	cursor, generation int64
+}
+
+func (e *updateBatchError) Unwrap() error { return e.error }
+func (worker *ProjectUpdateNotificationWorker) process(ctx context.Context, eventID int64) (outErr error) {
+	// One page per wake. Bound transport and recovery work together.
+	if worker.slots != nil {
+		select {
+		case worker.slots <- struct{}{}:
+			defer func() { <-worker.slots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	tx, err := worker.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	var routeID, actorID, nextUserID int64
+	var routeID, actorID, nextUserID, generation int64
 	var updateKind, projectName, projectURL string
 	var sections []string
 	// A concurrent batch may advance next_attempt_at after this transaction
 	// starts. Recheck its due time using the live clock, including after a row
 	// lock wait; transaction-stable now() would skip that immediately due batch.
 	err = tx.QueryRow(ctx, `select event.project_route_id,coalesce(event.actor_user_id,0),event.update_kind,event.changed_sections,
-		task.next_user_id,route.canonical_path from project_update_notification_tasks task
+		task.next_user_id,task.generation,route.canonical_path from project_update_notification_tasks task
 		join project_update_events event on event.id=task.event_id
 		join public_routes route on route.id=event.project_route_id
 		where task.event_id=$1 and task.status in ('pending','processing') and task.next_attempt_at<=clock_timestamp()
-		for update of task`, eventID).Scan(&routeID, &actorID, &updateKind, &sections, &nextUserID, &projectURL)
+		for update of task`, eventID).Scan(&routeID, &actorID, &updateKind, &sections, &nextUserID, &generation, &projectURL)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	cursor := nextUserID
+	defer func() {
+		if outErr != nil {
+			outErr = &updateBatchError{outErr, cursor, generation}
+		}
+	}()
 	if _, err = tx.Exec(ctx, `update project_update_notification_tasks set status='processing',updated_at=now() where event_id=$1`, eventID); err != nil {
 		return err
 	}
@@ -188,30 +209,51 @@ func (worker *ProjectUpdateNotificationWorker) process(ctx context.Context, even
 	unknownSections := unknownProjectUpdateSections(stableSections)
 	data, _ := json.Marshal(map[string]any{"url": projectURL, "projectUpdateEventId": eventID, "updateKind": updateKind, "changedSections": sections})
 	insertedRecipients := make([]int64, 0, len(recipients))
+	type group struct {
+		rendered renderedNotificationTemplate
+		ids      []int64
+	}
+	groups := map[string]*group{}
+	resolved := map[string]*group{}
 	for _, recipient := range recipients {
-		_, sectionLocale, _, selectErr := selectNotificationTemplateForLocale(config, recipient.locale, "project_updated")
-		if selectErr != nil {
-			return selectErr
+		g := resolved[recipient.locale]
+		if g == nil {
+			_, locale, _, err := selectNotificationTemplateForLocale(config, recipient.locale, "project_updated")
+			if err != nil {
+				return err
+			}
+			g = groups[locale]
+			if g == nil {
+				rendered, err := renderNotificationTemplateForLocale(config, locale, "project_updated", map[string]string{"project_name": projectName, "changed_sections": localizedProjectUpdateSectionText(locale, stableSections)})
+				if err != nil {
+					return err
+				}
+				g = &group{rendered: rendered}
+				groups[locale] = g
+			}
+			resolved[recipient.locale] = g
 		}
-		rendered, renderErr := renderNotificationTemplateForLocale(config, recipient.locale, "project_updated", map[string]string{
-			"project_name": projectName, "changed_sections": localizedProjectUpdateSectionText(sectionLocale, stableSections),
-		})
-		if renderErr != nil {
-			return renderErr
-		}
-		params, _ := json.Marshal(rendered.Values)
-		tag, execErr := tx.Exec(ctx, `insert into notifications(
-			recipient_id,kind,title,body,source_locale,data,template_key,template_version,template_params,project_update_event_id)
-			values($1,'system',$2,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9)
-			on conflict(recipient_id,project_update_event_id) where project_update_event_id is not null do nothing`,
-			recipient.id, rendered.Title, rendered.Body, rendered.Locale, string(data), rendered.Key, rendered.Version, string(params), eventID)
-		if execErr != nil {
-			return execErr
-		}
-		if tag.RowsAffected() == 1 {
-			insertedRecipients = append(insertedRecipients, recipient.id)
-		}
+		g.ids = append(g.ids, recipient.id)
 		nextUserID = recipient.id
+	}
+	for _, g := range groups {
+		rendered := g.rendered
+		params, err := json.Marshal(rendered.Values)
+		if err != nil {
+			return err
+		}
+		created, err := tx.Query(ctx, `insert into notifications(recipient_id,kind,title,body,source_locale,data,template_key,template_version,template_params,project_update_event_id)
+          select recipient,'system',$2,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9 from unnest($1::bigint[]) recipient
+          on conflict(recipient_id,project_update_event_id) where project_update_event_id is not null do nothing returning recipient_id`,
+			g.ids, rendered.Title, rendered.Body, rendered.Locale, string(data), rendered.Key, rendered.Version, string(params), eventID)
+		if err != nil {
+			return err
+		}
+		ids, err := pgx.CollectRows(created, pgx.RowTo[int64])
+		if err != nil {
+			return err
+		}
+		insertedRecipients = append(insertedRecipients, ids...)
 	}
 	if err = updateProjectUpdateNotificationProgress(ctx, tx, eventID, nextUserID, int64(len(insertedRecipients)),
 		len(recipients) < projectUpdateNotificationBatchSize); err != nil {
@@ -234,7 +276,7 @@ func (worker *ProjectUpdateNotificationWorker) process(ctx context.Context, even
 			if randomErr != nil {
 				continue
 			}
-			_ = worker.queue.PublishBroadcast(context.Background(), "user."+strconv.FormatInt(userID, 10), realtimeEvent{ID: broadcastID, Type: "notification.created", Data: map[string]any{"kind": "system"}})
+			publishUserBroadcast(worker.queue, userID, realtimeEvent{ID: broadcastID, Type: "notification.created", Data: map[string]any{"kind": "system"}})
 		}
 	}
 	return nil
@@ -245,24 +287,31 @@ func updateProjectUpdateNotificationProgress(ctx context.Context, tx pgx.Tx, eve
 	if completed {
 		status = "completed"
 	}
-	_, err := tx.Exec(ctx, `update project_update_notification_tasks set status=$4,next_user_id=$2,
+	_, err := tx.Exec(ctx, `update project_update_notification_tasks set status=$4,next_user_id=$2,attempt_count=0,generation=generation+1,
 		notified_count=notified_count+$3,next_attempt_at=case when $4='pending' then now() else next_attempt_at end,
 		last_error='',updated_at=now() where event_id=$1`, eventID, nextUserID, insertedCount, status)
+	if err == nil && !completed {
+		return wakeProjectUpdateTx(ctx, tx, eventID)
+	}
 	return err
 }
 
 func (worker *ProjectUpdateNotificationWorker) retry(ctx context.Context, eventID int64, cause error) error {
+	var failed *updateBatchError
+	if !errors.As(cause, &failed) {
+		return cause
+	} // No claim was acquired.
 	detail := diagnostic.Text(cause.Error(), 1000)
 	var attempts int
 	var status string
 	err := worker.db.QueryRow(ctx, `update project_update_notification_tasks set
-		attempt_count=attempt_count+1,
+		attempt_count=attempt_count+1,failure_count=failure_count+1,generation=generation+1,
 		status=case when attempt_count+1>=$3 then 'failed' else 'pending' end,
 		next_attempt_at=case when attempt_count+1>=$3 then next_attempt_at
 			else now()+least(300,greatest(5,(attempt_count+1)*(attempt_count+1)*5))*interval '1 second' end,
 		last_error=$2,updated_at=now()
-		where event_id=$1 and status in ('pending','processing')
-		returning attempt_count,status`, eventID, detail, projectUpdateNotificationMaxAttempts).Scan(&attempts, &status)
+		where event_id=$1 and status in ('pending','processing') and next_user_id=$4 and generation=$5
+		returning attempt_count,status`, eventID, detail, projectUpdateNotificationMaxAttempts, failed.cursor, failed.generation).Scan(&attempts, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -274,31 +323,8 @@ func (worker *ProjectUpdateNotificationWorker) retry(ctx context.Context, eventI
 }
 
 func publicProjectNameForUpdate(ctx context.Context, tx pgx.Tx, routeID int64) (string, error) {
-	var entityType string
-	var internalID int64
-	if err := tx.QueryRow(ctx, `select entity_type,internal_id from public_routes where id=$1`, routeID).Scan(&entityType, &internalID); err != nil {
-		return "", err
-	}
 	var name string
-	var err error
-	switch entityType {
-	case "mod":
-		err = tx.QueryRow(ctx, `select primary_name from mods where id=$1 and review_status='approved'`, internalID).Scan(&name)
-	case "modpack":
-		err = tx.QueryRow(ctx, `select primary_name from modpacks where id=$1 and review_status='approved'`, internalID).Scan(&name)
-	case "plugin", "map", "resource_pack", "shader_pack", "datapack", "addon":
-		err = tx.QueryRow(ctx, `select primary_name from simple_projects where id=$1 and project_type=$2 and review_status='approved'`, internalID, entityType).Scan(&name)
-	case "minecraft_server":
-		err = tx.QueryRow(ctx, `select name from minecraft_servers where id=$1 and review_status='approved'`, internalID).Scan(&name)
-	case "community_post":
-		err = tx.QueryRow(ctx, `select title from community_posts where id=$1 and status='active' and review_status='approved'`, internalID).Scan(&name)
-	case "blueprint":
-		err = tx.QueryRow(ctx, `select title from blueprints where id=$1 and status<>'deleted' and review_status in ('approved','not_required')`, internalID).Scan(&name)
-	case "skin":
-		err = tx.QueryRow(ctx, `select display_name from skin_assets where id=$1 and status='active' and visibility in ('public','unlisted') and review_status='approved'`, internalID).Scan(&name)
-	default:
-		err = pgx.ErrNoRows
-	}
+	err := tx.QueryRow(ctx, `select target.name from public_routes route `+visibleProjectJoin+` where route.id=$1 and target.name is not null`, routeID).Scan(&name)
 	if err != nil {
 		return "", err
 	}

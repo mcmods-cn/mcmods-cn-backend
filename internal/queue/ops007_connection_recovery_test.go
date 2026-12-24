@@ -7,8 +7,8 @@ import (
 	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
-
 	"github.com/nats-io/nats.go"
+
 	"mcmods-cn-backend/internal/config"
 )
 
@@ -104,7 +104,9 @@ func TestOPS007RecoveryUsesLatestDisabledConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	harness.start(t)
-	time.Sleep(2500 * time.Millisecond)
+	if err := client.recoverRuntime(); err != nil || connectionCount(t, harness.server) != 0 {
+		t.Fatalf("disabled retry dialed: %v", err)
+	}
 	if status := client.Status(); status.Enabled || status.Connected || status.SubjectPrefix != cfg.SubjectPrefix {
 		t.Fatalf("recovery restored stale desired configuration: %#v", status)
 	}
@@ -123,7 +125,14 @@ func TestOPS007ParentCancellationStopsInitialRecovery(t *testing.T) {
 		t.Fatal("parent cancellation did not close the recovery lifecycle")
 	}
 	harness.start(t)
-	time.Sleep(2500 * time.Millisecond)
+	select {
+	case <-client.recoveryDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovery still running")
+	}
+	if err := client.recoverRuntime(); err != nil || connectionCount(t, harness.server) != 0 {
+		t.Fatalf("canceled retry dialed: %v", err)
+	}
 	if status := client.Status(); status.Connected || status.Recovering || harness.server.NumClients() != 0 {
 		t.Fatalf("canceled client resumed recovery: status=%#v clients=%d", status, harness.server.NumClients())
 	}
@@ -196,4 +205,13 @@ func assertOPS007Broadcast(t *testing.T, ctx context.Context, publisher *Client,
 	case <-time.After(3 * time.Second):
 		t.Fatalf("broadcast %q was not delivered", payload)
 	}
+}
+
+func connectionCount(t *testing.T, s *natsserver.Server) uint64 {
+	t.Helper()
+	v, err := s.Varz(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v.TotalConnections
 }

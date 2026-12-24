@@ -5,9 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
+	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/queue"
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -26,18 +32,29 @@ type aiConfigSetting struct {
 
 type aiConfigView struct {
 	aiConfigPayload
-	Revision string `json:"revision"`
+	Revision             string           `json:"revision"`
+	QueueTimeoutSeconds  int              `json:"queueTimeoutSeconds,omitempty"`
+	TypicalReservations  map[string]int64 `json:"typicalReservations,omitempty"`
+	RoleDailyTokenLimits map[string]int64 `json:"roleDailyTokenLimits,omitempty"`
 }
 
 type aiConfigUpdate struct {
+	// Derived view fields are accepted on round trips and always recomputed.
+	QueueTimeoutSeconds  int              `json:"queueTimeoutSeconds,omitempty"`
+	TypicalReservations  map[string]int64 `json:"typicalReservations,omitempty"`
+	RoleDailyTokenLimits map[string]int64 `json:"roleDailyTokenLimits,omitempty"`
 	aiConfigPayload
 	Revision     string   `json:"revision"`
 	ClearAPIKeys []string `json:"clearApiKeys,omitempty"`
 }
 
 func readAIConfigSetting(ctx context.Context, queryer aiConfigQueryer, encryptionKey string, previous ...string) (aiConfigSetting, error) {
-	setting := aiConfigSetting{config: defaultAIConfig()}
-	err := queryer.QueryRow(ctx, `select value from system_settings where key = 'ai.config'`).Scan(&setting.encrypted)
+	var raw []byte
+	err := queryer.QueryRow(ctx, `select value from system_settings where key = 'ai.config'`).Scan(&raw)
+	return decodeAISetting(raw, err, encryptionKey, previous...)
+}
+func decodeAISetting(encrypted []byte, err error, encryptionKey string, previous ...string) (aiConfigSetting, error) {
+	setting := aiConfigSetting{config: defaultAIConfig(), encrypted: encrypted}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return setting, nil
 	}
@@ -95,7 +112,7 @@ func (s *Server) getAIConfig(w http.ResponseWriter, r *http.Request) {
 		writeAIConfigUnavailable(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, setting.view())
+	writeJSON(w, http.StatusOK, s.aiExecutionView(r.Context(), setting))
 }
 
 func writeAIConfigUnavailable(w http.ResponseWriter) {
@@ -174,6 +191,15 @@ func (s *Server) updateAIConfig(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusPreconditionRequired, "AI_CONFIG_REVISION_REQUIRED", "read the latest AI configuration before saving", 0, nil)
 		return
 	}
+	seenTasks := map[string]bool{}
+	for i, b := range update.TaskModels {
+		kind := normalizeAIToken(b.TaskType)
+		if seenTasks[kind] || !registeredAIType(kind) || b.TimeoutSeconds < 0 {
+			writeAPIError(w, 400, "AI_BINDING_INVALID", "invalid or duplicate binding", 0, map[string]string{"field": fmt.Sprintf("taskModels[%d]", i)})
+			return
+		}
+		seenTasks[kind] = true
+	}
 	payload := normalizeAIConfig(update.aiConfigPayload)
 	if len(payload.Translation.Glossary) > maxAIGlossaryBytes {
 		writeError(w, http.StatusBadRequest, "AI glossary exceeds 1024 bytes")
@@ -190,7 +216,7 @@ func (s *Server) updateAIConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		providers[provider.Code] = index
-		if err := validateAIProviderEndpoint(provider.BaseURL); err != nil {
+		if err := validateAIProviderEndpoint(provider.BaseURL); err != nil && (provider.Enabled || provider.BaseURL != "") {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -206,7 +232,7 @@ func (s *Server) updateAIConfig(w http.ResponseWriter, r *http.Request) {
 		clearKeys[code] = true
 	}
 	for _, binding := range payload.TaskModels {
-		if binding.TimeoutSeconds > 600 {
+		if binding.ModelKey != "" && binding.TimeoutSeconds > 600 {
 			writeError(w, http.StatusBadRequest, "AI task timeout cannot exceed 600 seconds")
 			return
 		}
@@ -260,6 +286,10 @@ func (s *Server) updateAIConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		provider.APIKey = previous.APIKey
 	}
+	if fields, _ := validateAIExecution(payload, s.aiQueueTimeout()); len(fields) > 0 {
+		writeAPIError(w, 400, "AI_BINDING_INVALID", "AI configuration cannot be executed", 0, fields)
+		return
+	}
 	raw, err := s.sealSystemSetting(payload)
 	if err != nil {
 		writeAIConfigUnavailable(w)
@@ -271,14 +301,177 @@ func (s *Server) updateAIConfig(w http.ResponseWriter, r *http.Request) {
 		on conflict (key) do update
 		set value = excluded.value, updated_by = excluded.updated_by, updated_at = now()
 		returning value`, raw, actor.Subject).Scan(&committed.encrypted)
+	if err == nil {
+		err = recordAdminOperation(r, tx, "update_ai_config", "ai.config", 200, aiConfigChanges(current, payload, committed.revision()))
+	}
 	if err != nil || tx.Commit(ctx) != nil {
-		writeError(w, http.StatusInternalServerError, "保存 AI 配置失败")
+		writeError(w, 500, "保存 AI 配置失败")
 		return
 	}
-	s.writeAppLog(ctx, "admin_operation", "info", "update_ai_config", "ai.config", actor.Subject, r, http.StatusOK, 0, map[string]any{
-		"providers": len(payload.Providers),
-		"models":    len(payload.Models),
-	})
 	committed.config = payload
-	writeJSON(w, http.StatusOK, committed.view())
+	writeJSON(w, http.StatusOK, s.aiExecutionView(ctx, committed))
+}
+
+func registeredAIType(kind string) bool {
+	for _, d := range registeredAITaskDefinitions {
+		if kind == d.TaskType {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) aiQueueTimeout() int {
+	for _, tasks := range [][]config.NATSTaskConfig{s.natsStatus().Tasks, s.cfg.NATS.Tasks, queue.DefaultTaskConfigs()} {
+		for _, t := range tasks {
+			if t.Code == "ai" && t.TimeoutSeconds > 0 {
+				return t.TimeoutSeconds
+			}
+		}
+	}
+	return 300
+}
+
+func (s *Server) aiExecutionView(ctx context.Context, setting aiConfigSetting) aiConfigView {
+	timeout := s.aiQueueTimeout()
+	_, typical := validateAIExecution(setting.config, timeout)
+	v := setting.view()
+	v.QueueTimeoutSeconds = timeout
+	v.TypicalReservations = typical
+	// Display direct active role grants alongside estimates. Actual eligibility
+	// includes user overrides and inheritance and is checked again on admission.
+	if len(typical) > 0 && s.db != nil {
+		var limits map[string]int64
+		if err := s.db.QueryRow(ctx, `select coalesce(jsonb_object_agg(code,tokens),'{}') from (
+ select r.code,max(split_part(p.code,'.',4)::bigint) tokens from roles r join role_permissions rp on rp.role_id=r.id
+ join permissions p on p.id=rp.permission_id where r.status='active' and rp.allow and (rp.expires_at is null or rp.expires_at>now())
+ and p.code ~ '^user[.]ai[.]daily_token_limit[.][0-9]{1,18}$' group by r.code) limits`).Scan(&limits); err == nil {
+			v.RoleDailyTokenLimits = limits
+		} else {
+			slog.Warn("AI role limit preview unavailable")
+		}
+	}
+	return v
+}
+
+func validateAIExecution(c aiConfigPayload, timeout int) (map[string]string, map[string]int64) {
+	fields, typical := map[string]string{}, map[string]int64{}
+	keys := map[string]bool{}
+	for i, m := range c.Models {
+		key := m.Provider + "/" + m.Model
+		if keys[key] || m.Enabled && (m.Provider == "" || m.Model == "") {
+			fields[fmt.Sprintf("models[%d].model", i)] = "missing or duplicate provider/model"
+		}
+		keys[key] = true
+	}
+	for i, b := range c.TaskModels {
+		if b.ModelKey == "" {
+			continue
+		}
+		path := fmt.Sprintf("taskModels[%d].", i)
+		p, m, ok := resolveAIModel(c, b.ModelKey)
+		if !ok {
+			fields[path+"modelKey"] = "enabled provider, credential and model required"
+			continue
+		}
+		if b.TimeoutSeconds <= 0 || b.TimeoutSeconds > min(timeout-10, 600) {
+			fields[path+"timeoutSeconds"] = "leave 10 seconds for admission and settlement"
+		}
+		if m.MaxOutputTokens <= 0 || m.MaxOutputTokens >= m.ContextTokens {
+			fields[path+"modelKey"] = "invalid context/output limits"
+			continue
+		}
+		sample := map[string]any{"sourceLocale": "en-US", "targetLocale": "zh-CN", "items": []map[string]string{{"key": "title", "text": "Hello", "name": "Hello", "description": "Example"}}}
+		freezeTranslationGlossary(sample, c.Translation.Glossary)
+		raw, _ := json.Marshal(sample)
+		reserved, err := aiTranslationReservationForPayload(b.TaskType, b, m, raw)
+		if err != nil {
+			fields[path+"modelKey"] = err.Error()
+			continue
+		}
+		typical[b.TaskType] = reserved
+		estimate, err := priceAIRequest(preparedAITask{provider: p, model: m, reservationTokens: reserved})
+		if err != nil {
+			fields[path+"modelKey"] = err.Error()
+			continue
+		}
+		for j, q := range c.Quotas {
+			if q.Scope == "provider" && q.Subject != p.Code || q.Scope == "model" && q.Subject != b.ModelKey {
+				continue
+			}
+			if q.CostLimitCNY > 0 && (m.InputPricePerMillion <= 0 || m.OutputPricePerMillion <= 0) {
+				fields[path+"modelKey"] = "positive input and output prices required for cost quotas"
+			}
+			if q.TokenLimit > 0 && q.TokenLimit < reserved || q.CostLimitCNY > 0 && estimate.ReservedCostMicros > q.CostLimitCNY*1000000 {
+				fields[fmt.Sprintf("quotas[%d]", j)] = "insufficient for a sample " + b.TaskType + " request"
+			}
+		}
+	}
+	return fields, typical
+}
+
+// Free text and credentials are never copied into the audit trail.
+func aiConfigChanges(before aiConfigSetting, after aiConfigPayload, revision string) map[string]any {
+	keys := map[string]string{}
+	old := map[string]aiProviderConfig{}
+	for _, p := range before.config.Providers {
+		old[p.Code] = p
+	}
+	for _, p := range after.Providers {
+		action := "keep"
+		if p.APIKey != old[p.Code].APIKey {
+			action = "replace"
+			if p.APIKey == "" {
+				action = "clear"
+			}
+		}
+		keys[p.Code] = action
+		delete(old, p.Code)
+	}
+	for k := range old {
+		keys[k] = "removed"
+	}
+	project := func(c aiConfigPayload) map[string]any {
+		models := slices.Clone(c.Models)
+		for i := range models {
+			models[i].DisplayName = ""
+		}
+		out := map[string]any{"quotas": c.Quotas, "models": models, "translation.enabled": c.Translation.Enabled, "translation.autoSubmit": c.Translation.AutoSubmit, "translation.sourceLocale": c.Translation.SourceLocale, "translation.targetLocales": c.Translation.TargetLocales, "translation.taskType": c.Translation.TaskType, "translation.glossary": c.Translation.Glossary}
+		for _, p := range c.Providers {
+			prefix := "providers." + p.Code + "."
+			out[prefix+"enabled"] = p.Enabled
+			out[prefix+"protocol"] = p.Protocol
+			out[prefix+"endpoint"] = p.BaseURL
+			out[prefix+"notes"] = p.Notes
+			out[prefix+"name"] = p.Name
+		}
+		for _, b := range c.TaskModels {
+			prefix := "bindings." + b.TaskType + "."
+			out[prefix+"model"] = b.ModelKey
+			out[prefix+"timeout"] = b.TimeoutSeconds
+			out[prefix+"prompt"] = b.Prompt
+		}
+		return out
+	}
+	a, z := project(before.config), project(after)
+	changed := map[string]any{}
+	for k := range a {
+		if _, ok := z[k]; !ok {
+			changed[k] = "removed"
+		}
+	}
+	for k, v := range z {
+		if reflect.DeepEqual(a[k], v) {
+			continue
+		}
+		changed[k] = "changed"
+		switch v.(type) {
+		case int, bool, []aiQuotaConfig, []aiModelConfig:
+			changed[k] = []any{a[k], v}
+		}
+		if strings.HasSuffix(k, ".model") {
+			changed[k] = []any{a[k], v}
+		}
+	}
+	return map[string]any{"beforeRevision": before.revision(), "afterRevision": revision, "changes": changed, "keyActions": keys}
 }

@@ -27,13 +27,38 @@ func definitionFingerprint(statements []string) string {
 // sequence values or planner statistics. Catalog definitions are resolved
 // with the same search path at install and subsequent startup.
 func catalogFingerprint(ctx context.Context, tx pgx.Tx, schema string) (string, error) {
+	// pg_dump omits dropped columns. Bind the order of all live columns,
+	// independent of the physical gaps left behind by ALTER TABLE.
+	return fingerprintColumns(ctx, tx, schema, true, false, true)
+}
+
+func catalogFingerprintVersion(ctx context.Context, tx pgx.Tx, schema string, sequences bool) (string, error) {
+	return fingerprintCatalog(ctx, tx, schema, sequences, false)
+}
+
+func fingerprintCatalog(ctx context.Context, tx pgx.Tx, schema string, sequences, staging bool) (string, error) {
+	// Released upgrade sources and staged backfills use physical attnum.
+	return fingerprintColumns(ctx, tx, schema, sequences, staging, false)
+}
+
+func fingerprintColumns(ctx context.Context, tx pgx.Tx, schema string, sequences, staging, logicalOrder bool) (string, error) {
 	var fingerprint string
 	err := tx.QueryRow(ctx, `with relations as (
 		select oid, relname, relkind, relrowsecurity, relforcerowsecurity
-		from pg_class where relnamespace=to_regnamespace($1)
+		from pg_class where relnamespace=to_regnamespace($1) and not ($3 and relkind='i' and relname='pending_operation_identity')
 	), definitions as (
 		select jsonb_build_array('relation',relname,relkind,relrowsecurity,relforcerowsecurity) as definition from relations
-		union all select jsonb_build_array('column',r.relname,a.attname,a.attnum,format_type(a.atttypid,a.atttypmod),
+		union all select jsonb_build_array('sequence',r.relname,format_type(s.seqtypid,null),
+            s.seqstart,s.seqmin,s.seqmax,s.seqincrement,s.seqcycle,s.seqcache,
+            d.deptype,n.nspname,t.relname,a.attname)
+            from relations r join pg_sequence s on s.seqrelid=r.oid
+            left join pg_depend d on d.classid='pg_class'::regclass and d.objid=r.oid
+              and d.refclassid='pg_class'::regclass and d.deptype in ('a','i')
+            left join pg_class t on t.oid=d.refobjid left join pg_namespace n on n.oid=t.relnamespace
+            left join pg_attribute a on a.attrelid=t.oid and a.attnum=d.refobjsubid
+            where $2
+        union all select jsonb_build_array('column',r.relname,a.attname,
+            case when $4 then row_number() over (partition by r.oid order by a.attnum) else a.attnum end,format_type(a.atttypid,a.atttypmod),
 			a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid))
 			from relations r join pg_attribute a on a.attrelid=r.oid
 			left join pg_attrdef d on d.adrelid=a.attrelid and d.adnum=a.attnum
@@ -50,7 +75,7 @@ func catalogFingerprint(ctx context.Context, tx pgx.Tx, schema string) (string, 
 		union all select jsonb_build_array('extension',extname,extversion) from pg_extension where extnamespace=to_regnamespace($1)
 	)
 	select encode(sha256(convert_to(coalesce(string_agg(definition::text,E'\n' order by definition::text collate "C"),''),'UTF8')),'hex')
-	from definitions`, schema).Scan(&fingerprint)
+	from definitions`, schema, sequences, staging, logicalOrder).Scan(&fingerprint)
 	if err != nil {
 		return "", fmt.Errorf("read database catalog fingerprint: %w", err)
 	}

@@ -71,7 +71,7 @@ func TestAuditTP008SixRevokedCreatesAndBoundGalleryRejectWithoutBusinessWritesHT
 	if err := f.db.QueryRow(f.ctx, `select permission_version,auth_version from users where id=$1`, f.ids["revoked"]).Scan(&oldPermission, &oldAuth); err != nil {
 		t.Fatal(err)
 	}
-	f.request(t, "governor", http.MethodPut, "/api/v1/admin/users/"+f.publicIDs["revoked"]+"/permissions", updateUserPermissionsRequest{Permissions: []userPermissionEntry{}}, 200)
+	f.request(t, "governor", http.MethodPut, "/api/v1/admin/users/"+f.publicIDs["revoked"]+"/permissions", updateUserPermissionsRequest{Version: testGrantVersion(t, f.ctx, f.db, f.publicIDs["revoked"]), ConfirmClear: true, Permissions: []userPermissionEntry{}}, 200)
 	f.request(t, "revoked", http.MethodGet, "/api/v1/auth/me", nil, 200)
 	for _, kind := range kinds {
 		f.permission(t, kind, false)

@@ -1,24 +1,30 @@
 package httpapi
 
-import (
-	"os"
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestMetricEditorsUseOnlyTheEffectiveAccessSet(t *testing.T) {
-	t.Parallel()
-	payload, err := os.ReadFile("content_metrics_handlers.go")
+	f := newTEST013Fixture(t)
+	if _, err := f.db.Exec(f.ctx, `insert into users(username,email,password_hash)
+ select 'metric'||n,'metric'||n||'@example.invalid','disabled-login' from generate_series(1,3) n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(f.ctx, `insert into project_editor_assignments(target_route_id,user_id)
+ select r.id,u.id from public_routes r,users u where r.entity_type='mod' and r.internal_id=$1 and u.username in ('metric1','metric2','metric3')`, f.modID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(f.ctx, `update project_editor_assignments set status='revoked' where user_id=(select id from users where username='metric3')`); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: f.db}
+	items, err := s.loadMetricProjectEditors(f.ctx, metricTarget{Type: "mod", InternalID: f.modID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := strings.ToLower(string(payload))
-	if !strings.Contains(source, "from effective_project_access access") {
-		t.Fatal("metric editor projection does not use the effective access authority")
+	seen := map[string]int{}
+	for _, item := range items {
+		seen[item.Name]++
 	}
-	for _, forbidden := range []string{"content_target_owner_id", "select min(access.user_id)"} {
-		if strings.Contains(source, forbidden) {
-			t.Fatalf("metric editor projection retains lossy scalar mapping %q", forbidden)
-		}
+	if seen["metric1"] != 1 || seen["metric2"] != 1 || seen["metric3"] != 0 {
+		t.Fatalf("effective editor set: %v", seen)
 	}
 }

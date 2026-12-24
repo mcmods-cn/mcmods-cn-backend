@@ -46,12 +46,12 @@ func TestProjectAutomationHeartbeatRenewsAndCancelsOnSettingsChangeIntegration(t
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	pool := oct02AITestPool(t)
-	_, err := pool.Exec(ctx, `create table project_auto_update_runs(id bigint,setting_id bigint,status text,lease_owner text,lease_expires_at timestamptz,leased_configured_at timestamptz);
-	create table project_auto_update_settings(id bigint,project_route_id bigint,update_kind text,source_type text,license_override boolean,license_override_reason text,license_override_source text,updated_at timestamptz);
-	create table project_external_sources(project_route_id bigint,source_type text,external_project_id text);
-	insert into project_auto_update_settings values(2,3,'files','modrinth',false,'','',now());
-	insert into project_external_sources values(3,'modrinth','fixture');
-	insert into project_auto_update_runs select 1,2,'running','fixture',clock_timestamp()+interval '1 second',updated_at from project_auto_update_settings`)
+	_, err := pool.Exec(ctx, `create table project_auto_update_runs(id bigint,setting_id bigint,status text,lease_owner text,lease_expires_at timestamptz,leased_configured_at timestamptz,source_id bigint,binding_generation bigint,execution_generation bigint,trigger_kind text);
+	create table project_auto_update_settings(id bigint,project_route_id bigint,update_kind text,source_type text,license_override boolean,license_override_reason text,license_override_source text,updated_at timestamptz,execution_generation bigint,enabled bool);
+	create table project_external_sources(project_route_id bigint,source_type text,external_project_id text,id bigint,binding_generation bigint);
+	insert into project_auto_update_settings values(2,3,'files','modrinth',false,'','',now(),1,true);
+	insert into project_external_sources values(3,'modrinth','fixture',4,1);
+	insert into project_auto_update_runs select 1,2,'running','fixture',clock_timestamp()+interval '1 second',updated_at,4,1,1,'manual' from project_auto_update_settings`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,6 +67,13 @@ func TestProjectAutomationHeartbeatRenewsAndCancelsOnSettingsChangeIntegration(t
 	}
 	if _, err = pool.Exec(ctx, "update project_auto_update_settings set updated_at=clock_timestamp()"); err != nil {
 		_ = stop()
+		t.Fatal(err)
+	}
+	time.Sleep(2 * ttl)
+	if work.Err() != nil {
+		t.Fatal("schedule-only edit cancelled heartbeat")
+	}
+	if _, err = pool.Exec(ctx, "update project_auto_update_settings set execution_generation=2"); err != nil {
 		t.Fatal(err)
 	}
 	select {

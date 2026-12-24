@@ -47,3 +47,7 @@ python3 tools/audit/recipe-catalog/diagnose-geometry-canonical.py \
 公开身份、具体种类、来源修订、资料版本和图标引用，并检查四张实际公开 PNG 的尺寸、
 全部 RGBA 像素及文本元数据清理。输出不包含临时重定向凭据。这些检查不能替代浏览器
 的实际绘制、触摸、键盘或缩放断言，也不证明真实游戏化学资源导出或 NATS 传输成功。
+
+## 观察器归属
+
+设置 `MCMODS_AUDIT_OWNED_ENV_DIR` 为本次 isolated_environment 状态目录的绝对路径。启动当前夹具生成私有运行时记录，必须有数据库绑定和 API 回环地址。观察器只使用核实过的容器、端口、OID、角色和 schema 标记。资源重定向仅允许到记录的 `internalOSSOrigin`。旧记录缺少绑定时重新准备夹具。列表验收逐组对照全部公开 ID、基数与末页。几何验收核对四个独立用途及路径。

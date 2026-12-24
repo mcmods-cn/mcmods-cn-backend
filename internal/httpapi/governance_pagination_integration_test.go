@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -50,7 +49,7 @@ func TestGovernancePagesStayIndexedAndStableAtOneMillionRowsIntegration(t *testi
 		create temporary table reports (
 			id bigint primary key,public_id text not null,target_type text not null,target_public_id text not null,
 			reporter_id bigint not null,reason_code text not null,status text not null,
-			created_at timestamptz not null,resolved_at timestamptz,claimed_at timestamptz
+			created_at timestamptz not null,resolved_at timestamptz,claimed_at timestamptz,lock_version bigint default 1,claimed_by bigint
 		);
 		create index idx_reports_reporter_history on reports(reporter_id,created_at desc,id desc);
 		create index idx_reports_queue on reports(status,created_at,id);
@@ -134,7 +133,7 @@ func testOwnReportPageStability(t *testing.T, ctx context.Context, pool *pgxpool
 		t.Fatalf("deep own-report page queries=%d items=%d", counter.queries.Load()-before, len(page.Items))
 	}
 	createdAt, id := governancePagePosition(deep)
-	plan := governanceScalePlan(t, ctx, pool, ownReportPageSQL, int64(1), createdAt, id, deep.Limit+1)
+	plan := paginationScalePlan(t, ctx, pool, ownReportPageSQL, int64(1), createdAt, id, deep.Limit+1)
 	if !strings.Contains(plan, "idx_reports_reporter_history") || strings.Contains(plan, "Seq Scan on reports") {
 		t.Fatalf("million-row own-report page lost its reporter index:\n%s", plan)
 	}
@@ -190,7 +189,7 @@ func testAdminReportPageStability(t *testing.T, ctx context.Context, pool *pgxpo
 		t.Fatalf("deep admin-report page queries=%d items=%d", counter.queries.Load()-before, len(page.Items))
 	}
 	createdAt, id := governancePagePosition(deep)
-	plan := governanceScalePlan(t, ctx, pool, adminReportPageSQL, deep.Status, createdAt, id, deep.Limit+1)
+	plan := paginationScalePlan(t, ctx, pool, adminReportPageSQL, deep.Status, createdAt, id, deep.Limit+1, int64(0), false)
 	if !strings.Contains(plan, "idx_reports_queue") || strings.Contains(plan, "Seq Scan on reports") {
 		t.Fatalf("million-row admin-report page lost its queue index:\n%s", plan)
 	}
@@ -203,7 +202,7 @@ func testBlackroomPageStability(t *testing.T, ctx context.Context, pool *pgxpool
 		t.Fatal(err)
 	}
 	before := counter.queries.Load()
-	first, err := server.queryPublicBlackroomPage(ctx, request, time.Now())
+	first, err := server.queryPublicBlackroomPage(ctx, request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +218,7 @@ func testBlackroomPageStability(t *testing.T, ctx context.Context, pool *pgxpool
 		t.Fatal(err)
 	}
 	before = counter.queries.Load()
-	second, err := server.queryPublicBlackroomPage(ctx, secondRequest, time.Now())
+	second, err := server.queryPublicBlackroomPage(ctx, secondRequest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +237,7 @@ func testBlackroomPageStability(t *testing.T, ctx context.Context, pool *pgxpool
 	deep.Cursor = &governancePageCursor{Version: governancePageCursorVersion, Scope: deep.Scope,
 		CreatedAt: time.Date(2000, 1, 7, 18, 53, 20, 0, time.UTC), ID: 500000}
 	before = counter.queries.Load()
-	page, err := server.queryPublicBlackroomPage(ctx, deep, time.Now())
+	page, err := server.queryPublicBlackroomPage(ctx, deep)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +245,7 @@ func testBlackroomPageStability(t *testing.T, ctx context.Context, pool *pgxpool
 		t.Fatalf("deep blackroom page queries=%d items=%d", counter.queries.Load()-before, len(page.Items))
 	}
 	createdAt, id := governancePagePosition(deep)
-	plan := governanceScalePlan(t, ctx, pool, blackroomPageSQL, createdAt, id, deep.Limit+1)
+	plan := paginationScalePlan(t, ctx, pool, blackroomPageSQL, createdAt, id, deep.Limit+1)
 	if !strings.Contains(plan, "idx_ban_records_public") || strings.Contains(plan, "Seq Scan on ban_records") {
 		t.Fatalf("million-row blackroom page lost its history index:\n%s", plan)
 	}
@@ -274,26 +273,4 @@ func blackroomIDs(items []blackroomListItem) map[string]struct{} {
 		result[item.ID] = struct{}{}
 	}
 	return result
-}
-
-func governanceScalePlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, args ...any) string {
-	t.Helper()
-	rows, err := pool.Query(ctx, fmt.Sprintf("explain (analyze,buffers,format text) %s", query), args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err = rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		plan.WriteString(line)
-		plan.WriteByte('\n')
-	}
-	if err = rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return plan.String()
 }

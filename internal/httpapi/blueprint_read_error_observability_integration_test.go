@@ -43,6 +43,7 @@ func TestBlueprintDerivedReadFailuresAreObservableIntegration(t *testing.T) {
 			data_version integer not null,last_error text not null,created_at timestamptz not null,updated_at timestamptz not null
 		);
 		create temp table blueprint_variants(
+ file_id bigint,object_key text,
 			blueprint_id bigint not null,public_id text not null,format text not null,original boolean not null,
 			recommended boolean not null,status text not null,original_name text not null,content_type text not null,
 			size_bytes bigint not null,sha256 text not null,created_at timestamptz not null
@@ -55,14 +56,17 @@ func TestBlueprintDerivedReadFailuresAreObservableIntegration(t *testing.T) {
 			id text primary key,mod_id bigint not null,source_namespace text not null,status text not null,is_active boolean not null,
 			activated_at timestamptz,created_at timestamptz not null
 		);
-		create temp table mods(id bigint primary key,slug text not null,review_status text not null);
+		alter table catalog_import_revisions add column target_version_id bigint default 1;
+ create temp table mod_content_versions(id bigint primary key,mod_id bigint not null,status text not null);
+ insert into mod_content_versions values(1,1,'active');
+ create temp table mods(id bigint primary key,slug text not null,review_status text not null);
 		insert into mods values(1,'synthetic-blueprint-source','approved');
 		-- Deliberately broken asset projection, rather than relying on unrelated
 		-- absent tables or a stale revision schema to produce this read failure.
 		create temp table catalog_import_text_assets(revision_id text not null,broken_asset_path text not null);
 		create temp table catalog_import_binary_assets(revision_id text not null,asset_path text not null);
 		create temp table catalog_import_media(revision_id text not null,asset_path text not null);
-		create temp table oss_files(
+		create temp table oss_upload_byte_bindings(file_id bigint,endpoint text,status text,owner_id bigint,bucket text,file_endpoint text,stored_object_key text,stored_verified_sha256 text,stored_verified_size_bytes bigint);create temp table oss_files(public_id text,bucket text,api_endpoint text,endpoint text,region text,stored_sha256 text,sha256 text,size_bytes bigint,uploader_id bigint,
 			id bigint primary key,object_key text not null,source text not null default '',content_type text not null,status text not null,scan_status text not null
 		);
 		insert into users values(7,'arch019us','arch019-user','');
@@ -70,7 +74,7 @@ func TestBlueprintDerivedReadFailuresAreObservableIntegration(t *testing.T) {
 			1,'arch019-blueprint',7,null,'ARCH-019 blueprint','','nbt','ready','approved','original/key','normalized/key','',null,
 			1,1,1,1,1,0,3700,'',now(),now()
 		);
-		insert into catalog_import_revisions values('arch019-revision',1,'minecraft','ready',true,now(),now());
+		alter table blueprints add column normalized_file_id bigint;insert into catalog_import_revisions values('arch019-revision',1,'minecraft','ready',true,now(),now());
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -86,10 +90,33 @@ func TestBlueprintDerivedReadFailuresAreObservableIntegration(t *testing.T) {
 		t.Fatalf("database read failed before conversion, got %d", conversionResult.Code)
 	}
 
+	if _, err = pool.Exec(ctx, `insert into blueprint_materials values(1,'minecraft:stone','minecraft:stone','{}'::jsonb,1);
+insert into catalog_import_revisions values('unrelated',1,'other','ready',true,now(),now())`); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := server.blueprintAssetRevisions(ctx, 1)
+	if err != nil || len(manifest) != 1 || manifest[0]["namespace"] != "minecraft" || manifest[0]["manifestVersion"] != "arch019-revision" || len(manifest[0]["paths"].([]string)) != 0 {
+		t.Fatalf("manifest must include only relevant revisions without enumerating asset tables: %v, %v", manifest, err)
+	}
+	if _, err = pool.Exec(ctx, `update mod_content_versions set status='archived'`); err != nil {
+		t.Fatal(err)
+	}
+	if hidden, err := server.blueprintAssetRevisions(ctx, 1); err != nil || len(hidden) > 0 {
+		t.Fatalf("inactive version leaked %+v: %v", hidden, err)
+	}
+	if _, err = pool.Exec(ctx, `delete from blueprint_materials where blueprint_id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `alter table mods rename column slug to broken_slug`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = server.blueprintAssetRevisions(ctx, 1); err == nil {
 		t.Fatal("asset revision query failure was converted to an empty list")
 	}
 
+	if _, err = pool.Exec(ctx, `alter table mods rename column broken_slug to slug`); err != nil {
+		t.Fatal(err)
+	}
 	if status, body := invokeBlueprintCoverRead(server, ctx, "arch019-blueprint"); status != http.StatusNoContent {
 		t.Fatalf("explicitly absent cover status=%d body=%s; want 204", status, body)
 	}
@@ -134,7 +161,7 @@ func TestBlueprintDerivedReadFailuresAreObservableIntegration(t *testing.T) {
 		t.Fatalf("material detail failure status=%d body=%s; want 500", status, body)
 	}
 
-	if _, err = pool.Exec(ctx, `delete from blueprint_materials`); err != nil {
+	if _, err = pool.Exec(ctx, `delete from blueprint_materials;alter table mods rename column slug to broken_slug`); err != nil {
 		t.Fatal(err)
 	}
 	if status, body := invokeBlueprintDetailRead(server, ctx, "arch019-blueprint"); status != http.StatusInternalServerError || !strings.Contains(body, "读取蓝图资源版本失败") {

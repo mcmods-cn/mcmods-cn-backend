@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -120,13 +121,31 @@ func Inspect(ctx context.Context, pool *pgxpool.Pool, since, until time.Time, li
 	if err != nil {
 		return report, err
 	}
-	for _, ref := range references {
-		var count int64
-		query := `select count(*) from ` + pgx.Identifier{"public", ref[0]}.Sanitize() + ` linked join public.oss_files file on file.id=linked.` + pgx.Identifier{ref[1]}.Sanitize() + ` where ` + fileScope
-		if err = tx.QueryRow(ctx, query, since, until).Scan(&count); err != nil {
+	for len(references) > 0 {
+		size := min(len(references), 64)
+		group := references[:size]
+		references = references[size:]
+		queries := make([]string, 0, size)
+		for i, ref := range group {
+			queries = append(queries, fmt.Sprintf("select %d,count(*) from %s linked join candidates f on f.id=linked.%s", i, pgx.Identifier{"public", ref[0]}.Sanitize(), pgx.Identifier{ref[1]}.Sanitize()))
+		}
+		rows, err := tx.Query(ctx, "with candidates as materialized (select file.id from public.oss_files file where "+fileScope+") "+strings.Join(queries, " union all "), since, until)
+		if err != nil {
 			return report, err
 		}
-		report.Sections["unverified_source_reference_rows:"+ref[0]+"."+ref[1]] = Section{Count: count, PublicIDs: []json.RawMessage{}}
+		for rows.Next() {
+			var i int
+			var count int64
+			if err = rows.Scan(&i, &count); err != nil {
+				rows.Close()
+				return report, err
+			}
+			ref := group[i]
+			report.Sections["unverified_source_reference_rows:"+ref[0]+"."+ref[1]] = Section{Count: count, PublicIDs: []json.RawMessage{}}
+		}
+		if err = rows.Err(); err != nil {
+			return report, err
+		}
 	}
 	return report, tx.Commit(ctx)
 }

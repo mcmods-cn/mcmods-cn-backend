@@ -232,6 +232,22 @@ func publishAutomatedProjectMaintenanceStatusTx(ctx context.Context, tx pgx.Tx, 
 	if !validProjectOfficialStatus(status) || previousStatus == status {
 		return fmt.Errorf("invalid automated project status transition %q -> %q", previousStatus, status)
 	}
+	return publishAutomatedProjectRevision(ctx, tx, job, baseRevisionID, previousStatus, status, "project_maintenance")
+}
+
+func publishAutomatedCompatibility(ctx context.Context, tx pgx.Tx, job projectAutomationJob, base *int64) error {
+	sql := `select official_status from simple_projects where id=$1`
+	if job.ProjectType == "mod" {
+		sql = `select official_status from mods where id=$1`
+	}
+	var status string
+	if err := tx.QueryRow(ctx, sql, job.InternalID).Scan(&status); err != nil {
+		return err
+	}
+	return publishAutomatedProjectRevision(ctx, tx, job, base, status, status, "project_compatibility")
+}
+
+func publishAutomatedProjectRevision(ctx context.Context, tx pgx.Tx, job projectAutomationJob, baseRevisionID *int64, previousStatus, status, automation string) error {
 	if baseRevisionID == nil {
 		return errors.New("automated project maintenance requires a published revision")
 	}
@@ -281,10 +297,13 @@ func publishAutomatedProjectMaintenanceStatusTx(ctx context.Context, tx pgx.Tx, 
 		return fmt.Errorf("encode automated project maintenance revision: %w", err)
 	}
 	reason := fmt.Sprintf("Automated maintenance status: %s -> %s", previousStatus, status)
+	if automation == "project_compatibility" {
+		reason = "Automated compatibility update"
+	}
 	created, err := createContentRevisionTx(ctx, tx, createContentRevisionParams{
 		EntityType: job.ProjectType, EntityID: job.InternalID, AggregateType: aggregateType, AggregateKey: job.ProjectPublicID,
 		BaseRevision: baseRevisionID, Snapshot: nextRaw, Reason: reason, ActorID: job.ActorID, Source: "auto_update", Status: "approved",
-		Metadata: map[string]any{"automation": "project_maintenance", "previousStatus": previousStatus, "status": status,
+		Metadata: map[string]any{"automation": automation, "previousStatus": previousStatus, "status": status,
 			"sourceType": job.SourceType, "updateKind": job.Kind},
 	})
 	if err != nil {

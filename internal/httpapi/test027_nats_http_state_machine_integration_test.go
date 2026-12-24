@@ -305,7 +305,7 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 		assertDelivery(t, "after-concurrent-swaps")
 		disabled := test027NATSUpdate(loaded)
 		disabled.Revision = read(t).Revision
-		disabled.Enabled, disabled.OutboxEnabled, disabled.Realtime, disabled.JetStream.Enabled = natsPtr(false), natsPtr(false), natsPtr(false), natsPtr(false)
+		disabled.Enabled, disabled.OutboxEnabled, disabled.Realtime, disabled.JetStream.Enabled = natsPtr(false), natsPtr(true), natsPtr(false), natsPtr(false)
 		disabled.Password, disabled.Token = natsPtr(""), natsPtr("test027-token")
 		if raw := put(t, disabled, http.StatusConflict); !bytes.Contains(raw, []byte("NATS_MIGRATION_REQUIRED")) {
 			t.Fatal("hot disable not fenced")
@@ -342,7 +342,7 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 			t.Fatal(err)
 		}
 		want.Revision = encryptedSettingRevision(latest.Encrypted)
-		want.Fleet = server.natsFleet(ctx, want.Revision)
+		server.populateFleet(ctx, &want, nil)
 		if !reflect.DeepEqual(response.Data, want) || strings.Contains(string(body), cfg.NATS.Password) || strings.Contains(string(body), "test027-token") {
 			t.Fatal("GET lost complete reliability DTO or leaked credentials")
 		}

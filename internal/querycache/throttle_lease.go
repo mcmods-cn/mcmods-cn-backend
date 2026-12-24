@@ -11,13 +11,14 @@ import (
 // another caller's claim after expiry, eviction or concurrent replacement.
 // Successful callers leave the reservation in place until its normal expiry.
 type ThrottleLease struct {
-	cache *Cache
-	key   string
-	token string
+	cache     *Cache
+	key       string
+	token     string
+	sharedKey string
 }
 
 func (c *Cache) ClaimThrottleLease(ctx context.Context, key string, window time.Duration) (*ThrottleLease, bool, error) {
-	return c.ClaimThrottleLeaseWithKeys(ctx, QuotaKey{Current: key}, window)
+	return c.ClaimThrottleLeaseWithKeys(ctx, QuotaKey{Current: key}.WithBucket(key), window)
 }
 
 func (c *Cache) ClaimThrottleLeaseWithKeys(ctx context.Context, keys QuotaKey, window time.Duration) (*ThrottleLease, bool, error) {
@@ -33,6 +34,7 @@ func (c *Cache) ClaimThrottleLeaseWithKeys(ctx context.Context, keys QuotaKey, w
 	now := time.Now()
 	lease := &ThrottleLease{cache: c, key: key, token: token}
 	if redisKeys, valid := c.quotaRedisKeys("throttle:", keys); c.redis != nil && valid {
+		lease.sharedKey = redisKeys[0]
 		started := time.Now()
 		var claimed bool
 		var err error
@@ -58,13 +60,13 @@ return 0`, redisKeys, token, max(1, window.Milliseconds())).Bool()
 			defer c.mu.Unlock()
 			c.pruneClaimsLocked(now)
 			if claimed {
-				c.storeThrottleLeaseLocked(key, token, now.Add(window))
+				c.mirrorThrottleLocked(key, token, now.Add(window))
 				return lease, true, nil
 			}
 			// Preserve an in-flight local owner's token when a duplicate request
 			// observes the same shared reservation.
 			if expiry, exists := c.claims[key]; !exists || !now.Before(expiry) {
-				c.storeThrottleLeaseLocked(key, "", now.Add(window))
+				c.mirrorThrottleLocked(key, "", now.Add(window))
 			}
 			return nil, false, nil
 		}
@@ -85,20 +87,36 @@ return 0`, redisKeys, token, max(1, window.Milliseconds())).Bool()
 	if expiry, exists := c.claims[keys.Previous]; exists && now.Before(expiry) {
 		return nil, false, nil
 	}
-	c.storeThrottleLeaseLocked(key, token, now.Add(window))
+	if now.Before(c.unmirroredUntil) {
+		return nil, false, &RateLimitError{Result: unavailableRateLimit(c.unmirroredUntil.Sub(now))}
+	}
+	if !c.storeThrottleLeaseLocked(key, token, now.Add(window)) {
+		var earliest time.Time
+		for _, t := range c.claims {
+			if earliest.IsZero() || t.Before(earliest) {
+				earliest = t
+			}
+		}
+		result := unavailableRateLimit(window)
+		result.RetryAfter = earliest.Sub(now)
+		return nil, false, &RateLimitError{Result: result}
+	}
 	return lease, true, nil
 }
 
-func (c *Cache) storeThrottleLeaseLocked(key, token string, expiry time.Time) {
+func (c *Cache) mirrorThrottleLocked(key, token string, expiry time.Time) {
+	if !c.storeThrottleLeaseLocked(key, token, expiry) && expiry.After(c.unmirroredUntil) {
+		c.unmirroredUntil = expiry
+	}
+}
+
+func (c *Cache) storeThrottleLeaseLocked(key, token string, expiry time.Time) bool {
 	if _, exists := c.claims[key]; !exists && len(c.claims) >= maxLocalClaims {
-		for existing := range c.claims {
-			delete(c.claims, existing)
-			delete(c.claimOwners, existing)
-			break
-		}
+		return false
 	}
 	c.claims[key] = expiry
 	c.claimOwners[key] = token
+	return true
 }
 
 func (lease *ThrottleLease) Release(ctx context.Context) error {
@@ -112,7 +130,7 @@ func (lease *ThrottleLease) Release(ctx context.Context) error {
 		delete(c.claimOwners, lease.key)
 	}
 	c.mu.Unlock()
-	if key, valid := c.redisKey("throttle:" + lease.key); c.redis != nil && valid {
+	if key := lease.sharedKey; c.redis != nil && key != "" {
 		started := time.Now()
 		_, err := c.redis.Eval(ctx, `if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0`, []string{key}, lease.token).Result()
 		c.recordRedisResult(started, err)

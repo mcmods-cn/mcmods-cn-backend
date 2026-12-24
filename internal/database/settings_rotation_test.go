@@ -65,10 +65,14 @@ func TestSettingsRotationIsAtomicAndIdempotentIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	insert("oss.aliyun", "third-synthetic-settings-encryption-key")
-	if _, err := RotateSettings(ctx, db, cfg, true); err == nil || !bytes.Equal(before, read("mail.smtp")) {
-		t.Fatal("foreign encrypted row was ignored")
+	insert("ai.config", "third-synthetic-settings-encryption-key")
+	insert("unknown-private-name", "third-synthetic-settings-encryption-key")
+	if _, err := RotateSettings(ctx, db, cfg, true); err == nil || !bytes.Equal(before, read("mail.smtp")) ||
+		!strings.Contains(err.Error(), "oss.aliyun, authentication") || !strings.Contains(err.Error(), "ai.config, authentication") ||
+		!strings.Contains(err.Error(), "unknown-") || strings.Contains(err.Error(), "private-name") || strings.Contains(err.Error(), "sensitive-material") {
+		t.Fatal("expected all failing known settings and a redacted unknown key, without partial re-encryption")
 	}
-	if _, err := db.Exec(ctx, `delete from system_settings where key='oss.aliyun'`); err != nil {
+	if _, err := db.Exec(ctx, `delete from system_settings where key in ('oss.aliyun','ai.config','unknown-private-name')`); err != nil {
 		t.Fatal(err)
 	}
 	if usage, err := RotateSettings(ctx, db, cfg, true); err != nil || usage.Encrypted != 2 || usage.Previous != 1 {

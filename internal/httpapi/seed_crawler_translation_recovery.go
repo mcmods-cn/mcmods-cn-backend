@@ -45,7 +45,7 @@ func (worker *SeedCrawlerWorker) recoverLegacySeedTranslations(ctx context.Conte
 		stats["failed"]++
 		if saveErr := worker.withOwnedRun(ctx, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `update seed_crawler_candidates set last_error=$2,
-			translation_retry_at=now()+interval '5 minutes' where id=$1 and translation_source is not null`, id, truncateRunes(err.Error(), 1000))
+			translation_retry_at=`+seedNextLanguageSQL+` where id=$1 and translation_source is not null`, id, truncateRunes(err.Error(), 1000))
 			return err
 		}); saveErr != nil {
 			return errors.Join(err, saveErr)
@@ -64,7 +64,7 @@ func (worker *SeedCrawlerWorker) repairLegacySeedDraft(ctx context.Context, id i
 		from seed_crawler_candidates c join user_drafts d on d.public_id=c.bound_draft_id and d.draft_key='seed-crawler:'||c.external_project_id
 		where c.id=$1 and c.translation_source is not null and d.kind='seed_crawler_import' and d.user_id=$2
 		  and (d.submitted_at is not null)=(c.status='submitted') and (d.submitted_at is not null or d.expires_at>now())
-		order by (d.submitted_at is null) desc,d.updated_at desc,d.id desc limit 1`, id, actor.Subject).
+		`, id, actor.Subject).
 		Scan(&draftID, &projectType, &raw, &original, &submitted, &requestID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return worker.finishMissingLegacySeedDraft(ctx, id, actor)
@@ -159,6 +159,9 @@ func (worker *SeedCrawlerWorker) repairLegacySeedDraft(ctx context.Context, id i
 				return err
 			}
 			if target.publicID != publicID || target.projectType != projectType || !sameRevision(target.publishedRevisionID, &baseRevision) || target.reviewStatus != "approved" {
+				if _, err = tx.Exec(ctx, `update seed_crawler_candidates set review_state='revision_changed',review_baseline=$2,review_snapshot=$3 where id=$1`, id, baseRevision, raw); err != nil {
+					return err
+				}
 				message = "Original project revision changed; recovered translations retained for manual review."
 			} else {
 				if _, err = authorizeAutomationProject(ctx, tx, actor.Subject, publicID, false, false); err != nil {
@@ -195,7 +198,11 @@ func (worker *SeedCrawlerWorker) finishMissingLegacySeedDraft(ctx context.Contex
 	if err = authorizeSeedDraftStageTx(ctx, tx, actor.Subject); err != nil {
 		return err
 	}
-	return completeLegacySeedRecovery(ctx, tx, id, "Original seed draft or its approved review is unavailable.")
+	if _, err = tx.Exec(ctx, `update seed_crawler_candidates set review_state='binding_required',translation_retry_at='infinity',
+ last_error='Original seed draft or its approved review is unavailable.' where id=$1 and translation_source is not null`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 type seedRecoveryBindingKey struct{}
@@ -265,11 +272,11 @@ func generatedSeedTranslations(translations map[string]any) map[string]map[strin
 	return generated
 }
 
-func recordSeedTranslationsTx(ctx context.Context, tx pgx.Tx, revisionID, candidateID int64, draftID string) error {
+func recordSeedTranslationsTx(ctx context.Context, tx pgx.Tx, revisionID, candidateID int64, draftID string, locales ...string) error {
 	_, err := tx.Exec(ctx, `insert into seed_translation_receipts(revision_id,locale,candidate_id,source_locale,source_hash,attempt,translated)
 			select $1,t.locale,c.id,c.generated_source_locale,t.source_hash,t.attempts,t.translation_result from seed_crawler_candidates c
 			join seed_crawler_translation_tasks t on t.candidate_id=c.id and t.status='completed' and t.translation_result=c.generated_translations->t.locale
-			where c.id=$2 and c.bound_draft_id=$3 and c.generated_source_locale<>t.locale and t.source_hash<>'' on conflict do nothing`, revisionID, candidateID, draftID)
+			where c.id=$2 and c.bound_draft_id=$3 and c.generated_source_locale<>t.locale and t.source_hash<>'' and ($4::text[] is null or t.locale=any($4)) on conflict do nothing`, revisionID, candidateID, draftID, locales)
 	return err
 }
 

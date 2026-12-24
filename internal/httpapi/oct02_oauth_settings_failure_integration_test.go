@@ -34,8 +34,9 @@ type oct02OAuthReadFault struct {
 type oct02OAuthFaultContextKey struct{}
 
 func (fault *oct02OAuthReadFault) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.HasPrefix(data.SQL, "select value from system_settings") &&
-		strings.Contains(data.SQL, "auth.oauth") && fault.armed.CompareAndSwap(true, false) {
+	direct := strings.HasPrefix(data.SQL, "select value from system_settings") && strings.Contains(data.SQL, "auth.oauth")
+	overview := strings.HasPrefix(data.SQL, "select key,value,revision from system_settings")
+	if (direct || overview) && fault.armed.CompareAndSwap(true, false) {
 		results, err := conn.PgConn().Exec(ctx, "set search_path=pg_catalog").ReadAll()
 		if err == nil {
 			for _, result := range results {
@@ -106,7 +107,7 @@ func oct02OAuthFixture(t *testing.T) (context.Context, *Server, *oct02OAuthReadF
 	}
 	t.Cleanup(pool.Close)
 	if _, err = pool.Exec(ctx, `create table system_settings(
-		key text primary key,value jsonb not null,updated_by bigint,updated_at timestamptz not null default now()
+		key text primary key,value jsonb not null,revision bigint not null default 1,updated_by bigint,updated_at timestamptz not null default now()
 	)`); err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +183,7 @@ func TestOCT02OAuthSettingsReadFailurePreservesStoredSecretsIntegration(t *testi
 			} else if faultName == "wrong-encryption-key" {
 				server.cfg.SettingsEncryptionKey = "different-synthetic-oauth-settings-key-32"
 			}
-			response := oct02OAuthUpdate(ctx, server, `{"providers":{"github":{"clientId":"updated-github"}}}`)
+			response := oct02OAuthUpdate(ctx, server, `{"providers":{"github":{"clientId":"updated-github","enabled":false,"redirectUri":""}}}`)
 			after := oct02OAuthStored(t, ctx, server)
 			if before != after {
 				t.Errorf("failed OAuth config read replaced the durable encrypted settings")
@@ -201,7 +202,7 @@ func TestOCT02OAuthSettingsReadFailurePreservesStoredSecretsIntegration(t *testi
 
 func TestOCT02OAuthSettingsMissingAndOmittedSecretsIntegration(t *testing.T) {
 	ctx, server, _ := oct02OAuthFixture(t)
-	response := oct02OAuthUpdate(ctx, server, `{"providers":{"github":{"clientId":"first-github"}}}`)
+	response := oct02OAuthUpdate(ctx, server, `{"providers":{"github":{"clientId":"first-github","enabled":false,"redirectUri":""}}}`)
 	if response.Code != http.StatusOK {
 		t.Fatalf("missing-row initial save status=%d", response.Code)
 	}
@@ -288,7 +289,28 @@ func TestOCT02OAuthSettingsReadCallersFailClosedIntegration(t *testing.T) {
 				case "callback":
 					server.oauthCallback(response, request)
 				}
-				oct02OAuthRequireUnavailable(t, response)
+				if endpoint == "admin-overview" {
+					// A failed batch read rejects the entire snapshot. A corrupt module is isolated.
+					text := response.Body.String()
+					if faultName == "database-read" {
+						if response.Code != 503 || !strings.Contains(text, "configuration unavailable") {
+							t.Fatalf("overview read error: %d %s", response.Code, text)
+						}
+					} else {
+						result := decodeTEST022Data[map[string]json.RawMessage](t, response.Body.Bytes())
+						var modules map[string]string
+						if response.Code != 200 || json.Unmarshal(result["moduleStatus"], &modules) != nil || modules["oauth"] != "unavailable" || result["oauth"] != nil || modules["general"] != "available" {
+							t.Fatal("failed OAuth module was not isolated")
+						}
+					}
+					for _, secret := range []string{"synthetic-existing-github-secret", oct02OAuthSettingsKey, "ciphertext", "nonce"} {
+						if strings.Contains(text, secret) {
+							t.Fatal("overview leaked OAuth data")
+						}
+					}
+				} else {
+					oct02OAuthRequireUnavailable(t, response)
+				}
 				if len(response.Result().Cookies()) != 0 {
 					t.Fatal("unavailable OAuth configuration mutated state/session cookies")
 				}
@@ -321,7 +343,7 @@ func TestOCT02OAuthSettingsWriteFailureRollsBackAndRetriesIntegration(t *testing
 	if _, err = server.db.Exec(ctx, `alter table system_settings add constraint reject_oauth_update_for_test check(updated_by<>17)`); err != nil {
 		t.Fatal(err)
 	}
-	payload := `{"providers":{"github":{"clientId":"retry-github"}}}`
+	payload := `{"providers":{"github":{"clientId":"retry-github","enabled":false,"redirectUri":""}}}`
 	response := oct02OAuthUpdate(ctx, server, payload)
 	if response.Code != http.StatusInternalServerError {
 		t.Fatalf("rejected config write status=%d; want500", response.Code)

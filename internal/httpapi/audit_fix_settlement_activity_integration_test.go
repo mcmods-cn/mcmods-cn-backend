@@ -1,9 +1,10 @@
 package httpapi
 
 import (
-	"mcmods-cn-backend/internal/activity"
 	"net/http"
 	"testing"
+
+	"mcmods-cn-backend/internal/activity"
 )
 
 func auditFixActivityIntentCount(t *testing.T, f test013Fixture, token string, action, object int16) int {
@@ -67,7 +68,7 @@ func TestAuditFixCMP003ServerDecisionActivitySharesNotificationTransaction(t *te
 			proof := f.proof(t, f.editor, "active", "clean", 100)
 			_, id := f.create(t, f.editor, test015Submission("atomic-review.invalid:25565", proof))
 			path := "/api/v1/admin/server-reviews/" + id
-			body := map[string]string{"status": status, "note": "Owned independent decision fixture"}
+			body := map[string]any{"profileVersion": 1, "status": status, "note": "Owned independent decision fixture"}
 			prior := auditFixActivityIntentCount(t, f.test013Fixture, f.reviewer, activity.ActionEdit, activity.ObjectReview)
 			auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.reviewer], true)
 			before := f.serverFacts(t)

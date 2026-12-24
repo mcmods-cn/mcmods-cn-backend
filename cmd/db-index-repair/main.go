@@ -45,6 +45,7 @@ func run() error {
 	if *apply && cfg.ConnConfig.Database != *confirmed {
 		return errors.New("database confirmation does not match the explicit configured target")
 	}
+	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
 	cfg.MaxConns, cfg.MinConns = 1, 0
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -57,6 +58,7 @@ func run() error {
 		return errors.New("cannot connect to the explicit database target")
 	}
 	if *apply {
+		log.Print("Online index repair permits readiness probes. Schedule I/O capacity and avoid deployments until full catalog verification succeeds.")
 		if err := database.ApplyCatalogTagPrefixIndex(ctx, pool, *confirmed, *repairInvalid, func(metadata database.CatalogTagPrefixIndexBackup) error {
 			return persistMetadata(*backup, metadata)
 		}); err != nil {

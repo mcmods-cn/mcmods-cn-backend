@@ -11,13 +11,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 )
 
 const (
 	notificationTemplatesSettingKey = "notifications.templates"
-	reviewConfigSettingKey          = "review.config"
 )
 
 type localizedNotificationTemplate struct {
@@ -33,6 +33,7 @@ type notificationTemplateDefinition struct {
 }
 
 type notificationTemplateConfig struct {
+	byCode    map[string]notificationTemplateDefinition
 	Templates []notificationTemplateDefinition `json:"templates"`
 }
 
@@ -47,47 +48,6 @@ type renderedNotificationTemplate struct {
 
 var notificationTemplateVariablePattern = regexp.MustCompile(`\{([a-z][a-z0-9_]*)\}`)
 
-type reviewConfig struct {
-	BlueprintCreate         bool `json:"blueprintCreate"`
-	BlueprintEdit           bool `json:"blueprintEdit"`
-	ServerCreate            bool `json:"serverCreate"`
-	ModCreate               bool `json:"modCreate"`
-	ModEdit                 bool `json:"modEdit"`
-	ModpackCreate           bool `json:"modpackCreate"`
-	ModpackEdit             bool `json:"modpackEdit"`
-	PluginCreate            bool `json:"pluginCreate"`
-	PluginEdit              bool `json:"pluginEdit"`
-	MapCreate               bool `json:"mapCreate"`
-	MapEdit                 bool `json:"mapEdit"`
-	ResourcePackCreate      bool `json:"resourcePackCreate"`
-	ResourcePackEdit        bool `json:"resourcePackEdit"`
-	ShaderPackCreate        bool `json:"shaderPackCreate"`
-	ShaderPackEdit          bool `json:"shaderPackEdit"`
-	DatapackCreate          bool `json:"datapackCreate"`
-	DatapackEdit            bool `json:"datapackEdit"`
-	AddonCreate             bool `json:"addonCreate"`
-	AddonEdit               bool `json:"addonEdit"`
-	AuthorCreate            bool `json:"authorCreate"`
-	AuthorEdit              bool `json:"authorEdit"`
-	TeamCreate              bool `json:"teamCreate"`
-	TeamEdit                bool `json:"teamEdit"`
-	CatalogCreate           bool `json:"catalogCreate"`
-	CatalogEdit             bool `json:"catalogEdit"`
-	CatalogDelete           bool `json:"catalogDelete"`
-	ModContentSectionCreate bool `json:"modContentSectionCreate"`
-	AITranslation           bool `json:"aiTranslation"`
-	TutorialCreate          bool `json:"tutorialCreate"`
-	TutorialEdit            bool `json:"tutorialEdit"`
-	IssueCreate             bool `json:"issueCreate"`
-	IssueEdit               bool `json:"issueEdit"`
-	NewsCreate              bool `json:"newsCreate"`
-	NewsEdit                bool `json:"newsEdit"`
-	DiscussionCreate        bool `json:"discussionCreate"`
-	DiscussionEdit          bool `json:"discussionEdit"`
-	ChangelogCreate         bool `json:"changelogCreate"`
-	ChangelogEdit           bool `json:"changelogEdit"`
-}
-
 func defaultNotificationTemplateConfig() notificationTemplateConfig {
 	definitions := []struct {
 		code      string
@@ -97,8 +57,9 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		enTitle   string
 		enBody    string
 	}{
-		{"mod_import_success", []string{"name"}, "模组资料导入完成", "{name} 的资料已经导入完成。", "Mod import completed", "The data for {name} has been imported."},
-		{"mod_import_partial", []string{"name", "skipped"}, "模组资料部分导入完成", "{name} 的资料已经导入，但存在警告；共跳过 {skipped} 条非字符串翻译。", "Mod import partially completed", "The data for {name} was imported with warnings; {skipped} non-string translation values were skipped."},
+		{"mod_import_success", []string{"name", "stage", "stageEn"}, "模组资料处理完成", "{name} 的资料处理完成，当前状态为{stage}。", "Mod import processed", "{name} was processed. {stageEn}."},
+		{"mod_import_partial", []string{"name", "skipped", "stage", "stageEn"}, "模组资料处理有警告", "{name} 的资料处理跳过了 {skipped} 条翻译，当前状态为{stage}。", "Mod import warnings", "{name} skipped {skipped} translations. {stageEn}."},
+		{"mod_import_review", []string{"name", "stage", "stageEn"}, "模组资料审核完成", "{name} 的资料审核结果为{stage}。", "Mod import reviewed", "{name} review completed. {stageEn}."},
 		{"mod_import_failure", []string{"name", "error"}, "模组资料导入失败", "{name} 的资料导入失败：{error}", "Mod import failed", "The data import for {name} failed: {error}"},
 		{"blueprint_conversion_success", []string{"name"}, "蓝图处理完成", "{name} 已处理完成，可以在蓝图库中查看。", "Blueprint processing completed", "{name} is ready in the blueprint library."},
 		{"blueprint_conversion_failure", []string{"name", "error"}, "蓝图处理失败", "{name} 处理失败：{error}", "Blueprint processing failed", "{name} could not be processed: {error}"},
@@ -106,7 +67,8 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{"direct_message_email", []string{"sender", "preview"}, "{sender} 给你发来一条私聊", "{preview}", "New private message from {sender}", "{preview}"},
 		{"review_approved", []string{"name"}, "内容审核通过", "您提交的 {name} 已通过审核。", "Content approved", "Your submission for {name} was approved."},
 		{"review_rejected", []string{"name", "reason"}, "内容审核未通过", "您提交的 {name} 未通过审核。原因：{reason}", "Content rejected", "Your submission for {name} was rejected. Reason: {reason}"},
-		{"question_answer_accepted", []string{"name"}, "回答已被采纳", "您在问题「{name}」下的回答已被采纳，悬赏已按转账税率结算。", "Answer accepted", "Your answer to {name} was accepted and its bounty was settled after transfer tax."},
+		{"question_answer_accepted", []string{"name"}, "回答已被采纳", "您在问题「{name}」下的回答已被采纳。", "Answer accepted", "Your answer to {name} was accepted."},
+		{"question_bounty_awarded", []string{"name", "currency", "tax", "net"}, "回答已被采纳", "「{name}」悬赏扣税 {tax} {currency}，税后应收 {net} {currency}。钱包余额达到上限时，余款会在消费后自动入账。", "Bounty awarded", "Your answer to {name} earned {net} {currency} after tax of {tax} {currency}. Any excess is credited automatically as wallet space becomes available."},
 		{"creator_claim_approved", []string{"name"}, "个人作者认领已通过", "您对个人作者 {name} 的认领已通过审核。", "Personal author claim approved", "Your claim for the personal author {name} was approved."},
 		{"creator_claim_rejected", []string{"name", "reason"}, "个人作者认领未通过", "您对个人作者 {name} 的认领未通过审核。原因：{reason}", "Personal author claim rejected", "Your claim for the personal author {name} was rejected. Reason: {reason}"},
 		{"project_editor_application_approved", []string{"name", "note"}, "项目编辑员申请已通过", "您对 {name} 的编辑员申请已通过。审核备注：{note}", "Project editor application approved", "Your editor application for {name} was approved. Review note: {note}"},
@@ -189,7 +151,6 @@ type notificationTemplateQuerier interface {
 
 func loadNotificationTemplateConfig(ctx context.Context, db notificationTemplateQuerier) (notificationTemplateConfig, error) {
 	var raw []byte
-	var config notificationTemplateConfig
 	err := db.QueryRow(ctx, `select value from system_settings where key=$1`, notificationTemplatesSettingKey).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return defaultNotificationTemplateConfig(), nil
@@ -197,19 +158,19 @@ func loadNotificationTemplateConfig(ctx context.Context, db notificationTemplate
 	if err != nil {
 		return notificationTemplateConfig{}, fmt.Errorf("load notification templates: %w", err)
 	}
-	if _, err = decodeStoredJSONObject(raw, "notification templates"); err != nil {
-		return notificationTemplateConfig{}, err
+	return decodeTemplateConfig(raw)
+}
+
+func decodeTemplateConfig(raw []byte) (notificationTemplateConfig, error) {
+	var document struct {
+		notificationTemplateConfig
+		LocaleFormat int `json:"localeFormat"`
 	}
-	if err = json.Unmarshal(raw, &config); err != nil {
-		return notificationTemplateConfig{}, fmt.Errorf("decode notification templates: %w", err)
+	if err := json.Unmarshal(raw, &document); err != nil || strings.TrimSpace(string(raw)) == "null" {
+		return notificationTemplateConfig{}, errors.New("decode notification templates: invalid configuration")
 	}
-	var format struct {
-		Version int `json:"localeFormat"`
-	}
-	if err = json.Unmarshal(raw, &format); err != nil {
-		return notificationTemplateConfig{}, err
-	}
-	if format.Version < 2 {
+	config := document.notificationTemplateConfig
+	if document.LocaleFormat < 2 {
 		for _, builtin := range defaultNotificationTemplateConfig().Templates {
 			for _, item := range config.Templates {
 				if item.Code != builtin.Code {
@@ -233,14 +194,47 @@ func loadNotificationTemplateConfig(ctx context.Context, db notificationTemplate
 	return mergeNotificationTemplates(config), nil
 }
 
+type templateSnapshot struct {
+	revision string
+	config   notificationTemplateConfig
+}
+
+var notificationTemplatesCache atomic.Pointer[templateSnapshot]
+
 func renderNotificationTemplate(ctx context.Context, db notificationTemplateQuerier, userID int64, code string, values map[string]string) (renderedNotificationTemplate, error) {
-	var requestedLocale string
-	if err := db.QueryRow(ctx, `select coalesce(nullif(preferred_ui_language,''),'zh-CN') from users where id=$1`, userID).Scan(&requestedLocale); err != nil {
+	// Read the recipient locale and setting identity in the same statement.
+	// On a cache hit no template JSON crosses the connection.
+	var requestedLocale, revision string
+	var raw []byte
+	cached := notificationTemplatesCache.Load()
+	known := ""
+	if cached != nil {
+		known = cached.revision
+	}
+	err := db.QueryRow(ctx, `select coalesce(nullif(u.preferred_ui_language,''),'zh-CN'),coalesce(t.revision,'builtin'),
+ case when t.revision<>$3 then t.value end from users u left join lateral
+ (select value,current_database()||':'||tableoid::text||':'||xmin::text||':'||ctid::text revision from system_settings where key=$2)t on true
+ where u.id=$1`, userID, notificationTemplatesSettingKey, known).Scan(&requestedLocale, &revision, &raw)
+	if err != nil {
 		return renderedNotificationTemplate{}, fmt.Errorf("load notification recipient %d locale: %w", userID, err)
 	}
-	config, err := loadNotificationTemplateConfig(ctx, db)
-	if err != nil {
-		return renderedNotificationTemplate{}, err
+	var config notificationTemplateConfig
+	if cached != nil && revision == known {
+		config = cached.config
+	} else {
+		if revision == "builtin" {
+			config = defaultNotificationTemplateConfig()
+		} else {
+			config, err = decodeTemplateConfig(raw)
+			if err != nil {
+				return renderedNotificationTemplate{}, err
+			}
+		}
+		config.byCode = make(map[string]notificationTemplateDefinition, len(config.Templates))
+		for _, item := range config.Templates {
+			config.byCode[item.Code] = item
+		}
+		notificationTemplatesCache.Store(&templateSnapshot{revision, config})
 	}
 	return renderNotificationTemplateForLocale(config, requestedLocale, code, values)
 }
@@ -297,11 +291,13 @@ func selectNotificationTemplateForLocale(config notificationTemplateConfig, requ
 	if requestedLocale == "" {
 		requestedLocale = "zh-CN"
 	}
-	var definition notificationTemplateDefinition
-	for _, item := range config.Templates {
-		if item.Code == code {
-			definition = item
-			break
+	definition := config.byCode[code]
+	if config.byCode == nil {
+		for _, item := range config.Templates {
+			if item.Code == code {
+				definition = item
+				break
+			}
 		}
 	}
 	if definition.Code == "" {
@@ -393,7 +389,12 @@ func (s *Server) updateNotificationTemplates(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "读取通知模板失败")
 		return
 	}
-	request = versionNotificationTemplateChanges(current, mergeNotificationTemplates(request))
+	next, conflict := patchTemplates(current, request)
+	if conflict != nil {
+		writeAPIError(w, 409, "TEMPLATE_VERSION_CONFLICT", "通知模板已更新，请核对当前版本", 0, conflict)
+		return
+	}
+	request = versionNotificationTemplateChanges(current, mergeNotificationTemplates(next))
 	if err := validateNotificationTemplateConfig(request); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -495,178 +496,39 @@ func validateNotificationTemplateConfig(config notificationTemplateConfig) error
 	return nil
 }
 
-func (s *Server) getReviewConfig(w http.ResponseWriter, r *http.Request) {
-	config, err := readReviewConfig(r.Context(), s.db)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "读取审核设置失败")
-		return
+// Version is the client's expected baseline. Omitted templates and languages
+// retain their latest values. A stale patch cannot overwrite newer work.
+func patchTemplates(current, request notificationTemplateConfig) (notificationTemplateConfig, *notificationTemplateDefinition) {
+	next := notificationTemplateConfig{Templates: append([]notificationTemplateDefinition(nil), current.Templates...)}
+	pos := map[string]int{}
+	for i, v := range current.Templates {
+		pos[v.Code] = i
 	}
-	writeJSON(w, http.StatusOK, config)
-}
-
-func (s *Server) updateReviewConfig(w http.ResponseWriter, r *http.Request) {
-	var request map[string]*bool
-	if decodeJSON(r, &request) != nil || !completeReviewPolicy(request) {
-		writeError(w, http.StatusBadRequest, "请为每项审核设置指定是否需要审核")
-		return
-	}
-	raw, _ := json.Marshal(request)
-	_, err := s.db.Exec(r.Context(), `insert into system_settings(key,value,updated_by,updated_at)
-		values($1,$2::jsonb,$3,now())
-		on conflict(key) do update
-		set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`,
-		reviewConfigSettingKey, string(raw), currentClaims(r).Subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "保存审核设置失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, request)
-}
-
-func completeReviewPolicy(values map[string]*bool) bool {
-	fields := reflect.TypeFor[reviewConfig]()
-	if len(values) != fields.NumField() {
-		return false
-	}
-	for field := range fields.Fields() {
-		if values[field.Tag.Get("json")] == nil {
-			return false
+	for _, change := range request.Templates {
+		change.Code = strings.TrimSpace(change.Code)
+		i, exists := pos[change.Code]
+		if !exists {
+			if change.Version > 1 {
+				return notificationTemplateConfig{}, &notificationTemplateDefinition{Code: change.Code}
+			}
+			next.Templates = append(next.Templates, change)
+			continue
 		}
-	}
-	return true
-}
-
-type reviewConfigQueryRower interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
-func loadReviewConfig(ctx context.Context, db reviewConfigQueryRower) reviewConfig {
-	config, err := readReviewConfig(ctx, db)
-	if err == nil {
-		return config
-	}
-	// Absence keeps the documented defaults. A failed/invalid read cannot prove
-	// that an administrator disabled moderation. Never partially apply JSON.
-	slog.Warn("review policy unavailable; moderation required", "error_class", fmt.Sprintf("%T", err))
-	return requireAllContentReviews()
-}
-
-func readReviewConfig(ctx context.Context, db reviewConfigQueryRower) (reviewConfig, error) {
-	var raw []byte
-	config := defaultReviewConfig()
-	err := db.QueryRow(ctx, `select value from system_settings where key=$1`, reviewConfigSettingKey).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return config, nil
-	}
-	if err != nil {
-		return reviewConfig{}, err
-	}
-	if value := strings.TrimSpace(string(raw)); !strings.HasPrefix(value, "{") {
-		return reviewConfig{}, errors.New("review configuration must be an object")
-	}
-	if err = json.Unmarshal(raw, &config); err != nil {
-		return reviewConfig{}, err
-	}
-	return config, nil
-}
-
-func defaultReviewConfig() reviewConfig {
-	cfg := requireAllContentReviews()
-	cfg.BlueprintCreate, cfg.BlueprintEdit = false, false
-	cfg.ModContentSectionCreate, cfg.AITranslation = false, false
-	return cfg
-}
-
-func requireAllContentReviews() reviewConfig {
-	return reviewConfig{
-		BlueprintCreate:         true,
-		BlueprintEdit:           true,
-		ServerCreate:            true,
-		ModCreate:               true,
-		ModEdit:                 true,
-		ModpackCreate:           true,
-		ModpackEdit:             true,
-		PluginCreate:            true,
-		PluginEdit:              true,
-		MapCreate:               true,
-		MapEdit:                 true,
-		ResourcePackCreate:      true,
-		ResourcePackEdit:        true,
-		ShaderPackCreate:        true,
-		ShaderPackEdit:          true,
-		DatapackCreate:          true,
-		DatapackEdit:            true,
-		AddonCreate:             true,
-		AddonEdit:               true,
-		AuthorCreate:            true,
-		AuthorEdit:              true,
-		TeamCreate:              true,
-		TeamEdit:                true,
-		CatalogCreate:           true,
-		CatalogEdit:             true,
-		CatalogDelete:           true,
-		ModContentSectionCreate: true,
-		AITranslation:           true,
-		TutorialCreate:          true,
-		TutorialEdit:            true,
-		IssueCreate:             true,
-		IssueEdit:               true,
-		NewsCreate:              true,
-		NewsEdit:                true,
-		DiscussionCreate:        true,
-		DiscussionEdit:          true,
-		ChangelogCreate:         true,
-		ChangelogEdit:           true,
-	}
-}
-
-func simpleProjectReviewRequired(config reviewConfig, projectType, action string) bool {
-	switch normalizeSimpleProjectType(projectType) + ":" + strings.ToLower(strings.TrimSpace(action)) {
-	case "plugin:create":
-		return config.PluginCreate
-	case "plugin:edit":
-		return config.PluginEdit
-	case "map:create":
-		return config.MapCreate
-	case "map:edit":
-		return config.MapEdit
-	case "resource_pack:create":
-		return config.ResourcePackCreate
-	case "resource_pack:edit":
-		return config.ResourcePackEdit
-	case "shader_pack:create":
-		return config.ShaderPackCreate
-	case "shader_pack:edit":
-		return config.ShaderPackEdit
-	case "datapack:create":
-		return config.DatapackCreate
-	case "datapack:edit":
-		return config.DatapackEdit
-	case "addon:create":
-		return config.AddonCreate
-	case "addon:edit":
-		return config.AddonEdit
-	default:
-		return true
-	}
-}
-
-func creatorReviewRequired(config reviewConfig, kind, action string) bool {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "team":
-		switch action {
-		case "create":
-			return config.TeamCreate
-		case "edit":
-			return config.TeamEdit
+		prior := current.Templates[i]
+		if prior.Version != change.Version {
+			return notificationTemplateConfig{}, &prior
 		}
-	default:
-		switch action {
-		case "create":
-			return config.AuthorCreate
-		case "edit":
-			return config.AuthorEdit
+		if change.Variables != nil {
+			next.Templates[i].Variables = change.Variables
 		}
+		translations := make(map[string]localizedNotificationTemplate, len(prior.Translations))
+		for locale, value := range prior.Translations {
+			translations[locale] = value
+		}
+		for locale, value := range change.Translations {
+			translations[locale] = value
+		}
+		next.Templates[i].Translations = translations
 	}
-	return true
+	return next, nil
 }

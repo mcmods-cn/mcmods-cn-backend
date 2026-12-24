@@ -8,9 +8,11 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
@@ -27,7 +29,7 @@ func TestCommunityPostCatalogBoundsMillionRowsAndOmitsBodiesIntegration(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	counter := &integrationQueryCounter{}
+	counter := &communitySnapshotCounter{}
 	poolConfig.MaxConns = 1
 	poolConfig.MinConns = 1
 	poolConfig.ConnConfig.Tracer = counter
@@ -52,7 +54,7 @@ func TestCommunityPostCatalogBoundsMillionRowsAndOmitsBodiesIntegration(t *testi
 	create index idx_community_post_catalog_search on community_post_catalog using gin(search_document);
 	create temporary table users(id bigint primary key,public_id text not null,username text not null);
 	create temporary table oss_files(like public.oss_files including defaults);
-	create temporary table comments(id bigint primary key,public_id text not null);
+	create temporary table comments(id bigint primary key,public_id text not null,status text default 'published',deleted_at timestamptz);
 	create temporary table community_post_project_refs(
 		id bigint primary key,post_id bigint not null,target_id bigint,target_type text not null,
 		raw_identifier text not null,display_order integer not null);
@@ -131,11 +133,16 @@ func TestCommunityPostCatalogBoundsMillionRowsAndOmitsBodiesIntegration(t *testi
 			path += "&q=" + url.QueryEscape(query)
 		}
 		counter.queries.Store(0)
+		counter.begins.Store(0)
+		counter.commits.Store(0)
 		request := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
 		response := httptest.NewRecorder()
 		server.communityPosts(response, request)
 		if response.Code != http.StatusOK {
 			t.Fatalf("community page status=%d body=%s", response.Code, response.Body.String())
+		}
+		if counter.begins.Load() != 1 || counter.commits.Load() != 1 {
+			t.Fatal("all data reads must share exactly one read-only repeatable snapshot")
 		}
 		if queries := counter.queries.Load(); queries != 5 {
 			t.Fatalf("community page queries=%d want=5 (page,settings,bounties,project refs,resource refs)", queries)
@@ -217,4 +224,21 @@ func TestCommunityPostCatalogBoundsMillionRowsAndOmitsBodiesIntegration(t *testi
 		t.Fatalf("PERF052 search lost GIN access in %s:\n%s", searchWall, searchPlan)
 	}
 	t.Logf("PERF052 million-row summary handler=5 queries; deep/search plans=%s/%s", deepWall, searchWall)
+}
+
+type communitySnapshotCounter struct {
+	integrationQueryCounter
+	begins, commits atomic.Int64
+}
+
+func (c *communitySnapshotCounter) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	switch strings.ToLower(data.SQL) {
+	case "begin isolation level repeatable read read only":
+		c.begins.Add(1)
+	case "commit":
+		c.commits.Add(1)
+	default:
+		c.queries.Add(1)
+	}
+	return ctx
 }

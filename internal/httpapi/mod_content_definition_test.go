@@ -184,7 +184,13 @@ func TestImportedDimensionBiomeRelationsAreBidirectional(t *testing.T) {
 		KindCode: "minecraft.natural_generation",
 		Data:     `{"dimension_ids":["minecraft:overworld"],"resolved_biome_ids":["minecraft:plains","minecraft:forest"]}`,
 	}}
-	dimensions, biomes := importedDimensionBiomeRelations(rows)
+	edges := newDimensionRelations()
+	for _, row := range rows {
+		if err := edges.add(row.KindCode, row.CanonicalID, []byte(row.Data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dimensions, biomes := edges.biomes, edges.dimensions
 	if len(dimensions["minecraft:overworld"]) != 2 {
 		t.Fatalf("dimension biomes = %#v", dimensions)
 	}

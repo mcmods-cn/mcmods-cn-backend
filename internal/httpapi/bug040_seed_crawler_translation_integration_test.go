@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -215,6 +216,9 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 	}
 	for _, want := range []int{http.StatusAccepted, http.StatusConflict} {
 		rec := httptest.NewRecorder()
+		body := `{"confirmPaidRetry":true,"attempt":1}`
+		req.Body = io.NopCloser(strings.NewReader(body))
+		req.ContentLength = int64(len(body))
 		worker.server.retrySeedTranslation(rec, req)
 		if rec.Code != want {
 			t.Fatalf("explicit retry returned %d, want %d: %s", rec.Code, want, rec.Body)
@@ -432,9 +436,49 @@ func TestBUG040SeedCrawlerTranslationsReachDraftAndSubmittedProjectIntegration(t
 		}
 		var closed bool
 		var retained int64
-		if err = pool.QueryRow(ctx, `select translation_source is null and translation_retry_at='infinity',(select sum(input_tokens+output_tokens+quota_reserved_tokens) from seed_crawler_translation_tasks where candidate_id=c.id)
+		if err = pool.QueryRow(ctx, `select translation_source is not null and review_state='binding_required' and translation_retry_at='infinity',(select sum(input_tokens+output_tokens+quota_reserved_tokens) from seed_crawler_translation_tasks where candidate_id=c.id)
 			from seed_crawler_candidates c where id=$1`, legacyID).Scan(&closed, &retained); err != nil || !closed || aiCalls != callsBeforeReplacement || retained != oldCharges {
 			t.Fatalf("replacement or unbound recovery crossed original receipt: closed=%v calls=%d charges=%d error=%v", closed, aiCalls, retained, err)
 		}
+	}
+	// A superseded proposal is reviewable by locale, with an exact version
+	// precondition. Confirming one language must not publish the others.
+	if _, err = pool.Exec(ctx, `update change_requests set status='rejected' where proposed_revision_id=$1 and status='pending'`, proposalID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `update seed_crawler_candidates c set review_baseline=r.id,review_snapshot=r.snapshot,review_state='revision_changed'
+ from user_drafts d join change_requests cr on cr.id=d.change_request_id join content_revisions r on r.id=cr.proposed_revision_id
+ where d.public_id=c.bound_draft_id and c.external_project_id='legacy-mod'`); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("GET", "/?reviewLocale=fr-FR", nil).WithContext(req.Context())
+	request.SetPathValue("id", "legacy-mod")
+	view := httptest.NewRecorder()
+	worker.server.seedCrawlerCandidateDetail(view, request)
+	var data struct {
+		Data seedCrawlerCandidateDetailResponse
+	}
+	if view.Code != 200 || json.Unmarshal(view.Body.Bytes(), &data) != nil || data.Data.Review == nil || len(data.Data.Review.Diff) == 0 || data.Data.Review.Current == nil {
+		t.Fatalf("manual review %d %s", view.Code, view.Body)
+	}
+	v := data.Data.Review
+	for attempt, want := range []int{409, 202, 409} {
+		revision := *v.Current
+		if attempt == 0 {
+			revision++
+		}
+		body, _ := json.Marshal(map[string]any{"currentRevision": revision, "baselineRevision": v.Baseline})
+		review := httptest.NewRequest("POST", "/", strings.NewReader(string(body))).WithContext(req.Context())
+		review.SetPathValue("id", "legacy-mod")
+		review.SetPathValue("locale", "fr-FR")
+		recorder := httptest.NewRecorder()
+		worker.server.reviewSeedTranslation(recorder, review)
+		if recorder.Code != want {
+			t.Fatalf("review returned %d, want %d %s", recorder.Code, want, recorder.Body)
+		}
+	}
+	var receipts int
+	if err = pool.QueryRow(ctx, `select count(*) from seed_translation_receipts st join change_requests cr on cr.proposed_revision_id=st.revision_id where cr.status='pending' and cr.entity_type='mod' and cr.entity_id=$1`, recoveredModID).Scan(&receipts); err != nil || receipts != 1 {
+		t.Fatalf("isolated manual translation %d %v", receipts, err)
 	}
 }

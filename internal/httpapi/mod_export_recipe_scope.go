@@ -16,6 +16,11 @@ import (
 // Category and template observations may be dependencies of those recipes;
 // resource, tag and document namespace attribution stays strict and unchanged.
 type exportRecipeImportScope struct {
+	indexes    map[string][]exportJEIRecipeIndexRow
+	grouped    map[string][]exportJEICategory
+	templates  map[exportScopedRecipeKey]string
+	files      map[string]bool
+	seen       map[exportScopedRecipeKey]bool
 	revisions  map[string]string
 	document   exportJEICategoryDocument
 	categories map[string]exportJEICategory
@@ -57,7 +62,7 @@ func exportRecipeOwnerNamespace(revisions map[string]string, recipeType, recipeI
 }
 
 func newExportRecipeImportScope(revisions map[string]string, raw []byte) (*exportRecipeImportScope, error) {
-	scope := &exportRecipeImportScope{revisions: revisions, categories: map[string]exportJEICategory{}, owners: map[string]map[string]struct{}{}, indexed: map[exportScopedRecipeKey]exportJEIRecipeIndexRow{}}
+	scope := &exportRecipeImportScope{indexes: map[string][]exportJEIRecipeIndexRow{}, grouped: map[string][]exportJEICategory{}, templates: map[exportScopedRecipeKey]string{}, seen: map[exportScopedRecipeKey]bool{}, files: map[string]bool{}, revisions: revisions, categories: map[string]exportJEICategory{}, owners: map[string]map[string]struct{}{}, indexed: map[exportScopedRecipeKey]exportJEIRecipeIndexRow{}}
 	if err := json.Unmarshal(raw, &scope.document); err != nil {
 		return nil, fmt.Errorf("decode recipe ownership index: %w", err)
 	}
@@ -102,6 +107,7 @@ func newExportRecipeImportScope(revisions map[string]string, raw []byte) (*expor
 			return nil, fmt.Errorf("duplicate scoped recipe index %q", key.RecipeKey)
 		}
 		scope.indexed[key] = index
+		scope.indexes[owner] = append(scope.indexes[owner], index)
 		scope.owners[strings.TrimSpace(index.RecipeTypeID)][owner] = struct{}{}
 	}
 	for id, category := range scope.categories {
@@ -125,6 +131,11 @@ func newExportRecipeImportScope(revisions map[string]string, raw []byte) (*expor
 			continue
 		}
 		return nil, fmt.Errorf("JEI category %q has no recipe owner in the admitted package namespaces", id)
+	}
+	for id, owners := range scope.owners {
+		for owner := range owners {
+			scope.grouped[owner] = append(scope.grouped[owner], scope.categories[id])
+		}
 	}
 	return scope, nil
 }
@@ -157,31 +168,15 @@ func (scope *exportRecipeImportScope) importTypes(ctx context.Context, tx pgx.Tx
 	}
 	sort.Strings(owners)
 	for _, owner := range owners {
-		document := exportJEICategoryDocument{SchemaVersion: scope.document.SchemaVersion}
-		aliases := map[string]string{}
-		for _, category := range scope.document.Categories {
-			if _, included := scope.owners[strings.TrimSpace(category.RecipeTypeID)][owner]; included {
-				document.Categories = append(document.Categories, category)
-				aliases[exportResourceNamespace(category.RecipeTypeID)] = scope.revisions[owner]
-			}
-		}
+		document := exportJEICategoryDocument{SchemaVersion: scope.document.SchemaVersion, Categories: scope.grouped[owner], Recipes: scope.indexes[owner]}
 		if len(document.Categories) == 0 {
 			continue
 		}
-		for _, index := range scope.document.Recipes {
-			namespace, err := exportRecipeOwnerNamespace(scope.revisions, index.RecipeTypeID, index.RecipeID, index.SourceModID, index.SourceModIDSource, index.RecipeIDCanonical)
-			if err != nil {
-				return err
-			}
-			if namespace == owner {
-				document.Recipes = append(document.Recipes, index)
-			}
+		aliases := map[string]string{}
+		for _, category := range document.Categories {
+			aliases[exportResourceNamespace(category.RecipeTypeID)] = scope.revisions[owner]
 		}
-		raw, err := json.Marshal(document)
-		if err != nil {
-			return err
-		}
-		if err = importExportRecipeTypes(ctx, tx, packageID, aliases, raw); err != nil {
+		if err := persistRecipeIndex(ctx, tx, packageID, aliases, document); err != nil {
 			return err
 		}
 	}
@@ -195,6 +190,13 @@ func (scope *exportRecipeImportScope) queueTemplates(batch *modExportWriteBatch,
 	}
 	if document.TemplateCount != category.TemplateCount {
 		return fmt.Errorf("template collection count disagrees with its scoped category")
+	}
+	if scope.files[name] {
+		return fmt.Errorf("duplicate JEI template collection")
+	}
+	scope.files[name] = true
+	for _, t := range document.Templates {
+		scope.templates[exportScopedRecipeKey{document.RecipeTypeID, t.TemplateID}] = t.Background
 	}
 	aliases, err := scope.dependencyAliases(document.RecipeTypeID)
 	if err != nil {
@@ -213,8 +215,14 @@ func (scope *exportRecipeImportScope) queueRecipes(batch *modExportWriteBatch, r
 	if !exists || category.RecipeCollection != name || category.TemplateCollection != document.TemplateCollection {
 		return fmt.Errorf("recipe collection is outside its declared scoped category")
 	}
+	if scope.files[name] {
+		return fmt.Errorf("duplicate recipe collection")
+	}
 	for _, binding := range document.Recipes {
 		key := scopedRecipeKey(document.RecipeTypeID, binding.RecipeID, binding.RecipeKey)
+		if scope.seen[key] {
+			return fmt.Errorf("duplicate recipe binding %q", key.RecipeKey)
+		}
 		index, exists := scope.indexed[key]
 		if !exists || !index.LayoutAvailable {
 			return fmt.Errorf("recipe binding %q has no matching layout index", key.RecipeKey)
@@ -235,9 +243,96 @@ func (scope *exportRecipeImportScope) queueRecipes(batch *modExportWriteBatch, r
 		single := document
 		single.Recipes = []exportJEIRecipeBinding{binding}
 		single.Count = 1
-		if err = queueExportJEIRecipeCollection(batch, resolver, packageID, map[string]string{exportResourceNamespace(document.RecipeTypeID): revision}, name, single, scope.document.SchemaVersion == "mcmods-jei-categories/v6"); err != nil {
+		group := newModExportWriteBatch()
+		if err = queueExportJEIRecipeCollection(group, resolver, packageID, map[string]string{exportResourceNamespace(document.RecipeTypeID): revision}, name, single, scope.document.SchemaVersion == "mcmods-jei-categories/v6"); err != nil {
+			return err
+		}
+		scope.seen[key] = true
+		if err = batch.appendRecipeGroup(group); err != nil {
 			return err
 		}
 	}
+	scope.files[name] = true
 	return nil
+}
+
+func (scope *exportRecipeImportScope) checkComplete(plan exportAssetPlan) error {
+	d := scope.document
+	counts := map[string]int{}
+	layouts := 0
+	for k, index := range scope.indexed {
+		counts[k.RecipeType]++
+		if index.LayoutAvailable {
+			layouts++
+			background, ok := scope.templates[exportScopedRecipeKey{k.RecipeType, index.TemplateID}]
+			if !ok || !scope.seen[k] || index.Background != "" && index.Background != background {
+				return fmt.Errorf("missing JEI layout or mismatched background for %q", k.RecipeKey)
+			}
+		}
+	}
+	if d.CategoryCount != nil && *d.CategoryCount != len(d.Categories) || d.RecipeCount != nil && *d.RecipeCount != len(d.Recipes) || d.LayoutCount != nil && *d.LayoutCount != layouts {
+		return fmt.Errorf("JEI category index count mismatch")
+	}
+	for id, c := range scope.categories {
+		omitted := d.SchemaVersion == "mcmods-jei-categories/v7" && c.ExportMode == "templates_only" && c.RecipesOmitted
+		if counts[id] != c.ExportedRecipeCount || c.RecipeCount < counts[id] || (!scope.files[c.TemplateCollection] && c.TemplateCount > 0) || (!scope.files[c.RecipeCollection] && !omitted && counts[id] > 0) {
+			return fmt.Errorf("incomplete JEI collection %q", id)
+		}
+	}
+	for _, path := range scope.templates {
+		if plan[path] != exportAssetImage {
+			return fmt.Errorf("missing JEI background")
+		}
+	}
+	return nil
+}
+
+func (batch *modExportWriteBatch) appendRecipeGroup(g *modExportWriteBatch) error {
+	rows := len(g.recipes) + len(g.recipeBindings) + len(g.recipeCandidates)
+	if rows > maxExportBulkWriteRows {
+		return fmt.Errorf("single recipe exceeds row budget")
+	}
+	var size int64
+	for _, v := range []any{g.recipes, g.recipeBindings, g.recipeCandidates} {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		size += int64(len(raw))
+	}
+	if size > maxExportWriteBatchBytes {
+		return fmt.Errorf("single recipe exceeds byte budget")
+	}
+	if len(batch.recipes)+len(batch.recipeBindings)+len(batch.recipeCandidates)+rows > maxExportBulkWriteRows || batch.byteCount+size > maxExportWriteBatchBytes {
+		if batch.drain == nil {
+			return fmt.Errorf("recipe batch requires flush")
+		}
+		if err := batch.drain(); err != nil {
+			return err
+		}
+	}
+	batch.recipes = append(batch.recipes, g.recipes...)
+	batch.recipeBindings = append(batch.recipeBindings, g.recipeBindings...)
+	batch.recipeCandidates = append(batch.recipeCandidates, g.recipeCandidates...)
+	batch.byteCount += size
+	batch.peakRows = max(batch.peakRows, len(batch.recipes)+len(batch.recipeBindings)+len(batch.recipeCandidates))
+	batch.peakBytes = max(batch.peakBytes, batch.byteCount)
+	return nil
+}
+
+func (scope *exportRecipeImportScope) backgroundOwners() map[string][]string {
+	grouped := map[string]map[string]string{}
+	for key, path := range scope.templates {
+		if grouped[path] == nil {
+			grouped[path] = map[string]string{}
+		}
+		for ns := range scope.owners[key.RecipeType] {
+			grouped[path][ns] = scope.revisions[ns]
+		}
+	}
+	result := map[string][]string{}
+	for path, owners := range grouped {
+		result[path] = sortedExportRevisionIDs(owners)
+	}
+	return result
 }

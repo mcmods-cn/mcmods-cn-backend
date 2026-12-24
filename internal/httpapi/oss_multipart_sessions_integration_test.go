@@ -209,8 +209,8 @@ func TestOSSMultipartCleanupPlansUsePartialIndexesIntegration(t *testing.T) {
 		"idx_oss_multipart_sessions_cleanup":   {query: `select id from oss_multipart_sessions where status='cleanup_pending' and attempts<max_attempts and next_attempt_at<=now() order by next_attempt_at,id limit 1`},
 		"idx_oss_multipart_sessions_lease":     {query: `select id from oss_multipart_sessions where status in ('completing','aborting') and attempts<max_attempts and lease_expires_at<now() order by lease_expires_at,id limit 1`},
 		"idx_oss_multipart_sessions_exhausted": {query: `select id from oss_multipart_sessions where status in ('active','completing','cleanup_pending','aborting') and attempts>=max_attempts order by updated_at,id limit 1`},
-		"idx_oss_multipart_sessions_dead": {query: `select id from oss_multipart_sessions where status=$1
-			order by case when status='dead' then dead_at else updated_at end desc nulls last,id desc limit $2`, args: []any{"dead", 50}},
+		"idx_oss_multipart_sessions_dead": {query: `select id from oss_multipart_sessions where status='dead'
+            order by dead_at desc nulls last,id desc limit $1`, args: []any{50}},
 	}
 	for indexName, testCase := range queries {
 		rows, queryErr := pool.Query(ctx, "explain (analyze,buffers) "+testCase.query, testCase.args...)

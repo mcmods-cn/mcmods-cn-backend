@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -63,6 +64,14 @@ func TestAuditAntiAbuseCanonicalConcurrentFingerprintsAgree(t *testing.T) {
 	}
 }
 
+func collectContentStrings(value any, key string, out *[]string) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	p := contentProjection{data: raw}
+	*out = append(*out, p.value(key, 16, true)...)
+}
 func TestAuditAntiAbuseCanonicalCollectionKeepsExistingBudgets(t *testing.T) {
 	// Object order is deterministic, but the existing array order, sixteen
 	// collected-field limit and twenty-thousand-rune per-field limit remain.

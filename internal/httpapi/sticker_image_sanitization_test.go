@@ -118,11 +118,16 @@ func TestSanitizeStickerRejectsOversizedPNGHeaderBeforePixelDecode(t *testing.T)
 
 func TestOnlySanitizedStickerDerivativesArePublicInlineFiles(t *testing.T) {
 	t.Parallel()
-	if isPublicInlineOSSFileSource("sticker") || isPublicInlineOSSFileSource("sticker-upload") {
-		t.Fatal("original sticker uploads remain publicly readable")
+	// Publication requires a live pack and a generated derivative. The
+	// integration test additionally exercises withdrawal against PostgreSQL.
+	raw, err := os.ReadFile("oss_access.go")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !isPublicInlineOSSFileSource("sticker_derived") {
-		t.Fatal("sanitized sticker derivatives are not publicly readable")
+	for _, clause := range []string{"st.image_file_id=file.id", "st.status='active'", "p.status='active'", "file.source='sticker_derived'", "file.scan_status='trusted_generated'"} {
+		if !strings.Contains(string(raw), clause) {
+			t.Fatal(clause)
+		}
 	}
 }
 
@@ -137,7 +142,7 @@ func TestStickerRoutesKeepReadManageAndUploadPermissionsSeparate(t *testing.T) {
 		`HandleFunc("GET /api/v1/stickers", s.publicStickerCatalog)`,
 		`HandleFunc("GET /api/v1/admin/stickers", s.requirePermission("sticker.manage", s.adminStickerCatalog))`,
 		`HandleFunc("POST /api/v1/admin/sticker-packs", s.requirePermission("sticker.manage", s.createStickerPack))`,
-		`requirePermission("sticker.manage", s.requirePermission("sticker.upload", s.createSticker))`,
+		`requireAllPermissions([]string{"sticker.manage", "sticker.upload"}, s.createSticker)`,
 	} {
 		if !strings.Contains(routes, required) {
 			t.Fatalf("sticker route is missing permission boundary %q", required)

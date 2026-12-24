@@ -64,11 +64,18 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	canReview := func(claims security.Claims) bool {
-		return canReviewContentSubmission(r.Context(), tx, claims, submittedBy,
+		allowed, lookupErr := canReviewContentSubmission(r.Context(), tx, claims, submittedBy,
 			revisionEntityType, revisionEntityID, aggregateType, aggregateKey, snapshotRaw, metadataRaw)
+		if lookupErr != nil {
+			writeReviewLookupError(w, lookupErr)
+			return false
+		}
+		if !allowed {
+			writeError(w, 403, "permission denied")
+		}
+		return allowed
 	}
 	if !canReview(currentClaims(r)) {
-		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
 	var claims security.Claims
@@ -78,11 +85,33 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		if !active {
 			return false
 		}
-		if !canReview(claims) {
-			writeError(w, http.StatusForbidden, "permission denied")
+		return canReview(claims)
+	}
+	code := "review_" + request.Status
+	conflict := func(reason string) {
+		failure := markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r)
+		if failure == nil {
+			failure = tx.Commit(r.Context())
+		}
+		if failure != nil {
+			reviewReadError(w, failure, "review conflict")
+			return
+		}
+		writeError(w, http.StatusConflict, reason)
+	}
+	resolve := func(publish bool) bool {
+		if err := resolveContentReviewTx(r, tx, changeRequestID, claims.Subject, request.Status, request.Note, publish); err != nil {
+			reviewReadError(w, err, "review resolution")
 			return false
 		}
 		return true
+	}
+	commit := func(refresh string) bool {
+		if err := tx.Commit(r.Context()); err != nil {
+			reviewReadError(w, err, "review commit")
+			return false
+		}
+		return refresh == "" || s.requireSecurityVersionRefresh(w, r, refresh, 0, s.refreshProjectACLVersion(r.Context()))
 	}
 	if aggregateType == projectChangelogAggregate {
 		var snapshot projectChangelogSnapshot
@@ -131,14 +160,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err == nil {
-				err = tx.Commit(r.Context())
-			}
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record changelog conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "changelog changed after this request was submitted")
+			conflict("changelog changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
@@ -155,28 +177,17 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to reject changelog")
 			return
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record changelog review")
+		if !resolve(true) {
 			return
 		}
-		if request.Status == "approved" {
-			if err = appendCatalogPublishedReviewEventTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record changelog publication")
-				return
-			}
-		}
-		code := "review_approved"
-		if request.Status == "rejected" {
-			code = "review_rejected"
-		}
+
 		if err = enqueueTemplatedNotificationTx(r.Context(), tx, "project_changelog.review."+request.Status, submittedBy, claims.Subject, code, map[string]string{
 			"name": parent.Name + " - " + snapshot.ProjectVersion, "reason": request.Note,
 		}, map[string]any{"changelogId": aggregateKey, "targetLabel": parent.Name, "url": parent.CanonicalPath + "?tab=changelog"}, ""); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to enqueue changelog review notification")
 			return
 		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit changelog review")
+		if !commit("") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status, "publicId": aggregateKey})
@@ -190,39 +201,39 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		if err = tx.QueryRow(r.Context(), `select id,slug from mods where project_code=$1`, snapshot.ModPublicID).
 			Scan(&snapshot.ModID, &snapshot.ModSiteID); err != nil {
-			writeError(w, http.StatusNotFound, "mod content owner not found")
+			reviewReadError(w, err, "mod content owner")
 			return
 		}
 		if modContentSnapshotAggregateKey(snapshot) != aggregateKey {
 			writeError(w, http.StatusConflict, "mod content revision identity mismatch")
 			return
 		}
-		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to lock mod content")
+		publishedRevisionID, publishedErr := publishedModContentRevisionTx(r.Context(), tx, snapshot)
+		if retryableContentWrite(publishedErr) {
+			writeModContentSubmissionError(w, publishedErr)
 			return
 		}
-		publishedRevisionID, publishedErr := publishedModContentRevisionTx(r.Context(), tx, snapshot)
-		if publishedErr != nil {
-			writeError(w, http.StatusNotFound, "mod content subject not found")
+		if publishedErr != nil && !errors.Is(publishedErr, errCatalogEditorConflict) {
+			reviewReadError(w, publishedErr, "mod content subject")
+			return
+		}
+		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to lock mod content")
 			return
 		}
 		if !authorizeAfterLock() {
 			return
 		}
-		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record mod content conflict")
-				return
-			}
-			if err = tx.Commit(r.Context()); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to commit mod content conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "mod content changed after this request was submitted")
+		if request.Status == "approved" && (publishedErr != nil || !sameRevision(baseRevisionID, publishedRevisionID)) {
+			conflict("mod content changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
 			if err = publishModContentSnapshotTx(r.Context(), tx, revisionID, snapshot, claims.Subject); err != nil {
+				if errors.Is(err, errCatalogEditorConflict) || retryableContentWrite(err) {
+					writeModContentSubmissionError(w, err)
+					return
+				}
 				writeError(w, http.StatusInternalServerError, "failed to publish mod content")
 				return
 			}
@@ -230,18 +241,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to reject mod content")
 			return
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record mod content review")
+		if !resolve(true) {
 			return
 		}
-		if request.Status == "approved" {
-			if err = appendCatalogPublishedReviewEventTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record mod content publication")
-				return
-			}
-		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit mod content review")
+		if !commit("") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status, "publicId": snapshot.PublicID})
@@ -258,21 +261,14 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		var title string
 		if err = tx.QueryRow(r.Context(), `select id,author_id,published_revision_id,title from community_posts where public_id=$1 for update`, aggregateKey).
 			Scan(&postID, &postAuthorID, &publishedRevisionID, &title); err != nil {
-			writeError(w, http.StatusNotFound, "community post not found")
+			reviewReadError(w, err, "community post")
 			return
 		}
 		if !authorizeAfterLock() {
 			return
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err == nil {
-				err = tx.Commit(r.Context())
-			}
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record community post conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "community post changed after this request was submitted")
+			conflict("community post changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
@@ -298,33 +294,23 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if _, err = tx.Exec(r.Context(), `update community_posts set
-				review_status=case when published_revision_id is null then 'rejected' else 'approved' end,updated_at=now() where id=$1`, postID); err != nil {
+				review_status=case when published_revision_id is null then 'rejected' else 'approved' end,
+ updated_at=case when published_revision_id is null then now() else updated_at end where id=$1`, postID); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to reject community post")
 				return
 			}
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record community post review")
+		if !resolve(true) {
 			return
 		}
-		if request.Status == "approved" {
-			if err = appendCatalogPublishedReviewEventTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record community post publication")
-				return
-			}
-		}
-		code := "review_approved"
-		if request.Status == "rejected" {
-			code = "review_rejected"
-		}
+
 		if err = enqueueTemplatedNotificationTx(r.Context(), tx, "community_post.review."+request.Status, submittedBy, claims.Subject, code, map[string]string{"name": title, "reason": request.Note}, map[string]any{
 			"communityPostId": aggregateKey, "targetLabel": title, "url": communityPostPath(snapshot.Kind, aggregateKey),
 		}, r.Header.Get("X-Request-ID")); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to persist community post review notification")
 			return
 		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit community post review")
+		if !commit("") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status, "publicId": aggregateKey})
@@ -341,29 +327,28 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		var title string
 		if err = tx.QueryRow(r.Context(), `select id,published_revision_id,primary_name from modpacks where public_id=$1 for update`, aggregateKey).
 			Scan(&modpackID, &publishedRevisionID, &title); err != nil {
-			writeError(w, http.StatusNotFound, "modpack not found")
+			reviewReadError(w, err, "modpack")
 			return
 		}
 		if !authorizeAfterLock() {
 			return
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err == nil {
-				err = tx.Commit(r.Context())
-			}
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record modpack conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "modpack changed after this request was submitted")
+			conflict("modpack changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
 			canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
+			if !s.revalidatePublicationImages(w, r, tx, revisionID, "modpack", modpackID, &snapshot.IconURL, snapshot.GalleryImages) {
+				return
+			}
 			if err = applyModpackSnapshotTx(r.Context(), tx, modpackID, revisionID, claims.Subject,
 				canManageAuthors, canManageTeams, snapshot); err != nil {
 				if errors.Is(err, errProjectModerationHidden) {
 					writeProjectModerationConflict(w, r, tx, changeRequestID, claims.Subject)
+					return
+				}
+				if writeProjectBindingConflict(w, err) {
 					return
 				}
 				writeError(w, http.StatusInternalServerError, "failed to publish modpack")
@@ -379,20 +364,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record modpack review")
+		if !resolve(true) {
 			return
 		}
-		if request.Status == "approved" {
-			if err = appendCatalogPublishedReviewEventTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record modpack publication")
-				return
-			}
-		}
-		code := "review_approved"
-		if request.Status == "rejected" {
-			code = "review_rejected"
-		}
+
 		if submittedBy > 0 {
 			if err = enqueueTemplatedNotificationTx(r.Context(), tx, "notification.direct", submittedBy, 0, code, map[string]string{"name": title, "reason": request.Note}, map[string]any{
 				"modpackId": aggregateKey, "targetLabel": title, "url": "/modpacks/" + snapshot.SiteID,
@@ -401,12 +376,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit modpack review")
-			return
-		}
-		if !s.requireSecurityVersionRefresh(w, r, "review_modpack_revision", 0,
-			s.refreshProjectACLVersion(r.Context())) {
+		if !commit("review_modpack_revision") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status, "publicId": aggregateKey})
@@ -420,31 +390,30 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		var projectID int64
 		var publishedRevisionID *int64
-		var title string
-		if err = tx.QueryRow(r.Context(), `select id,published_revision_id,primary_name from simple_projects
+		var title, slug string
+		if err = tx.QueryRow(r.Context(), `select id,published_revision_id,primary_name,slug from simple_projects
 			where public_id=$1 and project_type=$2 for update`, aggregateKey, snapshot.ProjectType).
-			Scan(&projectID, &publishedRevisionID, &title); err != nil {
-			writeError(w, http.StatusNotFound, "project not found")
+			Scan(&projectID, &publishedRevisionID, &title, &slug); err != nil {
+			reviewReadError(w, err, "project")
 			return
 		}
 		if !authorizeAfterLock() {
 			return
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err == nil {
-				err = tx.Commit(r.Context())
-			}
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record project conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "project changed after this request was submitted")
+			conflict("project changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
 			canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 			if !validModSiteID(snapshot.SiteID) {
 				writeError(w, http.StatusConflict, errSimpleProjectRevisionSiteID.Error())
+				return
+			}
+			if !validateSimpleVersions(w, r, tx, snapshot.MinecraftVersions, 409) {
+				return
+			}
+			if !s.revalidatePublicationImages(w, r, tx, revisionID, "simple", projectID, &snapshot.IconURL, snapshot.GalleryImages) {
 				return
 			}
 			parents, parentErr := resolveSimpleProjectParentsTx(r.Context(), tx, snapshot.ParentProjects)
@@ -462,6 +431,9 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 					writeProjectModerationConflict(w, r, tx, changeRequestID, claims.Subject)
 					return
 				}
+				if writeCreatorChoice(w, err) {
+					return
+				}
 				writeError(w, http.StatusInternalServerError, "failed to publish project")
 				return
 			}
@@ -476,35 +448,28 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record project review")
+		if !resolve(true) {
 			return
 		}
-		if request.Status == "approved" {
-			if err = appendCatalogPublishedReviewEventTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record project publication")
-				return
-			}
-		}
-		code := "review_approved"
-		if request.Status == "rejected" {
-			code = "review_rejected"
-		}
+
 		if submittedBy > 0 {
+			if request.Status == "approved" {
+				slug = snapshot.SiteID
+				title = defaultSimpleProjectLocalization(snapshot).Name
+			}
+			targetURL := simpleProjectWebPath(snapshot.ProjectType, slug)
+			if request.Status == "rejected" && publishedRevisionID == nil {
+				targetURL = "/reviews"
+			}
 			if err = enqueueTemplatedNotificationTx(r.Context(), tx, "notification.direct", submittedBy, 0, code, map[string]string{"name": title, "reason": request.Note}, map[string]any{
 				"projectId": aggregateKey, "projectType": snapshot.ProjectType, "targetLabel": title,
-				"url": simpleProjectWebPath(snapshot.ProjectType, snapshot.SiteID),
+				"url": targetURL,
 			}, ""); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to persist project review notification")
 				return
 			}
 		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit project review")
-			return
-		}
-		if !s.requireSecurityVersionRefresh(w, r, "review_simple_project_revision", 0,
-			s.refreshProjectACLVersion(r.Context())) {
+		if !commit("review_simple_project_revision") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status, "publicId": aggregateKey})
@@ -524,15 +489,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record catalog conflict")
-				return
-			}
-			if err = tx.Commit(r.Context()); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to commit catalog conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "catalog content changed after this request was submitted")
+			conflict("catalog content changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
@@ -541,18 +498,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record catalog review")
+		if !resolve(true) {
 			return
 		}
-		if request.Status == "approved" {
-			if err = appendCatalogPublishedReviewEventTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record catalog publication")
-				return
-			}
-		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit catalog review")
+		if !commit("") {
 			return
 		}
 		s.cache.InvalidatePrefix(r.Context(), "global-tags:")
@@ -566,102 +515,47 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to decode localization revision")
 			return
 		}
-		approvedAI := request.Status == "approved" && snapshot.Provenance == "ai"
-		var taskCheck error
-		if approvedAI {
-			// Internal identifiers belong to the durable revision envelope.
-			snapshot.EntityID = revisionEntityID
-			taskCheck = verifyPendingCatalogTranslationTx(r.Context(), tx, snapshot)
-			if taskCheck != nil && !errors.Is(taskCheck, errAIExecutionPolicy) {
-				writeError(w, 500, "failed to verify translation task")
+		snapshot.EntityID = revisionEntityID
+		if snapshot.SubjectType != revisionEntityType || snapshot.EntityID <= 0 || aggregateKey != contentLocalizationAggregateKey(snapshot.SubjectPublicID, snapshot.SubjectType, snapshot.Locale) {
+			writeError(w, 409, "localized content subject changed")
+			return
+		}
+		// A completed AI task is locked before the subject, then source and
+		// target languages, then the revision aggregate. Rejection needs no task.
+		var check error
+		if request.Status == "approved" && snapshot.Provenance == "ai" {
+			check = verifyPendingCatalogTranslationTx(r.Context(), tx, snapshot)
+			if check != nil && !errors.Is(check, errAIExecutionPolicy) {
+				reviewReadError(w, check, "translation task")
 				return
 			}
+		}
+		published, loadErr := lockReviewedLocalizationTx(r.Context(), tx, snapshot, submittedBy)
+		if loadErr != nil && !errors.Is(loadErr, pgx.ErrNoRows) && !errors.Is(loadErr, errCatalogEditorNotFound) {
+			reviewReadError(w, loadErr, "localization subject")
+			return
 		}
 		if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to lock localization")
-			return
-		}
-		if taskCheck != nil {
-			if !authorizeAfterLock() {
-				return
-			}
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, "translation source changed after this request was submitted", r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record localization source conflict")
-				return
-			}
-			if err = tx.Commit(r.Context()); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to commit localization source conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "translation source or target changed after this request was submitted")
-			return
-		}
-		publicID := strings.ToLower(strings.TrimSpace(snapshot.SubjectPublicID))
-		entityType := strings.TrimSpace(snapshot.SubjectType)
-		entityID := snapshot.EntityID
-		if publicID == "" || entityType == "" {
-			if entityID <= 0 {
-				writeError(w, http.StatusNotFound, "localized content subject not found")
-				return
-			}
-			if err = tx.QueryRow(r.Context(), `select public_id,entity_type from catalog_entities where id=$1`, entityID).Scan(&publicID, &entityType); err != nil {
-				writeProjectReadError(w, err, "localized content subject not found")
-				return
-			}
-		}
-		entity, _, loadErr := loadEditableContentSubjectTx(r.Context(), tx, publicID)
-		if loadErr != nil && !errors.Is(loadErr, pgx.ErrNoRows) && !errors.Is(loadErr, errCatalogEditorNotFound) {
-			writeError(w, 500, "failed to load localization subject")
-			return
-		}
-		if loadErr != nil || entity.EntityType != entityType || (entityID > 0 && entity.EntityID != entityID) {
-			writeError(w, http.StatusConflict, "localized content subject changed")
-			return
-		}
-		entityID = entity.EntityID
-		var publishedRevisionID *int64
-		err = tx.QueryRow(r.Context(), `select published_revision_id from content_localizations
-			where subject_id=$1 and subject_type=$2 and locale=$3 for update`, entityID, entityType, normalizeContentLocale(snapshot.Locale)).Scan(&publishedRevisionID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			publishedRevisionID, err = nil, nil
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to read published localization")
+			reviewReadError(w, err, "localization lock")
 			return
 		}
 		if !authorizeAfterLock() {
 			return
 		}
-		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record localization conflict")
-				return
-			}
-			if err = tx.Commit(r.Context()); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to commit localization conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "localization changed after this request was submitted")
-			return
-		}
 		if request.Status == "approved" {
+			if check != nil || loadErr != nil || !sameRevision(baseRevisionID, published) {
+				conflict("translation source or target changed after this request was submitted")
+				return
+			}
 			if err = publishCatalogLocalizationSnapshotTx(r.Context(), tx, revisionID, snapshotRaw, claims.Subject); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to publish localization")
 				return
 			}
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record localization review")
+		if !resolve(true) {
 			return
 		}
-		if request.Status == "approved" {
-			if err = appendCatalogPublishedReviewEventTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record localization publication")
-				return
-			}
-		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit localization review")
+		if !commit("") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status})
@@ -686,15 +580,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record creator conflict")
-				return
-			}
-			if err = tx.Commit(r.Context()); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to commit creator conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "creator changed after this request was submitted")
+			conflict("creator changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
@@ -710,14 +596,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to reject creator")
 			return
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record creator review")
+		if !resolve(false) {
 			return
 		}
-		code := "review_approved"
-		if request.Status == "rejected" {
-			code = "review_rejected"
-		}
+
 		if submittedBy > 0 {
 			if err = enqueueTemplatedNotificationTx(r.Context(), tx, "notification.direct", submittedBy, 0, code, map[string]string{"name": name, "reason": request.Note}, map[string]any{
 				"creatorId": aggregateKey, "targetLabel": name, "url": creatorPath(kind, aggregateKey),
@@ -726,12 +608,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit creator review")
-			return
-		}
-		if !s.requireSecurityVersionRefresh(w, r, "review_creator_revision", 0,
-			s.refreshProjectACLVersion(r.Context())) {
+		if !commit("review_creator_revision") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status})
@@ -757,15 +634,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record blueprint conflict")
-				return
-			}
-			if err = tx.Commit(r.Context()); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to commit blueprint conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "blueprint changed after this request was submitted")
+			conflict("blueprint changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
@@ -777,22 +646,17 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to reject blueprint")
 			return
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record blueprint review")
+		if !resolve(false) {
 			return
 		}
-		code := "review_approved"
-		if request.Status == "rejected" {
-			code = "review_rejected"
-		}
+
 		if err = enqueueTemplatedNotificationTx(r.Context(), tx, "blueprint.review."+request.Status, submittedBy, claims.Subject, code, map[string]string{"name": snapshot.Title, "reason": request.Note}, map[string]any{
 			"blueprintId": aggregateKey, "targetLabel": snapshot.Title, "url": "/blueprints/" + aggregateKey,
 		}, r.Header.Get("X-Request-ID")); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to persist blueprint review notification")
 			return
 		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit blueprint review")
+		if !commit("") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status})
@@ -819,15 +683,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-			if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to record skin conflict")
-				return
-			}
-			if err = tx.Commit(r.Context()); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to commit skin conflict")
-				return
-			}
-			writeError(w, http.StatusConflict, "skin changed after this request was submitted")
+			conflict("skin changed after this request was submitted")
 			return
 		}
 		if request.Status == "approved" {
@@ -843,22 +699,17 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to reject skin revision")
 			return
 		}
-		if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record skin review")
+		if !resolve(false) {
 			return
 		}
-		code := "review_approved"
-		if request.Status == "rejected" {
-			code = "review_rejected"
-		}
+
 		if err = enqueueTemplatedNotificationTx(r.Context(), tx, "skin.review."+request.Status, submittedBy, claims.Subject, code, map[string]string{"name": snapshot.Name, "reason": request.Note}, map[string]any{
 			"skinId": aggregateKey, "targetLabel": snapshot.Name, "url": "/skins/" + aggregateKey,
 		}, r.Header.Get("X-Request-ID")); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to persist skin review notification")
 			return
 		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit skin review")
+		if !commit("") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status})
@@ -875,7 +726,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 	}
 	var entityID int64
 	if err = tx.QueryRow(r.Context(), `select id from catalog_entities where public_id=$1 and entity_type='resource'`, snapshot.PublicID).Scan(&entityID); err != nil {
-		writeError(w, http.StatusNotFound, "content resource not found")
+		reviewReadError(w, err, "content resource")
 		return
 	}
 	if err = lockContentAggregateTx(r.Context(), tx, aggregateType, aggregateKey); err != nil {
@@ -895,15 +746,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.Status == "approved" && !sameRevision(baseRevisionID, publishedRevisionID) {
-		if err = markChangeRequestConflictedTx(r.Context(), tx, changeRequestID, claims.Subject, request.Note, r); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to record revision conflict")
-			return
-		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit revision conflict")
-			return
-		}
-		writeError(w, http.StatusConflict, "content changed after this request was submitted")
+		conflict("content changed after this request was submitted")
 		return
 	}
 	if request.Status == "approved" {
@@ -912,13 +755,34 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to record review")
+	if !resolve(false) {
 		return
 	}
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to commit review")
+	if !commit("") {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status})
+}
+
+func resolveContentReviewTx(r *http.Request, tx pgx.Tx, requestID, actorID int64, status, note string, publish bool) error {
+	if err := appendReviewResolutionTx(r.Context(), tx, requestID, status, actorID, note, r); err != nil {
+		return err
+	}
+	if publish && status == "approved" {
+		return appendCatalogPublishedReviewEventTx(r.Context(), tx, requestID, actorID, note, r)
+	}
+	return nil
+}
+
+func reviewReadError(w http.ResponseWriter, err error, stage string) {
+	if retryableContentWrite(err) {
+		writeAPIError(w, 409, "CONTENT_WRITE_RETRY", "concurrent update, reload and retry", 0, nil)
+		return
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeProjectReadError(w, err, stage)
+		return
+	}
+	logCatalogEditorReadFailure(stage, err)
+	writeError(w, http.StatusServiceUnavailable, "failed to process "+stage)
 }

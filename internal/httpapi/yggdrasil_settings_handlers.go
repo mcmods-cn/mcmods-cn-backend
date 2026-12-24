@@ -83,18 +83,31 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusPreconditionRequired, "YGGDRASIL_CONFIG_REVISION_REQUIRED", "read the current Yggdrasil settings before saving", 0, nil)
 		return
 	}
+	if !validLauncherTTLs(request.yggdrasilSettingsPayload) {
+		writeError(w, 422, "tokenTtlHours must be 1..720 and joinTtlSeconds must be 5..300")
+		return
+	}
+	next := yggdrasilConfigFromPayload(request.yggdrasilSettingsPayload)
+	check := next
+	check.Enabled = false
+	if err := normalizeYggdrasilConfig(&check, s.cfg.Env); err != nil {
+		writeError(w, 422, err.Error())
+		return
+	}
+	if request.RotatePrivateKey {
+		if request.RetirePreviousKey {
+			writeError(w, 422, "cannot rotate and retire together")
+			return
+		}
+		key, err := generateYggdrasilPrivateKey()
+		if err != nil {
+			writeError(w, 500, "failed to generate Yggdrasil signing key")
+			return
+		}
+		next.PrivateKeyBase64 = key
+	}
 	ctx := r.Context()
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		writeYggdrasilSettingsUnavailable(w)
-		return
-	}
-	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, yggdrasilSettingKey); err != nil {
-		writeYggdrasilSettingsUnavailable(w)
-		return
-	}
-	current, err := s.readYggdrasilRuntime(ctx, tx)
+	current, err := s.readYggdrasilRuntime(ctx, s.db)
 	if err != nil {
 		writeYggdrasilSettingsUnavailable(w)
 		return
@@ -103,20 +116,13 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "YGGDRASIL_CONFIG_CONFLICT", "Yggdrasil settings changed since they were read", 0, nil)
 		return
 	}
-	next := yggdrasilConfigFromPayload(request.yggdrasilSettingsPayload)
+
 	replace := request.RotatePrivateKey || strings.TrimSpace(next.PrivateKeyBase64) != ""
 	if request.RetirePreviousKey && (replace || current.deploymentKey) {
 		writeError(w, http.StatusUnprocessableEntity, "retire a database-managed verification key separately from signing key rotation")
 		return
 	}
-	if request.RotatePrivateKey {
-		encoded, err := generateYggdrasilPrivateKey()
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to generate Yggdrasil signing key")
-			return
-		}
-		next.PrivateKeyBase64 = encoded
-	} else if strings.TrimSpace(next.PrivateKeyBase64) == "" {
+	if strings.TrimSpace(next.PrivateKeyBase64) == "" {
 		next.PrivateKeyBase64 = current.config.PrivateKeyBase64
 		if next.PrivateKeyBase64 == "" && current.service != nil && current.service.privateKey != nil {
 			encoded, err := encodeYggdrasilPrivateKey(current.service.privateKey)
@@ -174,6 +180,28 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilSettingsUnavailable(w)
 		return
 	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		writeYggdrasilSettingsUnavailable(w)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, yggdrasilSettingKey); err != nil {
+		writeYggdrasilSettingsUnavailable(w)
+		return
+	}
+	// Preparing and parsing key material can be expensive. Serialize only
+	// publication and compare the exact encrypted document used above.
+	var latest []byte
+	err = tx.QueryRow(ctx, `select value from system_settings where key=$1 for update`, yggdrasilSettingKey).Scan(&latest)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeYggdrasilSettingsUnavailable(w)
+		return
+	}
+	if encryptedSettingRevision(latest) != request.Revision {
+		writeAPIError(w, 409, "YGGDRASIL_CONFIG_CONFLICT", "Yggdrasil settings changed since they were read", 0, nil)
+		return
+	}
 	var stored []byte
 	if err = tx.QueryRow(ctx, `insert into system_settings(key,value,updated_by,updated_at)
 		values($1,$2::jsonb,$3,now()) on conflict(key) do update set value=excluded.value,
@@ -193,6 +221,9 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) readYggdrasilRuntime(ctx context.Context, reader databaseQuery) (*yggdrasilRuntime, error) {
 	var stored []byte
 	err := reader.QueryRow(ctx, `select value from system_settings where key=$1`, yggdrasilSettingKey).Scan(&stored)
+	return s.decodeYggdrasilRuntime(stored, err)
+}
+func (s *Server) decodeYggdrasilRuntime(stored []byte, err error) (*yggdrasilRuntime, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		cfg, service := s.yggdrasilRuntimeSnapshot()
 		return &yggdrasilRuntime{config: cfg, service: service, revision: encryptedSettingRevision(nil), deploymentKey: cfg.PrivateKeyBase64 != ""}, nil
@@ -292,7 +323,13 @@ func (runtime *yggdrasilRuntime) redacted() map[string]any {
 	}
 }
 
+func validLauncherTTLs(p yggdrasilSettingsPayload) bool {
+	return p.TokenTTLHours >= 1 && p.TokenTTLHours <= 720 && p.JoinTTLSeconds >= 5 && p.JoinTTLSeconds <= 300
+}
 func yggdrasilConfigFromPayload(payload yggdrasilSettingsPayload) config.YggdrasilConfig {
+	if !validLauncherTTLs(payload) {
+		return config.YggdrasilConfig{}
+	}
 	return config.YggdrasilConfig{
 		Enabled:           payload.Enabled,
 		PublicBaseURL:     payload.PublicBaseURL,

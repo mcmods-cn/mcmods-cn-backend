@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -111,7 +112,7 @@ func parseLogPageRequest(values url.Values) (logPageRequest, error) {
 		to = to.UTC()
 		request.To = &to
 	}
-	if request.From != nil && request.To != nil && request.From.After(*request.To) {
+	if request.From != nil && request.To != nil && !request.From.Before(*request.To) {
 		return logPageRequest{}, errors.New("log time range is reversed")
 	}
 	if err := validateLogSourceFilters(request); err != nil {
@@ -129,32 +130,53 @@ func parseLogPageRequest(values url.Values) (logPageRequest, error) {
 	return request, nil
 }
 
-func validLogCategory(category string) bool {
-	for _, candidate := range appLogRetentionCategories {
-		if category == candidate {
-			return true
-		}
-	}
-	// Security audit records are readable but are outside configurable log cleanup.
-	return category == "security" || category == "permission_change" || category == "login_security" || category == "file_upload"
+type logSource struct {
+	label, table string
+	days         int
+	readable     bool
 }
 
+var logSources = []logSource{
+	{"system", "app_logs", 180, true}, {"user_interaction", "app_logs", 180, true}, {"admin_operation", "app_logs", 365, true}, {"api_access", "app_logs", 90, true}, {"ai_call", "app_logs", 180, true}, {"download", "app_logs", 90, true},
+	{"security", "app_logs", 0, true}, {"permission_change", "permission_audit_logs", 1095, true}, {"login_security", "user_login_logs", 365, true}, {"file_upload", "oss_upload_logs", 365, true}, {"file_scan", "oss_scan_logs", 365, false},
+}
+
+func logSourceFor(name string) logSource {
+	for _, s := range logSources {
+		if s.label == name {
+			return s
+		}
+	}
+	return logSource{}
+}
+
+var appLogRetentionCategories = func() []string {
+	var out []string
+	for _, s := range logSources {
+		if s.days > 0 && s.table == "app_logs" {
+			out = append(out, s.label)
+		}
+	}
+	return out
+}()
+
+func validLogCategory(category string) bool { return logSourceFor(category).readable }
 func validateLogSourceFilters(request logPageRequest) error {
-	isAppLog := request.Category != "permission_change" && request.Category != "login_security" && request.Category != "file_upload"
+	isAppLog := logSourceFor(request.Category).table == "app_logs"
 	if request.Level != "" && !isAppLog {
 		return errors.New("level is only supported for application logs")
 	}
 	if request.Status == "" {
 		return nil
 	}
-	switch request.Category {
-	case "permission_change":
+	switch logSourceFor(request.Category).table {
+	case "permission_audit_logs":
 		return errors.New("status is not supported for permission logs")
-	case "login_security":
+	case "user_login_logs":
 		if request.Status != "success" && request.Status != "failed" && request.Status != "fail" {
 			return errors.New("invalid login log status")
 		}
-	case "file_upload":
+	case "oss_upload_logs":
 		// Upload result codes are provider-defined and are always bound as values.
 	default:
 		status, err := strconv.Atoi(request.Status)
@@ -225,29 +247,29 @@ func logPageSQL(request logPageRequest) (string, []any) {
 	selectClause := ""
 	fromClause := ""
 
-	switch request.Category {
-	case "permission_change":
+	switch logSourceFor(request.Category).table {
+	case "permission_audit_logs":
 		selectClause = `select l.id, operator.public_id as operator_id,
 		        operator.username as operator_username,
 		        target.public_id as target_user_id,
 		        target.username as target_username,
-		        l.action, l.payload, l.created_at`
+		        l.action, l.created_at`
 		fromClause = `from permission_audit_logs l
 		 left join users operator on operator.id = l.operator_id
 		 left join users target on target.id = l.target_user_id`
-	case "login_security":
+	case "user_login_logs":
 		selectClause = `select l.id, u.public_id as user_id, u.username,
-		        l.account, l.ip, l.user_agent, l.success, l.reason, l.created_at`
+		        l.success, l.created_at`
 		fromClause = `from user_login_logs l left join users u on u.id = l.user_id`
 		if request.Status == "success" {
 			where = append(where, "l.success = true")
 		} else if request.Status == "failed" || request.Status == "fail" {
 			where = append(where, "l.success = false")
 		}
-	case "file_upload":
+	case "oss_upload_logs":
 		selectClause = `select l.id, file.public_id as file_id, uploader.public_id as uploader_id,
 		        uploader.username as uploader_username,
-		        l.object_key, l.original_name, l.size_bytes, l.ip, l.user_agent, l.result, l.message, l.created_at`
+		        l.size_bytes,l.result, l.created_at`
 		fromClause = `from oss_upload_logs l
 		 left join users uploader on uploader.id = l.uploader_id
 		 left join oss_files file on file.id = l.file_id`
@@ -258,7 +280,7 @@ func logPageSQL(request logPageRequest) (string, []any) {
 	default:
 		selectClause = `select l.id, l.category, case when l.level='warning' then 'warn' else l.level end as level, actor.public_id as actor_id,
 		        actor.username as actor_username,
-		        l.action, l.target, l.ip, l.user_agent, l.method, l.path, l.status, l.latency_ms, l.payload, l.created_at`
+		        l.action, l.method,l.status,l.latency_ms, l.created_at`
 		fromClause = `from app_logs l left join users actor on actor.id = l.actor_id`
 		args = append(args, request.Category)
 		if request.Category == "admin_operation" {
@@ -291,7 +313,7 @@ func logPageSQL(request logPageRequest) (string, []any) {
 	}
 	if request.To != nil {
 		args = append(args, *request.To)
-		where = append(where, fmt.Sprintf("l.created_at <= $%d", len(args)))
+		where = append(where, fmt.Sprintf("l.created_at < $%d", len(args)))
 	}
 	if request.Cursor != nil {
 		args = append(args, request.Cursor.CreatedAt, request.Cursor.ID)
@@ -373,15 +395,10 @@ func logCleanupStatements(cfg logRetentionConfig, requestedBatchSize int) []logC
 			Args: []any{category, daysFor(category), batchSize},
 		})
 	}
-	for _, source := range []struct {
-		label string
-		table string
-	}{
-		{label: "permission_change", table: "permission_audit_logs"},
-		{label: "login_security", table: "user_login_logs"},
-		{label: "file_upload", table: "oss_upload_logs"},
-		{label: "file_scan", table: "oss_scan_logs"},
-	} {
+	for _, source := range logSources {
+		if source.days == 0 || source.table == "app_logs" {
+			continue
+		}
 		statements = append(statements, logCleanupStatement{
 			Label: source.label, Table: source.table,
 			SQL: `delete from ` + source.table + ` where id in (
@@ -393,4 +410,56 @@ func logCleanupStatements(cfg logRetentionConfig, requestedBatchSize int) []logC
 		})
 	}
 	return statements
+}
+
+// A single privileged read carries an audited purpose. Never expose entire
+// historical rows through the polling projection.
+func (s *Server) adminLogDetail(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	var q struct {
+		Category string `json:"category"`
+		ID       int64  `json:"id"`
+		Purpose  string `json:"purpose"`
+	}
+	if decodeJSON(r, &q) != nil || !validLogCategory(q.Category) || q.ID <= 0 || len(strings.TrimSpace(q.Purpose)) < 3 || len(q.Purpose) > 256 {
+		writeError(w, 400, "invalid log detail request")
+		return
+	}
+	src := logSourceFor(q.Category)
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, 503, "log unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	actor, ok := requireCurrentWriteActor(w, r, tx)
+	if !ok {
+		return
+	}
+	if !claimsAllow(actor, "log.read") || !claimsAllow(actor, "log.write") {
+		writeError(w, 403, "permission denied")
+		return
+	}
+	fields := map[string]string{"app_logs": "target,ip,user_agent,path,payload", "permission_audit_logs": "payload", "user_login_logs": "account,ip,user_agent,reason", "oss_upload_logs": "object_key,original_name,ip,user_agent,message"}[src.table]
+	sql := "select " + fields + " from " + src.table + " where id=$1"
+	args := []any{q.ID}
+	if src.table == "app_logs" {
+		sql += " and category=$2"
+		args = append(args, q.Category)
+	}
+	rows, err := querySimpleRowsWithContext(r.Context(), tx, sql, args...)
+	if err != nil {
+		writeError(w, 500, "log unavailable")
+		return
+	}
+	if len(rows) == 0 {
+		writeError(w, 404, "log not found")
+		return
+	}
+	purpose, _ := redactLogText(q.Purpose)
+	if recordAdminOperation(r, tx, "read_log_detail", fmt.Sprintf("%s/%d", q.Category, q.ID), 200, map[string]any{"purpose": purpose}) != nil || tx.Commit(r.Context()) != nil {
+		writeError(w, 500, "audit failed")
+		return
+	}
+	writeJSON(w, 200, rows[0])
 }

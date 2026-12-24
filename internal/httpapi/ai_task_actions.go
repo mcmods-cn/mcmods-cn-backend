@@ -1,9 +1,12 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -12,8 +15,7 @@ import (
 
 const aiTaskExecutionLinksSQL = `t.retry_of_task_uid as "retryOfTaskId",
 	(select child.task_uid from ai_tasks child where child.retry_of_task_uid=t.task_uid) as "retriedByTaskId",
-	(t.input_tokens+t.output_tokens>0 or exists(select 1 from ai_task_logs log where log.event='provider_request_usage'
-	 and log.payload->>'taskId'=t.id::text)) as "possiblyCharged"`
+	(t.input_tokens+t.output_tokens>0 or exists(select 1 from ai_task_logs log where log.request_task_id=t.id)) as "possiblyCharged"`
 
 func (s *Server) changeAITaskExecution(w http.ResponseWriter, r *http.Request) {
 	uid := strings.TrimSpace(r.PathValue("id"))
@@ -25,6 +27,8 @@ func (s *Server) changeAITaskExecution(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	switch {
+	case errors.Is(err, errAIAlreadyActive):
+		writeAPIError(w, 409, "AI_TASK_ACTIVE", "matching task already active", 0, map[string]string{"taskId": nextUID})
 	case errors.Is(err, errAITaskDeliveryActor):
 		writeCurrentWriteActorFailure(w, err)
 	case errors.Is(err, errAITaskDeliveryDenied):
@@ -46,9 +50,10 @@ func (s *Server) changeAITaskExecution(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid string, cancelTask bool, claims security.Claims) (string, error) {
 	var id, actorID, reserved int64
-	var status, kind, key string
+	var status, kind, key, clientKey, channel string
+	var priority int
 	var raw []byte
-	err := tx.QueryRow(ctx, `select id,status,task_type,coalesce(created_by,0),payload,concurrency_key,quota_reserved_tokens from ai_tasks where task_uid=$1 for update`, uid).Scan(&id, &status, &kind, &actorID, &raw, &key, &reserved)
+	err := tx.QueryRow(ctx, `select id,status,task_type,coalesce(created_by,0),payload,concurrency_key,quota_reserved_tokens,client_key,quota_channel,priority from ai_tasks where task_uid=$1 for update`, uid).Scan(&id, &status, &kind, &actorID, &raw, &key, &reserved, &clientKey, &channel, &priority)
 	if err != nil {
 		return "", err
 	}
@@ -66,7 +71,7 @@ func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid str
 			return "", errAITaskDeliveryRetryUnavailable
 		}
 		_, err = tx.Exec(ctx, `update ai_tasks set status='failed',error='canceled by operator',finished_at=now(),updated_at=now(),
-		  quota_reserved_tokens=case when input_tokens+output_tokens>0 or not exists(select 1 from ai_task_logs where event=$2 and payload->>'taskId'=$1::bigint::text) then 0 else quota_reserved_tokens end where id=$1`, id, aiRequestBudgetEvent)
+		  quota_reserved_tokens=`+aiTerminalReservationSQL+` where id=$1`, id)
 	} else {
 		if status != "failed" {
 			return "", errAITaskDeliveryRetryUnavailable
@@ -78,9 +83,9 @@ func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid str
 		if retried {
 			return "", errAITaskDeliveryRetryUnavailable
 		}
-		userTranslation := kind == aiTaskContentTranslation || kind == aiTaskNotificationTranslation
+		userTranslation := channel == "user"
 		if userTranslation {
-			reserved = max(reserved, 1)
+			reserved = 1
 		}
 		actor, err := authorizeAIRequesterTx(ctx, tx, actorID, kind, reserved)
 		if err != nil {
@@ -101,12 +106,31 @@ func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid str
 		if !ok {
 			return "", errAIExecutionPolicy
 		}
-		reserved, err = aiTranslationReservationForPayload(kind, binding, model, raw)
+		var match []byte
+		if userTranslation {
+			key, err = userAIKey(kind, raw, actorID)
+			if err != nil {
+				return "", err
+			}
+			if kind == aiTaskNotificationTranslation {
+				match = raw
+			}
+		} else {
+			key = adminAIKey(kind, provider.Code, model.Model, clientKey, raw, actorID)
+		}
+		active, _, activeErr := lockActiveAITask(ctx, tx, kind, key, match)
+		if activeErr == nil {
+			return active, errAIAlreadyActive
+		}
+		if !errors.Is(activeErr, pgx.ErrNoRows) {
+			return "", activeErr
+		}
+		plan, err := planAITranslation(kind, binding, model, raw)
 		if err != nil {
 			return "", errAIExecutionPolicy
 		}
 		if userTranslation {
-			if err = reserveAITaskQuotaTx(ctx, tx, actorID, int64(claimsNumericPermissionValue(actor, "user.ai.daily_token_limit")), reserved); err != nil {
+			if reserved, err = reserveAITaskQuotaTx(ctx, tx, actorID, int64(claimsNumericPermissionValue(actor, "user.ai.daily_token_limit")), plan); err != nil {
 				return "", err
 			}
 		} else {
@@ -119,8 +143,8 @@ func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid str
 		}
 		nextUID = "ai_" + suffix
 		var nextID int64
-		if err = tx.QueryRow(ctx, `insert into ai_tasks(task_uid,task_type,provider,model,status,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens,retry_of_task_uid)
-			values($1,$2,$3,$4,'queued',$5,$6,$7,now(),$8,$9) returning id`, nextUID, kind, provider.Code, model.Model, key, raw, actorID, reserved, uid).Scan(&nextID); err != nil {
+		if err = tx.QueryRow(ctx, `insert into ai_tasks(task_uid,task_type,provider,model,status,concurrency_key,payload,created_by,queued_at,quota_reserved_tokens,retry_of_task_uid,client_key,priority)
+			values($1,$2,$3,$4,'queued',$5,$6,$7,now(),$8,$9,$10,$11) returning id`, nextUID, kind, provider.Code, model.Model, key, raw, actorID, reserved, uid, clientKey, priority).Scan(&nextID); err != nil {
 			return "", err
 		}
 		if err = enqueueAITaskTx(ctx, tx, "ai.task.retried", nextID, nextUID, kind, ""); err != nil {
@@ -132,4 +156,53 @@ func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid str
 	}
 	_, err = tx.Exec(ctx, `insert into app_logs(category,level,actor_id,action,target,payload) values('security','warn',$1,$2,$3,jsonb_build_object('taskId',$4::text))`, operator.Subject, action, uid, nextUID)
 	return nextUID, err
+}
+
+var errAIAlreadyActive = errors.New("AI work already active")
+
+func adminAIKey(kind, provider, model, client string, raw []byte, actor int64) string {
+	var body any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&body) == nil {
+		raw, _ = json.Marshal(body)
+	}
+	encoded, _ := json.Marshal([]any{kind, provider, model, client, sha256Hex(raw), actor})
+	return "admin:" + sha256Hex(encoded)
+}
+
+func userAIKey(kind string, raw []byte, actor int64) (string, error) {
+	var p struct {
+		Scope, PostID, SourceLocale, TargetLocale, EntityType, GlossaryHash  string
+		NotificationID, SourceRevisionID, InternalEntityID, SourceRevisionNo int64
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return "", err
+	}
+	if kind == aiTaskNotificationTranslation {
+		return notificationAIKey(p.NotificationID, p.TargetLocale, actor), nil
+	}
+	glossary := ""
+	if p.GlossaryHash != "" {
+		glossary = ":glossary:" + p.GlossaryHash
+	}
+	if p.Scope == "community_post" {
+		return communityAIKey(p.PostID, p.TargetLocale, p.SourceRevisionID, glossary), nil
+	}
+	return contentTranslationConcurrencyKey(p.EntityType, p.InternalEntityID, catalogLocalizationPayload{Locale: p.SourceLocale, RevisionNo: p.SourceRevisionNo}, p.TargetLocale, actor) + glossary, nil
+}
+func notificationAIKey(id int64, target string, actor int64) string {
+	return "notification:" + strconv.FormatInt(id, 10) + ":" + target + ":actor:" + strconv.FormatInt(actor, 10)
+}
+func communityAIKey(post, target string, revision int64, glossary string) string {
+	return "community-post:" + post + ":" + target + ":" + strconv.FormatInt(revision, 10) + glossary
+}
+func lockActiveAITask(ctx context.Context, tx pgx.Tx, kind, key string, payload []byte) (string, string, error) {
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, key); err != nil {
+		return "", "", err
+	}
+	var uid, status string
+	err := tx.QueryRow(ctx, `select task_uid,status from ai_tasks where task_type=$1 and md5(concurrency_key)=md5($2) and concurrency_key=$2 and ($3::jsonb is null or payload=$3)
+ and status in ('queued','running','retrying') order by created_at desc,id desc limit 1`, kind, key, payload).Scan(&uid, &status)
+	return uid, status, err
 }

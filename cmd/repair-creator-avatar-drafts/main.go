@@ -12,13 +12,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mcmods-cn-backend/internal/database"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/httpapi"
 )
@@ -112,7 +113,19 @@ func readPrivate(path string, target any) error {
 	return nil
 }
 
-func verifiedBackup(path, expectedSHA, declaredTarget, actualTarget string) (httpapi.CreatorAvatarDraftRepairBackup, error) {
+type cancelReader struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (r cancelReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.src.Read(b)
+}
+
+func verifiedBackup(ctx context.Context, path, expectedSHA, declaredTarget, actualTarget string) (httpapi.CreatorAvatarDraftRepairBackup, error) {
 	backup := httpapi.CreatorAvatarDraftRepairBackup{TargetSHA256: declaredTarget, FileSHA256: expectedSHA}
 	if declaredTarget != actualTarget || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(expectedSHA) {
 		return backup, errors.New("explicit verified backup declaration must match exact reviewed target")
@@ -123,7 +136,10 @@ func verifiedBackup(path, expectedSHA, declaredTarget, actualTarget string) (htt
 	}
 	defer file.Close()
 	digest := sha256.New()
-	size, err := io.Copy(digest, file)
+	size, err := io.Copy(digest, cancelReader{ctx, file})
+	if ctx.Err() != nil {
+		return backup, errors.New("backup_verification_cancelled")
+	}
 	if err != nil || size == 0 || fmt.Sprintf("%x", digest.Sum(nil)) != expectedSHA {
 		return backup, errors.New("actual backup bytes do not match declared checksum")
 	}
@@ -147,10 +163,22 @@ func run() error {
 	if *apply && *rollback || *output == "" || flag.NArg() != 0 {
 		return errors.New("select default dry-run or one explicit write mode and a new private output")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var backup httpapi.CreatorAvatarDraftRepairBackup
+	if *apply || *rollback {
+		check, cancel := context.WithTimeout(parent, 10*time.Minute)
+		var checkErr error
+		backup, checkErr = verifiedBackup(check, *backupPath, *backupSHA, *backupTarget, *target)
+		cancel()
+		if checkErr != nil {
+			return fmt.Errorf("backup_verification_failed: %w", checkErr)
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	cfg := config.Load()
-	pool, err := pgxpool.New(ctx, cfg.DB.ConnString())
+	pool, err := database.ConnectMaintenance(ctx, cfg)
 	if err != nil {
 		return errors.New("database configuration unavailable")
 	}
@@ -172,10 +200,6 @@ func run() error {
 	} else {
 		if *owner != "" || len(ids) > 0 {
 			return errors.New("write scope comes only from the reviewed private input")
-		}
-		backup, err := verifiedBackup(*backupPath, *backupSHA, *backupTarget, *target)
-		if err != nil {
-			return err
 		}
 		persist := func(value httpapi.CreatorAvatarDraftRepairRecovery) error { return writePrivate(*output, value) }
 		if *apply {

@@ -194,61 +194,78 @@ func creatorAvatarDraftRepairTargetHash(target CreatorAvatarDraftRepairTarget) s
 	return creatorAvatarDraftRepairHash(raw)
 }
 
-func (tool *CreatorAvatarDraftRepairTool) inspect(ctx context.Context, tx pgx.Tx, cfg ossConfigPayload, scope CreatorAvatarDraftRepairScope, id string) (CreatorAvatarDraftRepairEntry, error) {
-	entry := CreatorAvatarDraftRepairEntry{DraftID: id, Status: "HOLD_NOT_OWNED_ACTIVE_CREATOR_DRAFT"}
-	var key string
-	var raw []byte
-	err := tx.QueryRow(ctx, `select draft.draft_key,draft.payload::text,draft.xmin::text,encode(sha256(convert_to(draft.payload::text,'UTF8')),'hex')
-		from user_drafts draft join users actor on actor.id=draft.user_id and actor.public_id=$2 and actor.status='active'
-		where draft.public_id=$1 and draft.kind='creator' and draft.submitted_at is null and draft.expires_at>clock_timestamp()`, id, scope.OwnerPublicID).Scan(&key, &raw, &entry.BeforeVersion, &entry.BeforeSHA256)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return entry, nil
+// Read every proof and both payload digests in the same statement. The
+// outer joins preserve HOLD reasons without returning another owner's data.
+func inspectAvatarDrafts(ctx context.Context, tx pgx.Tx, cfg ossConfigPayload, scope CreatorAvatarDraftRepairScope, ids []string) (map[string]CreatorAvatarDraftRepairEntry, error) {
+	entries := make(map[string]CreatorAvatarDraftRepairEntry, len(ids))
+	for _, id := range ids {
+		entries[id] = CreatorAvatarDraftRepairEntry{DraftID: id, Status: "HOLD_NOT_OWNED_ACTIVE_CREATOR_DRAFT"}
 	}
+	rows, err := tx.Query(ctx, `select draft.public_id,draft.draft_key,draft.payload::text,draft.xmin::text,
+ encode(sha256(convert_to(draft.payload::text,'UTF8')),'hex'),
+ coalesce(creator.avatar_url,''),coalesce(published.public_id,''),coalesce(file.public_id,''),
+ coalesce(file.object_key,''),coalesce(file.endpoint,''),coalesce(file.bucket,''),coalesce(file.content_type,''),
+ coalesce(file.status,''),coalesce(file.scan_status,''),coalesce(file.source_hash_verified,false),`+ossCommittedSourceHashProofSQL+`,
+ coalesce(encode(sha256(convert_to(jsonb_set(draft.payload,'{avatarUrl}',to_jsonb(creator.avatar_url),false)::text,'UTF8')),'hex'),'')
+ from user_drafts draft join users actor on actor.id=draft.user_id and actor.public_id=$2 and actor.status='active'
+ left join creators creator on creator.public_id=substr(draft.draft_key,9) and creator.kind in ('author','team') and creator.review_status='approved'
+ left join content_revisions published on published.id=creator.published_revision_id
+ left join oss_files file on file.id=creator.avatar_file_id and file.public_id=draft.payload->>'avatarFileId'
+ where draft.public_id=any($1::text[]) and draft.kind='creator' and draft.submitted_at is null and draft.expires_at>clock_timestamp()`, ids, scope.OwnerPublicID)
 	if err != nil {
-		return entry, err
+		return nil, err
 	}
-	entry.CreatorID = strings.TrimPrefix(key, "creator:")
-	if !strings.HasPrefix(key, "creator:") || !validCatalogPublicID(entry.CreatorID) {
-		entry.Status = "HOLD_NEW_OR_UNKNOWN_TARGET"
-		return entry, nil
+	defer rows.Close()
+	for rows.Next() {
+		var entry CreatorAvatarDraftRepairEntry
+		var key, currentReference, published, fileID, objectKey, endpoint, bucket, contentType, state, scan, after string
+		var raw []byte
+		var proof, verified bool
+		if err = rows.Scan(&entry.DraftID, &key, &raw, &entry.BeforeVersion, &entry.BeforeSHA256, &currentReference, &published, &fileID, &objectKey, &endpoint, &bucket, &contentType, &state, &scan, &verified, &proof, &after); err != nil {
+			return nil, err
+		}
+		entry.CreatorID = strings.TrimPrefix(key, "creator:")
+		var payload struct {
+			URL    string `json:"avatarUrl"`
+			FileID string `json:"avatarFileId"`
+		}
+		switch {
+		case !strings.HasPrefix(key, "creator:") || !validCatalogPublicID(entry.CreatorID):
+			entry.Status = "HOLD_NEW_OR_UNKNOWN_TARGET"
+		case json.Unmarshal(raw, &payload) != nil || !validCatalogPublicID(payload.FileID):
+			entry.Status = "HOLD_UNKNOWN_REFERENCE_FORMAT"
+		default:
+			entry.ReferenceBefore, entry.FileID = payload.URL, payload.FileID
+			if published == "" || fileID != payload.FileID {
+				entry.Status = "HOLD_NOT_SAME_CURRENT_PUBLISHED_FILE"
+				break
+			}
+			entry.PublishedID = published
+			if state != "active" || !trustedOSSScanStatus(scan) || !safeRasterContentType(contentType) || !verified || !proof || bucket != cfg.Bucket || endpoint != cfg.displayEndpoint() ||
+				currentReference != ossStoredObjectURL(cfg, objectKey) || temporaryCreatorAvatarReference(currentReference) || !creatorAvatarReferenceMatchesFile(cfg, payload.URL, objectKey) {
+				entry.Status = "HOLD_UNPROVED_CURRENT_STORAGE_OR_BYTE_BINDING"
+				break
+			}
+			entry.ReferenceAfter, entry.AfterSHA256 = currentReference, after
+			entry.Status = "ELIGIBLE"
+			if !temporaryCreatorAvatarReference(payload.URL) {
+				entry.Status = "UNCHANGED_STABLE"
+			}
+		}
+		entries[entry.DraftID] = entry
 	}
-	var payload struct {
-		URL    string `json:"avatarUrl"`
-		FileID string `json:"avatarFileId"`
+	return entries, rows.Err()
+}
+func (summary *CreatorAvatarDraftRepairSummary) classify(entry CreatorAvatarDraftRepairEntry) {
+	summary.Items[entry.DraftID] = entry.Status
+	switch entry.Status {
+	case "UNCHANGED_STABLE":
+		summary.Already++
+	case "ELIGIBLE":
+		summary.Eligible++
+	default:
+		summary.Held++
 	}
-	if json.Unmarshal(raw, &payload) != nil || !validCatalogPublicID(payload.FileID) {
-		entry.Status = "HOLD_UNKNOWN_REFERENCE_FORMAT"
-		return entry, nil
-	}
-	entry.ReferenceBefore, entry.FileID = payload.URL, payload.FileID
-	var currentReference, objectKey, endpoint, bucket, contentType, state, scan string
-	var proof, verified bool
-	err = tx.QueryRow(ctx, `select creator.avatar_url,published.public_id,file.object_key,file.endpoint,file.bucket,file.content_type,file.status,file.scan_status,file.source_hash_verified,`+ossCommittedSourceHashProofSQL+`
-		from creators creator join content_revisions published on published.id=creator.published_revision_id
-		join oss_files file on file.id=creator.avatar_file_id and file.public_id=$2
-		where creator.public_id=$1 and creator.kind in ('author','team') and creator.review_status='approved'`, entry.CreatorID, entry.FileID).Scan(&currentReference, &entry.PublishedID, &objectKey, &endpoint, &bucket, &contentType, &state, &scan, &verified, &proof)
-	if errors.Is(err, pgx.ErrNoRows) {
-		entry.Status = "HOLD_NOT_SAME_CURRENT_PUBLISHED_FILE"
-		return entry, nil
-	}
-	if err != nil {
-		return entry, err
-	}
-	if state != "active" || !trustedOSSScanStatus(scan) || !safeRasterContentType(contentType) || !verified || !proof || bucket != cfg.Bucket || endpoint != cfg.displayEndpoint() ||
-		currentReference != ossStoredObjectURL(cfg, objectKey) || temporaryCreatorAvatarReference(currentReference) || !creatorAvatarReferenceMatchesFile(cfg, payload.URL, objectKey) {
-		entry.Status = "HOLD_UNPROVED_CURRENT_STORAGE_OR_BYTE_BINDING"
-		return entry, nil
-	}
-	entry.ReferenceAfter = currentReference
-	if err = tx.QueryRow(ctx, `select encode(sha256(convert_to(jsonb_set(payload,'{avatarUrl}',to_jsonb($2::text),false)::text,'UTF8')),'hex') from user_drafts where public_id=$1`, id, entry.ReferenceAfter).Scan(&entry.AfterSHA256); err != nil {
-		return entry, err
-	}
-	if !temporaryCreatorAvatarReference(payload.URL) {
-		entry.Status = "UNCHANGED_STABLE"
-		return entry, nil
-	}
-	entry.Status = "ELIGIBLE"
-	return entry, nil
 }
 
 func (tool *CreatorAvatarDraftRepairTool) Plan(ctx context.Context, scope CreatorAvatarDraftRepairScope) (CreatorAvatarDraftRepairPlan, CreatorAvatarDraftRepairSummary, error) {
@@ -266,18 +283,14 @@ func (tool *CreatorAvatarDraftRepairTool) Plan(ctx context.Context, scope Creato
 	defer tx.Rollback(context.Background())
 	plan = CreatorAvatarDraftRepairPlan{FormatVersion: 1, CreatedAt: time.Now().UTC(), Scope: scope, Target: target, TargetSHA256: creatorAvatarDraftRepairTargetHash(target)}
 	summary.TargetSHA256 = plan.TargetSHA256
+	entries, err := inspectAvatarDrafts(ctx, tx, cfg, scope, scope.DraftIDs)
+	if err != nil {
+		return plan, summary, err
+	}
 	for _, id := range scope.DraftIDs {
-		entry, err := tool.inspect(ctx, tx, cfg, scope, id)
-		if err != nil {
-			return plan, summary, err
-		}
+		entry := entries[id]
 		plan.Entries = append(plan.Entries, entry)
-		summary.Items[id] = entry.Status
-		if entry.Status != "ELIGIBLE" {
-			summary.Held++
-		} else {
-			summary.Eligible++
-		}
+		summary.classify(entry)
 	}
 	plan.IntegrityHMAC, err = tool.integrity("plan", plan)
 	if err != nil {
@@ -364,33 +377,37 @@ func (tool *CreatorAvatarDraftRepairTool) mutate(ctx context.Context, plan Creat
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].CreatorID+entries[i].DraftID < entries[j].CreatorID+entries[j].DraftID
 	})
-	// Current creator and file must stay the same through the private-draft CAS.
-	// Lock source rows before draft rows, following creator->file business order.
+	// ANY deduplicates repeated source rows. Order locks by table, then key,
+	// independent of which drafts the operator supplied or their input order.
+	var creators, files, drafts []string
 	for _, entry := range entries {
 		if entry.Status == "ELIGIBLE" {
-			if _, err = tx.Exec(ctx, `select 1 from creators where public_id=$1 for share`, entry.CreatorID); err != nil {
-				return summary, err
-			}
-			if _, err = tx.Exec(ctx, `select 1 from oss_files where public_id=$1 for share`, entry.FileID); err != nil {
-				return summary, err
-			}
+			creators = append(creators, entry.CreatorID)
+			files = append(files, entry.FileID)
+			drafts = append(drafts, entry.DraftID)
 		}
+	}
+	if _, err = tx.Exec(ctx, `select 1 from creators where public_id=any($1::text[]) order by public_id for share`, creators); err != nil {
+		return summary, err
+	}
+	if _, err = tx.Exec(ctx, `select 1 from oss_files where public_id=any($1::text[]) order by public_id for share`, files); err != nil {
+		return summary, err
+	}
+	if _, err = tx.Exec(ctx, `select 1 from user_drafts where public_id=any($1::text[]) and user_id=(select id from users where public_id=$2) order by public_id for update`, drafts, plan.Scope.OwnerPublicID); err != nil {
+		return summary, err
+	}
+	inspected, err := inspectAvatarDrafts(ctx, tx, cfg, plan.Scope, drafts)
+	if err != nil {
+		return summary, err
 	}
 	recovery := CreatorAvatarDraftRepairRecovery{FormatVersion: 1, CreatedAt: time.Now().UTC(), Operation: operation, CommitState: "PREPARED_BEFORE_COMMIT", Scope: plan.Scope, Target: target, TargetSHA256: expectedTarget, Backup: backup}
 	preparedChanges := 0
 	for _, entry := range entries {
 		if entry.Status != "ELIGIBLE" {
-			summary.Held++
-			summary.Items[entry.DraftID] = entry.Status
+			summary.classify(entry)
 			continue
 		}
-		if _, err = tx.Exec(ctx, `select 1 from user_drafts where public_id=$1 and user_id=(select id from users where public_id=$2) for update`, entry.DraftID, plan.Scope.OwnerPublicID); err != nil {
-			return summary, err
-		}
-		current, err := tool.inspect(ctx, tx, cfg, plan.Scope, entry.DraftID)
-		if err != nil {
-			return summary, err
-		}
+		current := inspected[entry.DraftID]
 		if current.CreatorID != entry.CreatorID || current.FileID != entry.FileID || current.PublishedID != entry.PublishedID || current.ReferenceAfter != entry.ReferenceAfter {
 			return summary, errors.New("CAS conflict: current creator, file or trusted storage proof changed; no batch committed")
 		}

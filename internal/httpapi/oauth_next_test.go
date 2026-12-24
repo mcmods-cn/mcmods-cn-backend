@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -31,14 +30,21 @@ func TestNormalizeOAuthNext(t *testing.T) {
 }
 
 func TestOAuthNextFromRequest(t *testing.T) {
-	t.Parallel()
-	request := httptest.NewRequest(http.MethodGet, "/callback", nil)
+	f := newTEST013Fixture(t)
+	s := f.origin.Config.Handler.(*Server)
+	request := httptest.NewRequestWithContext(f.ctx, http.MethodGet, "/callback", nil)
 	next := "/skins/upload?kind=cape"
-	request.AddCookie(&http.Cookie{
-		Name:  oauthNextCookie("github"),
-		Value: base64.RawURLEncoding.EncodeToString([]byte(next)),
-	})
-	if got := oauthNextFromRequest(request, "github"); got != next {
-		t.Fatalf("oauthNextFromRequest() = %q, want %q", got, next)
+	state, err := randomState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := oauthProviderConfig{ClientID: "first"}
+	out := httptest.NewRecorder()
+	if !s.saveOAuthFlow(out, request, "github", cfg, state, next, nil) {
+		t.Fatal(out.Body)
+	}
+	request.AddCookie(out.Result().Cookies()[0])
+	if got, _, e := s.takeOAuthFlow(httptest.NewRecorder(), request, "github", cfg, state, false); e != nil || got != next {
+		t.Fatalf("next=%q err=%v", got, e)
 	}
 }

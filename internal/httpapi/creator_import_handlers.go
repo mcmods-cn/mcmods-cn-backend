@@ -8,20 +8,23 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type creatorImportRequest struct {
-	Kind string `json:"kind"`
-	URL  string `json:"url"`
+	ProjectURL string `json:"projectUrl,omitempty"`
+	Kind       string `json:"kind"`
+	URL        string `json:"url"`
 }
 
 type creatorImportReference struct {
-	Provider   string
-	Kind       string
-	Identifier string
-	URL        string
+	ProjectSlug, ProjectURL string
+	Provider                string
+	Kind                    string
+	Identifier              string
+	URL                     string
 }
 
 type importedCreatorProfile struct {
@@ -107,6 +110,24 @@ func (s *Server) importCreator(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(request.ProjectURL) != "" {
+		if reference.Provider == "curseforge" {
+			for kind, spec := range projectImportSourceSpecs {
+				if len(spec.CurseForgeSections) == 0 {
+					continue
+				}
+				_, canonical, slug, e := parseProjectImportSource(kind, "curseforge", request.ProjectURL)
+				if e == nil {
+					reference.ProjectSlug, reference.ProjectURL = slug, canonical
+					break
+				}
+			}
+		}
+		if reference.ProjectSlug == "" {
+			writeAPIError(w, 400, "INVALID_CREATOR_PROJECT", "invalid CurseForge project link", 0, map[string]any{"field": "projectUrl"})
+			return
+		}
+	}
 	cfg, err := s.modImportConfigFromSettings(r.Context())
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "creator import settings are unavailable")
@@ -135,6 +156,14 @@ func (s *Server) importCreator(w http.ResponseWriter, r *http.Request) {
 		profile, err = importModrinthCreator(r.Context(), client, cfg, reference)
 	} else {
 		profile, err = importCurseForgeAuthor(r.Context(), client, cfg, reference)
+	}
+	if errors.Is(err, errCreatorSearchWindow) {
+		writeAPIError(w, 422, "CREATOR_NOT_IN_SEARCH_WINDOW", err.Error(), 0, map[string]any{"field": "projectUrl"})
+		return
+	}
+	if errors.Is(err, errCreatorProjectMismatch) {
+		writeAPIError(w, 422, "CREATOR_PROJECT_MISMATCH", err.Error(), 0, map[string]any{"field": "projectUrl"})
+		return
 	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -325,38 +354,64 @@ func importModrinthCreator(ctx context.Context, client *http.Client, cfg modImpo
 	}, nil
 }
 
+var errCreatorSearchWindow = errors.New("no verified member link in the search window; supply a CurseForge project URL")
+var errCreatorProjectMismatch = errors.New("project does not confirm this CurseForge member")
+
 func importCurseForgeAuthor(ctx context.Context, client *http.Client, cfg modImportConfig, reference creatorImportReference) (importedCreatorProfile, error) {
 	headers := providerCredentialHeaders(cfg.UserAgent, "curseforge", cfg.CurseForge.BaseURL, "", cfg.CurseForge.APIKey)
-	searchURL, _ := url.Parse(cfg.CurseForge.BaseURL + "/mods/search")
-	query := searchURL.Query()
-	query.Set("gameId", "432")
-	query.Set("searchFilter", reference.Identifier)
-	query.Set("pageSize", "50")
-	searchURL.RawQuery = query.Encode()
-	var search struct {
-		Data []curseForgeMod `json:"data"`
-	}
-	if err := getProviderJSON(ctx, client, searchURL.String(), headers, &search); err != nil {
-		return importedCreatorProfile{}, fmt.Errorf("failed to search CurseForge author: %w", err)
-	}
-	var name, avatarURL, profileURL string
-	for _, project := range search.Data {
+	var name, avatarURL string
+	profileURL := reference.URL
+	match := func(project curseForgeMod) bool {
 		for _, author := range project.Authors {
-			if !strings.EqualFold(author.Name, reference.Identifier) && !curseForgeAuthorURLMatches(author.URL, reference.Identifier) {
-				continue
+			if curseForgeAuthorURLMatches(author.URL, reference.Identifier) && strings.TrimSpace(author.Name) != "" {
+				name, avatarURL = author.Name, author.AvatarURL
+				return true
 			}
-			name, avatarURL, profileURL = author.Name, author.AvatarURL, author.URL
-			break
 		}
-		if name != "" {
-			break
+		return false
+	}
+	if reference.ProjectSlug != "" {
+		id, err := resolveCurseForgeProjectID(ctx, client, reference.ProjectSlug, cfg, headers)
+		if err != nil {
+			return importedCreatorProfile{}, err
 		}
-	}
-	if name == "" {
-		return importedCreatorProfile{}, errors.New("CurseForge author was not found")
-	}
-	if !validHTTPURL(profileURL) {
-		profileURL = reference.URL
+		var response struct {
+			Data curseForgeMod `json:"data"`
+		}
+		if err = getProviderJSONLimited(ctx, client, cfg.CurseForge.BaseURL+"/mods/"+id, headers, projectFileProviderJSONLimit, &response); err != nil {
+			return importedCreatorProfile{}, err
+		}
+		p := response.Data
+		if !p.IsAvailable || strconv.FormatInt(p.ID, 10) != id || !strings.EqualFold(strings.TrimRight(p.Links.WebsiteURL, "/"), reference.ProjectURL) || !match(p) {
+			return importedCreatorProfile{}, errCreatorProjectMismatch
+		}
+	} else {
+		index := 0
+		for page := 0; page < 5 && name == ""; page++ {
+			query := url.Values{"gameId": {"432"}, "searchFilter": {reference.Identifier}, "pageSize": {"50"}, "index": {strconv.Itoa(index)}}
+			var search struct {
+				Data       []curseForgeMod                 `json:"data"`
+				Pagination struct{ Index, TotalCount int } `json:"pagination"`
+			}
+			if err := getProviderJSONLimited(ctx, client, cfg.CurseForge.BaseURL+"/mods/search?"+query.Encode(), headers, projectFileProviderJSONLimit, &search); err != nil {
+				return importedCreatorProfile{}, fmt.Errorf("failed to search CurseForge author: %w", err)
+			}
+			if len(search.Data) > 50 {
+				return importedCreatorProfile{}, errors.New("invalid CurseForge page")
+			}
+			for _, project := range search.Data {
+				if match(project) {
+					break
+				}
+			}
+			index += len(search.Data)
+			if len(search.Data) == 0 || search.Pagination.TotalCount > 0 && index >= search.Pagination.TotalCount || search.Pagination.TotalCount == 0 && len(search.Data) < 50 {
+				break
+			}
+		}
+		if name == "" {
+			return importedCreatorProfile{}, errCreatorSearchWindow
+		}
 	}
 	if avatarURL == "" {
 		avatarURL = fetchCurseForgeProfileImage(ctx, cfg, reference.URL)
@@ -412,12 +467,8 @@ func extractHTMLMetadata(page string) map[string]string {
 }
 
 func curseForgeAuthorURLMatches(rawURL, username string) bool {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	segments := strings.FieldsFunc(parsed.Path, func(character rune) bool { return character == '/' })
-	return len(segments) >= 2 && strings.EqualFold(segments[0], "members") && strings.EqualFold(segments[1], username)
+	ref, err := parseCreatorImportReference(rawURL)
+	return err == nil && ref.Provider == "curseforge" && strings.EqualFold(ref.Identifier, username)
 }
 
 func modrinthCreatorName(user modrinthCreatorUser) string {

@@ -82,7 +82,7 @@ func (run *ossMaintenanceRun) cleanupRaw(ctx context.Context, e OSSByteMaintenan
 		out.Status = "DATABASE_ERROR"
 		return out
 	}
-	status, refs, guardErr := run.rawGuards(ctx, tx, file, proof, cfg)
+	status, refs, guardErr := run.rawGuards(ctx, tx, file, proof, cfg, run.preflight)
 	_ = tx.Rollback(ctx)
 	out.ReferenceRows, out.ReferencesKnown = refs.Rows, refs.Complete
 	if guardErr != nil {
@@ -151,7 +151,7 @@ func (run *ossMaintenanceRun) cleanupRaw(ctx context.Context, e OSSByteMaintenan
 	return out
 }
 
-func (run *ossMaintenanceRun) rawGuards(ctx context.Context, tx pgx.Tx, file ossMaintenanceFile, proof ossMaintenanceRawProof, cfg ossConfigPayload) (string, ossMaintenanceReferences, error) {
+func (run *ossMaintenanceRun) rawGuards(ctx context.Context, tx pgx.Tx, file ossMaintenanceFile, proof ossMaintenanceRawProof, cfg ossConfigPayload, preflight ...map[ossReferenceTarget]ossMaintenanceReferences) (string, ossMaintenanceReferences, error) {
 	var cutoffOK, registered, preparing, reserved, multipart, promotion bool
 	promotionGuard := "false"
 	if run.hasJournal {
@@ -181,7 +181,12 @@ func (run *ossMaintenanceRun) rawGuards(ctx context.Context, tx pgx.Tx, file oss
 	if multipart {
 		return "RAW_MULTIPART_UNSETTLED", ossMaintenanceReferences{}, nil
 	}
-	refs, err := inspectOSSByteMaintenanceReferences(ctx, tx, file.ID, proof.Key, run.plan, false)
+	var refs ossMaintenanceReferences
+	if len(preflight) > 0 && preflight[0] != nil {
+		refs = preflight[0][ossReferenceTarget{file.ID, proof.Key, false}]
+	} else {
+		refs, err = inspectOSSByteMaintenanceReferences(ctx, tx, file.ID, proof.Key, run.plan, false)
+	}
 	if status := ossMaintenanceReferencesStatus(refs, err); status != "" {
 		return status, refs, err
 	}
@@ -218,10 +223,8 @@ func ossMaintenanceRawCapabilityStatus(ctx context.Context, tx pgx.Tx, cfg ossCo
 	return "", nil
 }
 
-// This is the dedicated executor for already journaled scoped cleanup intents.
-// It retains the original-identity mutex and current receipt/file/action locks
-// through DELETE+HEAD, exactly as the existing deletion worker fences its own
-// provider side effect. No helper acquires a second pool connection inside it.
+// Commit a permanent key fence before any provider side effect. A crashed
+// attempt can resume with the same journal action and a new lease.
 func (run *ossMaintenanceRun) executeRawCleanup(ctx context.Context, e OSSByteMaintenanceEntry, token string, file ossMaintenanceFile, proof ossMaintenanceRawProof, cfg ossConfigPayload, client *aliyunoss.Client) error {
 	ctx, cancelCritical := context.WithTimeout(ctx, 30*time.Second)
 	defer cancelCritical()
@@ -274,10 +277,28 @@ func (run *ossMaintenanceRun) executeRawCleanup(ctx context.Context, e OSSByteMa
 		}
 		return errOSSMaintenanceConflict
 	}
-	// Reference inventory has its own SQL deadline; provider IO gets a bounded
-	// context and does not re-enter the database pool.
+	if err = markRawRetired(ctx, tx, proof.Key, proof.ID, &e.ActionID); err != nil {
+		return err
+	}
+	if err = lockOSSByteMaintenanceActionTx(ctx, tx, e.ActionID, token, "processing"); err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	return run.finishRawRetirement(ctx, e, token, proof, cfg, client, fencedTables)
+}
+
+func (run *ossMaintenanceRun) finishRawRetirement(ctx context.Context, e OSSByteMaintenanceEntry, token string, proof ossMaintenanceRawProof, cfg ossConfigPayload, client *aliyunoss.Client, fencedTables []string) error {
 	remote, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	absent, err := ossDeletedRawMultipartAbsent(remote, client, cfg.Bucket, proof.Key)
+	if err != nil {
+		return err
+	}
+	if !absent {
+		return errOSSMaintenanceConflict
+	}
 	if _, err = client.DeleteObject(remote, &aliyunoss.DeleteObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(proof.Key)}); err != nil {
 		return err
 	}
@@ -285,6 +306,18 @@ func (run *ossMaintenanceRun) executeRawCleanup(ctx context.Context, e OSSByteMa
 	var service *aliyunoss.ServiceError
 	if !errors.As(err, &service) || !(service.Code == "NoSuchKey" || (service.StatusCode == 404 && service.Code == "BadErrorResponse")) {
 		return errors.New("raw object absence was not established")
+	}
+	tx, err := run.s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `update oss_raw_retirements set removed_at=clock_timestamp() where object_key=$1 and action_id=$2::uuid and binding_id=$3::uuid`, proof.Key, e.ActionID, proof.ID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errOSSMaintenanceConflict
 	}
 	if err = lockOSSByteMaintenanceActionTx(ctx, tx, e.ActionID, token, "processing"); err != nil {
 		return err

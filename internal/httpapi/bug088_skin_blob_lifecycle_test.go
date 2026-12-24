@@ -14,9 +14,9 @@ func TestSharedMinecraftTextureBlobsHaveSystemOwnershipAndARecoverableLifecycle(
 	}
 	textureSource := strings.ToLower(string(textureRaw))
 	for _, required := range []string{
-		"minecraft_texture_derived",
-		"source_size_bytes,sha256,status,scan_status",
-		"'image/png',$7,0,$8,'active','trusted_generated'",
+		"minecraft_texture_derived", "verifyOSSUploadedSourceBytes", "scheduleOSSUploadExpiry", "adoptOSSCandidate",
+		"source_size_bytes,sha256,stored_sha256,status,scan_status",
+		"'image/png',$7,0,$8,$8,'active','trusted_generated'",
 		"newminecraftuuid()",
 		"tombstoneunreferencedminecrafttextureblobtx",
 		"active_reference_count",
@@ -38,7 +38,7 @@ func TestSharedMinecraftTextureBlobsHaveSystemOwnershipAndARecoverableLifecycle(
 		}
 	}
 
-	handlersRaw, err := os.ReadFile("skin_handlers.go")
+	handlersRaw, err := os.ReadFile("skin_asset_revisions.go")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -39,7 +39,7 @@ func TestSeedCrawlerKeysetPagesStayBoundedAtScaleIntegration(t *testing.T) {
 		create temporary table seed_crawler_runs (
 			id bigint primary key,public_id text not null,status text not null,dry_run boolean not null,
 			attempts integer not null,stats jsonb not null,last_error text not null,created_at timestamptz not null,
-			started_at timestamptz,finished_at timestamptz
+			started_at timestamptz,finished_at timestamptz,actor_id bigint
 		);
 		create index idx_seed_crawler_runs_created on seed_crawler_runs(created_at desc,id desc);
 		create temporary table seed_crawler_candidates (
@@ -49,7 +49,7 @@ func TestSeedCrawlerKeysetPagesStayBoundedAtScaleIntegration(t *testing.T) {
 		create index idx_seed_crawler_candidates_downloads on seed_crawler_candidates(downloads desc,id desc);
 		create index idx_seed_crawler_candidates_status_downloads on seed_crawler_candidates(status,downloads desc,id desc);
 		create temporary table user_drafts (
-			id bigint primary key,public_id text not null,draft_key text not null,submitted_at timestamptz,updated_at timestamptz not null
+			id bigint primary key,public_id text not null,draft_key text not null,submitted_at timestamptz,updated_at timestamptz not null,user_id bigint,kind text,project_key text,expires_at timestamptz,payload jsonb,unique(public_id)
 		);
 		create index idx_user_drafts_seed_active on user_drafts(draft_key,updated_at desc,id desc) where submitted_at is null;
 		insert into seed_crawler_runs
@@ -134,7 +134,7 @@ func TestSeedCrawlerKeysetPagesStayBoundedAtScaleIntegration(t *testing.T) {
 		for rows.Next() {
 			var item seedCrawlerCandidateSummary
 			if scanErr := rows.Scan(&item.InternalID, &item.ExternalProjectID, &item.ProjectType, &item.Downloads, &item.Status,
-				&item.FirstSeenRunID, &item.LastSeenRunID, &item.LastError, &item.CreatedAt, &item.UpdatedAt, &item.DraftID); scanErr != nil {
+				&item.FirstSeenRunID, &item.LastSeenRunID, &item.LastError, &item.CreatedAt, &item.UpdatedAt, &item.DraftID, &item.DraftState); scanErr != nil {
 				rows.Close()
 				t.Fatal(scanErr)
 			}
@@ -175,7 +175,7 @@ func TestSeedCrawlerKeysetPagesStayBoundedAtScaleIntegration(t *testing.T) {
 	if err = pool.QueryRow(ctx, seedCrawlerCandidateDetailSQL, "p1000000").Scan(
 		&detail.ExternalProjectID, &detail.ProjectType, &detail.Downloads, &detail.Status,
 		&detail.FirstSeenRunID, &detail.LastSeenRunID, &detail.Payload,
-		&detail.LastError, &detail.CreatedAt, &detail.UpdatedAt, &detail.DraftID,
+		&detail.LastError, &detail.CreatedAt, &detail.UpdatedAt, &detail.DraftID, &detail.DraftState,
 	); err != nil {
 		t.Fatal(err)
 	}

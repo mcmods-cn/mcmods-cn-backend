@@ -99,24 +99,21 @@ func ensureNamedCreatorSnapshotTx(ctx context.Context, tx pgx.Tx, snapshot creat
 	if err := normalizeCreatorSnapshot(&snapshot); err != nil {
 		return 0, "", false, err
 	}
-	var id int64
-	var publicID string
-	identityType, identityURL := creatorIdentityLink(snapshot.Links)
-	err := tx.QueryRow(ctx, `select id,public_id from creators
-		where kind=$1 and (
-			normalized_name=$2 or ($3<>'' and exists(
-				select 1 from creator_links link where link.creator_id=creators.id and link.link_type=$3 and link.url=$4
-			)))
-		order by ($3<>'' and exists(
-			select 1 from creator_links link where link.creator_id=creators.id and link.link_type=$3 and link.url=$4
-		)) desc,review_status='approved' desc,id limit 1`,
-		snapshot.Kind, normalizeCreatorName(snapshot.Name), identityType, identityURL).Scan(&id, &publicID)
-	if err == nil {
-		return id, publicID, false, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	// A name, avatar or user-supplied link is not an identity assertion.
+	// Never infer an existing account, even when there is only one match.
+	rows, err := tx.Query(ctx, `select public_id from creators where kind=$1 and normalized_name=$2 and review_status='approved' order by id limit 25`, snapshot.Kind, normalizeCreatorName(snapshot.Name))
+	if err != nil {
 		return 0, "", false, err
 	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, "", false, err
+	}
+	if len(ids) > 0 {
+		return 0, "", false, &creatorChoiceError{snapshot.Name, ids}
+	}
+	var id int64
+	var publicID string
 	id, publicID, _, err = createCreatorTx(ctx, tx, snapshot, actorID, status, false, r)
 	if err != nil {
 		return 0, "", false, fmt.Errorf("create imported creator: %w", err)
@@ -232,83 +229,75 @@ func applyCreatorRelationsTx(ctx context.Context, tx pgx.Tx, creatorID int64, sn
 
 func replaceCreatorTeamMembersTx(ctx context.Context, tx pgx.Tx, creatorID int64, members []creatorMemberPayload,
 	creatorStatus string, canManageTeamMembers bool, actorID int64) error {
-	type existingTeamMember struct {
-		MemberID, RoleID int64
-		Title, Status    string
-		DisplayOrder     int
-	}
-	existing := map[string]existingTeamMember{}
-	rows, err := tx.Query(ctx, `select member_creator_id,role_id,title,status,display_order
-		from creator_team_members where team_id=$1
-		order by member_creator_id,role_id for update`, creatorID)
+	members, err := normalizeCreatorTeamMembers(members)
 	if err != nil {
-		return err
+		return errInvalidMember
 	}
-	for rows.Next() {
-		var item existingTeamMember
-		if err = rows.Scan(&item.MemberID, &item.RoleID, &item.Title, &item.Status, &item.DisplayOrder); err != nil {
-			rows.Close()
-			return err
-		}
-		existing[fmt.Sprintf("%d:%d", item.MemberID, item.RoleID)] = item
+	authors, roles, titles := make([]string, len(members)), make([]string, len(members)), make([]string, len(members))
+	for i, m := range members {
+		authors[i], roles[i], titles[i] = m.CreatorID, m.RoleID, m.Title
 	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
+	var count int
+	err = tx.QueryRow(ctx, `with previous as materialized (
+        select * from creator_team_members where team_id=$1 order by member_creator_id,role_id for update
+    ), requested as materialized (
+        select c.id author_id,r.id role_id,m.title,m.ord-1 as position
+        from unnest($2::text[],$3::text[],$4::text[]) with ordinality m(author,role,title,ord)
+        join creators c on c.kind='author' and c.public_id=m.author
+        join creator_role_definitions r on r.public_id=m.role
+        order by c.id,r.id for share of c,r
+    ), changed as (
+        insert into creator_team_members as old(team_id,member_creator_id,role_id,title,display_order,status,created_by,approved_by,approved_at)
+        select $1,q.author_id,q.role_id,q.title,q.position,case when $5 then 'approved' else 'pending' end,$6::bigint,
+            case when $5 then $6::bigint end,case when $5 then now() end
+        from requested q left join previous m on m.team_id=$1 and m.member_creator_id=q.author_id and m.role_id=q.role_id
+        where m.team_id is null or (($5 or m.status not in ('rejected','revoked')) and
+            (m.title<>q.title or m.display_order<>q.position or ($5 and m.status<>'approved')))
+        order by q.author_id,q.role_id
+        on conflict(team_id,member_creator_id,role_id) do update set title=excluded.title,display_order=excluded.display_order,
+            status=case when $5 then 'approved' else old.status end,
+            approved_by=case when $5 and old.status<>'approved' then excluded.approved_by else old.approved_by end,
+            approved_at=case when $5 and old.status<>'approved' then now() else old.approved_at end,updated_at=now()
+    ), removed as (
+        update creator_team_members m set status='revoked',updated_at=now()
+        where $7 and team_id=$1 and status<>'revoked' and not exists(
+            select from requested q where q.author_id=m.member_creator_id and q.role_id=m.role_id)
+    ) select count(*) from requested`, creatorID, authors, roles, titles, creatorStatus == "approved" && canManageTeamMembers, actorID, canManageTeamMembers).Scan(&count)
+	if err == nil && count != len(members) {
+		return errInvalidMember
 	}
-	rows.Close()
-	requested := make(map[string]struct{}, len(members))
-	for index, member := range members {
-		var memberID int64
-		if err := tx.QueryRow(ctx, `select id from creators where public_id=$1 and kind='author'`, member.CreatorID).Scan(&memberID); err != nil {
-			return err
-		}
-		var roleID int64
-		if err := tx.QueryRow(ctx, `select id from creator_role_definitions where public_id=$1`, member.RoleID).Scan(&roleID); err != nil {
-			return err
-		}
-		key := fmt.Sprintf("%d:%d", memberID, roleID)
-		if _, duplicate := requested[key]; duplicate {
-			return errors.New("duplicate team author membership")
-		}
-		requested[key] = struct{}{}
-		previous, found := existing[key]
-		status := "pending"
-		if found && previous.Status == "approved" {
-			status = "approved"
-		} else if creatorStatus == "approved" && canManageTeamMembers {
-			status = "approved"
-		}
-		if found {
-			if _, err = tx.Exec(ctx, `update creator_team_members set
-				title=$4,status=$5,display_order=$6,
-				approved_by=case when $5='approved' and status<>'approved' then $7 else approved_by end,
-				approved_at=case when $5='approved' and status<>'approved' then now() else approved_at end,
-				updated_at=now()
-				where team_id=$1 and member_creator_id=$2 and role_id=$3`, creatorID, memberID, roleID,
-				member.Title, status, index, actorID); err != nil {
-				return err
-			}
+	return err
+}
+
+var errInvalidMember = errors.New("invalid creator or member role")
+
+type creatorChoiceError struct {
+	Name       string
+	Candidates []string
+}
+
+func (e *creatorChoiceError) Error() string { return "select a creator ID for " + e.Name }
+func writeCreatorChoice(w http.ResponseWriter, err error) bool {
+	var e *creatorChoiceError
+	if !errors.As(err, &e) {
+		return false
+	}
+	writeAPIError(w, 409, "CREATOR_ID_REQUIRED", e.Error(), 0, map[string]any{"name": e.Name, "candidateIds": e.Candidates})
+	return true
+}
+
+// Freeze newly created identities in the revision so replay cannot match
+// another creator or create a second pending profile.
+func bindNewCreatorIdentities(ctx context.Context, tx pgx.Tx, authors []modAuthorPayload, actor int64, r *http.Request) error {
+	for i, a := range authors {
+		if a.CreatorID != "" {
 			continue
 		}
-		if _, err = tx.Exec(ctx, `insert into creator_team_members(
-			team_id,member_creator_id,role_id,title,status,created_by,approved_by,approved_at,display_order
-		) values($1,$2,$3,$4,$5,$6::bigint,case when $5='approved' then $6::bigint else null end,
-			case when $5='approved' then now() else null end,$7)`, creatorID, memberID, roleID,
-			member.Title, status, actorID, index); err != nil {
+		_, id, _, err := ensureNamedCreatorSnapshotTx(ctx, tx, creatorSnapshot{Kind: a.Kind, Name: a.Name, AvatarURL: a.AvatarURL, AvatarFileID: a.AvatarFileID, AvatarInternalID: a.AvatarInternalID}, actor, "pending", r)
+		if err != nil {
 			return err
 		}
-	}
-	for key, previous := range existing {
-		if _, retained := requested[key]; retained {
-			continue
-		}
-		if canManageTeamMembers && previous.Status != "revoked" {
-			if _, err = tx.Exec(ctx, `update creator_team_members set status='revoked',updated_at=now()
-				where team_id=$1 and member_creator_id=$2 and role_id=$3`, creatorID, previous.MemberID, previous.RoleID); err != nil {
-				return err
-			}
-		}
+		authors[i].CreatorID = id
 	}
 	return nil
 }
@@ -330,16 +319,12 @@ func (s *Server) creatorLinks(ctx context.Context, creatorID int64) ([]creatorLi
 	return result, rows.Err()
 }
 
-func (s *Server) creatorCollaborators(ctx context.Context, creatorID int64) ([]creatorSummary, error) {
-	ossCfg := s.ossConfigFromSettings(ctx)
+func (s *Server) creatorCollaborators(ctx context.Context, creatorID int64, limit, offset int) ([]creatorSummary, error) {
 	rows, err := s.db.Query(ctx, `
 		select distinct collaborator.public_id,collaborator.kind,collaborator.name,collaborator.avatar_url,
 		       collaborator.review_status,exists(select 1 from creator_claims claim
 		         where claim.creator_id=collaborator.id and claim.status='approved'),
-		       (select count(distinct mod.id) from content_creator_bindings binding
-		        join mods mod on mod.id=binding.subject_id
-		        where binding.creator_id=collaborator.id and binding.subject_type='mod' and binding.status='approved'
-		          and mod.review_status='approved')
+		       (select count(distinct pr.id) from content_creator_bindings b join published_project_routes pr on pr.entity_type=b.subject_type and pr.internal_id=b.subject_id where b.creator_id=collaborator.id and b.status='approved' )
 		from content_creator_bindings own_binding
 		join content_creator_bindings collaborator_binding
 		  on collaborator_binding.subject_type=own_binding.subject_type
@@ -356,7 +341,7 @@ func (s *Server) creatorCollaborators(ctx context.Context, creatorID int64) ([]c
 		      and shared.id=own_binding.subject_id and shared.review_status='approved')
 		  )
 		  and collaborator.review_status='approved'
-		order by collaborator.name`, creatorID)
+		order by collaborator.name,collaborator.public_id limit $2 offset $3`, creatorID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -373,22 +358,10 @@ func (s *Server) creatorCollaborators(ctx context.Context, creatorID int64) ([]c
 		return nil, err
 	}
 	rows.Close()
-	avatarURLs := make([]string, len(result))
-	for index := range result {
-		avatarURLs[index] = result[index].AvatarURL
-	}
-	avatarURLs, err = s.resolveStoredOSSImageURLsWithConfig(ctx, ossCfg, avatarURLs)
-	if err != nil {
-		return nil, err
-	}
-	for index := range result {
-		result[index].AvatarURL = avatarURLs[index]
-	}
 	return result, nil
 }
 
 func (s *Server) creatorMembers(ctx context.Context, creatorID, viewerID int64, admin bool) ([]map[string]any, error) {
-	ossCfg := s.ossConfigFromSettings(ctx)
 	rows, err := s.db.Query(ctx, `
 		select member.public_id,member.name,member.avatar_url,role.public_id,role.code,role.name,relation.title
 		from creator_team_members relation
@@ -416,29 +389,14 @@ func (s *Server) creatorMembers(ctx context.Context, creatorID, viewerID int64, 
 		return nil, err
 	}
 	rows.Close()
-	avatarURLs := make([]string, len(result))
-	for index, item := range result {
-		avatarURLs[index] = item["avatarUrl"].(string)
-	}
-	avatarURLs, err = s.resolveStoredOSSImageURLsWithConfig(ctx, ossCfg, avatarURLs)
-	if err != nil {
-		return nil, err
-	}
-	for index, item := range result {
-		item["avatarUrl"] = avatarURLs[index]
-	}
 	return result, nil
 }
 
 func (s *Server) creatorTeams(ctx context.Context, creatorID int64) ([]map[string]any, error) {
-	ossCfg := s.ossConfigFromSettings(ctx)
 	rows, err := s.db.Query(ctx, `
 		select team.public_id,team.kind,team.name,team.avatar_url,team.review_status,
 		       false,
-		       (select count(distinct mod.id) from content_creator_bindings binding
-		        join mods mod on mod.id=binding.subject_id
-		        where binding.creator_id=team.id and binding.subject_type='mod' and binding.status='approved'
-		          and mod.review_status='approved'),
+		       (select count(distinct pr.id) from content_creator_bindings b join published_project_routes pr on pr.entity_type=b.subject_type and pr.internal_id=b.subject_id where b.creator_id=team.id and b.status='approved' ),
 		       role.public_id,role.code,role.name,relation.title
 		from creator_team_members relation
 		join creators team on team.id=relation.team_id
@@ -469,41 +427,32 @@ func (s *Server) creatorTeams(ctx context.Context, creatorID int64) ([]map[strin
 		return nil, err
 	}
 	rows.Close()
-	avatarURLs := make([]string, len(result))
-	for index, item := range result {
-		avatarURLs[index] = item["team"].(creatorSummary).AvatarURL
-	}
-	avatarURLs, err = s.resolveStoredOSSImageURLsWithConfig(ctx, ossCfg, avatarURLs)
-	if err != nil {
-		return nil, err
-	}
-	for index, item := range result {
-		team := item["team"].(creatorSummary)
-		team.AvatarURL = avatarURLs[index]
-		item["team"] = team
-	}
 	return result, nil
 }
 
-func (s *Server) creatorWorks(ctx context.Context, creatorID int64) ([]map[string]any, error) {
-	ossCfg := s.ossConfigFromSettings(ctx)
+func (s *Server) creatorWorks(ctx context.Context, creatorID int64, limit, offset int) ([]map[string]any, error) {
 	rows, err := s.db.Query(ctx, `
-		select distinct mod.project_code,mod.slug,mod.primary_name,mod.secondary_name,mod.summary,mod.icon_url
-		from content_creator_bindings binding join mods mod on mod.id=binding.subject_id
-		where binding.creator_id=$1 and binding.subject_type='mod' and binding.status='approved' and mod.review_status='approved'
-		order by mod.primary_name`, creatorID)
+		select distinct pr.public_id,coalesce(m.slug,p.slug,s.slug),coalesce(m.primary_name,p.primary_name,s.primary_name),
+        coalesce(m.secondary_name,p.secondary_name,''),coalesce(m.summary,p.summary,s.summary),coalesce(m.icon_url,p.icon_url,s.icon_url),pr.entity_type,r.canonical_path
+        from content_creator_bindings b join published_project_routes pr on pr.entity_type=b.subject_type and pr.internal_id=b.subject_id
+        join public_routes r on r.id=pr.id
+        left join mods m on pr.entity_type='mod' and m.id=pr.internal_id
+        left join modpacks p on pr.entity_type='modpack' and p.id=pr.internal_id
+        left join simple_projects s on pr.entity_type=s.project_type and s.id=pr.internal_id
+        where b.creator_id=$1 and b.status='approved' and coalesce(m.id,p.id,s.id) is not null
+        order by 3,1 limit $2 offset $3`, creatorID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	result := make([]map[string]any, 0)
 	for rows.Next() {
-		var uniqueID, siteID, primaryName, secondaryName, summary, iconURL string
-		if err = rows.Scan(&uniqueID, &siteID, &primaryName, &secondaryName, &summary, &iconURL); err != nil {
+		var uniqueID, siteID, primaryName, secondaryName, summary, iconURL, kind, path string
+		if err = rows.Scan(&uniqueID, &siteID, &primaryName, &secondaryName, &summary, &iconURL, &kind, &path); err != nil {
 			return nil, err
 		}
 		result = append(result, map[string]any{
-			"uniqueId": uniqueID, "siteId": siteID, "primaryName": primaryName,
+			"type": kind, "url": path, "uniqueId": uniqueID, "siteId": siteID, "primaryName": primaryName,
 			"secondaryName": secondaryName, "summary": summary, "iconUrl": iconURL,
 		})
 	}
@@ -511,17 +460,6 @@ func (s *Server) creatorWorks(ctx context.Context, creatorID int64) ([]map[strin
 		return nil, err
 	}
 	rows.Close()
-	iconURLs := make([]string, len(result))
-	for index, item := range result {
-		iconURLs[index] = item["iconUrl"].(string)
-	}
-	iconURLs, err = s.resolveStoredOSSImageURLsWithConfig(ctx, ossCfg, iconURLs)
-	if err != nil {
-		return nil, err
-	}
-	for index, item := range result {
-		item["iconUrl"] = iconURLs[index]
-	}
 	return result, nil
 }
 
@@ -729,21 +667,23 @@ func normalizeCreatorName(name string) string {
 	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(name)), " "))
 }
 
-func uniquePublicIDs(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
+func proofPublicIDs(values []string) ([]string, error) {
+	seen := map[string]bool{}
 	result := make([]string, 0, len(values))
-	for _, value := range values {
+	for i, value := range values {
 		value = strings.ToLower(strings.TrimSpace(value))
-		if len(value) != 9 {
+		if value == "" {
 			continue
 		}
-		if _, exists := seen[value]; exists {
-			continue
+		if !validCatalogPublicID(value) {
+			return nil, fmt.Errorf("invalid proof file ID at index %d", i)
 		}
-		seen[value] = struct{}{}
-		result = append(result, value)
+		if !seen[value] {
+			seen[value] = true
+			result = append(result, value)
+		}
 	}
-	return result
+	return result, nil
 }
 
 func creatorObjectType(kind string) int16 {
@@ -809,4 +749,49 @@ func creatorRolePermissionGrantingTx(ctx context.Context, tx pgx.Tx, roleID *int
 		return false, err
 	}
 	return permissionGranting, nil
+}
+
+func (s *Server) resolveCreatorDetailImages(ctx context.Context, cfg ossConfigPayload, collaborators []creatorSummary, members, teams, works []map[string]any, user any) error {
+	urls := []string{}
+	positions := map[string]int{}
+	collect := func(u string) {
+		if _, ok := positions[u]; !ok {
+			positions[u] = len(urls)
+			urls = append(urls, u)
+		}
+	}
+	for _, c := range collaborators {
+		collect(c.AvatarURL)
+	}
+	if u, ok := user.(map[string]any); ok {
+		members = append(members, u)
+	}
+	for _, m := range members {
+		collect(m["avatarUrl"].(string))
+	}
+	for _, m := range teams {
+		collect(m["team"].(creatorSummary).AvatarURL)
+	}
+	for _, m := range works {
+		collect(m["iconUrl"].(string))
+	}
+	resolved, err := s.resolveStoredOSSImageURLsWithConfig(ctx, cfg, urls)
+	if err != nil {
+		return err
+	}
+	for i, c := range collaborators {
+		collaborators[i].AvatarURL = resolved[positions[c.AvatarURL]]
+	}
+	for _, m := range members {
+		m["avatarUrl"] = resolved[positions[m["avatarUrl"].(string)]]
+	}
+	for _, m := range teams {
+		c := m["team"].(creatorSummary)
+		c.AvatarURL = resolved[positions[c.AvatarURL]]
+		m["team"] = c
+	}
+	for _, m := range works {
+		m["iconUrl"] = resolved[positions[m["iconUrl"].(string)]]
+	}
+	return nil
 }

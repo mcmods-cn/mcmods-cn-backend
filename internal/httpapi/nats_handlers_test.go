@@ -1,7 +1,10 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +14,11 @@ import (
 
 func TestNATSUpdateRequiresCompleteReliabilityConfig(t *testing.T) {
 	request := completeNATSUpdateRequest()
+	request.OutboxEnabled = natsPtr(false)
+	var field *natsFieldError
+	if _, err := request.config(config.NATSConfig{}); !errors.As(err, &field) || field.Field != "outboxEnabled" || field.Reason != "read_only" {
+		t.Fatalf("unexpected rejection: %v", err)
+	}
 	request.OutboxEnabled = nil
 	if cfg, err := request.config(config.NATSConfig{}); err != nil || !cfg.OutboxEnabled {
 		t.Fatalf("omitting the legacy field changed mandatory outbox delivery: enabled=%t err=%v", cfg.OutboxEnabled, err)
@@ -68,7 +76,7 @@ func completeNATSUpdateRequest() natsConfigUpdateRequest {
 	tasks := []config.NATSTaskConfig{{Code: "ai", Enabled: true, Subject: "ai.tasks", QueueGroup: "ai", MaxConcurrent: 2, TimeoutSeconds: 30}}
 	return natsConfigUpdateRequest{
 		Enabled: natsPtr(false), URL: natsPtr("nats://127.0.0.1:4222"), Username: natsPtr(""),
-		SubjectPrefix: natsPtr("mcmods"), Tasks: &tasks, OutboxEnabled: natsPtr(false), Realtime: natsPtr(false),
+		SubjectPrefix: natsPtr("mcmods"), Tasks: &tasks, OutboxEnabled: natsPtr(true), Realtime: natsPtr(false),
 		JetStream: &natsJetStreamUpdateRequest{
 			Enabled: natsPtr(false), Stream: natsPtr("MCMODS_TASKS"), MaxDeliver: natsPtr(8),
 			AckWaitSeconds: natsPtr(300), PublishTimeoutSeconds: natsPtr(5),
@@ -119,5 +127,43 @@ func TestNATSSavedCredentialsStayWithTheirConfiguredDestinations(t *testing.T) {
 	r.Username, r.URL, r.Password, r.ClearToken = natsPtr("another-user"), natsPtr(current.URL), nil, false
 	if _, err := r.config(current); !errors.Is(err, errNATSCredentialDecision) {
 		t.Fatalf("retained password across account change: %v", err)
+	}
+}
+
+func TestNATSFieldErrorsAndFleetFailureAreSafe(t *testing.T) {
+	for _, tc := range []struct {
+		field, reason string
+		apply         func(*natsConfigUpdateRequest)
+	}{
+		{"jetStream.maxBytes", "conflict", func(r *natsConfigUpdateRequest) {
+			r.JetStream.MaxBytes = new(int64(100))
+			r.JetStream.NewStreamMaxBytes = new(int64(200))
+		}},
+		{"jetStream.ackWaitSeconds", "range", func(r *natsConfigUpdateRequest) { r.JetStream.AckWaitSeconds = new(int(90000)) }},
+		{"jetStream.replicas", "choice", func(r *natsConfigUpdateRequest) { r.JetStream.Replicas = new(int(2)) }},
+		{"url", "invalid", func(r *natsConfigUpdateRequest) { r.URL = natsPtr("nats://secret@%xy") }},
+	} {
+		req := completeNATSUpdateRequest()
+		tc.apply(&req)
+		_, err := req.config(config.NATSConfig{})
+		var field *natsFieldError
+		if !errors.As(err, &field) || field.Field != tc.field || field.Reason != tc.reason {
+			t.Fatalf("%s: %v", tc.field, err)
+		}
+		data, _ := json.Marshal(field)
+		if strings.Contains(string(data), "secret") {
+			t.Fatal("URL leaked")
+		}
+	}
+	db, err := pgxpool.New(t.Context(), "postgres://invalid@127.0.0.1:1/unavailable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s := &Server{db: db}
+	view := natsConfigResponse{Revision: "committed"}
+	s.populateFleet(t.Context(), &view, nil)
+	if view.FleetStatus != "unavailable" || view.FleetErrorCode != "NATS_FLEET_UNAVAILABLE" || view.Revision != "committed" || view.Fleet != nil {
+		t.Fatal(view)
 	}
 }

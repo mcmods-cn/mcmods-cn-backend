@@ -63,6 +63,7 @@ type contentMetricEditor struct {
 }
 
 type contentMetricReference struct {
+	rank        int
 	ID          string    `json:"id"`
 	Kind        string    `json:"kind"`
 	Title       string    `json:"title"`
@@ -71,6 +72,7 @@ type contentMetricReference struct {
 }
 
 type contentMetricsResponse struct {
+	ReferenceHasMore map[string]bool          `json:"referenceHasMore"`
 	ID               string                   `json:"id"`
 	Type             string                   `json:"type"`
 	CreatedAt        time.Time                `json:"createdAt"`
@@ -156,7 +158,12 @@ func (s *Server) contentMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load related community content")
 		return
 	}
+	response.ReferenceHasMore = map[string]bool{"tutorial": false, "issue": false, "news": false, "discussion": false}
 	for _, reference := range references {
+		if reference.rank > 8 {
+			response.ReferenceHasMore[reference.Kind] = true
+			continue
+		}
 		switch reference.Kind {
 		case "tutorial":
 			response.Tutorials = append(response.Tutorials, reference)
@@ -294,7 +301,8 @@ func (s *Server) recordContentRouteView(ctx context.Context, r *http.Request, ta
 	}
 	viewerHash := sha256.Sum256([]byte(viewerIdentity.Current))
 	pageHash := sha256.Sum256([]byte(pageKey))
-	deduplicationKey := querycache.QuotaKey{Current: hex.EncodeToString(viewerHash[:8])}
+	deduplicationKey := viewerIdentity
+	deduplicationKey.Current = hex.EncodeToString(viewerHash[:8])
 	if viewerIdentity.Previous != "" {
 		previousHash := sha256.Sum256([]byte(viewerIdentity.Previous))
 		deduplicationKey.Previous = hex.EncodeToString(previousHash[:8])
@@ -385,9 +393,9 @@ func resolveMetricPageKey(ctx context.Context, queryer metricPageQueryer, target
 	}
 	var exists bool
 	if err = queryer.QueryRow(ctx, `select exists(
-		select 1 from mod_resource_version_details detail
-		join mod_content_versions version on version.id=detail.version_id
-		where detail.resource_id=$1 and detail.status='active' and version.status='active' and version.public_id=$2
+		select 1 `+publicResourceVersionsFromSQL+`
+     where resource.entity_id=$1 and version.public_id=$2 and entity.status='active' and entity.archived_at is null
+       and (version_detail.resource_id is not null or snapshot.revision_id is not null)
 	)`, target.InternalID, publicID).Scan(&exists); err != nil {
 		return "", err
 	}
@@ -488,15 +496,21 @@ func (s *Server) loadMetricDevelopers(ctx context.Context, target metricTarget) 
 }
 
 func (s *Server) loadMetricReferences(ctx context.Context, target metricTarget, locale string) ([]contentMetricReference, error) {
-	rows, err := s.db.Query(ctx, `select post.public_id,post.kind,coalesce(nullif(translation.title,''),post.title),post.published_at
+	// If the active glossary cannot be established, use original titles.
+	var glossary *string
+	if cfg, e := readAIConfigFromSettings(ctx, s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious); e == nil {
+		hash := glossaryFingerprint(cfg.Translation.Glossary)
+		glossary = &hash
+	}
+	rows, err := s.db.Query(ctx, `select * from (select post.public_id,post.kind,coalesce(nullif(translation.title,''),post.title),post.published_at,row_number() over(partition by post.kind order by post.published_at desc,post.id desc) as pos
 		from community_posts post
-		left join community_post_translations translation on translation.post_id=post.id and translation.locale=$3
-		where post.status='active' and post.review_status='approved' and post.published_at is not null and (
+		left join community_post_translations translation on translation.post_id=post.id and translation.locale=$3 and translation.source_revision_id=post.published_revision_id and translation.glossary_hash=$4
+		where post.kind in ('tutorial','issue','discussion','news') and post.status='active' and post.review_status='approved' and post.published_at is not null and (
 			($1='resource' and exists(select 1 from community_post_resource_refs reference
 				where reference.post_id=post.id and reference.resource_id=$2))
 			or ($1<>'resource' and exists(select 1 from community_post_project_refs reference
 				where reference.post_id=post.id and reference.target_type=$1 and reference.target_id=$2))
-		) order by post.published_at desc,post.id desc limit 32`, target.Type, target.InternalID, locale)
+		)) ranked where pos<=9 order by kind,pos`, target.Type, target.InternalID, locale, glossary)
 	if err != nil {
 		return nil, err
 	}
@@ -504,7 +518,7 @@ func (s *Server) loadMetricReferences(ctx context.Context, target metricTarget, 
 	items := make([]contentMetricReference, 0)
 	for rows.Next() {
 		var item contentMetricReference
-		if err = rows.Scan(&item.ID, &item.Kind, &item.Title, &item.PublishedAt); err != nil {
+		if err = rows.Scan(&item.ID, &item.Kind, &item.Title, &item.PublishedAt, &item.rank); err != nil {
 			return nil, err
 		}
 		item.URL = communityPostPath(item.Kind, item.ID)

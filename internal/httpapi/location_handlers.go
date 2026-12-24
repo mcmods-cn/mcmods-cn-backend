@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"mcmods-cn-backend/internal/config"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ type clientLocation struct {
 }
 
 func (s *Server) visitorLocation(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	location := s.requestClientLocation(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ip":              location.IP,
@@ -60,27 +62,12 @@ func requestClientLocationFromProxy(r *http.Request, fallbackIP string, trustedP
 }
 
 func parseTrustedProxyNetworks(values []string) []*net.IPNet {
-	result := make([]*net.IPNet, 0, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		if ip := net.ParseIP(value); ip != nil {
-			bits := 128
-			if ip.To4() != nil {
-				bits = 32
-			}
-			result = append(result, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
-			continue
-		}
-		if _, network, err := net.ParseCIDR(value); err == nil {
-			result = append(result, network)
-		}
+	networks, err := config.TrustedNetworks(values)
+	if err != nil {
+		panic(err)
 	}
-	return result
+	return networks
 }
-
 func networkContainsIP(networks []*net.IPNet, value string) bool {
 	ip := net.ParseIP(value)
 	if ip == nil {

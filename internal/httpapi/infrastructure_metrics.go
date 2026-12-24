@@ -22,6 +22,9 @@ import (
 	"mcmods-cn-backend/internal/queue"
 )
 
+var processStartedAt = time.Now().UTC()
+var fallbackInstanceID, _ = queue.NewID()
+
 func (s *Server) infrastructureMetrics(w http.ResponseWriter, r *http.Request) {
 	durable, err := s.loadInfrastructureDurableMetrics(r.Context())
 	if err != nil {
@@ -34,7 +37,18 @@ func (s *Server) infrastructureMetrics(w http.ResponseWriter, r *http.Request) {
 	queueStatus := s.queue.Status()
 	realtimeHealth := s.realtimeHealth(queueStatus)
 	pool := s.db.Stat()
+	instance := s.natsInstance
+	if instance == "" {
+		instance = fallbackInstanceID
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"instanceId": instance, "role": s.cfg.Role, "startedAt": processStartedAt,
+		"scopes": map[string][]string{
+			"local":  {"health", "securityVersions", "redis", "accessLogs", "antiAbuse", "queue.enabled", "queue.connected", "queue.jetStream", "queue.taskRuns", "process", "ossWrites", "projectUpdateNotifications", "realtime", "workers"},
+			"global": {"queue.stream", "outbox", "ossDeletion", "ossRehome", "ossMultipart", "banPublications"},
+		},
+		"workers":          map[string]uint64{"heartbeatFailures": natsHeartbeatFailures.Load(), "textureCleaned": textureCleaned.Load(), "textureFailures": textureCleanupFailures.Load(), "banPublishFailures": banPublishFailures.Load(), "statsLeaseLost": statsLost.Load(), "statsNotStarted": statsNotStarted.Load()},
+		"banPublications":  map[string]int64{"pending": durable.BanPending, "retrying": durable.BanRetrying},
 		"health":           s.HealthMetrics(),
 		"securityVersions": map[string]any{"refreshFailures": s.securityVersionRefreshFailures.Load()},
 		"redis":            s.cache.Metrics(),
@@ -57,6 +71,7 @@ func (s *Server) infrastructureMetrics(w http.ResponseWriter, r *http.Request) {
 			"localReady": realtimeHealth.LocalReady, "broadcastEnabled": realtimeHealth.BroadcastEnabled,
 			"broadcastReady": realtimeHealth.BroadcastReady, "broadcastRecovering": realtimeHealth.BroadcastRecovering,
 			"connections": connections, "users": realtimeUsers, "rejected": realtimeRejected, "dropped": realtimeDropped,
+			"broadcastDisabled": broadcastDisabled.Load(), "broadcastFailed": broadcastFailed.Load(), "broadcastTimedOut": broadcastTimedOut.Load(),
 			"limits": map[string]any{"total": maxRealtimeConnections, "perUser": maxRealtimeConnectionsPerUser, "perSession": maxRealtimeConnectionsPerSession, "lifetimeSeconds": int(maxRealtimeConnectionLifetime / time.Second)},
 		},
 		"sampledAt": time.Now().UTC(),
@@ -64,14 +79,15 @@ func (s *Server) infrastructureMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 type infrastructureDurableMetrics struct {
-	PendingOutbox    int64
-	Publishing       int64
-	AwaitingRetry    int64
-	OldestSeconds    float64
-	DeadLetters      int64
-	OSSDeletionDead  int64
-	OSSRehomeDead    int64
-	OSSMultipartDead int64
+	BanPending, BanRetrying int64
+	PendingOutbox           int64
+	Publishing              int64
+	AwaitingRetry           int64
+	OldestSeconds           float64
+	DeadLetters             int64
+	OSSDeletionDead         int64
+	OSSRehomeDead           int64
+	OSSMultipartDead        int64
 }
 
 func (s *Server) loadInfrastructureDurableMetrics(ctx context.Context) (infrastructureDurableMetrics, error) {
@@ -87,9 +103,9 @@ func durableMetrics(ctx context.Context, db interface {
 		(select count(*) from dead_letter_events where replayed_at is null),
 		(select count(*) from oss_object_deletion_outbox where status='dead'),
 		(select count(*) from oss_rehome_jobs where status='dead'),
-		(select count(*) from oss_multipart_sessions where status='dead')
+		(select count(*) from oss_multipart_sessions where status='dead'),(select count(*) from expired_ban_publications),(select count(*) from expired_ban_publications where attempts>0)
 		from nats_outbox where published_at is null and status in ('pending','failed','publishing')`).
-		Scan(&metrics.PendingOutbox, &metrics.Publishing, &metrics.AwaitingRetry, &metrics.OldestSeconds, &metrics.DeadLetters, &metrics.OSSDeletionDead, &metrics.OSSRehomeDead, &metrics.OSSMultipartDead)
+		Scan(&metrics.PendingOutbox, &metrics.Publishing, &metrics.AwaitingRetry, &metrics.OldestSeconds, &metrics.DeadLetters, &metrics.OSSDeletionDead, &metrics.OSSRehomeDead, &metrics.OSSMultipartDead, &metrics.BanPending, &metrics.BanRetrying)
 	if err != nil {
 		return infrastructureDurableMetrics{}, fmt.Errorf("query durable infrastructure metrics: %w", err)
 	}
@@ -310,7 +326,8 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "dead letter was already replayed")
 		return
 	}
-	if err = restoreDeadLetter(r.Context(), tx, eventID, operation, delivery, eventType, subject, stage, payload); err != nil {
+	nextDelivery, err := restoreDeadLetter(r.Context(), tx, eventID, operation, delivery, eventType, subject, stage, payload)
+	if err != nil {
 		switch {
 		case errors.Is(err, errReplayBlocked):
 			writeAPIError(w, http.StatusConflict, "REPLAY_BLOCKED", "operation already handled, unverifiable or requires reconciliation", 0, nil)
@@ -323,8 +340,8 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 	if _, err = tx.Exec(r.Context(), `update dead_letter_events set replayed_at=now() where id=$1`, id); err == nil {
 		_, err = tx.Exec(r.Context(), `insert into app_logs(category,level,actor_id,action,target,payload)
 			values('security','warn',$2,'dead_letter_replayed',$1,jsonb_build_object(
-				'actorUserId',$2::bigint,'originalEventId',$3::text,'newEventId',$4::text))`,
-			strconv.FormatInt(id, 10), claims.Subject, eventID, eventID)
+				'actorUserId',$2::bigint,'eventId',$3::text,'operationId',$4::text,'previousDeliveryId',$5::text,'deliveryId',$6::text,'stage',$7::text))`,
+			strconv.FormatInt(id, 10), claims.Subject, eventID, operation, delivery, nextDelivery, stage)
 	}
 	if err != nil {
 		slog.Error("failed to record dead letter replay", "dead_letter_id", id, "error", err)
@@ -340,42 +357,42 @@ func (s *Server) adminReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to commit dead letter replay")
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"queued": true, "eventId": eventID, "operationId": operation})
+	writeJSON(w, http.StatusAccepted, map[string]any{"queued": true, "eventId": eventID, "operationId": operation, "previousDeliveryId": delivery, "deliveryId": nextDelivery, "stage": stage})
 }
 
 var errReplayBlocked = errors.New("operation cannot be replayed")
 
-func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, previousDelivery, kind, task, stage string, payload []byte) error {
+func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, previousDelivery, kind, task, stage string, payload []byte) (string, error) {
 	var handled bool
 	if err := tx.QueryRow(ctx, `select exists(select 1 from processed_events where event_id=any($1)
  and not (consumer='notification.email' and event_type='explicitly_rejected')) or
  exists(select 1 from nats_outbox where subject=$2 and coalesce(operation_id,event_id)=$3 and (event_id<>$4 or consumed_at is not null))`, []string{id, op}, task, op, id).Scan(&handled); err != nil {
-		return err
+		return "", err
 	}
 	if handled {
-		return errReplayBlocked
+		return "", errReplayBlocked
 	}
 	if stage == "publish" {
 		tag, err := tx.Exec(ctx, `update nats_outbox set status='pending',published_at=null,attempts=0,last_error='',
  available_at=now(),locked_at=null,locked_by='',updated_at=now() where event_id=$1 and status='dead' and subject=$2 and event_type=$3
  and consumed_at is null and coalesce(operation_id,event_id)=$4 and payload=$5::jsonb and coalesce(nullif(delivery_id,''),event_id)=$6`, id, task, kind, op, string(payload), previousDelivery)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if tag.RowsAffected() != 1 {
-			return errReplayBlocked
+			return "", errReplayBlocked
 		}
-		return nil
+		return previousDelivery, nil
 	}
 	body, e, err := queue.UnwrapEvent(payload)
 	if err != nil || stage != "consumer:"+task || e.EventID != id || e.OperationID != op || e.DeliveryID != previousDelivery || e.EventType != kind {
-		return errReplayBlocked
+		return "", errReplayBlocked
 	}
 	// Only the broker deduplication key changes. The immutable business operation
 	// and original event survive even if the broker dedup window is still open.
 	delivery, err := queue.NewID()
 	if err != nil {
-		return err
+		return "", err
 	}
 	// A DLQ payload is evidence, never authority to manufacture a new intent.
 	tag, err := tx.Exec(ctx, `update nats_outbox set delivery_id=$3,status='pending',attempts=0,available_at=now(),published_at=null,
@@ -385,12 +402,12 @@ func restoreDeadLetter(ctx context.Context, tx pgx.Tx, id, op, previousDelivery,
  and aggregate_type=$6 and aggregate_id=$7 and trace_id=$8 and payload=$9::jsonb and occurred_at=$10 and schema_version=$12`,
 		id, op, delivery, kind, task, e.AggregateType, e.AggregateID, e.TraceID, string(body), e.OccurredAt, e.DeliveryID, e.SchemaVersion)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if tag.RowsAffected() != 1 {
-		return errReplayBlocked
+		return "", errReplayBlocked
 	}
-	return nil
+	return delivery, nil
 }
 
 func (s *Server) CollectGlobal(ctx context.Context, conn *pgxpool.Conn) (observability.Values, error) {
@@ -404,16 +421,20 @@ func (s *Server) CollectGlobal(ctx context.Context, conn *pgxpool.Conn) (observa
 	if err != nil {
 		return nil, err
 	}
-	v := observability.Values{"outbox_pending": float64(d.PendingOutbox), "outbox_oldest_seconds": d.OldestSeconds, "outbox_retry": float64(d.AwaitingRetry), "dead_letters": float64(d.DeadLetters), "oss_deletion_dead": float64(d.OSSDeletionDead), "oss_rehome_dead": float64(d.OSSRehomeDead), "oss_multipart_dead": float64(d.OSSMultipartDead), "activity_pending": float64(activity), "search_pending": float64(search), "search_oldest_seconds": age}
-	if stream := s.queue.StreamUsage(ctx); stream != nil {
-		v["stream_bytes"] = float64(stream.Bytes)
-		v["stream_max_bytes"] = float64(stream.MaxBytes)
-		if dead := stream.DeadLetter; dead != nil {
-			v["dlq_stream_bytes"] = float64(dead.Bytes)
-			v["dlq_stream_max_bytes"] = float64(dead.MaxBytes)
+	v := observability.Values{"expired_ban_publications": float64(d.BanPending), "expired_ban_retries": float64(d.BanRetrying), "outbox_pending": float64(d.PendingOutbox), "outbox_oldest_seconds": d.OldestSeconds, "outbox_retry": float64(d.AwaitingRetry), "dead_letters": float64(d.DeadLetters), "oss_deletion_dead": float64(d.OSSDeletionDead), "oss_rehome_dead": float64(d.OSSRehomeDead), "oss_multipart_dead": float64(d.OSSMultipartDead), "activity_pending": float64(activity), "search_pending": float64(search), "search_oldest_seconds": age}
+	main, dead := s.queue.StreamSamples(ctx)
+	streamMetrics(v, main, dead)
+	return v, nil
+}
+
+func streamMetrics(v observability.Values, main, dead *queue.StreamUsage) {
+	for prefix, sample := range map[string]*queue.StreamUsage{"stream": main, "dlq_stream": dead} {
+		v[prefix+"_sample_up"] = observability.Bool(sample != nil && sample.MaxBytes > 0)
+		if sample != nil && sample.MaxBytes > 0 {
+			v[prefix+"_bytes"] = float64(sample.Bytes)
+			v[prefix+"_max_bytes"] = float64(sample.MaxBytes)
 		}
 	}
-	return v, nil
 }
 
 func (s *Server) ProcessMetrics() observability.Values {
@@ -430,15 +451,26 @@ func (s *Server) ProcessMetrics() observability.Values {
 	rejected, dropped := s.realtime.deliveryStats()
 	logs := s.accessLogs.Metrics()
 	return observability.Values{
+		"nats_heartbeat_failures_total": float64(natsHeartbeatFailures.Load()), "texture_cleaned_total": float64(textureCleaned.Load()), "texture_cleanup_failures_total": float64(textureCleanupFailures.Load()), "ban_publish_failures_total": float64(banPublishFailures.Load()), "stats_lease_lost_total": float64(statsLost.Load()), "stats_not_started_total": float64(statsNotStarted.Load()),
 		"probe_live_total": float64(s.liveRequests.Load()), "probe_ready_total": float64(s.readyRequests.Load()),
 		"probe_pg_failures_total": float64(s.health.pg.failures.Load()), "probe_redis_failures_total": float64(s.health.redis.failures.Load()),
 		"ready": observability.Bool(s.DependenciesReady() && !s.Draining()), "pool_timeouts_total": float64(s.health.poolTimeouts.Load()),
 		"sse_connections": float64(connections), "sse_rejected_total": float64(rejected), "sse_dropped_total": float64(dropped),
-		"rate_limit_unavailable_total": float64(c.RateLimitFailClosed), "rate_limit_rejected_total": float64(rateLimitRejected.Load()),
+		"rate_limit_unavailable_total": float64(c.RateLimitFailClosed), "provider_download_stalls_total": float64(providerStalls.Load()),
+		"provider_download_header_milliseconds_total": float64(providerHeaderMillis.Load()),
+		"provider_download_milliseconds_total":        float64(providerDownloadMillis.Load()),
+		"http_response_encode_failures_total":         float64(responseEncodeFailures.Load()),
+		"http_response_write_failures_total":          float64(responseWriteFailures.Load()),
+		"http_request_panics_total":                   float64(requestPanics.Load()),
+		"presence_snapshot_failures_total":            float64(presenceSnapshotFailures.Load()),
+		"route_permission_missing":                    float64(s.permissionCatalogMissing.Load()),
+		"route_permission_failures_total":             float64(s.permissionCatalogFailures.Load()),
+		"credential_rejected_total":                   float64(credentialRejected.Load()), "login_audit_failures_total": float64(loginAuditFailures.Load()), "login_update_failures_total": float64(loginUpdateFailures.Load()), "login_avatar_failures_total": float64(loginAvatarFailures.Load()), "code_delivery_failures_total": float64(deliveryFailures.Load()), "rate_limit_rejected_total": float64(rateLimitRejected.Load()),
 		"worker_active": active, "worker_finished_total": finished, "worker_failed_total": failed,
 		"cache_hits_total": float64(c.Hits), "cache_misses_total": float64(c.Misses), "cache_errors_total": float64(c.Errors), "cache_origin_total": float64(c.PostgresLoads), "unread_drift_total": float64(c.UnreadDrifts),
 		"search_ready": observability.Bool(s.search.Ready()), "search_fallback_total": float64(searchFallbacks.Load()), "search_busy_total": float64(searchRejected.Load()), "search_timeout_total": float64(searchTimeouts.Load()),
-		"queue_connected": observability.Bool(q.Connected), "queue_paused": observability.Bool(q.DispatchPaused), "queue_recovering": observability.Bool(q.Recovering),
+		"stream_monitoring_enabled": observability.Bool(s.queue.StreamMonitoringEnabled()),
+		"queue_connected":           observability.Bool(q.Connected), "queue_paused": observability.Bool(q.DispatchPaused), "queue_recovering": observability.Bool(q.Recovering),
 		"oss_blocked": observability.Bool(s.cfg.OSSGate.Blocked()), "app_log_failures_total": float64(s.appLogFailures.Load()), "access_dropped_total": float64(logs.OverflowDropped + logs.Failed), "activity_dropped_total": float64(a.DroppedBestEffort), "activity_enqueue_failed_total": float64(a.DurableEnqueueFailures),
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"golang.org/x/sync/semaphore"
+
 	"mcmods-cn-backend/internal/config"
 )
 
@@ -48,7 +49,13 @@ func (inbox *taskInbox) enqueue(limit int, job func()) {
 
 func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg config.NATSConfig, definition subscriptionDefinition, generation uint64, gate *activationGate) error {
 	task, exists := findTask(cfg.Tasks, definition.taskCode)
-	if !exists || !task.Enabled || c.taskBlocked(task.Code) {
+	blocked := false
+	if gate != nil {
+		blocked = gate.filesBlocked && fileTask(task.Code)
+	} else {
+		blocked = c.taskBlocked(task.Code)
+	}
+	if !exists || !task.Enabled || blocked {
 		return ErrTaskDisabled
 	}
 	if conn == nil || !conn.IsConnected() {
@@ -63,8 +70,18 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 	var inbox taskInbox
 	// A push consumer can assign more messages than one instance has handler
 	// slots. Bound locally held deliveries, including those waiting for a slot.
-	pending := make(chan struct{}, 1024) // accommodates the broker default of 1000 outstanding ACKs
-	byteBudget := semaphore.NewWeighted(nats.DefaultSubPendingBytesLimit)
+	limit := task.MaxConcurrent
+	if c.options.MaxConcurrent > 0 {
+		limit = min(limit, c.options.MaxConcurrent)
+	}
+	// Broker policy must be identical across pods with different process limits.
+	window := min(64, max(2, task.MaxConcurrent*2))
+	pending := make(chan struct{}, window)
+	bytes := int64(nats.DefaultSubPendingBytesLimit)
+	if c.options.pendingBytes > 0 {
+		bytes = c.options.pendingBytes
+	}
+	byteBudget := semaphore.NewWeighted(bytes)
 	backoff := jetStreamBackoff(cfg.JetStream.AckWait, cfg.JetStream.MaxDeliver)
 	handle := func(msg *nats.Msg) {
 		if !gate.wait() {
@@ -78,31 +95,21 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 		}
 		select {
 		case pending <- struct{}{}:
-		case <-c.workCtx.Done():
+		default:
 			finish()
-			return
-		case <-c.stopClaim:
-			finish()
-			return
-		}
-		size := min(int64(msg.Size()), nats.DefaultSubPendingBytesLimit)
-		if err := byteBudget.Acquire(c.workCtx, size); err != nil {
-			finish()
-			<-pending
+			_ = msg.NakWithDelay(jitteredRetryDelay(backoff[0]))
 			return
 		}
 		stopProgress := c.keepDeliveryAlive(msg, min(backoff[0], 30*time.Minute), generation)
-		limit := task.MaxConcurrent
-		if c.options.MaxConcurrent > 0 {
-			limit = min(limit, c.options.MaxConcurrent)
+		size := min(int64(msg.Size()), bytes)
+		releaseDelivery := func() {
+			stopProgress()
+			<-pending
+			finish()
 		}
-		inbox.enqueue(limit, func() {
-			defer finish()
-			defer func() {
-				byteBudget.Release(size)
-				<-pending
-			}()
-			defer stopProgress()
+		job := func() {
+			defer releaseDelivery()
+			defer byteBudget.Release(size)
 			if !c.isGenerationActive(generation) {
 				_ = msg.Nak()
 				return
@@ -117,7 +124,10 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 					if !c.isGenerationActive(generation) {
 						return errDeliveryModeChanged
 					}
-					return c.handleOperation(work, task.Code, envelope, payload, definition.handler)
+					c.mu.RLock()
+					handler := c.subscriptions[task.Code].handler
+					c.mu.RUnlock()
+					return c.handleOperation(work, task.Code, envelope, payload, handler)
 				})
 			}
 			if errors.Is(handleErr, ErrTaskDisabled) || errors.Is(handleErr, errDeliveryModeChanged) {
@@ -181,12 +191,30 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 			if err := msg.AckSync(nats.Context(ack)); err != nil {
 				c.setGenerationError(generation, err)
 			}
-		})
+		}
+		// Never block nats.go's serial callback. Reserve before entering the
+		// handler FIFO so the byte deadline also fires while all slots are busy.
+		if byteBudget.TryAcquire(size) {
+			inbox.enqueue(limit, job)
+			return
+		}
+		wait, cancel := context.WithTimeout(c.workCtx, min(2*backoff[0], 30*time.Second))
+		go func() {
+			defer cancel()
+			if err := byteBudget.Acquire(wait, size); err != nil {
+				defer releaseDelivery()
+				if err := msg.NakWithDelay(jitteredRetryDelay(backoff[0])); err != nil {
+					c.setGenerationError(generation, err)
+				}
+				return
+			}
+			inbox.enqueue(limit, job)
+		}()
 	}
 	durable := cleanDurable(task.QueueGroup)
 	err := c.bindPush(js, cfg.JetStream.Stream, nats.ConsumerConfig{
 		Durable: durable, DeliverGroup: task.QueueGroup, FilterSubject: fullSubject(cfg.SubjectPrefix, task.Subject),
-		MaxAckPending: 1000, AckPolicy: nats.AckExplicitPolicy, AckWait: backoff[0], MaxDeliver: cfg.JetStream.MaxDeliver, BackOff: backoff,
+		MaxAckPending: window, AckPolicy: nats.AckExplicitPolicy, AckWait: backoff[0], MaxDeliver: cfg.JetStream.MaxDeliver, BackOff: backoff,
 	}, handle, gate)
 	if err != nil {
 		return err

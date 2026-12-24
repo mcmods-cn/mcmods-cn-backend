@@ -71,11 +71,14 @@ func TestAuditOSSDownloadTelemetryFailureRemainsBestEffortWithDurableCapabilityA
 	for _, scope := range []string{"user", "admin"} {
 		t.Run(scope, func(t *testing.T) {
 			f := newTEST037Fixture(t)
-			grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "oss.read")
+			grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "oss.read", "oss.write")
 			source := []byte("owned download telemetry bytes")
 			ticket := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "telemetry.zip", "application/octet-stream", "test037-telemetry", source)
 			f.put(t, ticket, source)
-			auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201)
+			receipt := decodeTEST022Data[struct{ ID string }](t, auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201))
+			if scope == "admin" {
+				auditOSSRequire(t, f, f.editor, http.MethodPatch, "/api/v1/admin/oss/files/"+receipt.ID+"/scan", map[string]any{"status": "clean"}, 200)
+			}
 			var prior int
 			if err := f.db.QueryRow(f.ctx, `select count(*) from activity_event_outbox where user_id=$1 and action_id=$2 and object_type_id=$3`, f.userIDs[f.editor], activity.ActionCreate, activity.ObjectFile).Scan(&prior); err != nil {
 				t.Fatal(err)

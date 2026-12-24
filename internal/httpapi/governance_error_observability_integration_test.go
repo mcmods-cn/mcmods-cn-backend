@@ -40,9 +40,10 @@ func TestGovernanceHandlersFailClosedOnDatabaseAndSnapshotErrorsIntegration(t *t
 			id bigint primary key,public_id text not null,target_type text not null,target_public_id text not null,
 			reporter_id bigint not null,target_actor_id bigint,target_actor_role text not null,reason_code text not null,reason_version integer not null,
 			custom_reason text not null,detail text not null,status text not null,created_at timestamptz not null,
-			resolved_at timestamptz,claimed_by bigint,claimed_at timestamptz
+			resolved_at timestamptz,claimed_by bigint,claimed_at timestamptz,lock_version bigint default 1
 		);
-		create temporary table report_snapshots(report_id bigint not null,payload jsonb not null);
+		create temporary table report_assignment_events(id bigint,report_id bigint,action text,reason text,previous_assignee_id bigint,assignee_id bigint,created_at timestamptz);
+ create temporary table report_snapshots(report_id bigint not null,payload jsonb not null);
 		create temporary table report_evidence(
 			id bigint primary key,public_id text not null,report_id bigint not null,original_name text not null,
 			content_type text not null,byte_size bigint not null,sha256 text not null,scan_status text not null,

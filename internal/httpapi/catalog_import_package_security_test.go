@@ -23,32 +23,29 @@ func TestCatalogImportCreationDoesNotOverwritePackagesByDeclaredHash(t *testing.
 		if !strings.Contains(text, "insertcatalogimportpackage") {
 			t.Fatalf("%s does not use the immutable package source path", name)
 		}
-		if !strings.Contains(text, "for key share") {
+		if !strings.Contains(text, "status='active' for update") {
 			t.Fatalf("%s does not lock and revalidate the source file in its creation transaction", name)
 		}
-		verifiedIndex := strings.Index(text, "markcatalogimportpackagecontentverified")
-		if verifiedIndex < 0 {
-			t.Fatalf("%s never records successful content verification", name)
+		if !strings.Contains(text, "s.opencatalogsource(") {
+			t.Fatalf("%s bypasses shared source validation", name)
 		}
-		switch name {
-		case "mod_export_handlers.go":
-			hashCheckIndex := strings.Index(text, "hex.encodetostring(hasher.sum(nil)) != expectedhash")
-			if hashCheckIndex < 0 || verifiedIndex <= hashCheckIndex {
-				t.Fatalf("%s can mark a package verified before comparing the streamed object hash", name)
-			}
-		case "mod_embedded_icon_import.go":
-			downloadIndex := strings.Index(text, "raw, err := downloadembeddediconcatalog")
-			hashCheckIndex := strings.Index(text, "hex.encodetostring(hasher.sum(nil)) != expectedhash")
-			if downloadIndex < 0 || hashCheckIndex < 0 || verifiedIndex <= downloadIndex || hashCheckIndex <= verifiedIndex {
-				t.Fatalf("%s does not keep verification behind its hash-validating download boundary", name)
-			}
+		raw, err := os.ReadFile("catalog_import_source.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared := string(raw)
+		streamed := strings.Index(shared, "io.MultiWriter(f, h)")
+		verified := strings.Index(shared, "markCatalogImportPackageContentVerified")
+		compared := strings.Index(shared, "n != size || hex.EncodeToString(h.Sum(nil)) != digest")
+		if streamed < 0 || compared < streamed || verified < compared {
+			t.Fatalf("%s must verify streamed length and digest before marking source", name)
 		}
 	}
 	deletionSource, err := os.ReadFile("user_handlers.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(deletionSource), "catalogImportSourceHasActiveJob") {
+	if strings.Count(string(deletionSource), "+userFileLocks+") != 2 || strings.Count(string(deletionSource), "+userFileJobJoin+") != 2 || !strings.Contains(userFileJobJoin, "p.archive_file_id=file.id") || !strings.Contains(userFileJobJoin, "job.status in ('queued','validating','confirmation_required','importing')") || !strings.Contains(userFileLocks, "when jobs.job_id is not null then 'catalog_import'") {
 		t.Fatal("user file deletion does not protect active catalog import sources")
 	}
 }

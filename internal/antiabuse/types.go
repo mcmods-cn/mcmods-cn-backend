@@ -31,6 +31,7 @@ type ActionPolicy struct {
 }
 
 type Settings struct {
+	Revision              int64                   `json:"revision"`
 	Enabled               bool                    `json:"enabled"`
 	EmergencyMode         bool                    `json:"emergencyMode"`
 	LogThreshold          int                     `json:"logThreshold"`
@@ -118,6 +119,7 @@ type Evaluation struct {
 }
 
 type Decision struct {
+	fingerprint derivedContent
 	// A source ID is assigned only when evaluation issues a new restriction.
 	restrictionSource string
 	Outcome           Outcome        `json:"outcome"`

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -183,6 +184,49 @@ func TestAuditGR001BlockEntityModelJSONUsesTypedProjectionIntegration(t *testing
 	vertex := map[string]any{"position": []int{0, 0, 0}, "normal": []int{0, 0, 1}, "uv": []int{0, 0}, "access_token": auditGR001PrivateMarker}
 	mesh, _ := json.Marshal(map[string]any{"schema_version": blockEntityMeshSchema, "coordinate_space": "block_units", "uv_space": "source_texture_normalized", "uv_origin": "bottom_left", "vertex_count": 4, "quad_count": 1, "trailing_vertex_count": 0, "faces": []any{map[string]any{"index": 0, "direction": "south", "uv_bounds": map[string]int{"u_min": 0, "v_min": 0, "u_max": 0, "v_max": 0}, "vertices": []any{vertex, vertex, vertex, vertex}, "machine_path": auditGR001PrivateMarker}}, "access_token": auditGR001PrivateMarker})
 	index, _ := json.Marshal(map[string]any{"schema_version": blockEntityIndexSchema, "coordinate_space": "block_units", "count": 1, "block_entities": []any{map[string]any{"block_id": "example:chest", "block_entity_type_id": "example:chest", "model_source": "runtime_renderer", "model_available": true, "variant_count": 1, "machine_path": auditGR001PrivateMarker, "variants": []any{map[string]any{"variant_id": "default", "obj": objPath, "mesh": meshPath, "vertex_count": 4, "quad_count": 1, "uv_space": "source_texture_normalized", "uv_complete": true, "texture_count": 0, "textures": []any{}, "access_token": auditGR001PrivateMarker}}}}})
+	t.Run("shared mesh survives a batch boundary", func(t *testing.T) {
+		var data struct {
+			Schema string            `json:"schema_version"`
+			Space  string            `json:"coordinate_space"`
+			Count  int               `json:"count"`
+			Models []json.RawMessage `json:"block_entities"`
+		}
+		if err := json.Unmarshal(index, &data); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= 250; i++ {
+			data.Models = append(data.Models, bytes.ReplaceAll(data.Models[0], []byte("example:chest"), []byte(fmt.Sprintf("example:chest%d", i))))
+		}
+		data.Count = len(data.Models)
+		many, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := testExportZIPFiles(t, map[string]string{modExportBlockEntityIndexPath: string(many), meshPath: string(mesh), objPath: "o chest"})
+		batches, payloads, rows := 0, 0, 0
+		var hash string
+		_, err = streamBlockEntityModels(files, nil, map[string]string{"example": "r"}, func(batch []modExportBlockEntityModelRow) error {
+			if len(batch) > 250 {
+				t.Fatal("oversized model batch")
+			}
+			batches++
+			for _, model := range batch {
+				rows++
+				variant := model.Variants[0]
+				if variant.MeshData != "" {
+					payloads++
+					hash = sha256Hex([]byte(variant.MeshData))
+				}
+				if hash == "" || variant.MeshDigest != hash {
+					t.Fatal("inconsistent shared mesh reference")
+				}
+			}
+			return nil
+		})
+		if err != nil || batches != 2 || rows != 251 || payloads != 1 {
+			t.Fatalf("batches=%d rows=%d payloads=%d err=%v", batches, rows, payloads, err)
+		}
+	})
 	_, revision := f.imported(t, auditFixGRZip(t, map[string]string{
 		"registries/blocks.json":      `{"registry":"blocks","entries":[{"id":"example:chest","namespace":"example","names":{"en-US":"Business chest"},"hardness":2}]}`,
 		modExportBlockEntityIndexPath: string(index), meshPath: string(mesh), objPath: "# " + auditGR001PrivateMarker + "\no chest\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n",
@@ -192,10 +236,26 @@ func TestAuditGR001BlockEntityModelJSONUsesTypedProjectionIntegration(t *testing
 			t.Errorf("model raw JSON retained private data in %s=%d", table, n)
 		}
 	}
-	if n := f.number(t, `select count(*) from block_entity_model_variants variant join block_entity_model_snapshots model on model.id=variant.model_snapshot_id where model.revision_id=$1 and variant.vertex_count=4 and variant.quad_count=1 and jsonb_array_length(variant.mesh_data->'faces')=1`, revision); n != 1 {
+	if n := f.number(t, `select count(*) from block_entity_model_variants variant join block_entity_model_snapshots model on model.id=variant.model_snapshot_id where model.revision_id=$1 and variant.vertex_count=4 and variant.quad_count=1 and jsonb_array_length((select convert_from(payload,'UTF8')::jsonb from block_entity_meshes where revision_id=variant.mesh_revision_id and digest=variant.mesh_digest)->'faces')=1`, revision); n != 1 {
 		t.Errorf("mesh geometry lost: variants=%d", n)
 	}
+	var digest string
+	if err := f.db.QueryRow(f.ctx, `select digest from block_entity_meshes where revision_id=$1`, revision).Scan(&digest); err != nil {
+		t.Fatal(err)
+	}
+	urlBase := "/api/v1/export-revisions/" + revision
+	meshURL := urlBase + "/meshes/" + digest
+	f.require(t, "", "GET", meshURL, nil, 403)
 	f.reviewGR(t, revision, "approved")
+	detail := f.require(t, "", "GET", urlBase+"/entry-detail?registry=blocks&objectId=example:chest", nil, 200)
+	if bytes.Contains(detail, []byte(`"faces"`)) || !bytes.Contains(detail, []byte(meshURL)) {
+		t.Fatalf("mesh must be deferred: %s", detail)
+	}
+	geometry := f.require(t, "", "GET", meshURL, nil, 200)
+	if sha256Hex(geometry) != digest || bytes.Contains(geometry, []byte(auditGR001PrivateMarker)) {
+		t.Fatal("mesh digest or purpose mismatch")
+	}
+	f.require(t, "", "GET", urlBase+"/meshes/"+strings.Repeat("0", 64), nil, 404)
 	for _, p := range []string{objPath} {
 		raw := f.require(t, "", "GET", "/api/v1/export-revisions/"+revision+"/assets/content?path="+url.QueryEscape(p), nil, 200)
 		if bytes.Contains(raw, []byte(auditGR001PrivateMarker)) || !bytes.Contains(raw, []byte("f 1 2 3 4")) {

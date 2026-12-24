@@ -85,7 +85,7 @@ func validateRoleGraph(graph map[string][]string) error {
 	return nil
 }
 
-func roleDeletionBlockersTx(ctx context.Context, tx pgx.Tx, roleID int64, code string) ([]string, error) {
+func roleDeletionBlockersTx(ctx context.Context, tx pgx.Tx, roleID int64, code string, counts ...map[string]map[string]int64) ([]string, error) {
 	blockers := make([]string, 0)
 	if code == "admin" || code == "registered" || code == "banned" {
 		blockers = append(blockers, "protected built-in role")
@@ -134,12 +134,32 @@ func roleDeletionBlockersTx(ctx context.Context, tx pgx.Tx, roleID int64, code s
 		return nil, err
 	}
 	trackRows.Close()
-	var userBindings bool
-	if err = tx.QueryRow(ctx, `select exists(select 1 from user_role_bindings where role_id=$1)`, roleID).
-		Scan(&userBindings); err != nil {
+	// The role row is already locked against new FK references. Lock
+	// existing bindings as well, so a renewal cannot race the archive.
+	rows, err := tx.Query(ctx, `with bindings as materialized (
+ select source,expires_at from user_role_bindings where role_id=$1 order by user_id for update)
+ select source,count(*) filter(where expires_at is null or expires_at>statement_timestamp()),
+ count(*) filter(where expires_at<=statement_timestamp()) from bindings group by source order by source`, roleID)
+	if err != nil {
 		return nil, err
 	}
-	if userBindings {
+	defer rows.Close()
+	bound := false
+	for rows.Next() {
+		var source string
+		var active, expired int64
+		if err := rows.Scan(&source, &active, &expired); err != nil {
+			return nil, err
+		}
+		bound = bound || active > 0
+		if len(counts) != 0 {
+			counts[0][source] = map[string]int64{"active": active, "expired": expired}
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if bound {
 		blockers = append(blockers, "user bindings")
 	}
 	sort.Strings(blockers)

@@ -134,6 +134,9 @@ func TestMinecraftVersionManualUpdateConflictsWithInFlightSyncIntegration(t *tes
 			json.Unmarshal(written.Body.Bytes(), &saved) != nil || json.Unmarshal(public.Body.Bytes(), &read) != nil {
 			t.Fatalf("catalog save/read failed: PUT=%d GET=%d", written.Code, public.Code)
 		}
+		saved.Data.SourceURL = ""
+		saved.Data.LastSyncedAt = ""
+		saved.Data.LoaderSyncs = nil
 		if read.Data.Loaders == nil || read.Data.CommonVersions == nil || !reflect.DeepEqual(saved.Data, read.Data) {
 			t.Fatalf("catalog changed after saving: returned %#v, read back %#v", saved.Data, read.Data)
 		}

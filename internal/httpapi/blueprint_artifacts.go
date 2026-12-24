@@ -24,12 +24,14 @@ const (
 var errBlueprintArtifactState = errors.New("blueprint artifact state changed")
 
 type blueprintArtifact struct {
-	id        int64
-	fileID    int64
-	jobID     int64
-	attempt   int
-	role      string
-	objectKey string
+	verifiedSHA string
+	cfg         ossConfigPayload
+	id          int64
+	fileID      int64
+	jobID       int64
+	attempt     int
+	role        string
+	objectKey   string
 }
 
 type pendingBlueprintArtifactTarget struct {
@@ -96,13 +98,16 @@ func (worker *BlueprintWorker) writePendingBlueprintArtifact(
 	if err != nil {
 		return blueprintArtifact{}, err
 	}
-	artifact := blueprintArtifact{jobID: jobID, attempt: attempt, role: role, objectKey: objectKey}
+	if role == blueprintArtifactConversion {
+		uploaderID = 0
+	}
+	artifact := blueprintArtifact{cfg: cfg, jobID: jobID, attempt: attempt, role: role, objectKey: objectKey}
 	err = tx.QueryRow(ctx, `insert into oss_files(
 		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','trusted_generated') returning id`,
+		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
+		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','trusted_generated',$12,$13) returning id`,
 		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey,
-		ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, nullableUserID(uploaderID)).
+		ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, nullableUserID(uploaderID), cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).
 		Scan(&artifact.fileID)
 	if err != nil {
 		return blueprintArtifact{}, err
@@ -129,6 +134,12 @@ func (worker *BlueprintWorker) writePendingBlueprintArtifact(
 		Body:          bytes.NewReader(data),
 		Metadata:      map[string]string{"sha256": sha},
 	})
+	if uploadErr == nil {
+		uploadErr = verifyOSSUploadedSourceBytes(ctx, client, cfg, objectKey, int64(len(data)), sha)
+		if uploadErr == nil {
+			artifact.verifiedSHA = sha
+		}
+	}
 	if uploadErr != nil {
 		uploadErr = fmt.Errorf("upload pending blueprint %s artifact: %w", role, uploadErr)
 	}
@@ -179,6 +190,9 @@ func (worker *BlueprintWorker) abandonBlueprintArtifact(ctx context.Context, art
 }
 
 func activateBlueprintArtifactTx(ctx context.Context, tx pgx.Tx, artifact blueprintArtifact) error {
+	if len(artifact.verifiedSHA) != 64 {
+		return errBlueprintArtifactState
+	}
 	var fileID int64
 	err := tx.QueryRow(ctx, `update blueprint_job_artifacts set
 		status='active',activated_at=now(),updated_at=now()
@@ -193,8 +207,7 @@ func activateBlueprintArtifactTx(ctx context.Context, tx pgx.Tx, artifact bluepr
 	if fileID != artifact.fileID {
 		return errBlueprintArtifactState
 	}
-	tag, err := tx.Exec(ctx, `update oss_files set status='active',updated_at=now()
-		where id=$1 and status='pending'`, fileID)
+	tag, err := tx.Exec(ctx, `update oss_files set status='active',stored_sha256=$2,updated_at=now() where id=$1 and status='pending' and sha256=$2 and scan_status='trusted_generated' and object_key=$3`, fileID, artifact.verifiedSHA, artifact.objectKey)
 	if err != nil {
 		return err
 	}
@@ -334,7 +347,7 @@ func (worker *BlueprintWorker) recoverOrphanedBlueprintArtifacts(ctx context.Con
 		left join blueprint_jobs job on job.id=artifact.job_id
 		where (artifact.status='pending'
 		       and (job.id is null or job.status<>'processing' or job.attempts<>artifact.attempt))
-		   or (artifact.status='active' and artifact.blueprint_id is null)
+		   or (artifact.status='active' and artifact.blueprint_id is null and not artifact.legal_hold and artifact.retire_at is null)
 		order by artifact.id for update of artifact skip locked limit $1`, blueprintRecoveryBatchLimit)
 	if err != nil {
 		return 0, err
@@ -362,4 +375,118 @@ func (worker *BlueprintWorker) recoverOrphanedBlueprintArtifacts(ctx context.Con
 		return 0, err
 	}
 	return len(targets), nil
+}
+
+// Parent changes schedule retirement transactionally. A revision still usable
+// for review/rollback, another live binding or a hold defers reclamation.
+func (worker *BlueprintWorker) retireBlueprintArtifacts(ctx context.Context) error {
+	s := &Server{cfg: worker.cfg, db: worker.db}
+	return pgx.BeginFunc(ctx, worker.db, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `select id,file_id from blueprint_job_artifacts
+ where retire_at<=now() and status='active' and not legal_hold
+ order by retire_at,id for update skip locked limit 16`)
+		if err != nil {
+			return err
+		}
+		type candidate struct{ artifact, file int64 }
+		candidates, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (candidate, error) {
+			var c candidate
+			err := r.Scan(&c.artifact, &c.file)
+			return c, err
+		})
+		if err != nil {
+			return err
+		}
+		if len(candidates) == 0 {
+			return nil
+		}
+		fileIDs := make([]int64, 0, len(candidates))
+		for _, c := range candidates {
+			fileIDs = append(fileIDs, c.file)
+		}
+		// Lock before the next statement takes its snapshot. New FK attachments
+		// then have to wait for the tombstone or deferral to commit.
+		if _, err = tx.Exec(ctx, `select id from oss_files where id=any($1) order by id for update`, fileIDs); err != nil {
+			return err
+		}
+		shared, err := sharedBlueprintArtifactFiles(ctx, tx, fileIDs)
+		if err != nil {
+			return err
+		}
+		for _, c := range candidates {
+			var key, publicID string
+			if err = tx.QueryRow(ctx, `select object_key,public_id from oss_files where id=$1`, c.file).Scan(&key, &publicID); err != nil {
+				return err
+			}
+			var held bool
+			err = tx.QueryRow(ctx, `select exists(select from blueprints where status<>'deleted' and
+ ($1 in (original_file_id,normalized_file_id,cover_file_id) or $2 in (original_object_key,normalized_object_key,cover_object_key)))
+ or exists(select from blueprint_variants v join blueprints b on b.id=v.blueprint_id where b.status<>'deleted' and (v.file_id=$1 or v.object_key=$2))
+ or exists(select from content_revisions r join blueprints b on b.public_id=r.aggregate_key where r.aggregate_type='blueprint'
+ and b.status<>'deleted' and (r.snapshot->>'coverFileId'=$3 or r.snapshot->>'coverObjectKey'=$2))
+ or exists(select from report_evidence where object_key=$2)`, c.file, key, publicID).Scan(&held)
+			if err != nil {
+				return err
+			}
+			if held || shared[c.file] {
+				_, err = tx.Exec(ctx, `update blueprint_job_artifacts set retire_at=now()+interval '1 day' where id=$1`, c.artifact)
+			} else {
+				if err = s.tombstoneOSSFileTx(ctx, tx, c.file, "blueprint-artifact-retired"); err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, `update blueprint_job_artifacts set status='abandoned',abandoned_at=now(),updated_at=now() where id=$1`, c.artifact)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// An artifact may also be bound by an unrelated feature. Query all direct
+// file references in one bounded batch, including catalog and legal holds.
+// Parent/variant references have their own soft-deletion rules above.
+func sharedBlueprintArtifactFiles(ctx context.Context, tx pgx.Tx, ids []int64) (map[int64]bool, error) {
+	rows, err := tx.Query(ctx, ossFileReferenceColumnsSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var lookups []string
+	for rows.Next() {
+		var table, column string
+		if err = rows.Scan(&table, &column); err != nil {
+			return nil, err
+		}
+		if ossMaintenanceNonBindingTables[table] {
+			continue
+		}
+		switch table {
+		case "blueprints", "blueprint_variants", "blueprint_job_artifacts", "oss_object_deletion_outbox":
+			continue
+		}
+		field := pgx.Identifier{column}.Sanitize()
+		lookups = append(lookups, "select "+field+" from "+pgx.Identifier{"public", table}.Sanitize()+" where "+field+"=any($1::bigint[])")
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(lookups) == 0 {
+		return nil, errors.New("missing OSS file reference inventory")
+	}
+	references, err := tx.Query(ctx, strings.Join(lookups, " union "), ids)
+	if err != nil {
+		return nil, err
+	}
+	defer references.Close()
+	held := make(map[int64]bool)
+	for references.Next() {
+		var id int64
+		if err = references.Scan(&id); err != nil {
+			return nil, err
+		}
+		held[id] = true
+	}
+	return held, references.Err()
 }

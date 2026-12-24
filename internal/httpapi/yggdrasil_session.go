@@ -41,7 +41,10 @@ func (s *Server) yggdrasilJoin(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilInternalError(w)
 		return
 	}
-	if !s.yggdrasilUserAllowed(r.Context(), userID) {
+	if allowed, e := s.yggdrasilUserAllowed(r.Context(), userID); e != nil {
+		writeYggdrasilInternalError(w)
+		return
+	} else if !allowed {
 		writeYggdrasilInvalidToken(w)
 		return
 	}
@@ -60,8 +63,8 @@ func (s *Server) yggdrasilJoin(w http.ResponseWriter, r *http.Request) {
 		 from yggdrasil_tokens t
 		 join yggdrasil_accounts a on a.user_id=t.user_id and a.enabled=true
 		 join users u on u.id=t.user_id and u.status='active'
-		 join player_profiles p on p.id=t.player_profile_id and p.status='active'
-		 where t.access_token_hash=$1 and t.status='active' and t.expires_at>now()
+		 join player_profiles p on p.id=t.player_profile_id and p.user_id=t.user_id and p.status='active'
+		 where t.access_token_hash=$1 and t.status='active' and t.expires_at>clock_timestamp()
 		 for update of t`, accessTokenHash,
 	).Scan(&tokenID, &lockedUserID, &profileID, &profileUUID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -79,17 +82,17 @@ func (s *Server) yggdrasilJoin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientIP := s.yggdrasilClientLocation(r).IP
-	expiresAt := time.Now().Add(s.yggdrasilJoinTTL(r.Context()))
+	ttl := int64(s.yggdrasilJoinTTL(r.Context()) / time.Second)
 	command, err := tx.Exec(r.Context(),
 		`insert into yggdrasil_join_sessions
 		 (server_id,token_id,player_profile_id,client_ip,expires_at,created_at)
-		 values ($1,$2,$3,$4,$5,now())
+		 values ($1,$2,$3,$4,clock_timestamp()+$5::bigint*interval '1 second',clock_timestamp())
 		 on conflict (server_id) do update set
 		 token_id=excluded.token_id,player_profile_id=excluded.player_profile_id,
-		 client_ip=excluded.client_ip,expires_at=excluded.expires_at,created_at=now()
-		 where yggdrasil_join_sessions.expires_at<=now()
+		 client_ip=excluded.client_ip,expires_at=clock_timestamp()+$5::bigint*interval '1 second',created_at=clock_timestamp()
+		 where yggdrasil_join_sessions.expires_at<=clock_timestamp()
 		    or yggdrasil_join_sessions.token_id=excluded.token_id`,
-		request.ServerID, tokenID, profileID, clientIP, expiresAt)
+		request.ServerID, tokenID, profileID, clientIP, ttl)
 	if err != nil {
 		writeYggdrasilInternalError(w)
 		return
@@ -98,8 +101,8 @@ func (s *Server) yggdrasilJoin(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilInvalidToken(w)
 		return
 	}
-	command, err = tx.Exec(r.Context(), `update yggdrasil_tokens set last_used_at=now()
-		where id=$1 and status='active' and expires_at>now()`, tokenID)
+	command, err = tx.Exec(r.Context(), `update yggdrasil_tokens set last_used_at=clock_timestamp()
+		where id=$1 and status='active' and expires_at>clock_timestamp() and exists(select from yggdrasil_join_sessions where server_id=$2 and token_id=$1 and expires_at>clock_timestamp())`, tokenID, request.ServerID)
 	if err != nil {
 		writeYggdrasilInternalError(w)
 		return
@@ -133,20 +136,21 @@ func (s *Server) yggdrasilHasJoined(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	query := `select t.user_id,j.player_profile_id
+	query := `select t.user_id,p.id,p.uuid::text,p.name
 	          from yggdrasil_join_sessions j
-	          join yggdrasil_tokens t on t.id=j.token_id and t.status='active' and t.expires_at>now()
+	          join yggdrasil_tokens t on t.id=j.token_id and t.status='active' and t.expires_at>clock_timestamp()
 	          join yggdrasil_accounts a on a.user_id=t.user_id and a.enabled=true
 	          join users u on u.id=t.user_id and u.status='active'
-	          join player_profiles p on p.id=j.player_profile_id and p.status='active'
-	          where j.server_id=$1 and j.expires_at>now() and p.name=$2`
+	          join player_profiles p on p.id=j.player_profile_id and t.player_profile_id=p.id and p.user_id=t.user_id and p.status='active'
+	          where j.server_id=$1 and j.expires_at>clock_timestamp() and p.name=$2`
 	arguments := []any{serverID, username}
 	if ip != "" {
 		query += ` and j.client_ip=$3`
 		arguments = append(arguments, ip)
 	}
-	var userID, profileID int64
-	err := s.db.QueryRow(r.Context(), query, arguments...).Scan(&userID, &profileID)
+	var userID int64
+	var record yggdrasilProfileRecord
+	err := s.db.QueryRow(r.Context(), query, arguments...).Scan(&userID, &record.InternalID, &record.UUID, &record.Name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeYggdrasilNoContent(w)
 		return
@@ -155,11 +159,14 @@ func (s *Server) yggdrasilHasJoined(w http.ResponseWriter, r *http.Request) {
 		writeYggdrasilInternalError(w)
 		return
 	}
-	if !s.yggdrasilUserAllowed(r.Context(), userID) {
+	if allowed, e := s.yggdrasilUserAllowed(r.Context(), userID); e != nil {
+		writeYggdrasilInternalError(w)
+		return
+	} else if !allowed {
 		writeYggdrasilNoContent(w)
 		return
 	}
-	profile, err := s.buildYggdrasilProfile(r.Context(), profileID, true)
+	profile, err := s.buildYggdrasilProfileRecord(r.Context(), record, true)
 	if err != nil {
 		writeYggdrasilInternalError(w)
 		return

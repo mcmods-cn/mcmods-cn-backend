@@ -234,7 +234,7 @@ func TestTEST019ProjectAutomationWorkerRetriesCompletesIdempotentlyAndRecoversLe
 		values($1,'running','dead-worker',now()-interval '1 minute',2) returning id`, leaseSettingID).Scan(&leaseRunID); err != nil {
 		t.Fatal(err)
 	}
-	if err = worker.tick(ctx); err != nil {
+	if err = worker.recoverExpiredLeases(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var ready bool
@@ -244,6 +244,16 @@ func TestTEST019ProjectAutomationWorkerRetriesCompletesIdempotentlyAndRecoversLe
 	}
 	if status != "pending" || leaseOwner != "" || errorCode != "lease_expired" || !ready || attempts != 2 {
 		t.Fatalf("recovered lease status=%q lease=%q code=%q ready=%t attempts=%d", status, leaseOwner, errorCode, ready, attempts)
+	}
+	// The lease is repairable, but this run has no source. It must release
+	// its active slot on the next claim pass without contacting a provider.
+	if err = worker.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = pool.QueryRow(ctx, `select status,lease_owner,last_error_code,finished_at is not null,attempts
+		from project_auto_update_runs where id=$1`, leaseRunID).Scan(&status, &leaseOwner, &errorCode, &terminal, &attempts); err != nil ||
+		status != "dead_letter" || leaseOwner != "" || errorCode != "source_binding_invalid" || !terminal || attempts != 2 || providerRequests.Load() != 3 {
+		t.Fatalf("lost source status=%q code=%q owner=%q attempts=%d terminal=%v err=%v", status, errorCode, leaseOwner, attempts, terminal, err)
 	}
 }
 

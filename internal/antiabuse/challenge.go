@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"io"
 	"math/big"
 	"net/http"
@@ -37,10 +39,10 @@ func (s *Service) IssueFormToken(ctx context.Context, userID int64, sessionID, i
 	return FormToken{Token: publicID + "." + token, FieldName: "contact_" + publicID, ExpiresAt: expiresAt}, nil
 }
 
-func (s *Service) consumeFormToken(ctx context.Context, input Evaluation, sessionHash, ipHash string) (time.Duration, bool) {
+func (s *Service) consumeFormToken(ctx context.Context, input Evaluation, sessionHash, ipHash string) (time.Duration, bool, error) {
 	publicID, token, ok := strings.Cut(strings.TrimSpace(input.FormToken), ".")
 	if !ok || publicID == "" || token == "" {
-		return 0, false
+		return 0, false, nil
 	}
 	var issuedAt time.Time
 	err := s.db.QueryRow(ctx, `update anti_abuse_challenges set status='consumed',consumed_at=now()
@@ -48,10 +50,13 @@ func (s *Service) consumeFormToken(ctx context.Context, input Evaluation, sessio
 		  and action=$5 and object_key=$6 and expires_at>now() and (ip_hash='' or ip_hash=any($7::text[]))
 		returning issued_at`, publicID, tokenHash(token), input.UserID, s.readHashes("session", input.SessionID, sessionHash),
 		input.Action, ObjectKey(input.ObjectKey), s.readHashes("ip", input.IP, ipHash)).Scan(&issuedAt)
-	if err != nil {
-		return 0, false
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
 	}
-	return input.Now.Sub(issuedAt), true
+	if err != nil {
+		return 0, false, err
+	}
+	return input.Now.Sub(issuedAt), true, nil
 }
 
 func (s *Service) createChallenge(ctx context.Context, input Evaluation, sessionHash, ipHash string) (ChallengeInfo, error) {
@@ -91,10 +96,10 @@ func (s *Service) createChallenge(ctx context.Context, input Evaluation, session
 	return ChallengeInfo{ID: publicID, Provider: provider, Prompt: prompt, SiteKey: s.cfg.TurnstileSiteKey, ExpiresAt: expiresAt}, nil
 }
 
-func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, sessionHash, ipHash string) (bool, bool) {
+func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, sessionHash, ipHash string) (bool, bool, error) {
 	publicID, answer, ok := strings.Cut(strings.TrimSpace(input.ChallengeProof), ":")
 	if !ok || publicID == "" || answer == "" {
-		return false, true
+		return false, true, nil
 	}
 	var provider, answerHash string
 	var metadata []byte
@@ -103,8 +108,11 @@ func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, session
 		  and expires_at>clock_timestamp() and (ip_hash='' or ip_hash=any($6::text[]))`, publicID, input.UserID,
 		s.readHashes("session", input.SessionID, sessionHash), input.Action, ObjectKey(input.ObjectKey),
 		s.readHashes("ip", input.IP, ipHash)).Scan(&provider, &answerHash, &metadata)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, true, nil
+	}
 	if err != nil {
-		return false, true
+		return false, true, err
 	}
 	passed := false
 	available := true
@@ -120,7 +128,7 @@ func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, session
 		var verifyErr error
 		passed, verifyErr = s.verifyTurnstile(ctx, answer, input.IP)
 		if verifyErr != nil {
-			return false, false
+			return false, false, nil
 		}
 	}
 	status := "failed"
@@ -130,7 +138,7 @@ func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, session
 	command, updateErr := s.db.Exec(ctx, `update anti_abuse_challenges set status=$2,failure_count=failure_count+case when $3 then 0 else 1 end,
 		passed_at=case when $3 then now() else passed_at end,consumed_at=case when $3 then now() else consumed_at end
 		where public_id=$1 and status='pending' and expires_at>clock_timestamp()`, publicID, status, passed)
-	return updateErr == nil && command.RowsAffected() == 1 && passed, available
+	return updateErr == nil && command.RowsAffected() == 1 && passed, available, updateErr
 }
 
 func (s *Service) challengeAnswerHash(nonce, answer string) string {

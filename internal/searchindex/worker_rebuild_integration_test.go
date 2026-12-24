@@ -30,7 +30,7 @@ func TestLoadProjectDocumentsUsesBatchedPreaggregationsIntegration(t *testing.T)
 			id bigint primary key, mod_id bigint not null, identifier text not null, display_order integer not null
 		);
 		create temporary table content_creator_bindings (
-			subject_type text not null, subject_id bigint not null, creator_id bigint not null
+			subject_type text not null, subject_id bigint not null, creator_id bigint not null,status text not null default 'approved'
 		);
 		create temporary table creators (id bigint primary key, name text not null);
 		create temporary table mod_tags (mod_id bigint not null, tag text not null);

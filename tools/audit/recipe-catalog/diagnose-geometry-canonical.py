@@ -20,6 +20,8 @@ from PIL import Image
 
 namespace = runpy.run_path(str(pathlib.Path(__file__).with_name("diagnose-geometry.py")))
 runtime = namespace["r"]
+from fixture_clients import read_api, check_assets
+check_assets(runtime["renderAssets"])
 output = namespace["out"]
 schema = namespace["schema"]
 if not (runtime["assetsIncluded"] is True):
@@ -62,8 +64,7 @@ for case in runtime["gr010"]["cases"]:
         raise ValueError('Unexpected source revision or active state')
     if not (resource["publicId"] and resource["versionPublicId"] and resource["modSiteId"]):
         raise ValueError('Missing public resource identity')
-    with urllib.request.urlopen(runtime["apiOrigin"] + "/api/v1/catalog/recipes/" + case["recipePublicId"] + "/render", timeout=15) as response:
-        body = response.read()
+    body = read_api(runtime, "/api/v1/catalog/recipes/" + case["recipePublicId"] + "/render")
     data = json.loads(body)["data"]
     slot = next(slot for slot in data["layout"]["slots"] if slot["role"] == "output")
     if not (len(slot["alternatives"]) == 1):
@@ -95,11 +96,7 @@ if not (len({check["publicId"] for check in checks}) == 3):
 assets = []
 for expected in runtime["renderAssets"]:
     path = "/api/v1/export-revisions/" + revision + "/assets/content?path=" + urllib.parse.quote(expected["path"], safe="")
-    # Follow the normal asset redirect. Do not persist its temporary location.
-    with urllib.request.urlopen(runtime["apiOrigin"] + path, timeout=15) as response:
-        if not (response.status == 200):
-            raise ValueError('Asset request failed')
-        body = response.read()
+    body = read_api(runtime, path, asset=True)
     if not (body[:8] == b"\x89PNG\r\n\x1a\n"):
         raise ValueError('Unexpected PNG signature')
     offset = 8
@@ -118,6 +115,7 @@ for expected in runtime["renderAssets"]:
     (output / (expected["purpose"] + ".png")).write_bytes(body)
     assets.append({"path": expected["path"], "purpose": expected["purpose"], "sha256": hashlib.sha256(body).hexdigest(), "rgba": expected["rgba"], "width": image.width, "height": image.height, "status": 200})
 
+check_assets(assets)
 result = {"status": "PASS_READ_ONLY_CANONICAL_REFERENCES_AND_FOUR_SANITIZED_PNGS", "recordedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(), "sampleSHA256": runtime["sampleSHA256"], "sourceRevisions": runtime["repoRevisions"], "driverSHA256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(), "checks": checks, "assets": assets, "productionExecuted": False, "limits": "Actual task-owned HTTP/PostgreSQL and synthetic v7 contract. Native painting/interaction, actual NATS and real game are separate evidence."}
 (output / "canonical-acceptance.json").write_text(json.dumps(result, indent=2) + "\n")
 print(json.dumps({"status": result["status"], "checks": len(checks), "assets": len(assets), "output": str(output)}))

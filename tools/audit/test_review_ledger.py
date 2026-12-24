@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -165,6 +166,30 @@ class LocalInventoryTests(unittest.TestCase):
             if value["path"] == ".env":
                 self.assertIsNone(value["sha256"])
                 self.assertEqual(value["status"], "excluded")
+
+    def test_disposition_records_staged_only_and_classifies_explicit_get(self):
+        root = self.roots[ledger.REPOS[0]]
+        (root / "a.txt").write_text("only staged")
+        subprocess.run(["git","add","a.txt"],cwd=root,check=True)
+        src, out = root/"input.json", root/"output.json"
+        src.write_text(json.dumps(dict(routes=[dict(pattern="GET /api/v1/admin/oss/uploads",
+                                                   handler="ossUploadLogs")],route_count=1)))
+        script = Path(__file__).parent / "activity_boundaries/disposition.py"
+        subprocess.run([sys.executable,"-B",str(script),"--repo",str(root),"--inference",str(src),
+                        "--output",str(out)],capture_output=True,check=True)
+        report = json.loads(out.read_text())
+        self.assertEqual(report["source_tracked_dirty_files"],["a.txt"])
+        self.assertIn("reviewed_evidence",report["routes"][0])
+        self.assertIn("ossDownloadStats",report["unused_evidence"])
+
+    def test_staged_deletion_and_rename_stay_in_denominator(self):
+        repo = ledger.REPOS[0]
+        root = self.roots[repo]
+        subprocess.run(["git", "mv", "a.txt", "renamed.txt"], cwd=root, check=True)
+        value = next(r for r in self.rows([]) if r["repo"] == repo and r["path"] == "a.txt")
+        self.assertEqual(value["status"], "partial")
+        self.assertTrue(value["staged_deletion"])
+        self.assertEqual(value["renamed_path"], "renamed.txt")
 
     def test_tracked_deletion_stays_in_denominator(self):
         (self.roots[ledger.REPOS[0]] / "a.txt").unlink()

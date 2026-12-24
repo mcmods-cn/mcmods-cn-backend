@@ -23,11 +23,32 @@ func TestOCT02DeletedBlueprintCannotIssueVariantDownloadIntegration(t *testing.T
 		request := httptest.NewRequest(http.MethodGet, "/api/v1/blueprints/b00000007/variants/v00000007/download", nil)
 		request.SetPathValue("publicId", "b00000007")
 		request.SetPathValue("variantId", "v00000007")
+		request.Header.Set("Idempotency-Key", newExportID())
 		request = request.WithContext(context.WithValue(request.Context(), claimsContextKey, claims))
 		response := httptest.NewRecorder()
 		(&Server{db: pool}).downloadBlueprintVariant(response, request)
 		if response.Code != http.StatusNotFound {
 			t.Fatalf("deleted download role=%d status=%d body=%s", claims.Subject, response.Code, response.Body.String())
+		}
+	}
+	// With storage unavailable a pending review stays invisible to visitors.
+	// Only its authorized reader may receive the transient error.
+	if _, err := pool.Exec(context.Background(), `update blueprints set status='ready',review_status='pending'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		subject int64
+		status  int
+	}{{0, http.StatusNotFound}, {42, http.StatusServiceUnavailable}} {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/blueprints/b00000007/variants/v00000007/download", nil)
+		request.SetPathValue("publicId", "b00000007")
+		request.SetPathValue("variantId", "v00000007")
+		request.Header.Set("Idempotency-Key", newExportID())
+		request = request.WithContext(context.WithValue(request.Context(), claimsContextKey, security.Claims{Subject: tc.subject}))
+		response := httptest.NewRecorder()
+		(&Server{db: pool}).downloadBlueprintVariant(response, request)
+		if response.Code != tc.status {
+			t.Fatalf("outage role=%d status=%d body=%s", tc.subject, response.Code, response.Body.String())
 		}
 	}
 }

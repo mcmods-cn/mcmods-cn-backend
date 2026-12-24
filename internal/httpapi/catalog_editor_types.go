@@ -53,6 +53,7 @@ type catalogResourceEdit struct {
 }
 
 type catalogTagEdit struct {
+	MembersBaseline string `json:"membersBaseline,omitempty"`
 	catalogEditBase
 	Registry                string   `json:"registry"`
 	CanonicalID             string   `json:"canonicalId"`
@@ -263,22 +264,23 @@ func validateCatalogTemplate(edit *catalogRecipeTemplateEdit) error {
 	if edit.Canvas.ImageScale < 1 || edit.Canvas.ImageScale > 32 || len(edit.Slots) > 512 {
 		return fmt.Errorf("%w: invalid recipe template canvas", errCatalogEditorInvalid)
 	}
-	keys := make(map[string]struct{}, len(edit.Slots))
+	keys := make(map[string]string, len(edit.Slots))
 	ordinals := make(map[int]struct{}, len(edit.Slots))
 	for index := range edit.Slots {
 		slot := &edit.Slots[index]
-		slot.SlotKey = strings.TrimSpace(slot.SlotKey)
+		original := slot.SlotKey
+		slot.SlotKey = strings.ToLower(strings.TrimSpace(original))
 		slot.Role = strings.ToLower(strings.TrimSpace(slot.Role))
-		if slot.SlotKey == "" || len(slot.SlotKey) > 128 || (slot.Role != "input" && slot.Role != "output" && slot.Role != "catalyst") || slot.Ordinal < 0 {
+		if slot.SlotKey == "" || len(slot.SlotKey) > 128 || (slot.Role != "input" && slot.Role != "output" && slot.Role != "catalyst") || slot.Ordinal < 0 || slot.Ordinal > math.MaxInt32 {
 			return fmt.Errorf("%w: invalid template slot", errCatalogEditorInvalid)
 		}
-		if _, duplicate := keys[slot.SlotKey]; duplicate {
-			return fmt.Errorf("%w: duplicate template slot", errCatalogEditorInvalid)
+		if previous, duplicate := keys[slot.SlotKey]; duplicate {
+			return fmt.Errorf("%w: duplicate template slot %q and %q", errCatalogEditorInvalid, previous, original)
 		}
 		if _, duplicate := ordinals[slot.Ordinal]; duplicate {
 			return fmt.Errorf("%w: duplicate template slot ordinal", errCatalogEditorInvalid)
 		}
-		keys[slot.SlotKey], ordinals[slot.Ordinal] = struct{}{}, struct{}{}
+		keys[slot.SlotKey], ordinals[slot.Ordinal] = original, struct{}{}
 		rect := slot.Rect
 		if math.IsNaN(rect.X) || math.IsNaN(rect.Y) || math.IsNaN(rect.Width) || math.IsNaN(rect.Height) ||
 			math.IsInf(rect.X, 0) || math.IsInf(rect.Y, 0) || math.IsInf(rect.Width, 0) || math.IsInf(rect.Height, 0) ||
@@ -300,8 +302,20 @@ func validateCatalogRecipeBindings(edit *catalogRecipeEdit, slotRoles map[string
 		return fmt.Errorf("%w: invalid recipe", errCatalogEditorInvalid)
 	}
 	hasOutput := false
-	for slotKey, binding := range edit.Bindings {
-		role, exists := slotRoles[slotKey]
+	roles := map[string]string{}
+	for k, r := range slotRoles {
+		roles[strings.ToLower(strings.TrimSpace(k))] = r
+	}
+	normalized := make(map[string]catalogRecipeBindingEdit, len(edit.Bindings))
+	originals := map[string]string{}
+	for key, binding := range edit.Bindings {
+		slotKey := strings.ToLower(strings.TrimSpace(key))
+		if previous, ok := originals[slotKey]; ok {
+			return fmt.Errorf("%w: duplicate binding %q and %q", errCatalogEditorInvalid, previous, key)
+		}
+		originals[slotKey] = key
+		normalized[slotKey] = binding
+		role, exists := roles[slotKey]
 		if !exists {
 			return fmt.Errorf("%w: binding references an unknown slot", errCatalogEditorReference)
 		}
@@ -312,14 +326,15 @@ func validateCatalogRecipeBindings(edit *catalogRecipeEdit, slotRoles map[string
 			hasOutput = true
 		}
 		seen := make(map[string]struct{}, len(binding.Candidates))
-		for _, candidate := range binding.Candidates {
-			candidate.ResourcePublicID = strings.TrimSpace(candidate.ResourcePublicID)
+		for i := range binding.Candidates {
+			candidate := &binding.Candidates[i]
+			candidate.ResourcePublicID = strings.ToLower(strings.TrimSpace(candidate.ResourcePublicID))
 			candidate.RawResourceID = strings.TrimSpace(candidate.RawResourceID)
 			candidate.KindCode = strings.TrimSpace(candidate.KindCode)
 			unresolved := candidate.RawResourceID != ""
 			if candidate.ResourcePublicID == "" && !unresolved ||
 				candidate.ResourcePublicID != "" && unresolved ||
-				unresolved && candidate.KindCode == "" ||
+				unresolved && (candidate.KindCode == "" || len(candidate.RawResourceID) > 255) ||
 				math.IsNaN(candidate.Amount) || math.IsInf(candidate.Amount, 0) || candidate.Amount <= 0 {
 				return fmt.Errorf("%w: invalid recipe candidate", errCatalogEditorInvalid)
 			}
@@ -339,6 +354,7 @@ func validateCatalogRecipeBindings(edit *catalogRecipeEdit, slotRoles map[string
 			seen[identity] = struct{}{}
 		}
 	}
+	edit.Bindings = normalized
 	if !hasOutput {
 		return fmt.Errorf("%w: recipe requires an output candidate", errCatalogEditorInvalid)
 	}

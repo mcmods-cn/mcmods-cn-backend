@@ -18,7 +18,7 @@ import (
 func TestOCT02ReportReopenRejectsPreviouslyUsedReviewKeyIntegration(t *testing.T) {
 	ctx, server, reviewer := newOCT02ReportReviewFixture(t, "resolved_invalid")
 	before := captureOCT02ReportReviewFacts(t, ctx, server.db)
-	response := invokeOCT02ReportReviewAction(ctx, server, reviewer, "reopen", `{"reason":"new evidence","idempotencyKey":"old-review"}`)
+	response := invokeOCT02ReportReviewAction(ctx, server, reviewer, "reopen", `{"expectedVersion":1,"reason":"new evidence","idempotencyKey":"old-review"}`)
 	if response.Code != http.StatusConflict {
 		t.Errorf("reopen reused key status=%d, want 409", response.Code)
 	}
@@ -30,7 +30,7 @@ func TestOCT02ReportReopenRejectsPreviouslyUsedReviewKeyIntegration(t *testing.T
 func TestOCT02ReportResolveRejectsPreviouslyUsedReviewKeyIntegration(t *testing.T) {
 	ctx, server, reviewer := newOCT02ReportReviewFixture(t, "in_review")
 	before := captureOCT02ReportReviewFacts(t, ctx, server.db)
-	response := invokeOCT02ReportReviewAction(ctx, server, reviewer, "resolve", `{"conclusion":"invalid","note":"new review","idempotencyKey":"old-review"}`)
+	response := invokeOCT02ReportReviewAction(ctx, server, reviewer, "resolve", `{"expectedVersion":1,"conclusion":"invalid","note":"new review","idempotencyKey":"old-review"}`)
 	if response.Code != http.StatusConflict {
 		t.Errorf("resolve reused key status=%d, want 409", response.Code)
 	}
@@ -45,9 +45,9 @@ func TestOCT02ReportFreshReviewKeysPreserveLifecycleIntegration(t *testing.T) {
 		action string
 		body   string
 	}{
-		{"reopen", `{"reason":"new evidence","idempotencyKey":"fresh-reopen"}`},
-		{"claim", `{}`},
-		{"resolve", `{"conclusion":"invalid","note":"reviewed again","idempotencyKey":"fresh-resolve"}`},
+		{"reopen", `{"expectedVersion":1,"reason":"new evidence","idempotencyKey":"fresh-reopen"}`},
+		{"claim", `{"expectedVersion":2}`},
+		{"resolve", `{"expectedVersion":3,"conclusion":"invalid","note":"reviewed again","idempotencyKey":"fresh-resolve"}`},
 	} {
 		response := invokeOCT02ReportReviewAction(ctx, server, reviewer, step.action, step.body)
 		if response.Code != http.StatusOK {
@@ -78,7 +78,7 @@ func TestOCT02ReportReopenConflictingOpenTargetReturnsConflictIntegration(t *tes
 		t.Fatal(err)
 	}
 	before := captureOCT02ReportReviewFacts(t, ctx, server.db)
-	response := invokeOCT02ReportReviewAction(ctx, server, reviewer, "reopen", `{"reason":"new evidence","idempotencyKey":"fresh-reopen"}`)
+	response := invokeOCT02ReportReviewAction(ctx, server, reviewer, "reopen", `{"expectedVersion":1,"reason":"new evidence","idempotencyKey":"fresh-reopen"}`)
 	if response.Code != http.StatusConflict {
 		t.Errorf("reopen conflicting open target status=%d, want 409", response.Code)
 	}
@@ -97,7 +97,7 @@ func TestOCT02ReportReopenOtherDatabaseFailureRemainsServerErrorIntegration(t *t
 		t.Fatal(err)
 	}
 	before := captureOCT02ReportReviewFacts(t, ctx, server.db)
-	response := invokeOCT02ReportReviewAction(ctx, server, reviewer, "reopen", `{"reason":"new evidence","idempotencyKey":"fresh-reopen"}`)
+	response := invokeOCT02ReportReviewAction(ctx, server, reviewer, "reopen", `{"expectedVersion":1,"reason":"new evidence","idempotencyKey":"fresh-reopen"}`)
 	if response.Code != http.StatusInternalServerError {
 		t.Errorf("reopen unrelated database failure status=%d, want 500", response.Code)
 	}
@@ -135,9 +135,9 @@ func newOCT02ReportReviewFixture(t *testing.T, status string) (context.Context, 
 		);
 		create temporary table report_reviews(
 			id bigserial primary key,report_id bigint not null,reviewer_id bigint not null,conclusion text not null,
-			note text not null,idempotency_key text not null,created_at timestamptz not null default now(),unique(report_id,idempotency_key)
+			note text not null,idempotency_key text not null,intent_digest text not null default '',created_at timestamptz not null default now(),unique(report_id,idempotency_key)
 		);
-		create temporary table report_evidence(report_id bigint,status text not null,cleanup_after timestamptz not null);
+		create temporary table report_evidence(report_id bigint,status text not null,cleanup_after timestamptz not null,scan_retired boolean not null default false);
 		create temporary table nats_outbox(
 			id bigserial primary key,operation_id text,delivery_id text not null default '',event_id text not null unique,event_type text not null,schema_version integer not null,
 			subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null,

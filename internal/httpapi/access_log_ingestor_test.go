@@ -213,7 +213,7 @@ func TestAccessLogMiddlewareHasNoSynchronousDatabaseFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(logHandler), "s.accessLogs.Capture") {
+	if !strings.Contains(string(logHandler), "s.accessLogs.captureLazy") {
 		t.Fatal("API access middleware does not use the bounded ingestor")
 	}
 	if strings.Contains(string(logHandler), `s.writeAppLog(context.Background(), "api_access"`) {

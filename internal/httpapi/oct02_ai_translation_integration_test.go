@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/database"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -85,6 +86,9 @@ func oct02AITestPool(t *testing.T) *pgxpool.Pool {
 		 published_revision_id bigint,provenance text,name text);
 		create table content_revisions(id bigint,public_id text);
 		create table change_requests(aggregate_type text,metadata jsonb)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, database.AIRequestAccountingDDL); err != nil {
 		t.Fatal(err)
 	}
 	return pool
@@ -172,7 +176,9 @@ func TestOCT02AIUnknownUsageKeepsReservationIntegration(t *testing.T) {
 func oct02AIWorkerTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	pool := oct02AITestPool(t)
-	if _, err := pool.Exec(context.Background(), `alter table users add column status text default 'active';
+	if _, err := pool.Exec(context.Background(), `alter table users add column status text default 'active',add column permission_version bigint default 1;
+ create table runtime_versions(name text primary key,version bigint);
+ insert into runtime_versions values('rbac',1),('project_acl',1);
 		alter table notifications add column source_locale text default 'en-US';
 		alter table community_posts add column source_locale text, add column title text, add column body_markdown text;
 		create table roles(id bigint,code text,weight int,parents text[],status text);
@@ -180,7 +186,11 @@ func oct02AIWorkerTestPool(t *testing.T) *pgxpool.Pool {
 		create table user_role_bindings(user_id bigint,role_id bigint,expires_at timestamptz);
 		create table effective_project_access(user_id bigint,access_level text,project_public_id text);
 		create table creator_claims(user_id bigint,creator_id bigint,status text);
-		create table creators(id bigint,public_id text,kind text);
+		create table creators(id bigint,public_id text,kind text,review_status text);
+ create table creator_team_members(member_creator_id bigint,team_id bigint,status text);
+ create table project_editor_assignments(user_id bigint,target_route_id bigint,status text);
+ create table content_creator_bindings(creator_id bigint,subject_type text,subject_id bigint,status text,permission_granting boolean);
+ create table published_project_routes(id bigint,entity_type text,internal_id bigint,public_id text);
 		create table permissions(id bigint,code text);
 		create table user_permissions(user_id bigint,permission_id bigint,allow bool,source text,expires_at timestamptz);
 		insert into permissions values(1,'notification.translate'),(2,'content.translate'),(3,'user.ai.daily_token_limit.100000');

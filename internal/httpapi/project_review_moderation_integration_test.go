@@ -77,8 +77,8 @@ func assertPendingProjectDecisionPreservesModeration(t *testing.T, f test013Fixt
 		"targetType": projectType, "targetId": projectID, "reasonCode": "misleading_content", "detail": "Synthetic moderation fixture",
 	}, http.StatusCreated))
 	reportPath := "/api/v1/admin/reports/" + report.ID
-	f.require(t, f.otherEditor, http.MethodPost, reportPath+"/claim", map[string]string{}, http.StatusOK)
-	f.require(t, f.otherEditor, http.MethodPost, reportPath+"/resolve", map[string]any{
+	f.require(t, f.otherEditor, http.MethodPost, reportPath+"/claim", map[string]int{"expectedVersion": 1}, http.StatusOK)
+	f.require(t, f.otherEditor, http.MethodPost, reportPath+"/resolve", map[string]any{"expectedVersion": 2,
 		"conclusion": "valid", "note": "Hide synthetic public project", "deleteTarget": true, "idempotencyKey": "hide-review-fixture",
 	}, http.StatusOK)
 	f.require(t, "", http.MethodGet, projectPath, nil, http.StatusNotFound)

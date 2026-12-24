@@ -85,7 +85,7 @@ func decodeModRevisionHistoryPageCursor(raw, scope string) (*modRevisionHistoryP
 }
 
 func modRevisionHistoryPageSQL(projectID string, visibility pendingReviewVisibility, request modRevisionHistoryPageRequest) (string, []any) {
-	query := modRevisionSelect + `
+	query := modRevisionSummarySelect + `
 		where revision.aggregate_type='mod' and revision.aggregate_key=$1
 		  and ($2 or request.status='approved' or ($3 and coalesce(request.submitted_by,0)>0 and request.submitted_by<>$4))`
 	arguments := []any{projectID, visibility.includeAll, visibility.includeScoped, visibility.reviewerID}

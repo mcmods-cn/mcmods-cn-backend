@@ -114,7 +114,7 @@ func decodeLogShareChunkCursor(raw, scope string) (int, error) {
 		return 0, errors.New("invalid log share chunk cursor")
 	}
 	if ensureJSONEOF(decoder) != nil || cursor.Version != logShareChunkCursorVersion ||
-		cursor.Scope != scope || cursor.Offset <= 0 || cursor.Offset > maxLogShareChunkOffset {
+		cursor.Scope != scope || cursor.Offset%maxLogShareChunkRunes != 0 || cursor.Offset <= 0 || cursor.Offset > maxLogShareChunkOffset {
 		return 0, errors.New("invalid log share chunk cursor")
 	}
 	return cursor.Offset, nil
@@ -206,7 +206,10 @@ func (s *Server) loadLogShareMetadata(ctx context.Context, code string, viewer s
 	if err != nil {
 		return publicLogShareResponse{}, logShareRecord{}, err
 	}
-	rows, err := s.db.Query(ctx, `select entry_index,left(safe_display_name,512),left(content_type,128),byte_size,line_count,left(checksum,128),sanitized_text is not null
+	return queryLogShareMetadata(ctx, s.db, record)
+}
+func queryLogShareMetadata(ctx context.Context, db simpleRowQueryer, record logShareRecord) (publicLogShareResponse, logShareRecord, error) {
+	rows, err := db.Query(ctx, `select entry_index,left(safe_display_name,512),left(content_type,128),byte_size,line_count,left(checksum,128),sanitized_text is not null
 		from log_share_entries where log_share_id=$1 and status='ready' order by entry_index limit $2`, record.ID, maxLogArchiveFiles+1)
 	if err != nil {
 		return publicLogShareResponse{}, logShareRecord{}, err
@@ -268,11 +271,13 @@ func (s *Server) publicLogShareEntryContent(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var raw string
-	err = s.db.QueryRow(r.Context(), `select substring(entry.sanitized_text from $3::integer for $4::integer)
-		from log_shares share join log_share_entries entry on entry.log_share_id=share.id
+	err = s.db.QueryRow(r.Context(), `select part.body||coalesce(left(following.body,1),'')
+ from log_shares share join log_share_entries entry on entry.log_share_id=share.id
+ join log_share_chunks part on (part.log_share_id,part.entry_index,part.part)=(entry.log_share_id,entry.entry_index,$3)
+ left join log_share_chunks following on (following.log_share_id,following.entry_index,following.part)=(part.log_share_id,part.entry_index,part.part+1)
 		where share.public_code=$1 and share.status='ready' and share.deleted_at is null and share.expires_at>now()
-		 and entry.entry_index=$2 and entry.status='ready' and entry.sanitized_text is not null`,
-		code, entryIndex, offset+1, maxLogShareChunkRunes+1).Scan(&raw)
+		 and greatest(share.redaction_version,share.redaction_applied_version)>=$4 and entry.entry_index=$2 and entry.status='ready' and entry.sanitized_text is not null`,
+		code, entryIndex, offset/maxLogShareChunkRunes, logRedactionVersion).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "日志不存在、已失效或条目不可读")
 		return

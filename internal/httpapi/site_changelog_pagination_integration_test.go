@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -52,11 +51,12 @@ func TestSiteChangelogPagesStayIndexedAndReachableAtOneMillionRowsIntegration(t 
 		create index idx_site_changelogs_admin on site_changelogs(change_date desc,id desc);
 		create temporary table site_changelog_translations (
 			changelog_id bigint not null,locale text not null,title text not null,body_markdown text not null,status text not null,
-			primary key(changelog_id,locale)
+			published_revision bigint default 1,revision bigint default 1,published_title text generated always as (title) stored,published_summary text generated always as (left(body_markdown,180)) stored,
+ primary key(changelog_id,locale)
 		);
 		create index idx_site_changelog_translations_published
-			on site_changelog_translations(changelog_id,locale) where status='published';
-		insert into site_changelogs
+			on site_changelog_translations(changelog_id,locale) where published_revision>0;
+ insert into site_changelogs
 		select value,lpad(value::text,9,'0'),date '2000-01-01'+((value-1)/1000)::integer,
 			case when value%2=0 then 'published' else 'draft' end,
 			timestamptz '2026-01-01 00:00:00+00'+value*interval '1 second'
@@ -152,39 +152,17 @@ func TestSiteChangelogPagesStayIndexedAndReachableAtOneMillionRowsIntegration(t 
 	}
 
 	publicDate, publicID := siteChangelogPagePosition(publicDeep)
-	publicPlan := siteChangelogScalePlan(t, ctx, pool, siteChangelogPublicPageSQL,
+	publicPlan := paginationScalePlan(t, ctx, pool, siteChangelogPublicPageSQL,
 		publicDeep.Locale, publicDate, publicID, publicDeep.Limit+1)
 	if !strings.Contains(publicPlan, "idx_site_changelogs_public") || !strings.Contains(publicPlan, "idx_site_changelog_translations_published") ||
 		strings.Contains(publicPlan, "Seq Scan on site_changelogs") || strings.Contains(publicPlan, "Seq Scan on site_changelog_translations") {
 		t.Fatalf("million-row public page lost its keyset index:\n%s", publicPlan)
 	}
 	adminDate, adminID := siteChangelogPagePosition(adminRequest)
-	adminPlan := siteChangelogScalePlan(t, ctx, pool, siteChangelogAdminPageSQL,
-		adminDate, adminID, adminRequest.Limit+1)
+	adminPlan := paginationScalePlan(t, ctx, pool, siteChangelogAdminPageSQL,
+		adminDate, adminID, adminRequest.Limit+1, adminRequest.Locale)
 	if !strings.Contains(adminPlan, "idx_site_changelogs_admin") || strings.Contains(adminPlan, "Seq Scan on site_changelogs") {
 		t.Fatalf("million-row admin page lost its keyset index:\n%s", adminPlan)
 	}
 	t.Logf("public and admin million-row deep pages each used one SQL statement and their keyset indexes")
-}
-
-func siteChangelogScalePlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, args ...any) string {
-	t.Helper()
-	rows, err := pool.Query(ctx, fmt.Sprintf("explain (analyze,buffers,format text) %s", query), args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err = rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		plan.WriteString(line)
-		plan.WriteByte('\n')
-	}
-	if err = rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return plan.String()
 }

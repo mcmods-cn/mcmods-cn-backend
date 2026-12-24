@@ -3,11 +3,9 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"log"
 	"mcmods-cn-backend/internal/observability"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -16,7 +14,6 @@ import (
 	"mcmods-cn-backend/internal/activity"
 	"mcmods-cn-backend/internal/antiabuse"
 	"mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/database"
 	"mcmods-cn-backend/internal/querycache"
 	"mcmods-cn-backend/internal/queue"
 	"mcmods-cn-backend/internal/searchindex"
@@ -30,13 +27,20 @@ type Server struct {
 	db                             *pgxpool.Pool
 	queue                          *queue.Client
 	cache                          *querycache.Cache
+	localeBundles                  exportLocaleCache
 	activity                       *activity.Monitor
 	antiAbuse                      *antiabuse.Service
 	search                         *searchindex.Client
 	mux                            *http.ServeMux
 	routePermissions               []string
+	referenceBudgets               referenceBudgetCache
+	permissionCatalogMissing       atomic.Int64
+	permissionCatalogFailures      atomic.Uint64
+	stopRegistration               context.CancelFunc
+	registrationDone               chan struct{}
 	handler                        http.Handler
 	ygg                            *yggdrasilService
+	searchCandidates               searchCandidateCache
 	yggMu                          sync.RWMutex
 	yggPersisted                   *yggdrasilRuntime
 	natsConfigMu                   sync.Mutex
@@ -61,7 +65,7 @@ type Server struct {
 }
 
 const corsAllowedHeaders = "Authorization, Content-Type, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token"
-const corsExposedHeaders = "X-Request-ID, Retry-After, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
+const corsExposedHeaders = "X-Request-ID, Retry-After, Link, X-Texture-Visibility, X-Has-More, X-Next-Cursor, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
 
 // NewWorkerServices provides business operations without HTTP middleware,
 // permission registration, realtime subscriptions or request log queues.
@@ -78,14 +82,12 @@ func NewServer(ctx context.Context, cfg config.Config, db *pgxpool.Pool, queueCl
 	server.mux = http.NewServeMux()
 	server.trustedProxies = parseTrustedProxyNetworks(cfg.TrustedProxyCIDRs)
 	server.realtime = newRealtimeHub()
-	server.realtimeAdmission = postgresRealtimeLeaseCoordinator{db: db}
+	server.realtimeAdmission = &postgresRealtimeLeaseCoordinator{db: db}
 	server.accessLogs = newDefaultAccessLogIngestor(db)
 	server.antiAbuse = antiabuse.New(ctx, cfg.AntiAbuse, db, server.cache)
 	permissions := server.routes()
 	if db != nil {
-		if err := ensurePermissionNodes(ctx, db, applicationPermissionDescription, permissions); err != nil {
-			log.Print(database.RedactedError("register HTTP route permissions", err))
-		}
+		server.startPermissionRegistration(ctx, permissions)
 	}
 	server.subscribeRealtimeBroadcast()
 	server.handler = server.securityHeaders(server.cors(server.cookieRequestOrigin(server.yggdrasilALI(server.compression(server.logAccess(server.botTraffic(server.mux)))))))
@@ -115,11 +117,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if health := s.cfg.OSSGate.Health(); health.Blocked() && requiresOSS(r.URL.Path) && r.Method != "OPTIONS" {
-		w.Header().Set("Retry-After", "15")
-		writeAPIError(w, 503, health.State, "file operations temporarily unavailable", 0, nil)
-		return
-	}
 	s.handler.ServeHTTP(w, r)
 }
 
@@ -129,6 +126,14 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.BeginDrain()
 	var shutdownErrors []error
+	if s.stopRegistration != nil {
+		s.stopRegistration()
+		select {
+		case <-s.registrationDone:
+		case <-ctx.Done():
+			shutdownErrors = append(shutdownErrors, ctx.Err())
+		}
+	}
 	if s.realtime != nil {
 		done := make(chan struct{})
 		go func() { s.realtime.streams.Wait(); close(done) }()
@@ -157,10 +162,34 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 func (s *Server) routes() []string {
 	s.routePermissions = []string{}
+	s.reportsAndLogSharesRoutes()
+	s.authenticationRoutes()
+	s.publicSiteRoutes()
+	s.serversAndAccountRoutes()
+	s.catalogRoutes()
+	s.skinsAndLaunchersRoutes()
+	s.creatorsAndContentRoutes()
+	s.projectFilesAndImportsRoutes()
+	s.catalogImportsRoutes()
+	s.communityRoutes()
+	s.personalLibraryRoutes()
+	s.socialRoutes()
+	s.adminSettingsRoutes()
+	s.adminPermissionsRoutes()
+	s.adminReviewsRoutes()
+	s.adminOperationsRoutes()
+	s.adminAssetsAndTasksRoutes()
+	s.adminDiagnosticsRoutes()
+	permissions := normalizeCodes(s.routePermissions)
+	s.routePermissions = nil
+	return permissions
+}
+
+func (s *Server) reportsAndLogSharesRoutes() {
 	s.mux.HandleFunc("GET /api/v1/reports/reasons", reportReasons)
 	s.mux.HandleFunc("POST /api/v1/reports", s.requirePermission("report.create", s.createUnifiedReport))
-	s.mux.HandleFunc("POST /api/v1/reports/evidence/uploads", s.requirePermission("report.create", s.createReportEvidenceUpload))
-	s.mux.HandleFunc("POST /api/v1/reports/evidence/uploads/complete", s.requirePermission("report.create", s.completeReportEvidenceUpload))
+	s.mux.HandleFunc("POST /api/v1/reports/evidence/uploads", s.requiresStorage(s.requirePermission("report.create", s.createReportEvidenceUpload)))
+	s.mux.HandleFunc("POST /api/v1/reports/evidence/uploads/complete", s.requiresStorage(s.requirePermission("report.create", s.completeReportEvidenceUpload)))
 	s.mux.HandleFunc("POST /api/v1/reports/evidence/{id}/access", s.requireAuth(s.reportEvidenceAccess))
 	s.mux.HandleFunc("GET /api/v1/reports/me", s.requirePermission("report.view_own", s.ownReports))
 	s.mux.HandleFunc("GET /api/v1/site-affairs/blackroom", s.publicBlackroom)
@@ -168,15 +197,26 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("POST /api/v1/log-shares/paste", s.optionalAuth(s.createPasteLogShare))
 	s.mux.HandleFunc("POST /api/v1/log-shares/files", s.requireAuth(s.createFileLogShares))
 	s.mux.HandleFunc("GET /api/v1/log-shares/me", s.requireAuth(s.myLogShares))
+	s.mux.HandleFunc("PUT /api/v1/log-shares/{code}/expiry", s.requireAuth(s.changeLogExpiry))
 	s.mux.HandleFunc("DELETE /api/v1/log-shares/{code}", s.requireAuth(s.deleteLogShare))
 	s.mux.HandleFunc("GET /api/v1/log-shares/s/{code}", s.optionalAuth(s.publicLogShare))
 	s.mux.HandleFunc("GET /api/v1/log-shares/s/{code}/entries/{entryIndex}/content", s.optionalAuth(s.publicLogShareEntryContent))
 	s.mux.HandleFunc("GET /api/v1/log-shares/s/{code}/download", s.optionalAuth(s.downloadLogShare))
+
+}
+
+func (s *Server) authenticationRoutes() {
 	s.yggdrasilRoutes()
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.register)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.login)
+	s.mux.HandleFunc("POST /api/v1/auth/password/forgot", s.requestEmailCode)
+	s.mux.HandleFunc("POST /api/v1/auth/password/reset", s.resetPassword)
 	s.mux.HandleFunc("POST /api/v1/auth/email-code", s.requestEmailCode)
 	s.mux.HandleFunc("POST /api/v1/auth/email-login", s.emailLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/oauth/providers", s.publicOAuthProviders)
+	s.mux.HandleFunc("GET /api/v1/auth/oauth/bindings", s.requireAuth(s.oauthBindings))
+	s.mux.HandleFunc("POST /api/v1/auth/oauth/{provider}/create", s.finishOAuthChoice)
+	s.mux.HandleFunc("POST /api/v1/auth/oauth/{provider}/link", s.requireAuth(s.finishOAuthChoice))
 	s.mux.HandleFunc("GET /api/v1/auth/oauth/{provider}/start", s.oauthStart)
 	s.mux.HandleFunc("GET /api/v1/auth/oauth/{provider}/callback", s.oauthCallback)
 	s.mux.HandleFunc("GET /api/v1/auth/permissions/evaluate", s.requireAuth(s.evaluatePermission))
@@ -188,6 +228,10 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/review-locks/{entityType}/{publicId}", s.requireAuth(s.reviewLock))
 	s.mux.HandleFunc("POST /api/v1/review-locks/{entityType}/{publicId}/subscribe", s.requireAuth(s.subscribeReviewCompletion))
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireAuth(s.logout))
+
+}
+
+func (s *Server) publicSiteRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/logout/if-current", s.requireAuth(s.logoutIfCurrent))
 	s.mux.HandleFunc("GET /api/v1/location", s.visitorLocation)
 	s.mux.HandleFunc("GET /api/v1/markdown/config", s.markdownConfig)
@@ -207,12 +251,18 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("PUT /api/v1/projects/{publicId}/follow", s.requirePermission("project.follow", s.followProject))
 	s.mux.HandleFunc("PATCH /api/v1/projects/{publicId}/follow", s.requirePermission("project.follow", s.updateProjectFollowNotifications))
 	s.mux.HandleFunc("DELETE /api/v1/projects/{publicId}/follow", s.requirePermission("project.follow", s.unfollowProject))
-	s.mux.HandleFunc("GET /api/v1/oss/files/{publicId}/content", s.publicInlineOSSFile)
+	s.mux.HandleFunc("GET /api/v1/oss/files/{publicId}/content", s.requiresStorage(s.publicInlineOSSFile))
 	s.mux.HandleFunc("GET /api/v1/stickers", s.publicStickerCatalog)
 	s.mux.HandleFunc("GET /api/v1/minecraft/versions", s.publicMinecraftVersions)
+	s.mux.HandleFunc("GET /api/v1/server-icons/{digest}", s.serverIcon)
+	s.mux.HandleFunc("GET /api/v1/servers/{serverId}/profiles/{version}", s.requireAuth(s.serverProfileRevision))
 	s.mux.HandleFunc("GET /api/v1/servers/settings", s.optionalAuth(s.publicServerSettings))
 	s.mux.HandleFunc("GET /api/v1/servers", s.optionalAuth(s.publicMinecraftServers))
 	s.mux.HandleFunc("POST /api/v1/servers/probe", s.requirePermission("server.create", s.probeMinecraftServer))
+
+}
+
+func (s *Server) serversAndAccountRoutes() {
 	s.mux.HandleFunc("POST /api/v1/servers", s.requirePermission("server.create", s.createMinecraftServer))
 	s.mux.HandleFunc("GET /api/v1/servers/{serverId}", s.optionalAuth(s.publicMinecraftServerDetail))
 	s.mux.HandleFunc("PATCH /api/v1/servers/{serverId}", s.requireAuth(s.updateMinecraftServer))
@@ -245,6 +295,12 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("DELETE /api/v1/users/me/drafts/{draftId}", s.requireAuth(s.userDraftItem))
 	s.mux.HandleFunc("GET /api/v1/tags", s.optionalAuth(s.catalogTags))
 	s.mux.HandleFunc("POST /api/v1/tags", s.requirePermission("content.write", s.catalogTags))
+
+}
+
+func (s *Server) catalogRoutes() {
+	s.mux.HandleFunc("GET /api/v1/tags/{publicId}/edit", s.requirePermission("content.write", s.catalogTagEditMembers))
+	s.mux.HandleFunc("GET /api/v1/catalog/resources/{publicId}/versions", s.optionalAuth(s.catalogResourceVersions))
 	s.mux.HandleFunc("GET /api/v1/tags/{publicId}", s.optionalAuth(s.catalogTagDetail))
 	s.mux.HandleFunc("PUT /api/v1/tags/{publicId}", s.requirePermission("content.write", s.catalogTagDetail))
 	s.mux.HandleFunc("DELETE /api/v1/tags/{publicId}", s.requirePermission("content.write", s.catalogTagDetail))
@@ -269,9 +325,13 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("PUT /api/v1/catalog/recipes/{publicId}", s.requirePermission("content.write", s.catalogRecipeDetail))
 	s.mux.HandleFunc("DELETE /api/v1/catalog/recipes/{publicId}", s.requirePermission("content.write", s.catalogRecipeDetail))
 	s.mux.HandleFunc("GET /api/v1/public-links/{publicId}", s.optionalAuth(s.resolvePublicLink))
+
+}
+
+func (s *Server) skinsAndLaunchersRoutes() {
 	s.mux.HandleFunc("GET /api/v1/skin-service", s.optionalAuth(s.skinService))
 	s.mux.HandleFunc("GET /api/v1/skins", s.optionalAuth(s.skins))
-	s.mux.HandleFunc("POST /api/v1/skins", s.requirePermission("skin.library.upload", s.skins))
+	s.mux.HandleFunc("POST /api/v1/skins", s.requiresStorage(s.requirePermission("skin.library.upload", s.skins)))
 	s.mux.HandleFunc("GET /api/v1/skins/{publicId}", s.optionalAuth(s.skinDetail))
 	s.mux.HandleFunc("PUT /api/v1/skins/{publicId}", s.requireAuth(s.skinDetail))
 	s.mux.HandleFunc("GET /api/v1/skins/{publicId}/content", s.requireAuth(s.ownedSkinContent))
@@ -292,6 +352,10 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/users/me/launcher-sessions", s.requireAuth(s.launcherSessions))
 	s.mux.HandleFunc("DELETE /api/v1/users/me/launcher-sessions/{sessionId}", s.requireAuth(s.launcherSession))
 	s.mux.HandleFunc("GET /api/v1/creators", s.optionalAuth(s.creators))
+
+}
+
+func (s *Server) creatorsAndContentRoutes() {
 	s.mux.HandleFunc("POST /api/v1/creators", s.requirePermission("creator.create", s.createCreator))
 	s.mux.HandleFunc("POST /api/v1/creator-imports", s.requirePermission("creator.create", s.importCreator))
 	s.mux.HandleFunc("GET /api/v1/creators/{publicId}", s.optionalAuth(s.creatorDetail))
@@ -341,6 +405,10 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/content-sections/{sectionId}/resources", s.optionalAuth(s.modContentSectionResources))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/content-sections/{sectionId}/resource-graph", s.optionalAuth(s.modContentAdvancementGraph))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/content-sections/{sectionId}/layout", s.requireAuth(s.modContentSectionLayoutSnapshot))
+
+}
+
+func (s *Server) projectFilesAndImportsRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/mods/{siteId}/content-sections/{sectionId}/layout", s.requireAuth(s.modContentSectionLayout))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/content-resources", s.optionalAuth(s.modContentResources))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/content-resources", s.requireAuth(s.modContentResources))
@@ -352,10 +420,12 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/gallery/{publicId}", s.optionalAuth(s.modGalleryImage))
 	s.mux.HandleFunc("GET /api/v1/projects/{projectType}/{projectId}/files", s.optionalAuth(s.projectFiles))
 	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/files", s.requireAuth(s.projectFiles))
+	s.mux.HandleFunc("GET /api/v1/projects/{projectType}/{projectId}/files/{fileId}", s.requireAuth(s.projectFile))
+	s.mux.HandleFunc("PATCH /api/v1/projects/{projectType}/{projectId}/files/{fileId}", s.requireAuth(s.projectFile))
 	s.mux.HandleFunc("DELETE /api/v1/projects/{projectType}/{projectId}/files/{fileId}", s.requireAuth(s.projectFile))
-	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/files/{source}/{fileId}/download", s.optionalAuth(s.downloadProjectFile))
-	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/files/uploads/presign", s.requireAuth(s.createProjectFileUpload))
-	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/files/uploads/complete", s.requireAuth(s.completeProjectFileUpload))
+	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/files/{source}/{fileId}/download", s.requiresStorage(s.optionalAuth(s.downloadProjectFile)))
+	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/files/uploads/presign", s.requiresStorage(s.requireAuth(s.createProjectFileUpload)))
+	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/files/uploads/complete", s.requiresStorage(s.requireAuth(s.completeProjectFileUpload)))
 	s.mux.HandleFunc("GET /api/v1/projects/{projectType}/{projectId}/automation", s.requireAuth(s.projectAutomation))
 	s.mux.HandleFunc("PUT /api/v1/projects/{projectType}/{projectId}/automation", s.requireAuth(s.projectAutomation))
 	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/automation/sources", s.requireAuth(s.bindProjectAutomationSource))
@@ -376,17 +446,22 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/content-revisions/{revisionId}", s.requireAuth(s.projectRevisionPreview))
 	s.mux.HandleFunc("PATCH /api/v1/content-revisions/{revisionId}", s.requireAuth(s.reviewContentRevision))
 	s.mux.HandleFunc("GET /api/v1/reviews/content", s.requireAuth(s.adminModContentReviews))
-	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/uploads/presign", s.requireAuth(s.createModExportUpload))
-	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/uploads/resume", s.requireAuth(s.resumeModExportUpload))
-	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/uploads/complete", s.requireAuth(s.completeModExportUpload))
+
+}
+
+func (s *Server) catalogImportsRoutes() {
+	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/uploads/presign", s.requiresStorage(s.requireAuth(s.createModExportUpload)))
+	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/uploads/resume", s.requiresStorage(s.requireAuth(s.resumeModExportUpload)))
+	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/uploads/complete", s.requiresStorage(s.requireAuth(s.completeModExportUpload)))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports", s.requireAuth(s.createModExportJob))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/export-imports/active", s.requireAuth(s.getActiveModExportJob))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/export-imports/{jobId}", s.requireAuth(s.getModExportJob))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/{jobId}/retry", s.requireAuth(s.retryModExportJob))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/{jobId}/confirm-modid", s.requireAuth(s.confirmModExportMODIDMismatch))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/{jobId}/cancel", s.requireAuth(s.cancelModExportJob))
-	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/uploads/presign", s.requireAuth(s.createEmbeddedIconImportUpload))
-	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/uploads/complete", s.requireAuth(s.completeEmbeddedIconImportUpload))
+	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/uploads/presign", s.requiresStorage(s.requireAuth(s.createEmbeddedIconImportUpload)))
+	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/uploads/complete", s.requiresStorage(s.requireAuth(s.completeEmbeddedIconImportUpload)))
+	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/catalog-imports/active", s.requireAuth(s.getActiveModExportJob))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports", s.requireAuth(s.createEmbeddedIconImportJob))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/catalog-imports/{jobId}", s.requireAuth(s.getModExportJob))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/{jobId}/retry", s.requireAuth(s.retryModExportJob))
@@ -401,18 +476,24 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/tags", s.optionalAuth(s.modExportTags))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/tag-detail", s.optionalAuth(s.modExportTagDetail))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/entry-detail", s.optionalAuth(s.modExportEntryDetail))
+	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/meshes/{digest}", s.optionalAuth(s.modExportMesh))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/assets", s.optionalAuth(s.modExportAssetIndex))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/assets/content", s.optionalAuth(s.modExportAssetContent))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/structures", s.optionalAuth(s.modExportStructures))
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/structures/{structureId}/template", s.optionalAuth(s.modExportStructureTemplate))
 	s.mux.HandleFunc("GET /api/v1/projects/{projectType}/{projectId}/editor-applications", s.requirePermission("project.editor.apply", s.projectEditorApplications))
 	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/editor-applications", s.requirePermission("project.editor.apply", s.projectEditorApplications))
+	s.mux.HandleFunc("PATCH /api/v1/projects/{projectType}/{projectId}/editor-applications/{id}", s.requirePermission("project.editor.apply", s.projectEditorApplications))
+
+}
+
+func (s *Server) communityRoutes() {
 	s.mux.HandleFunc("GET /api/v1/comment-targets/{targetType}/{targetKey}/comments", s.optionalAuth(s.commentsForTarget))
 	s.mux.HandleFunc("GET /api/v1/comment-targets/{targetType}/{targetKey}/comments/floors/{floor}", s.optionalAuth(s.commentFloor))
 	s.mux.HandleFunc(createCommentRoute, s.requireAuth(s.commentsForTarget))
 	s.mux.HandleFunc("GET /api/v1/comments/{commentId}/replies", s.optionalAuth(s.commentReplies))
 	s.mux.HandleFunc("GET /api/v1/comments/{commentId}/thread", s.optionalAuth(s.commentThread))
-	s.mux.HandleFunc("GET /api/v1/comments/{commentId}/attachments/{fileId}/download", s.optionalAuth(s.downloadCommentAttachment))
+	s.mux.HandleFunc("GET /api/v1/comments/{commentId}/attachments/{fileId}/download", s.requiresStorage(s.optionalAuth(s.downloadCommentAttachment)))
 	s.mux.HandleFunc("PATCH /api/v1/comments/{commentId}", s.requireAuth(s.commentItem))
 	s.mux.HandleFunc("DELETE /api/v1/comments/{commentId}", s.requireAuth(s.commentItem))
 	s.mux.HandleFunc("PUT /api/v1/comments/{commentId}/pin", s.requireAuth(s.commentPin))
@@ -440,11 +521,15 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/community/translations/{taskId}", s.requirePermission("content.translate", s.communityPostTranslationResult))
 	s.mux.HandleFunc("GET /api/v1/users/me/markdown-playground", s.requireAuth(s.getMarkdownPlaygroundDraft))
 	s.mux.HandleFunc("PUT /api/v1/users/me/markdown-playground", s.requireAuth(s.saveMarkdownPlaygroundDraft))
-	s.mux.HandleFunc("POST /api/v1/users/me/oss/uploads/presign", s.requireAuth(s.createUserOSSDirectUpload))
-	s.mux.HandleFunc("POST /api/v1/users/me/oss/uploads/complete", s.requireAuth(s.completeUserOSSDirectUpload))
+
+}
+
+func (s *Server) personalLibraryRoutes() {
+	s.mux.HandleFunc("POST /api/v1/users/me/oss/uploads/presign", s.requiresStorage(s.requireAuth(s.createUserOSSDirectUpload)))
+	s.mux.HandleFunc("POST /api/v1/users/me/oss/uploads/complete", s.requiresStorage(s.requireAuth(s.completeUserOSSDirectUpload)))
 	s.mux.HandleFunc("GET /api/v1/users/me/files", s.requireAuth(s.userOSSFiles))
 	s.mux.HandleFunc("GET /api/v1/users/me/files/quota", s.requireAuth(s.userOSSFileQuota))
-	s.mux.HandleFunc("POST /api/v1/users/me/files/presign", s.requireAuth(s.presignUserOSSFile))
+	s.mux.HandleFunc("POST /api/v1/users/me/files/presign", s.requiresStorage(s.requireAuth(s.presignUserOSSFile)))
 	s.mux.HandleFunc("DELETE /api/v1/users/me/files", s.requireAuth(s.deleteUserOSSFile))
 	s.mux.HandleFunc("GET /api/v1/users/me/notification-settings", s.requireAuth(s.getNotificationSettings))
 	s.mux.HandleFunc("PUT /api/v1/users/me/notification-settings", s.requireAuth(s.updateNotificationSettings))
@@ -454,6 +539,8 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/users/me/project-follows", s.requirePermission("project.follow.view_own", s.myProjectFollows))
 	s.mux.HandleFunc("GET /api/v1/users/me/comment-watches", s.requireAuth(s.myCommentWatches))
 	s.mux.HandleFunc("POST /api/v1/comment-watches/{watchId}/read", s.requireAuth(s.commentWatchItem))
+	s.mux.HandleFunc("DELETE /api/v1/comment-watches/{watchId}", s.requireAuth(s.cancelCommentWatches))
+	s.mux.HandleFunc("POST /api/v1/users/me/comment-watches/cancel", s.requireAuth(s.cancelCommentWatches))
 	s.mux.HandleFunc("PATCH /api/v1/comment-watches/{watchId}", s.requireAuth(s.commentWatchItem))
 	s.mux.HandleFunc("GET /api/v1/users/me/economy", s.requireAuth(s.userEconomyOverview))
 	s.mux.HandleFunc("GET /api/v1/users/me/economy/transactions", s.requireAuth(s.userCurrencyTransactions))
@@ -467,15 +554,21 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("POST /api/v1/users/me/favorite-collections", s.requireAuth(s.createFavoriteCollection))
 	s.mux.HandleFunc("PUT /api/v1/users/me/favorite-collections/{id}", s.requireAuth(s.updateFavoriteCollection))
 	s.mux.HandleFunc("DELETE /api/v1/users/me/favorite-collections/{id}", s.requireAuth(s.deleteFavoriteCollection))
+	s.mux.HandleFunc("GET /api/v1/users/me/favorite-collections/{id}/unavailable", s.requireAuth(s.unavailableFavorites))
+	s.mux.HandleFunc("DELETE /api/v1/users/me/favorite-collections/{id}/unavailable", s.requireAuth(s.unavailableFavorites))
 	s.mux.HandleFunc("GET /api/v1/users/me/favorite-collections/{id}/items", s.requireAuth(s.favoriteCollectionItems))
 	s.mux.HandleFunc("POST /api/v1/users/me/favorite-collections/{id}/modpack-exports/preflight", s.requirePermission("favorite.modpack_export", s.preflightFavoriteModpackExport))
 	s.mux.HandleFunc("POST /api/v1/users/me/favorite-collections/{id}/modpack-exports", s.requirePermission("favorite.modpack_export", s.createFavoriteModpackExport))
 	s.mux.HandleFunc("GET /api/v1/users/me/modpack-exports", s.requirePermission("favorite.modpack_export.view_own", s.favoriteModpackExports))
 	s.mux.HandleFunc("GET /api/v1/users/me/modpack-exports/{taskId}", s.requirePermission("favorite.modpack_export.view_own", s.favoriteModpackExportDetail))
 	s.mux.HandleFunc("POST /api/v1/users/me/modpack-exports/{taskId}/rebuild-preflight", s.requirePermission("favorite.modpack_export", s.rebuildFavoriteModpackExportPreview))
-	s.mux.HandleFunc("GET /api/v1/users/me/modpack-exports/{taskId}/download", s.requirePermission("favorite.modpack_export.view_own", s.downloadFavoriteModpackExport))
+	s.mux.HandleFunc("GET /api/v1/users/me/modpack-exports/{taskId}/download", s.requiresStorage(s.requirePermission("favorite.modpack_export.view_own", s.downloadFavoriteModpackExport)))
 	s.mux.HandleFunc("PUT /api/v1/users/me/favorites", s.requireAuth(s.setFavoriteMembership))
 	s.mux.HandleFunc("PATCH /api/v1/users/me/favorites", s.requireAuth(s.patchFavoriteMembership))
+
+}
+
+func (s *Server) socialRoutes() {
 	s.mux.HandleFunc("POST /api/v1/users/me/favorites/summary", s.requireAuth(s.favoriteMembershipSummary))
 	s.mux.HandleFunc("GET /api/v1/users/{id}/profile", s.optionalAuth(s.userProfile))
 	s.mux.HandleFunc("GET /api/v1/users/{id}/card", s.optionalAuth(s.userCard))
@@ -489,11 +582,12 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/users/{id}/favorite-collections", s.optionalAuth(s.publicFavoriteCollections))
 	s.mux.HandleFunc("GET /api/v1/users/{id}/favorite-collections/{collectionId}/items", s.optionalAuth(s.publicFavoriteCollectionItems))
 	s.mux.HandleFunc("POST /api/v1/users/{id}/follow", s.requirePermission("user.follow.create", s.followUser))
-	s.mux.HandleFunc("DELETE /api/v1/users/{id}/follow", s.requirePermission("user.follow.create", s.unfollowUser))
+	s.mux.HandleFunc("DELETE /api/v1/users/{id}/follow", s.requireAuth(s.unfollowUser))
 	s.mux.HandleFunc("PUT /api/v1/users/{id}/block", s.requireAuth(s.userBlock))
 	s.mux.HandleFunc("DELETE /api/v1/users/{id}/block", s.requireAuth(s.userBlock))
 	s.mux.HandleFunc("GET /api/v1/messages/conversations", s.requireAuth(s.conversations))
 	s.mux.HandleFunc("POST /api/v1/messages/conversations", s.requirePermission("user.message.send", s.startConversation))
+	s.mux.HandleFunc("POST /api/v1/messages/conversations/{id}/read", s.requireAuth(s.acknowledgeMessages))
 	s.mux.HandleFunc("GET /api/v1/messages/conversations/{id}", s.requireAuth(s.conversationMessages))
 	s.mux.HandleFunc("POST /api/v1/messages/conversations/{id}", s.requirePermission("user.message.send", s.sendConversationMessage))
 	s.mux.HandleFunc("PUT /api/v1/messages/conversations/{id}/presence", s.requireAuth(s.updateConversationPresence))
@@ -507,10 +601,15 @@ func (s *Server) routes() []string {
 
 	s.mux.HandleFunc("GET /api/v1/admin/dashboard", s.requirePermission("admin.access", s.loadAdminDashboard))
 	s.mux.HandleFunc("GET /api/v1/admin/dashboard/projects", s.requirePermission("admin.access", s.adminDashboardProjects))
+
+}
+
+func (s *Server) adminSettingsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/admin/dashboard/projects/{publicId}", s.requirePermission("admin.access", s.adminDashboardProject))
 	s.mux.HandleFunc("GET /api/v1/admin/config", s.requirePermission("admin.config.read", s.adminConfig))
 	s.mux.HandleFunc("POST /api/v1/admin/config/general/logo-upload-authorization", s.requirePermission("admin.config.write", s.issueSiteLogoUploadAuthorization))
 	s.mux.HandleFunc("GET /api/v1/admin/config/general/logo-upload-access", s.requireSiteLogoUploadPermission(s.siteLogoUploadAccess))
+	s.mux.HandleFunc("GET /api/v1/admin/config/general/logo/{id}", s.requirePermission("admin.config.write", s.previewSiteLogo))
 	s.mux.HandleFunc("POST /api/v1/admin/config/general/logo", s.requireSiteLogoUploadPermission(s.uploadSiteLogo))
 	s.mux.HandleFunc("PUT /api/v1/admin/config/general", s.requirePermission("admin.config.write", s.updateSiteGeneralConfig))
 	s.mux.HandleFunc("GET /api/v1/admin/config/yggdrasil", s.requirePermission("admin.config.read", s.getYggdrasilConfig))
@@ -541,6 +640,10 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("PUT /api/v1/admin/config/oss", s.requirePermission("oss.write", s.updateOSSConfig))
 	s.mux.HandleFunc("POST /api/v1/admin/mail/test", s.requirePermission("mail.write", s.sendTestMail))
 	s.mux.HandleFunc("GET /api/v1/admin/permissions", s.requirePermission("permission.read", s.permissionCatalog))
+
+}
+
+func (s *Server) adminPermissionsRoutes() {
 	s.mux.HandleFunc("POST /api/v1/admin/permissions", s.requirePermission("permission.write", s.createPermission))
 	s.mux.HandleFunc("POST /api/v1/admin/roles", s.requirePermission("permission.write", s.createRole))
 	s.mux.HandleFunc("PUT /api/v1/admin/roles/{code}", s.requirePermission("permission.write", s.updateRole))
@@ -553,6 +656,7 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("DELETE /api/v1/admin/role-tracks/{code}", s.requirePermission("permission.write", s.deleteRoleTrack))
 	s.mux.HandleFunc("GET /api/v1/admin/users", s.requirePermission("user.read", s.adminUsers))
 	s.mux.HandleFunc("POST /api/v1/admin/users", s.requirePermission("user.write", s.createAdminUser))
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/diagnostics", s.requirePermission("user.diagnostics.read", s.adminUserDiagnostics))
 	s.mux.HandleFunc("GET /api/v1/admin/users/{id}", s.requirePermission("user.read", s.adminUserDetails))
 	s.mux.HandleFunc("PUT /api/v1/admin/users/{id}/status", s.requirePermission("user.write", s.updateUserStatus))
 	s.mux.HandleFunc("GET /api/v1/admin/users/{id}/balances", s.requirePermission("economy.read", s.adminUserBalances))
@@ -563,10 +667,14 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("PUT /api/v1/admin/users/{id}/permissions", s.requirePermission("permission.write", s.updateUserPermissions))
 	s.mux.HandleFunc("GET /api/v1/admin/project-editor-applications", s.requirePermission("project.editor.review", s.adminProjectEditorApplications))
 	s.mux.HandleFunc("PATCH /api/v1/admin/project-editor-applications/{id}", s.requirePermission("project.editor.review", s.reviewProjectEditorApplication))
-	s.mux.HandleFunc("POST /api/v1/admin/project-editor-applications/{id}/attachments/{fileId}/presign", s.requirePermission("project.editor.review", s.presignProjectEditorApplicationAttachment))
+	s.mux.HandleFunc("POST /api/v1/admin/project-editor-applications/{id}/attachments/{fileId}/presign", s.requiresStorage(s.requirePermission("project.editor.review", s.presignProjectEditorApplicationAttachment)))
 	s.mux.HandleFunc("DELETE /api/v1/admin/project-editor-assignments/{projectType}/{projectId}/{userId}", s.requirePermission("project.editor.review", s.revokeProjectEditorAssignment))
 	s.mux.HandleFunc("GET /api/v1/admin/project-authorship-relations", s.requireAuth(s.adminProjectAuthorshipRelations))
 	s.mux.HandleFunc("PATCH /api/v1/admin/project-authorship-relations/{id}", s.requireAuth(s.reviewProjectAuthorshipRelation))
+
+}
+
+func (s *Server) adminReviewsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/admin/reports", s.requirePermission("report.review", s.adminReports))
 	s.mux.HandleFunc("GET /api/v1/admin/reports/{id}", s.requirePermission("report.review", s.adminReportDetail))
 	s.mux.HandleFunc("POST /api/v1/admin/reports/{id}/claim", s.requirePermission("report.review", s.claimReport))
@@ -579,6 +687,8 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("POST /api/v1/admin/bans/{id}/revoke", s.requirePermission("ban.revoke", s.revokeBan))
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler", s.requirePermission("seed_crawler.view", s.adminSeedCrawler))
 	s.mux.HandleFunc("PUT /api/v1/admin/seed-crawler", s.requirePermission("seed_crawler.configure", s.adminSeedCrawler))
+	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/runs/{id}", s.requirePermission("seed_crawler.view", s.seedRunDetail))
+	s.mux.HandleFunc("POST /api/v1/admin/seed-crawler/candidates/{id}/translations/{locale}/review", s.requirePermission("seed_crawler.run", s.reviewSeedTranslation))
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/runs", s.requirePermission("seed_crawler.view", s.adminSeedCrawlerRuns))
 	s.mux.HandleFunc("POST /api/v1/admin/seed-crawler/runs", s.requirePermission("seed_crawler.run", s.adminSeedCrawlerRuns))
 	s.mux.HandleFunc("GET /api/v1/admin/seed-crawler/candidates", s.requirePermission("seed_crawler.view", s.adminSeedCrawlerCandidates))
@@ -594,7 +704,7 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/admin/server-reviews", s.requirePermission("server.review", s.adminMinecraftServerReviews))
 	s.mux.HandleFunc("GET /api/v1/admin/server-reviews/{serverId}", s.requirePermission("server.review", s.adminMinecraftServerReviewDetail))
 	s.mux.HandleFunc("PATCH /api/v1/admin/server-reviews/{serverId}", s.requirePermission("server.review", s.reviewMinecraftServer))
-	s.mux.HandleFunc("POST /api/v1/admin/server-reviews/{serverId}/attachments/{fileId}/presign", s.requirePermission("server.review", s.presignMinecraftServerProof))
+	s.mux.HandleFunc("POST /api/v1/admin/server-reviews/{serverId}/attachments/{fileId}/presign", s.requiresStorage(s.requirePermission("server.review", s.presignMinecraftServerProof)))
 	s.mux.HandleFunc("GET /api/v1/admin/server-settings", s.requirePermission("admin.config.read", s.adminServerSettings))
 	s.mux.HandleFunc("PUT /api/v1/admin/server-settings", s.requirePermission("admin.config.write", s.adminServerSettings))
 	s.mux.HandleFunc("GET /api/v1/admin/anti-abuse/overview", s.requirePermission("security.anti-abuse.read", s.adminAntiAbuseOverview))
@@ -603,6 +713,11 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/email-reconciliation/confirm-accepted", s.requirePermission("admin.config.write", s.confirmEmailAccepted))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/dead-letters", s.requirePermission("admin.config.read", s.adminDeadLetters))
 	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/dead-letters/{id}/replay", s.requirePermission("admin.config.write", s.adminReplayDeadLetter))
+	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/oss-deletions/replay", s.requirePermission("admin.config.write", s.replayOSSQueueBatch("deletion")))
+	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/oss-multipart-sessions/replay", s.requirePermission("admin.config.write", s.replayOSSQueueBatch("multipart")))
+	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/oss-rehomes/replay", s.requirePermission("admin.config.write", s.replayOSSQueueBatch("rehome")))
+	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/oss-storage", s.requirePermission("admin.config.read", s.adminOSSStorage))
+	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/oss-candidates/{id}/recheck", s.requirePermission("admin.config.write", s.recheckOSSCandidate))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/oss-deletions", s.requirePermission("admin.config.read", s.adminOSSDeletionJobs))
 	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/oss-deletions/{id}/replay", s.requirePermission("admin.config.write", s.adminReplayOSSDeletion))
 	s.mux.HandleFunc("GET /api/v1/admin/infrastructure/oss-rehomes", s.requirePermission("admin.config.read", s.adminOSSRehomeJobs))
@@ -611,10 +726,16 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/oss-multipart-sessions/{id}/replay", s.requirePermission("admin.config.write", s.adminReplayOSSMultipartSession))
 	s.mux.HandleFunc("POST /api/v1/admin/infrastructure/unread/reconcile", s.requirePermission("admin.config.write", s.adminReconcileUnread))
 	s.mux.HandleFunc("GET /api/v1/admin/anti-abuse/events", s.requirePermission("security.anti-abuse.read", s.adminAntiAbuseEvents))
+
+}
+
+func (s *Server) adminOperationsRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/admin/anti-abuse/events/{id}", s.requirePermission("security.anti-abuse.write", s.adminReviewAntiAbuseEvent))
 	s.mux.HandleFunc("GET /api/v1/admin/anti-abuse/config", s.requirePermission("security.anti-abuse.read", s.adminAntiAbuseConfig))
 	s.mux.HandleFunc("PUT /api/v1/admin/anti-abuse/config", s.requirePermission("security.anti-abuse.write", s.adminAntiAbuseConfig))
 	s.mux.HandleFunc("POST /api/v1/admin/anti-abuse/config/reset", s.requirePermission("security.anti-abuse.write", s.adminResetAntiAbuseConfig))
+	s.mux.HandleFunc("GET /api/v1/admin/anti-abuse/config/reset", s.requirePermission("security.anti-abuse.read", s.adminResetAntiAbuseConfig))
+	s.mux.HandleFunc("GET /api/v1/admin/anti-abuse/users/{id}", s.requirePermission("security.anti-abuse.read", s.adminUpdateAntiAbuseUserState))
 	s.mux.HandleFunc("PATCH /api/v1/admin/anti-abuse/users/{id}", s.requirePermission("security.anti-abuse.write", s.adminUpdateAntiAbuseUserState))
 	s.mux.HandleFunc("GET /api/v1/admin/anti-abuse/restrictions", s.requirePermission("security.anti-abuse.read", s.adminAntiAbuseRestrictions))
 	s.mux.HandleFunc("POST /api/v1/admin/anti-abuse/restrictions", s.requirePermission("security.anti-abuse.write", s.adminAntiAbuseRestrictions))
@@ -628,7 +749,7 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/admin/creator-claims", s.requirePermission("creator.claim.review", s.adminCreatorClaims))
 	s.mux.HandleFunc("PATCH /api/v1/admin/creator-claims/{id}", s.requirePermission("creator.claim.review", s.reviewCreatorClaim))
 	s.mux.HandleFunc("DELETE /api/v1/admin/creator-claims/{id}", s.requirePermission("creator.claim.review", s.revokeCreatorClaim))
-	s.mux.HandleFunc("POST /api/v1/admin/creator-claims/{id}/attachments/{fileId}/presign", s.requirePermission("creator.claim.review", s.presignCreatorClaimAttachment))
+	s.mux.HandleFunc("POST /api/v1/admin/creator-claims/{id}/attachments/{fileId}/presign", s.requiresStorage(s.requirePermission("creator.claim.review", s.presignCreatorClaimAttachment)))
 	s.mux.HandleFunc("GET /api/v1/admin/activity", s.requirePermission("activity.read", s.adminActivityEvents))
 	s.mux.HandleFunc("GET /api/v1/admin/economy/config", s.requirePermission("economy.read", s.adminEconomyConfig))
 	s.mux.HandleFunc("PUT /api/v1/admin/economy/config", s.requirePermission("economy.write", s.updateEconomyConfig))
@@ -641,26 +762,35 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/admin/levels/config", s.requirePermission("level.read", s.adminLevelConfig))
 	s.mux.HandleFunc("PUT /api/v1/admin/levels/config", s.requirePermission("level.write", s.updateLevelConfig))
 	s.mux.HandleFunc("GET /api/v1/admin/tasks", s.requirePermission("task.read", s.adminTasks))
+
+}
+
+func (s *Server) adminAssetsAndTasksRoutes() {
 	s.mux.HandleFunc("POST /api/v1/admin/tasks", s.requirePermission("task.write", s.createTask))
 	s.mux.HandleFunc("PUT /api/v1/admin/tasks/{publicId}", s.requirePermission("task.write", s.updateTask))
 	s.mux.HandleFunc("DELETE /api/v1/admin/tasks/{publicId}", s.requirePermission("task.write", s.deleteTask))
 	s.mux.HandleFunc("PATCH /api/v1/admin/export-revisions/{revisionId}/activate", s.requireAuth(s.activateModExportRevision))
-	s.mux.HandleFunc("POST /api/v1/admin/oss/uploads/presign", s.requirePermission("oss.write", s.createOSSDirectUpload))
-	s.mux.HandleFunc("POST /api/v1/admin/oss/uploads/complete", s.requirePermission("oss.write", s.completeOSSDirectUpload))
+	s.mux.HandleFunc("POST /api/v1/admin/oss/uploads/presign", s.requiresStorage(s.requirePermission("oss.write", s.createOSSDirectUpload)))
+	s.mux.HandleFunc("POST /api/v1/admin/oss/uploads/complete", s.requiresStorage(s.requirePermission("oss.write", s.completeOSSDirectUpload)))
 	s.mux.HandleFunc("GET /api/v1/admin/oss/files", s.requirePermission("oss.read", s.ossFiles))
 	s.mux.HandleFunc("PATCH /api/v1/admin/oss/files/{publicId}/scan", s.requirePermission("oss.write", s.updateOSSFileScanStatus))
-	s.mux.HandleFunc("POST /api/v1/admin/oss/files/presign", s.requirePermission("oss.read", s.presignOSSFile))
+	s.mux.HandleFunc("POST /api/v1/admin/oss/files/presign", s.requiresStorage(s.requirePermission("oss.read", s.presignOSSFile)))
 	s.mux.HandleFunc("GET /api/v1/admin/stickers", s.requirePermission("sticker.manage", s.adminStickerCatalog))
 	s.mux.HandleFunc("POST /api/v1/admin/sticker-packs", s.requirePermission("sticker.manage", s.createStickerPack))
 	s.mux.HandleFunc("PUT /api/v1/admin/sticker-packs/{code}", s.requirePermission("sticker.manage", s.updateStickerPack))
 	s.mux.HandleFunc("DELETE /api/v1/admin/sticker-packs/{code}", s.requirePermission("sticker.manage", s.deleteUnusedStickerPack))
-	s.mux.HandleFunc("DELETE /api/v1/admin/sticker-upload-files/{fileId}", s.requirePermission("sticker.manage", s.requirePermission("sticker.upload", s.discardStickerUpload)))
-	s.mux.HandleFunc("POST /api/v1/admin/sticker-packs/{packCode}/stickers", s.requirePermission("sticker.manage", s.requirePermission("sticker.upload", s.createSticker)))
+	s.mux.HandleFunc("DELETE /api/v1/admin/sticker-upload-files/{fileId}", s.requireAllPermissions([]string{"sticker.manage", "sticker.upload"}, s.discardStickerUpload))
+	s.mux.HandleFunc("POST /api/v1/admin/sticker-packs/{packCode}/stickers", s.requireAllPermissions([]string{"sticker.manage", "sticker.upload"}, s.createSticker))
 	s.mux.HandleFunc("PUT /api/v1/admin/sticker-packs/{packCode}/stickers/{code}", s.requirePermission("sticker.manage", s.updateSticker))
 	s.mux.HandleFunc("DELETE /api/v1/admin/sticker-packs/{packCode}/stickers/{code}", s.requirePermission("sticker.manage", s.deleteUnusedSticker))
 	s.mux.HandleFunc("GET /api/v1/admin/oss/uploads", s.requirePermission("oss.read", s.ossUploadLogs))
 	s.mux.HandleFunc("GET /api/v1/admin/oss/scans", s.requirePermission("oss.read", s.ossScanLogs))
 	s.mux.HandleFunc("GET /api/v1/admin/oss/downloads", s.requirePermission("oss.read", s.ossDownloadStats))
+
+}
+
+func (s *Server) adminDiagnosticsRoutes() {
+	s.mux.HandleFunc("POST /api/v1/admin/logs/detail", s.requirePermission("log.read", s.adminLogDetail))
 	s.mux.HandleFunc("GET /api/v1/admin/logs", s.requirePermission("log.read", s.adminLogs))
 	s.mux.HandleFunc("GET /api/v1/admin/runtime-logs", s.requirePermission("log.read", s.adminRuntimeLogs))
 	s.mux.HandleFunc("GET /api/v1/admin/logs/config", s.requirePermission("log.read", s.getLogConfig))
@@ -670,21 +800,20 @@ func (s *Server) routes() []string {
 	s.mux.HandleFunc("GET /api/v1/admin/activity-logs/ingestion", s.requirePermission("log.read", s.activityIngestionStatus))
 	s.mux.HandleFunc("PUT /api/v1/admin/activity-logs/retention", s.requirePermission("log.write", s.updateActivityRetentionConfig))
 	s.mux.HandleFunc("POST /api/v1/admin/activity-logs/cleanup/preview", s.requirePermission("log.write", s.previewActivityCleanup))
+	s.mux.HandleFunc("GET /api/v1/admin/activity-logs/cleanup/{previewId}", s.requirePermission("log.write", s.activityCleanupProgress))
 	s.mux.HandleFunc("POST /api/v1/admin/activity-logs/cleanup/execute", s.requirePermission("log.write", s.executeActivityCleanup))
 	s.mux.HandleFunc("GET /api/v1/admin/ai/config", s.requirePermission("ai.read", s.getAIConfig))
 	s.mux.HandleFunc("PUT /api/v1/admin/ai/config", s.requirePermission("ai.write", s.updateAIConfig))
 	s.mux.HandleFunc("GET /api/v1/admin/ai/tasks", s.requirePermission("ai.read", s.adminAITasks))
 	s.mux.HandleFunc("GET /api/v1/admin/ai/tasks/{id}", s.requirePermission("ai.read", s.adminAITask))
-	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/retry", s.requirePermission("ai.read", s.requirePermission("ai.task.enqueue", s.changeAITaskExecution)))
-	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/cancel", s.requirePermission("ai.read", s.requirePermission("ai.task.enqueue", s.changeAITaskExecution)))
-	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/retry-delivery", s.requirePermission("ai.read", s.requirePermission("ai.task.enqueue", s.retryAITaskDelivery)))
+	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/retry", s.requireAllPermissions([]string{"ai.read", "ai.task.enqueue"}, s.changeAITaskExecution))
+	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/cancel", s.requireAllPermissions([]string{"ai.read", "ai.task.enqueue"}, s.changeAITaskExecution))
+	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks/{id}/retry-delivery", s.requireAllPermissions([]string{"ai.read", "ai.task.enqueue"}, s.retryAITaskDelivery))
 	s.mux.HandleFunc("POST /api/v1/admin/ai/tasks", s.requirePermission("ai.task.enqueue", s.createAITask))
 	s.mux.HandleFunc("GET /api/v1/admin/ai/stats", s.requirePermission("ai.read", s.adminAIStats))
 	s.mux.HandleFunc("POST /api/v1/admin/notifications", s.requirePermission("notification.system.publish", s.publishSystemNotification))
 	s.mux.HandleFunc("DELETE /api/v1/admin/notifications/{id}", s.requirePermission("notification.system.publish", s.deleteSystemNotification))
-	permissions := s.routePermissions
-	s.routePermissions = nil
-	return permissions
+
 }
 
 // SetCORSHeaders applies the browser contract to API and availability responses.
@@ -741,15 +870,15 @@ func setSecurityHeaders(h http.Header) {
 	h.Set("Cross-Origin-Resource-Policy", "same-site")
 }
 
-func requiresOSS(route string) bool {
-	if route == "/api/v1/admin/config/oss" {
-		return false
-	}
-	for _, segment := range strings.Split(route, "/") {
-		switch segment {
-		case "uploads", "oss", "export-imports", "catalog-imports", "imports", "presign", "file-upload", "modpack-exports", "attachments", "mirror", "downloads":
-			return true
+// Storage dependency is explicit on each route. Job management, quota
+// snapshots and file metadata stay available while the object store is down.
+func (s *Server) requiresStorage(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if health := s.cfg.OSSGate.Health(); health.Blocked() {
+			w.Header().Set("Cache-Control", "private, no-store")
+			writeAPIError(w, http.StatusServiceUnavailable, health.State, "file operations temporarily unavailable", 15, nil)
+			return
 		}
+		next(w, r)
 	}
-	return false
 }

@@ -1,15 +1,19 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,7 +122,11 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 		}
 		return value
 	}
+	at := func(p mailConfigPayload, revision int64) mailSettingsChange {
+		return mailSettingsChange{mailConfigPayload: p, ExpectedRevision: &revision}
+	}
 	initial := version()
+	f.require(t, f.token, http.MethodPut, path, payload, 400)
 	f.require(t, "", http.MethodPut, path, payload, http.StatusUnauthorized)
 	f.require(t, f.denied, http.MethodPut, path, payload, http.StatusForbidden)
 	if version() != initial {
@@ -127,16 +135,20 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 	invalid := payload
 	invalid.Enabled = true
 	invalid.Host = ""
-	f.require(t, f.token, http.MethodPut, path, invalid, http.StatusBadRequest)
+	f.require(t, f.token, http.MethodPut, path, at(invalid, 0), http.StatusBadRequest)
 	invalid.Host = "localhost"
 	invalid.Port = 65536
-	f.require(t, f.token, http.MethodPut, path, invalid, http.StatusBadRequest)
+	f.require(t, f.token, http.MethodPut, path, at(invalid, 0), http.StatusBadRequest)
 	if version() != initial {
 		t.Fatal("invalid update changed runtime version")
 	}
-	response := f.require(t, f.token, http.MethodPut, path, payload, http.StatusOK)
+	response := f.require(t, f.token, http.MethodPut, path, at(payload, 0), http.StatusOK)
 	if bytes.Contains(response, []byte(payload.Password)) || !bytes.Contains(response, []byte(`"hasPassword":true`)) {
 		t.Fatal("HTTP response must expose only password presence")
+	}
+	var logged []byte
+	if err := f.db.QueryRow(f.ctx, `select payload from app_logs where action='update_mail_config' and actor_id=$1`, f.actorID).Scan(&logged); err != nil || bytes.Contains(logged, []byte(payload.Password)) || !bytes.Contains(logged, []byte("replace")) {
+		t.Fatalf("mail audit missing or unsafe: %v", err)
 	}
 	var stored []byte
 	var actor int64
@@ -162,7 +174,7 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 	payload.Password = ""
 	// Updating sender details on the same endpoint retains the omitted secret.
 	payload.From = "other@example.test"
-	f.require(t, f.token, http.MethodPut, path, payload, http.StatusOK)
+	f.require(t, f.token, http.MethodPut, path, at(payload, 1), http.StatusOK)
 	decisionVersion := version()
 	for _, change := range []func(*mailConfigPayload){
 		func(p *mailConfigPayload) { p.Host = "new.invalid" },
@@ -171,7 +183,7 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 	} {
 		changed := payload
 		change(&changed)
-		raw := f.require(t, f.token, http.MethodPut, path, changed, http.StatusBadRequest)
+		raw := f.require(t, f.token, http.MethodPut, path, at(changed, 2), http.StatusBadRequest)
 		if !bytes.Contains(raw, []byte("MAIL_PASSWORD_DECISION_REQUIRED")) || version() != decisionVersion {
 			t.Fatal("a new SMTP credential target must require an explicit password decision without changing settings")
 		}
@@ -180,7 +192,7 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 		t.Fatal("omitted credential did not remain with the original sender account")
 	}
 	payload.Host = "127.0.0.1"
-	clear := map[string]any{"host": payload.Host, "port": payload.Port, "username": payload.Username, "clearPassword": true, "password": "contradictory"}
+	clear := map[string]any{"expectedRevision": 2, "host": payload.Host, "port": payload.Port, "username": payload.Username, "clearPassword": true, "password": "contradictory"}
 	f.require(t, f.token, http.MethodPut, path, clear, http.StatusBadRequest)
 	delete(clear, "password")
 	response = f.require(t, f.token, http.MethodPut, path, clear, http.StatusOK)
@@ -188,7 +200,7 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 		t.Fatal("explicit removal retained a credential")
 	}
 	payload.Password = "replacement-password"
-	f.require(t, f.token, http.MethodPut, path, payload, http.StatusOK)
+	f.require(t, f.token, http.MethodPut, path, at(payload, 3), http.StatusOK)
 	if got := f.active(t, f.peer); got.Config.Password != "replacement-password" || !got.Enabled() || got.Config.Host != "127.0.0.1" {
 		t.Fatal("explicitly replaced credential and changed configuration must be visible immediately on another instance")
 	}
@@ -198,7 +210,7 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 	}
 	payload.Host = "rejected.invalid"
 	payload.Password = "rejected-password"
-	f.require(t, f.token, http.MethodPut, path, payload, http.StatusInternalServerError)
+	f.require(t, f.token, http.MethodPut, path, at(payload, 4), http.StatusInternalServerError)
 	if version() != beforeFailure || f.active(t, f.peer).Config.Host != "127.0.0.1" {
 		t.Fatal("failed persistence changed version or runtime configuration")
 	}
@@ -206,6 +218,7 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 		t.Fatal(err)
 	}
 	const total = 24
+	var winners atomic.Int64
 	start := make(chan struct{})
 	results := make(chan error, total)
 	var group sync.WaitGroup
@@ -215,8 +228,11 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 			defer group.Done()
 			<-start
 			candidate := mailConfigPayload{Enabled: false, Host: fmt.Sprintf("owned-%d.invalid", ordinal), Port: 2525, Username: fmt.Sprintf("actor-%d", ordinal), Password: fmt.Sprintf("owned-password-%d", ordinal), From: "sender@example.test", UseTLS: true}
-			status, raw, err := f.call(f.token, http.MethodPut, path, candidate)
-			if err == nil && (status != http.StatusOK || bytes.Contains(raw, []byte(candidate.Password))) {
+			status, raw, err := f.call(f.token, http.MethodPut, path, at(candidate, 4))
+			if status == 200 {
+				winners.Add(1)
+			}
+			if err == nil && ((status != 200 && status != 409) || bytes.Contains(raw, []byte(candidate.Password)) || status == 409 && !bytes.Contains(raw, []byte("MAIL_CONFIG_CHANGED"))) {
 				err = fmt.Errorf("concurrent update status=%d or secret exposure", status)
 			}
 			results <- err
@@ -232,7 +248,7 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 	}
 	// INSERT ... ON CONFLICT DO UPDATE fires both statement-level INSERT and
 	// UPDATE triggers in the authoritative schema, including the zero-row arm.
-	if version() != beforeFailure+2*total {
+	if winners.Load() != 1 || version() != beforeFailure+2 {
 		t.Fatal("each successful upsert must advance both authoritative statement triggers")
 	}
 	if err := f.db.QueryRow(f.ctx, `select value from system_settings where key='mail.smtp'`).Scan(&stored); err != nil {
@@ -247,8 +263,11 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 		}
 	}
 	payload.Enabled, payload.Host, payload.Password = false, "localhost", "pre-rotation"
-	f.require(t, f.token, http.MethodPut, path, payload, http.StatusOK)
+	f.require(t, f.token, http.MethodPut, path, at(payload, 5), http.StatusOK)
+	revision := int64(6)
 	for round := 0; round < 8; round++ {
+		var successes atomic.Int64
+		var rotatedWon atomic.Bool
 		rotated := fmt.Sprintf("owned-rotated-secret-%d", round)
 		start := make(chan struct{})
 		results := make(chan error, 2)
@@ -257,8 +276,12 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 				<-start
 				candidate := payload
 				candidate.Enabled, candidate.Host, candidate.Password = false, "localhost", password
-				status, _, err := f.call(f.token, http.MethodPut, path, candidate)
-				if err == nil && status != http.StatusOK {
+				status, _, err := f.call(f.token, http.MethodPut, path, at(candidate, revision))
+				if status == 200 {
+					successes.Add(1)
+					rotatedWon.Store(password != "")
+				}
+				if err == nil && status != 200 && status != 409 {
 					err = fmt.Errorf("secret retention race status=%d", status)
 				}
 				results <- err
@@ -269,6 +292,16 @@ func TestTEST024MailConfigurationHTTPEncryptionVersionAndConcurrentUpdatesIntegr
 			if err := <-results; err != nil {
 				t.Fatal(err)
 			}
+		}
+		if successes.Load() != 1 {
+			t.Fatal("two writers shared one revision")
+		}
+		revision++
+		if !rotatedWon.Load() {
+			candidate := payload
+			candidate.Password = rotated
+			f.require(t, f.token, http.MethodPut, path, at(candidate, revision), 200)
+			revision++
 		}
 		if got := f.active(t, f.peer).Config.Password; got != rotated {
 			t.Fatal("omitted password raced with rotation and restored an obsolete secret")
@@ -291,7 +324,7 @@ func TestTEST024CorruptMailAndBrandConfigurationCannotFallBackToEnabledSuccessIn
 		t.Fatal(err)
 	}
 	t.Run("HTTP_read", func(t *testing.T) {
-		f.require(t, f.token, http.MethodGet, "/api/v1/admin/config", nil, http.StatusServiceUnavailable)
+		assertUnavailableModules(t, f.require(t, f.token, http.MethodGet, "/api/v1/admin/config", nil, 200), "mail")
 	})
 	t.Run("server_fail_closed", func(t *testing.T) {
 		if active, err := f.server.activeMailer(f.ctx); err == nil || active.Enabled() {
@@ -340,7 +373,7 @@ func TestTEST024CorruptMailAndBrandConfigurationCannotFallBackToEnabledSuccessIn
 			if _, err = f.db.Exec(f.ctx, `update system_settings set value=$1::jsonb where key='mail.smtp'`, sealed); err != nil {
 				t.Fatal(err)
 			}
-			f.require(t, f.token, http.MethodGet, "/api/v1/admin/config", nil, http.StatusServiceUnavailable)
+			assertUnavailableModules(t, f.require(t, f.token, http.MethodGet, "/api/v1/admin/config", nil, 200), "mail")
 			if active, err := worker.activeMailer(f.ctx); err == nil || active.Enabled() {
 				t.Fatal("malformed authoritative setting must fail closed")
 			}
@@ -349,7 +382,7 @@ func TestTEST024CorruptMailAndBrandConfigurationCannotFallBackToEnabledSuccessIn
 	if _, err = f.db.Exec(f.ctx, `delete from system_settings where key='mail.smtp'; insert into system_settings(key,value) values('site.general','{"siteName":17}'::jsonb)`); err != nil {
 		t.Fatal(err)
 	}
-	f.require(t, f.token, http.MethodGet, "/api/v1/admin/config", nil, http.StatusServiceUnavailable)
+	assertUnavailableModules(t, f.require(t, f.token, http.MethodGet, "/api/v1/admin/config", nil, 200), "general")
 	f.require(t, "", http.MethodGet, "/api/v1/site/config", nil, http.StatusServiceUnavailable)
 	// A real database read failure must also remain failure, without touching
 	// shared/public data outside this random owned database.
@@ -359,5 +392,67 @@ func TestTEST024CorruptMailAndBrandConfigurationCannotFallBackToEnabledSuccessIn
 	f.require(t, f.token, http.MethodGet, "/api/v1/admin/config", nil, http.StatusServiceUnavailable)
 	if active, err := f.server.activeMailer(f.ctx); err == nil || active.Enabled() {
 		t.Fatal("database failure re-enabled environment mail")
+	}
+}
+
+func TestMailDraftUsesItsEndpointWithoutPersisting(t *testing.T) {
+	f := newTEST024MailFixture(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- func() error {
+			conn, err := listener.Accept()
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			if err = conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+				return err
+			}
+			reader := bufio.NewReader(conn)
+			fmt.Fprint(conn, "220 localhost ready\r\n")
+			for {
+				line, e := reader.ReadString('\n')
+				if e != nil {
+					return e
+				}
+				switch {
+				case strings.HasPrefix(line, "QUIT"):
+					fmt.Fprint(conn, "221 bye\r\n")
+					return nil
+				case strings.HasPrefix(line, "DATA"):
+					fmt.Fprint(conn, "354 continue\r\n")
+					for {
+						line, e = reader.ReadString('\n')
+						if e != nil {
+							return e
+						}
+						if line == ".\r\n" {
+							break
+						}
+					}
+				}
+				fmt.Fprint(conn, "250 ok\r\n")
+			}
+		}()
+	}()
+	req := testMailRequest{To: "recipient@example.test", Draft: &mailSettingsChange{mailConfigPayload: mailConfigPayload{Enabled: true, Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port, From: "test@example.test"}, ExpectedRevision: new(int64(1)), ClearPassword: true}}
+	const path = "/api/v1/admin/mail/test"
+	f.require(t, f.token, "POST", path, req, 409)
+	*req.Draft.ExpectedRevision = 0
+	req.Draft.ClearPassword = false
+	f.require(t, f.token, "POST", path, req, 400)
+	req.Draft.ClearPassword = true
+	out := decodeTEST022Data[map[string]any](t, f.require(t, f.token, "POST", path, req, 200))
+	if err = <-done; err != nil || out["sent"] != true || out["saved"] != false || out["source"] != "draft" {
+		t.Fatal(out, err)
+	}
+	after, err := f.peer.mailConfigFromSettings(f.ctx)
+	if err != nil || after.revision != 0 || after.Host != f.cfg.SMTP.Host || after.Password != f.cfg.SMTP.Password {
+		t.Fatal("draft mutated live SMTP", err)
 	}
 }

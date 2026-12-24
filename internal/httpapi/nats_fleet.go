@@ -7,6 +7,7 @@ import (
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/database"
 	"mcmods-cn-backend/internal/queue"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,14 +32,32 @@ type NATSFleet struct {
 	Instances []NATSInstance `json:"instances"`
 }
 
-func (s *Server) natsFleet(ctx context.Context, target string) *NATSFleet {
+var natsHeartbeatFailures atomic.Uint64
+
+func (s *Server) populateFleet(ctx context.Context, view *natsConfigResponse, heartbeatErr error) {
+	fleet, err := s.natsFleet(ctx, view.Revision)
+	view.Fleet = fleet
+	view.FleetErrorCode = ""
+	switch {
+	case err != nil:
+		view.FleetStatus = "unavailable"
+		view.FleetErrorCode = "NATS_FLEET_UNAVAILABLE"
+	case heartbeatErr != nil:
+		view.FleetStatus = "degraded"
+		view.FleetErrorCode = "NATS_HEARTBEAT_FAILED"
+	default:
+		view.FleetStatus = "available"
+	}
+}
+
+func (s *Server) natsFleet(ctx context.Context, target string) (*NATSFleet, error) {
 	rows, err := s.db.Query(ctx, `select instance_id,role,desired_revision,applied_revision,state,failure_code,generation,connected,last_success_at,heartbeat_at from nats_instances where heartbeat_at>now()-interval '30 seconds' order by instance_id`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	members, err := pgx.CollectRows(rows, pgx.RowToStructByPos[NATSInstance])
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	f := &NATSFleet{Expected: max(1, s.cfg.ReplicaCount), Instances: members}
 	f.Missing = max(0, f.Expected-len(members))
@@ -52,7 +71,7 @@ func (s *Server) natsFleet(ctx context.Context, target string) *NATSFleet {
 			f.Pending++
 		}
 	}
-	return f
+	return f, nil
 }
 func (s *Server) recordNATS(ctx context.Context, target, code string) error {
 	if s.natsInstance == "" {
@@ -65,11 +84,13 @@ func (s *Server) recordNATS(ctx context.Context, target, code string) error {
 	} else if status.Recovering || s.natsApplied != target {
 		state = "pending"
 	}
-	_, err := s.db.Exec(ctx, `with stale as (delete from nats_instances where heartbeat_at<now()-interval '1 day')
- insert into nats_instances(instance_id,role,desired_revision,applied_revision,state,failure_code,generation,connected,last_success_at)
+	_, err := s.db.Exec(ctx, `insert into nats_instances(instance_id,role,desired_revision,applied_revision,state,failure_code,generation,connected,last_success_at)
  values($1,$2,$3,$4,$5,$6,$7,$8,case when $5='applied' then now() end)
  on conflict(instance_id) do update set desired_revision=$3,applied_revision=$4,state=$5,failure_code=$6,generation=$7,connected=$8,
  last_success_at=coalesce(excluded.last_success_at,nats_instances.last_success_at),heartbeat_at=now()`, s.natsInstance, s.cfg.Role, target, s.natsApplied, state, code, status.Generation, status.Connected)
+	if err != nil {
+		natsHeartbeatFailures.Add(1)
+	}
 	return err
 }
 func (s *Server) InitNATSInstance(id string, initial database.NATSConfigSetting) error {

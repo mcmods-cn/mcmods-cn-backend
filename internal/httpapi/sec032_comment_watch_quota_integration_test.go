@@ -67,7 +67,10 @@ func TestSEC032ConcurrentCommentWatchesCannotExceedTheUserQuotaIntegration(t *te
 		last_activity_at timestamptz not null default now(),last_read_comment_id bigint,
 		created_at timestamptz not null default now(),updated_at timestamptz not null default now(),cancelled_at timestamptz,
 		unique(user_id,comment_id));
-		create index sec032_user_active on comment_watches(user_id) where status='active';
+		create table comments(id bigint primary key,status text,author_id bigint);
+ create table user_blocks(blocker_id bigint,blocked_id bigint,primary key(blocker_id,blocked_id));
+ create table comment_watch_replies(watch_id bigint references comment_watches(id) on delete cascade,comment_id bigint,read_at timestamptz,primary key(watch_id,comment_id));
+ create index sec032_user_active on comment_watches(user_id) where status='active';
 		create function delay_sec032_watch_insert() returns trigger language plpgsql as $$
 		begin
 			if new.comment_id>=2000 then perform pg_sleep(0.35); end if;

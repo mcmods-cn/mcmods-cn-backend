@@ -38,6 +38,7 @@ func TestOCT02ProjectAutomationLateAttemptCannotMutateCurrentRunIntegration(t *t
 	if err := json.Unmarshal([]byte(`{"LeaseOwner":"old-attempt"}`), &job); err != nil {
 		t.Fatal(err)
 	}
+	seedPublishedMaintenanceModRevision(t, ctx, pool, mod, "autolease", job.ActorID, "active")
 	worker := &ProjectAutomationWorker{server: &Server{db: pool}}
 	t.Run("late_failure", func(t *testing.T) {
 		if err := worker.fail(ctx, job, "old_failure", errors.New("synthetic late failure"), []byte(`{"late":true}`)); err == nil {
@@ -83,6 +84,18 @@ func TestOCT02ProjectAutomationLateAttemptCannotMutateCurrentRunIntegration(t *t
 			}
 		})
 	}
+	// Restoring the same external ID cannot resurrect a lease from an earlier generation.
+	if _, err := worker.mergeCompatibility(ctx, job, []providerProjectFile{{GameVersions: []string{"1.20.1"}, Loaders: []string{"forge"}}}); !errors.Is(err, errProjectAutomationLeaseLost) {
+		t.Fatalf("rebound lease revived: %v", err)
+	}
+	if claimed, err := worker.processOne(ctx); err != nil || claimed {
+		t.Fatalf("stale run cancellation: %v %v", claimed, err)
+	}
+	if err := pool.QueryRow(ctx, `insert into project_auto_update_runs(setting_id,status,lease_owner,lease_expires_at,attempts,result)
+        values($1,'running','current-attempt',now()+interval '10 minutes',2,'{"current":true}') returning id`, setting).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	job.RunID, job.LeaseOwner = run, "current-attempt"
 	t.Run("deadline_while_waiting_for_run_lock", func(t *testing.T) {
 		workCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()

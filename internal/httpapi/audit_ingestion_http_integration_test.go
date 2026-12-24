@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -193,6 +194,9 @@ func auditFixGRZip(t *testing.T, overrides map[string]string) []byte {
 		"recipes/recipes.json":            `{"schema_version":"mcmods-recipes/v2","count":0,"recipes":[]}`,
 		"recipes/jei/categories.json":     `{"schema_version":"mcmods-jei-categories/v6","categories":[],"recipes":[]}`,
 		"registries/items.json":           `{"registry":"items","entries":[{"id":"example:audit_item","namespace":"example","names":{"en-US":"Audit item"},"max_stack_size":64}]}`,
+	}
+	if _, ok := overrides["recipes/jei/templates/example/pressing.json"]; ok {
+		files["recipes/jei/backgrounds/example/pressing/template_0123456789abcdef.png"] = string(auditGeometryPNG(t, 528, 328, color.NRGBA{A: 255}))
 	}
 	for k, v := range overrides {
 		if v == "__OMIT__" {

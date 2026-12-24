@@ -289,7 +289,7 @@ func TestAuditLiveCommunityEditorFixture20261101(t *testing.T) {
 		path := "/api/v1/messages/conversations/" + conversation["id"]
 		message := decodeTEST022Data[struct {
 			Message directMessageItem `json:"message"`
-		}](t, f.require(t, row.owner, http.MethodPost, path, sendDirectMessageRequest{Body: row.body}, 201)).Message
+		}](t, f.require(t, row.owner, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: row.body}, 201)).Message
 		if message.ID == "" || message.ConversationID != conversation["id"] || message.SenderID != ownerPublicID || message.RecipientID != peerPublicID || message.Body != row.body {
 			t.Fatal("normal message response lost actual public identity or body")
 		}

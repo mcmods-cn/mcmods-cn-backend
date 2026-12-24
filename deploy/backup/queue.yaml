@@ -38,23 +38,13 @@ spec:
               claimName: backup-vault
           containers:
           - name: backup-queue
-            image: natsio/nats-box:0.17.0
+            image: ghcr.io/mcmods-cn/mcmods-cn-backend-maintenance:release-required
             command:
-            - /bin/sh
-            - -ec
-            - |
-              umask 077
-              stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-              cd /vault
-              case "$NATS_STREAM" in *[!A-Za-z0-9_-]*|'') exit 2 ;; esac
-              dir="streams-$stamp"
-              mkdir "$dir.partial"
-              for stream in "${NATS_STREAM:?}" "${NATS_STREAM}_DLQ"; do
-                nats stream info "$stream" --json > "$dir.partial/$stream.json"
-                nats stream backup "$stream" "$dir.partial/$stream" --check --no-progress
-              done
-              (cd "$dir.partial" && find . -type f ! -name CHECKSUMS -exec sha256sum {} + > CHECKSUMS)
-              mv "$dir.partial" "$dir"
+            - /usr/bin/python3
+            - -B
+            - /app/archive.py
+            - backup
+            - streams
             securityContext:
               allowPrivilegeEscalation: false
               readOnlyRootFilesystem: true
@@ -76,8 +66,8 @@ spec:
             env:
             - name: HOME
               value: /tmp
-            - name: AWS_PAGER
-              value: ''
+            - name: NATS_URL
+              value: tls://nats.data.svc:4222
             volumeMounts:
             - name: tmp
               mountPath: /tmp

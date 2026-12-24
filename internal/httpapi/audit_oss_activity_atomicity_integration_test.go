@@ -177,6 +177,11 @@ func TestAuditCMP003OSSConfigurationActivitySharesSettingsTransactionHTTPIntegra
 	f := newTEST037Fixture(t)
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "oss.write")
 	payload := f.cfg
+	cfg, err := readOSSConfig(f.ctx, f.db, f.server.cfg.SettingsEncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload.EditRevision = ossEditRevision(cfg)
 	payload.Prefix = "owned-atomic-config"
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 	before := auditOSSAllFacts(t, f)

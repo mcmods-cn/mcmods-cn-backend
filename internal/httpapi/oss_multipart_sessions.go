@@ -65,11 +65,11 @@ func (s *Server) beginOSSMultipartSettlementWithRequest(ctx context.Context, own
 	var status, originalName, contentType, sha256, category, source string
 	var sizeBytes int64
 	var intentRaw []byte
-	var leaseActive bool
-	err = tx.QueryRow(ctx, `select id,owner_id,status,original_name,content_type,size_bytes,sha256,category,source,coalesce(lease_expires_at>clock_timestamp(),false),abort_activity_intent
+	var leaseActive, uncertain bool
+	err = tx.QueryRow(ctx, `select id,owner_id,status,original_name,content_type,size_bytes,sha256,category,source,coalesce(lease_expires_at>clock_timestamp(),false),abort_activity_intent,merge_uncertain
 		from oss_multipart_sessions where bucket=$1 and endpoint=$2 and object_key=$3 and upload_id=$4 for update`,
 		cfg.Bucket, cfg.Endpoint, req.ObjectKey, req.MultipartUploadID).
-		Scan(&settlement.ID, &sessionOwner, &status, &originalName, &contentType, &sizeBytes, &sha256, &category, &source, &leaseActive, &intentRaw)
+		Scan(&settlement.ID, &sessionOwner, &status, &originalName, &contentType, &sizeBytes, &sha256, &category, &source, &leaseActive, &intentRaw, &uncertain)
 	if err != nil {
 		return settlement, err
 	}
@@ -100,6 +100,9 @@ func (s *Server) beginOSSMultipartSettlementWithRequest(ctx context.Context, own
 		}
 		return settlement, err
 	}
+	if action == "abort" && (uncertain || status == "completing") {
+		return settlement, errOSSMultipartSessionConflict
+	}
 	if (status == "completing" || status == "aborting") && leaseActive {
 		return settlement, errOSSMultipartSessionConflict
 	}
@@ -114,7 +117,7 @@ func (s *Server) beginOSSMultipartSettlementWithRequest(ctx context.Context, own
 		}
 	}
 	settlement.Token = "multipart-http:" + newExportID()
-	tag, err := tx.Exec(ctx, `update oss_multipart_sessions set status=$2,locked_by=$3,
+	tag, err := tx.Exec(ctx, `update oss_multipart_sessions set merge_uncertain=($2='completing'),status=$2,locked_by=$3,
 		lease_expires_at=now()+interval '2 minutes',last_error='',failure_class='',abort_activity_intent=$5::jsonb,updated_at=now()
 		where id=$1 and status=$4`, settlement.ID, processing, settlement.Token, status, intentRaw)
 	if err != nil {
@@ -146,7 +149,7 @@ func (s *Server) finishOSSMultipartSettlement(ctx context.Context, settlement os
 	var tag pgconn.CommandTag
 	var err error
 	if operationErr == nil {
-		query := fmt.Sprintf(`update oss_multipart_sessions set status=$3,locked_by='',lease_expires_at=null,
+		query := fmt.Sprintf(`update oss_multipart_sessions set merge_uncertain=false,status=$3,locked_by='',lease_expires_at=null,
 			last_error='',failure_class='',%s=now(),updated_at=now() where id=$1 and locked_by=$2 and status='completing' and lease_expires_at>clock_timestamp()`, timeColumn)
 		tag, err = s.db.Exec(ctx, query, settlement.ID, settlement.Token, status)
 	} else if action == "abort" {

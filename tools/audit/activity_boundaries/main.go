@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"mcmods-cn-backend/tools/audit/internal/routeinventory"
 )
@@ -35,6 +34,17 @@ type Route struct {
 	File       string    `json:"file"`
 	Line       int       `json:"line"`
 	Boundary   *Boundary `json:"direct_boundary,omitempty"`
+}
+
+func includeRoute(method, handler string) bool {
+	if method != "GET" && method != "HEAD" {
+		return true
+	}
+	switch method + " " + handler {
+	case "GET downloadCommentAttachment", "GET downloadFavoriteModpackExport", "GET downloadLogShare", "GET ossUploadLogs", "GET ossDownloadStats":
+		return true
+	}
+	return false
 }
 
 func main() {
@@ -104,7 +114,7 @@ func main() {
 	}
 	routes := []Route{}
 	for _, route := range routeinventory.Routes(fset, files) {
-		if (route.Method == "GET" || route.Method == "HEAD") && !strings.Contains(route.Path, "download") {
+		if !includeRoute(route.Method, route.Handler) {
 			continue
 		}
 		routes = append(routes, Route{

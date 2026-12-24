@@ -92,6 +92,7 @@ func TestPublishModContentLayoutSafelyRebuildsCategoryTreeIntegration(t *testing
 	layout := modContentLayoutEdit{
 		VersionPublicID:     versionPublicID,
 		RootSectionPublicID: root.publicID,
+		RemovedCategories:   []string{removed1.publicID, removed2.publicID, removed3.publicID},
 		DisplayMode:         "compact",
 		Categories: []modContentLayoutCategoryEdit{
 			{PublicID: target.publicID, ParentPublicID: root.publicID, DefaultLocale: "en-US", Ordinal: 0},

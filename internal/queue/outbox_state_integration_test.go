@@ -276,7 +276,7 @@ func openOutboxStateTestDB(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	if _, err = pool.Exec(ctx, `create temp table processed_events(consumer text,event_id text,event_type text,processed_at timestamptz default now(),primary key(consumer,event_id));
- create temp table nats_outbox(operation_id text,delivery_id text not null default '',consumed_at timestamptz,check_after timestamptz,
+ create temp table outbox_archive(event_id text primary key,payload jsonb,trace_id text); create temp table nats_outbox(operation_id text,delivery_id text not null default '',consumed_at timestamptz,check_after timestamptz,
 		id bigserial primary key,event_id text not null unique,event_type text not null,schema_version integer not null default 1,
 		subject text not null,aggregate_type text not null,aggregate_id text not null,trace_id text not null default '',payload jsonb not null,
 		occurred_at timestamptz not null default now(),status text not null default 'pending',available_at timestamptz not null default now(),

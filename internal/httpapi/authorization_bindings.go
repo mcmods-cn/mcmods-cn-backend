@@ -38,7 +38,7 @@ func normalizeManualAuthorizationEntries(entries []userPermissionEntry) ([]manua
 		entry.Source = normalizeCode(entry.Source)
 		entry.SourceKey = strings.TrimSpace(entry.SourceKey)
 		if entry.Code == "" {
-			continue
+			return nil, nil, &requestError{message: "empty authorization code"}
 		}
 		if entry.Source != "" && entry.Source != authorizationSourceManual || entry.SourceKey != "" {
 			return nil, nil, &requestError{message: "only manual authorization entries can be edited"}
@@ -104,36 +104,45 @@ func replaceManualUserAuthorizationTx(
 	if err := tx.QueryRow(ctx, `select id from users where id=$1 for update`, userID).Scan(&lockedUserID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `delete from user_role_bindings where user_id=$1 and source=$2`,
-		userID, authorizationSourceManual); err != nil {
+	codes := make([]string, len(roles))
+	expiry := make([]*time.Time, len(roles))
+	for i, v := range roles {
+		codes[i], expiry[i] = v.Code, v.ExpiresAt
+	}
+	var matched int
+	err := tx.QueryRow(ctx, `with removed as (delete from user_role_bindings b where b.user_id=$1 and b.source='manual'
+ and not exists(select from roles r where r.id=b.role_id and r.code=any($2))), desired as materialized (
+ select r.id,x.expiry from unnest($2::text[],$3::timestamptz[]) x(code,expiry) join roles r on r.code=x.code and r.status='active'
+ ), saved as (insert into user_role_bindings(user_id,role_id,source,source_key,expires_at)
+ select $1,id,'manual','',expiry from desired
+ on conflict(user_id,role_id,source,source_key) do update set expires_at=excluded.expires_at
+ where user_role_bindings.expires_at is distinct from excluded.expires_at)
+ select count(*) from desired`, userID, codes, expiry).Scan(&matched)
+	if err != nil {
 		return err
 	}
-	for _, role := range roles {
-		tag, err := tx.Exec(ctx, `insert into user_role_bindings(user_id,role_id,source,source_key,expires_at)
-			select $1,id,$3,'',$4 from roles where code=$2 and status='active'`,
-			userID, role.Code, authorizationSourceManual, role.ExpiresAt)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return fmt.Errorf("role %s is unavailable", role.Code)
-		}
+	if matched != len(roles) {
+		return fmt.Errorf("manual role unavailable")
 	}
-	if _, err := tx.Exec(ctx, `delete from user_permissions where user_id=$1 and source=$2`,
-		userID, authorizationSourceManual); err != nil {
+	codes = make([]string, len(permissions))
+	expiry = make([]*time.Time, len(permissions))
+	allows := make([]bool, len(permissions))
+	for i, v := range permissions {
+		codes[i], expiry[i], allows[i] = v.Code, v.ExpiresAt, v.Allow
+	}
+	err = tx.QueryRow(ctx, `with removed as (delete from user_permissions b where b.user_id=$1 and b.source='manual'
+ and not exists(select from permissions p where p.id=b.permission_id and p.code=any($2))),desired as materialized (
+ select p.id,x.expiry,x.allow from unnest($2::text[],$3::timestamptz[],$4::boolean[]) x(code,expiry,allow) join permissions p on p.code=x.code
+ ), saved as (insert into user_permissions(user_id,permission_id,source,source_key,expires_at,allow)
+ select $1,id,'manual','',expiry,allow from desired
+ on conflict(user_id,permission_id,source,source_key) do update set expires_at=excluded.expires_at,allow=excluded.allow,updated_at=now()
+ where (user_permissions.expires_at,user_permissions.allow) is distinct from (excluded.expires_at,excluded.allow))
+ select count(*) from desired`, userID, codes, expiry, allows).Scan(&matched)
+	if err != nil {
 		return err
 	}
-	for _, permission := range permissions {
-		tag, err := tx.Exec(ctx, `insert into user_permissions(
-			user_id,permission_id,allow,source,source_key,expires_at,updated_at
-		) select $1,id,$3,$4,'',$5,now() from permissions where code=$2`,
-			userID, permission.Code, permission.Allow, authorizationSourceManual, permission.ExpiresAt)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return fmt.Errorf("permission %s is unavailable", permission.Code)
-		}
+	if matched != len(permissions) {
+		return fmt.Errorf("manual permission unavailable")
 	}
 	return nil
 }

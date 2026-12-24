@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,61 +21,102 @@ type realtimeLeaseCoordinator interface {
 }
 
 type postgresRealtimeLeaseCoordinator struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	renewMu sync.Mutex
+	pending []leaseRenewal
 }
 
 func (s *Server) realtimeLeaseCoordinator() realtimeLeaseCoordinator {
 	if s.realtimeAdmission != nil {
 		return s.realtimeAdmission
 	}
-	return postgresRealtimeLeaseCoordinator{db: s.db}
+	return &postgresRealtimeLeaseCoordinator{db: s.db}
 }
 
 // PostgreSQL preserves admission across a volatile Redis restart. The cache
 // policy grants the first lease (shared, or optional single-instance local);
 // neither mode bypasses this durable cross-instance quota.
-func (store postgresRealtimeLeaseCoordinator) Acquire(ctx context.Context, id string, userID int64, session string) (bool, error) {
+func (store *postgresRealtimeLeaseCoordinator) Acquire(ctx context.Context, id string, userID int64, session string) (bool, error) {
 	if store.db == nil {
 		return false, errors.New("realtime admission database is unavailable")
 	}
-	tx, err := store.db.Begin(ctx)
-	if err != nil {
-		return false, err
+	select {
+	case realtimeAdmissions <- struct{}{}:
+		defer func() { <-realtimeAdmissions }()
+	default:
+		return false, errors.New("realtime admission queue full")
 	}
-	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext('mcmods-realtime-admission'))`); err != nil {
-		return false, err
-	}
-	if _, err = tx.Exec(ctx, `delete from realtime_connection_leases where expires_at<=clock_timestamp()`); err != nil {
-		return false, err
-	}
-	var total, user, perSession int
-	if err = tx.QueryRow(ctx, `select count(*),count(*) filter(where user_id=$1),count(*) filter(where session_hash=$2) from realtime_connection_leases`, userID, session).Scan(&total, &user, &perSession); err != nil {
-		return false, err
-	}
-	if total >= maxRealtimeConnections || user >= maxRealtimeConnectionsPerUser || perSession >= maxRealtimeConnectionsPerSession {
-		return false, nil
-	}
-	if _, err = tx.Exec(ctx, `insert into realtime_connection_leases(lease_id,user_id,session_hash,expires_at) values($1,$2,$3,clock_timestamp()+$4*interval '1 millisecond')`, id, userID, session, realtimeLeaseTTL.Milliseconds()); err != nil {
-		return false, err
-	}
-	if err = tx.Commit(ctx); err != nil {
-		return false, err
-	}
-	return true, nil
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var allowed bool
+	err := store.db.QueryRow(ctx, `select acquire_realtime_lease($1,$2,$3,$4,$5,$6,$7)`, id, userID, session, realtimeLeaseTTL.Milliseconds(), maxRealtimeConnections, maxRealtimeConnectionsPerUser, maxRealtimeConnectionsPerSession).Scan(&allowed)
+	return allowed, err
 }
 
-func (store postgresRealtimeLeaseCoordinator) Refresh(ctx context.Context, id string) bool {
-	if store.db == nil {
+var realtimeAdmissions = make(chan struct{}, 16)
+
+type leaseRenewal struct {
+	id     string
+	result chan bool
+}
+
+func (store *postgresRealtimeLeaseCoordinator) Refresh(ctx context.Context, id string) bool {
+	if store.db == nil || ctx.Err() != nil {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	tag, err := store.db.Exec(ctx, `update realtime_connection_leases set expires_at=clock_timestamp()+$2*interval '1 millisecond' where lease_id=$1 and expires_at>clock_timestamp()`, id, realtimeLeaseTTL.Milliseconds())
-	return err == nil && tag.RowsAffected() == 1
+	req := leaseRenewal{id, make(chan bool, 1)}
+	store.renewMu.Lock()
+	if len(store.pending) == 0 {
+		time.AfterFunc(25*time.Millisecond, store.renewBatch)
+	}
+	store.pending = append(store.pending, req)
+	store.renewMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return false
+	case live := <-req.result:
+		return live
+	}
 }
 
-func (store postgresRealtimeLeaseCoordinator) Release(id string) {
+func (store *postgresRealtimeLeaseCoordinator) renewBatch() {
+	store.renewMu.Lock()
+	batch := store.pending
+	store.pending = nil
+	store.renewMu.Unlock()
+	ids := make([]string, len(batch))
+	for i, req := range batch {
+		ids[i] = req.id
+	}
+	live := make(map[string]bool, len(ids))
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	rows, err := store.db.Query(ctx, `update realtime_connection_leases set expires_at=clock_timestamp()+$2*interval '1 millisecond'
+        where lease_id=any($1::text[]) and expires_at>clock_timestamp() returning lease_id`, ids, realtimeLeaseTTL.Milliseconds())
+	if err == nil {
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				break
+			}
+			live[id] = true
+		}
+		rows.Close()
+		if err == nil {
+			err = rows.Err()
+		}
+	}
+	if err != nil {
+		slog.Warn("renew realtime lease batch", "size", len(batch), "error", err)
+	}
+	for _, req := range batch {
+		req.result <- err == nil && live[req.id]
+	}
+}
+
+func (store *postgresRealtimeLeaseCoordinator) Release(id string) {
 	if store.db == nil {
 		return
 	}

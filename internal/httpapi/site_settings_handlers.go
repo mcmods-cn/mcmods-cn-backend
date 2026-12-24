@@ -2,7 +2,7 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
 	"net/http"
 	"regexp"
@@ -16,12 +16,13 @@ var errSiteSettingsUnavailable = errors.New("stored site settings are unavailabl
 var publicSiteLogoPathPattern = regexp.MustCompile(`^/site-assets/site-logo-([a-z0-9]{9})\.png$`)
 
 type siteGeneralConfig struct {
+	Revision int64  `json:"revision"`
 	SiteName string `json:"siteName"`
 	LogoURL  string `json:"logoUrl"`
 }
 
 func defaultSiteGeneralConfig() siteGeneralConfig {
-	return siteGeneralConfig{SiteName: "Mcmods-cn"}
+	return siteGeneralConfig{Revision: 1, SiteName: "Mcmods-cn"}
 }
 
 func (s *Server) publicSiteGeneralConfig(w http.ResponseWriter, r *http.Request) {
@@ -47,13 +48,17 @@ func (s *Server) updateSiteGeneralConfig(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	raw, err := json.Marshal(payload)
+	err := s.saveSiteGeneralConfig(r.Context(), &payload, currentClaims(r).Subject)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid site settings")
-		return
-	}
-	err = s.saveSiteGeneralConfig(r.Context(), payload, raw, currentClaims(r).Subject)
-	if err != nil {
+		var conflict *siteGeneralConflict
+		if errors.As(err, &conflict) {
+			writeAPIError(w, 409, "SITE_GENERAL_CONFLICT", "站点设置已更新，请核对当前版本", 0, conflict.Current)
+			return
+		}
+		if errors.Is(err, errSiteRevisionRequired) {
+			writeAPIError(w, 400, "SITE_REVISION_REQUIRED", "revision is required", 0, nil)
+			return
+		}
 		if errors.Is(err, errSiteSettingsUnavailable) {
 			writeAPIError(w, http.StatusServiceUnavailable, "SITE_SETTINGS_UNAVAILABLE", "site settings are temporarily unavailable", 0, nil)
 			return

@@ -14,8 +14,13 @@ func TestScopeDoesNotTurnAnInvalidUserSelectionIntoAnAllUserRun(t *testing.T) {
 		user  string
 		batch int
 	}{
-		{"all", nil, true, "", 200},
-		{"batch", []string{"-batch-size", "40"}, true, "", 40},
+		{"implicit", nil, false, "", 0}, {"all", []string{"-all"}, true, "", 200}, {"conflict", []string{"-all", "-user", "testuser1"}, false, "", 0},
+		{"batch", []string{"-all", "-batch-size", "40"}, true, "", 40},
+		{"default batch", []string{"-all", "-batch-size", "0"}, true, "", 200},
+		{"negative batch", []string{"-all", "-batch-size", "-1"}, false, "", 0},
+		{"oversized batch", []string{"-all", "-batch-size", "1001"}, false, "", 0},
+		{"negative cursor", []string{"-all", "-after", "-1"}, false, "", 0},
+		{"single with cursor", []string{"-user", "testuser1", "-after", "1"}, false, "", 0},
 		{"single", []string{"-user", "testuser1", "-batch-size", "20"}, true, "testuser1", 20},
 		{"positional", []string{"testuser1"}, false, "", 0},
 		{"positional after batch", []string{"-batch-size", "50", "testuser1"}, false, "", 0},

@@ -18,12 +18,15 @@ func TestExportResourceResolutionRequiresRequestedKindBeforeRevisionPreferenceIn
 			resource_id bigint not null,revision_id text not null,registry text not null default '',icon_path text not null default '',
 			preview_path text not null default '',names jsonb not null default '{}'::jsonb);
 		create temp table mods(id bigint primary key,slug text not null,project_code text not null default '',review_status text not null default 'approved');
-		create temp table mod_content_versions(id bigint primary key,mod_id bigint not null,public_id text not null,status text not null default 'active',updated_at timestamptz not null default now());
+		create temp table mod_content_versions(id bigint primary key,mod_id bigint not null,public_id text not null,status text not null default 'active',updated_at timestamptz not null default now(),
+			minecraft_versions text[] not null default '{}', loaders text[] not null default '{}');
 		create temp table mod_resource_bindings(resource_id bigint not null,mod_id bigint not null);
 		create temp table mod_resource_version_details(resource_id bigint not null,version_id bigint not null,status text not null default 'active');
 		create temp table mod_resource_version_detail_localizations(resource_id bigint not null,version_id bigint not null,locale text not null,name text not null);
 		insert into mods(id,slug) values(1,'preferred-mod'),(2,'correct-kind-mod');
-		insert into mod_content_versions(id,mod_id,public_id) values(11,1,'preferred-version'),(22,2,'correct-version');
+		insert into mod_content_versions(id,mod_id,public_id,minecraft_versions,loaders)
+		values(11,1,'preferred-version','{1.21.1}','{NeoForge}'),(22,2,'correct-version','{1.21.1}','{neoforge}'),
+			(33,1,'other-environment','{1.21.1}','{fabric}'),(44,2,'incompatible','{1.20.4}','{neoforge}');
 		insert into catalog_import_revisions(id,mod_id,target_version_id,minecraft_version,loader,is_active,status,activated_at)
 		values('preferred',1,11,'1.21.1','neoforge',true,'ready',now()),
 			('correct-kind',2,22,'1.21.1','neoforge',true,'ready',now()-interval '1 minute');
@@ -76,5 +79,27 @@ func TestExportResourceResolutionRequiresRequestedKindBeforeRevisionPreferenceIn
 	manualSource, exists := resolved[manualKey]
 	if !exists || manualSource.KindCode != "minecraft.item" || manualSource.PublicID != "manual-item-public" {
 		t.Fatalf("manual fallback selected a different resource kind: %+v exists=%v", manualSource, exists)
+	}
+
+	// An unrelated newer detail cannot displace a matching environment.
+	// Exercise different source versions for the same key in one batch.
+	if _, err = db.Exec(ctx, `insert into mod_resource_version_details(resource_id,version_id)values(404,44);
+		update mod_content_versions set updated_at=now()+interval '1 day' where id=44`); err != nil {
+		t.Fatal(err)
+	}
+	fromManual := exportResourceKey{RevisionID: "version:preferred-version", ResourceID: "manual:shared", Kind: "item"}
+	wrongLoader := fromManual
+	wrongLoader.RevisionID = "version:other-environment"
+	exact := fromManual
+	exact.RevisionID = "version:incompatible"
+	resolved, err = server.resolveExportResources(ctx, []exportResourceKey{fromManual, wrongLoader, exact, manualKey, fromManual})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resolved) != 3 || resolved[fromManual].VersionPublicID != "correct-version" || resolved[manualKey].VersionPublicID != "correct-version" || resolved[exact].VersionPublicID != "incompatible" {
+		t.Fatalf("version/loader preference or fallback changed across sources: %#v", resolved)
+	}
+	if _, found := resolved[wrongLoader]; found {
+		t.Fatal("incompatible loader fallback")
 	}
 }

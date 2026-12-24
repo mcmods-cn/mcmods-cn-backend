@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	maxFavoriteExportSourceItems        = 1000
 	favoriteModpackExportTaskCode       = "favorite_modpack_export"
 	favoriteModpackExportReportVersion  = 1
 	favoriteModpackExportSourceCurrent  = "current_collection"
@@ -25,6 +26,7 @@ const (
 )
 
 var (
+	errFavoriteExportSourceLimit       = errors.New("favorite source collection too large")
 	errFavoriteExportConcurrencyLimit  = errors.New("favorite export active task limit reached")
 	errFavoriteExportDailyLimit        = errors.New("favorite export daily task limit reached")
 	errFavoriteExportDuplicateCooldown = errors.New("favorite export duplicate cooldown active")
@@ -82,28 +84,29 @@ type favoriteModpackExportRequest struct {
 }
 
 type favoriteModpackExportItem struct {
-	SourceCollectionItemID *int64   `json:"sourceCollectionItemId,omitempty"`
-	SourceProjectRouteID   *int64   `json:"-"`
-	SourceProjectID        string   `json:"sourceProjectId,omitempty"`
-	SourceProjectType      string   `json:"sourceProjectType"`
-	SourceProjectName      string   `json:"sourceProjectName"`
-	ResultType             string   `json:"resultType"`
-	ReasonCode             string   `json:"reasonCode,omitempty"`
-	ReasonDetail           string   `json:"reasonDetail,omitempty"`
-	ModrinthProjectID      string   `json:"modrinthProjectId,omitempty"`
-	ModrinthVersionID      string   `json:"modrinthVersionId,omitempty"`
-	SelectedVersionName    string   `json:"selectedVersionName,omitempty"`
-	SelectedFileName       string   `json:"selectedFileName,omitempty"`
-	MinecraftVersion       string   `json:"minecraftVersion,omitempty"`
-	Loader                 string   `json:"loader,omitempty"`
-	ReleaseType            string   `json:"releaseType,omitempty"`
-	EnvironmentClient      string   `json:"environmentClient,omitempty"`
-	EnvironmentServer      string   `json:"environmentServer,omitempty"`
-	FileSize               int64    `json:"fileSize,omitempty"`
-	SHA1                   string   `json:"sha1,omitempty"`
-	SHA512                 string   `json:"sha512,omitempty"`
-	DownloadURL            string   `json:"downloadUrl,omitempty"`
-	DependencyOf           []string `json:"dependencyOf,omitempty"`
+	SourceCollectionItemID *int64                     `json:"sourceCollectionItemId,omitempty"`
+	SourceProjectRouteID   *int64                     `json:"-"`
+	SourceProjectID        string                     `json:"sourceProjectId,omitempty"`
+	SourceProjectType      string                     `json:"sourceProjectType"`
+	SourceProjectName      string                     `json:"sourceProjectName"`
+	ResultType             string                     `json:"resultType"`
+	ReasonCode             string                     `json:"reasonCode,omitempty"`
+	ReasonDetail           string                     `json:"reasonDetail,omitempty"`
+	ModrinthProjectID      string                     `json:"modrinthProjectId,omitempty"`
+	ModrinthVersionID      string                     `json:"modrinthVersionId,omitempty"`
+	SelectedVersionName    string                     `json:"selectedVersionName,omitempty"`
+	SelectedFileName       string                     `json:"selectedFileName,omitempty"`
+	MinecraftVersion       string                     `json:"minecraftVersion,omitempty"`
+	Loader                 string                     `json:"loader,omitempty"`
+	ReleaseType            string                     `json:"releaseType,omitempty"`
+	EnvironmentClient      string                     `json:"environmentClient,omitempty"`
+	EnvironmentServer      string                     `json:"environmentServer,omitempty"`
+	FileSize               int64                      `json:"fileSize,omitempty"`
+	SHA1                   string                     `json:"sha1,omitempty"`
+	SHA512                 string                     `json:"sha512,omitempty"`
+	DownloadURL            string                     `json:"downloadUrl,omitempty"`
+	DependencySources      []favoriteDependencySource `json:"dependencySources,omitempty"`
+	DependencyOf           []string                   `json:"dependencyOf,omitempty"`
 }
 
 type favoriteModpackExportPreviewSnapshot struct {
@@ -206,49 +209,39 @@ func (s *Server) createFavoriteModpackExport(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to check export limits")
 		return
 	}
+	var wait *favoriteQuotaWait
+	errors.As(err, &wait)
 	if errors.Is(err, errFavoriteExportConcurrencyLimit) {
-		writeAPIError(w, http.StatusTooManyRequests, "MODPACK_EXPORT_CONCURRENCY_LIMIT", "too many exports are already processing", 60, nil)
+		writeAPIError(w, http.StatusTooManyRequests, "MODPACK_EXPORT_CONCURRENCY_LIMIT", "too many exports are already processing", wait.seconds, map[string]bool{"estimated": true})
 		return
 	}
 	if errors.Is(err, errFavoriteExportDailyLimit) {
-		writeAPIError(w, http.StatusTooManyRequests, "MODPACK_EXPORT_DAILY_LIMIT", "daily export limit reached", 3600, nil)
+		writeAPIError(w, http.StatusTooManyRequests, "MODPACK_EXPORT_DAILY_LIMIT", "daily export limit reached", wait.seconds, map[string]bool{"estimated": false})
 		return
 	}
 	if errors.Is(err, errFavoriteExportDuplicateCooldown) {
-		writeAPIError(w, http.StatusTooManyRequests, "MODPACK_EXPORT_DUPLICATE_COOLDOWN", "wait before repeating the same export", 30, nil)
+		writeAPIError(w, http.StatusTooManyRequests, "MODPACK_EXPORT_DUPLICATE_COOLDOWN", "wait before repeating the same export", wait.seconds, map[string]bool{"estimated": false})
 		return
 	}
 	// Persist the pack version with the task so dispatcher retries produce the
 	// same index, while separate exports receive a readable revision identifier.
 	packVersion := time.Now().UTC().Format("2006.01.02-150405")
 	var taskID string
+	var internalTaskID int64
 	err = tx.QueryRow(r.Context(), `insert into favorite_modpack_export_tasks(owner_user_id,collection_id,collection_public_id_snapshot,pack_name,pack_version_id,
 		minecraft_version,loader_type,loader_version,allow_compatible_only,collection_item_count,exported_mod_count,
 		auto_dependency_count,skipped_item_count,failed_item_count,final_file_count,report_version)
-		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning public_id`, userID, nullableFavoriteCollectionID(preview.CollectionID),
+		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning id,public_id`, userID, nullableFavoriteCollectionID(preview.CollectionID),
 		preview.CollectionPublicID, preview.CollectionName, packVersion, preview.MinecraftVersion, preview.Loader, preview.LoaderVersion, request.ExportCompatibleOnly,
 		preview.CollectionItemCount, preview.ExportedModCount, preview.AutoDependencyCount, preview.SkippedItemCount,
-		preview.FailedItemCount, preview.ExportedModCount+preview.AutoDependencyCount, preview.ReportVersion).Scan(&taskID)
+		preview.FailedItemCount, preview.ExportedModCount+preview.AutoDependencyCount, preview.ReportVersion).Scan(&internalTaskID, &taskID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create export task")
 		return
 	}
-	for _, item := range preview.Items {
-		dependencyOf, _ := json.Marshal(item.DependencyOf)
-		_, err = tx.Exec(r.Context(), `insert into favorite_modpack_export_items(task_id,source_collection_item_id,
-			source_project_route_id,source_project_type,source_project_name_snapshot,result_type,reason_code,reason_detail,
-			modrinth_project_id,modrinth_version_id,selected_version_name,selected_file_name,minecraft_version,loader,
-			release_type,env_client,env_server,file_size,sha1,sha512,download_url,dependency_of)
-			select id,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22::jsonb
-			from favorite_modpack_export_tasks where public_id=$1`, taskID, item.SourceCollectionItemID, item.SourceProjectRouteID,
-			item.SourceProjectType, item.SourceProjectName, item.ResultType, item.ReasonCode, item.ReasonDetail,
-			item.ModrinthProjectID, item.ModrinthVersionID, item.SelectedVersionName, item.SelectedFileName,
-			item.MinecraftVersion, item.Loader, item.ReleaseType, item.EnvironmentClient, item.EnvironmentServer,
-			item.FileSize, item.SHA1, item.SHA512, item.DownloadURL, string(dependencyOf))
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save export snapshot")
-			return
-		}
+	if err = copyFavoriteReport(r.Context(), tx, internalTaskID, preview.Items); err != nil {
+		writeError(w, 500, "failed to save export snapshot")
+		return
 	}
 	if err = markFavoriteModpackExportPreviewConsumed(r.Context(), tx, previewRowID); err != nil {
 		writeFavoriteExportPreviewError(w, err)
@@ -270,6 +263,43 @@ func (s *Server) createFavoriteModpackExport(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusAccepted, map[string]any{"taskId": taskID, "status": "pending", "preview": preview})
 }
 
+// CopyFrom streams rows in snapshot order. The task/id index preserves
+// that order even when the global sequence interleaves concurrent exports.
+func copyFavoriteReport(ctx context.Context, tx pgx.Tx, taskID int64, items []favoriteModpackExportItem) error {
+	columns := strings.Fields(`task_id source_collection_item_id source_project_route_id source_project_type source_project_name_snapshot
+        result_type reason_code reason_detail modrinth_project_id modrinth_version_id selected_version_name selected_file_name
+        minecraft_version loader release_type env_client env_server file_size sha1 sha512 download_url dependency_of`)
+	n, err := tx.CopyFrom(ctx, pgx.Identifier{"favorite_modpack_export_items"}, columns, pgx.CopyFromSlice(len(items), func(i int) ([]any, error) {
+		item := items[i]
+		sources := item.DependencySources
+		if sources == nil {
+			sources = []favoriteDependencySource{}
+		}
+		raw, err := json.Marshal(sources)
+		if err != nil {
+			return nil, err
+		}
+		return []any{taskID, item.SourceCollectionItemID, item.SourceProjectRouteID, item.SourceProjectType, item.SourceProjectName, item.ResultType, item.ReasonCode, item.ReasonDetail,
+			item.ModrinthProjectID, item.ModrinthVersionID, item.SelectedVersionName, item.SelectedFileName, item.MinecraftVersion, item.Loader, item.ReleaseType,
+			item.EnvironmentClient, item.EnvironmentServer, item.FileSize, item.SHA1, item.SHA512, item.DownloadURL, raw}, nil
+	}))
+	if err != nil {
+		return err
+	}
+	if n != int64(len(items)) {
+		return errors.New("incomplete favorite report")
+	}
+	return nil
+}
+
+type favoriteQuotaWait struct {
+	cause   error
+	seconds int
+}
+
+func (e *favoriteQuotaWait) Error() string { return e.cause.Error() }
+func (e *favoriteQuotaWait) Unwrap() error { return e.cause }
+
 func reserveFavoriteModpackExportQuota(ctx context.Context, tx pgx.Tx, userID int64, collectionPublicID, minecraftVersion, loader string,
 	maxActive, maxDaily int) error {
 	// Every production task insertion passes through this transaction. Holding
@@ -279,23 +309,26 @@ func reserveFavoriteModpackExportQuota(ctx context.Context, tx pgx.Tx, userID in
 		hashtextextended('favorite-modpack-export-quota:'||$1::bigint::text,0))`, userID); err != nil {
 		return fmt.Errorf("lock favorite export quota: %w", err)
 	}
-	var active, daily, recentDuplicate int
-	if err := tx.QueryRow(ctx, `select
-		count(*) filter(where status in ('pending','processing')),
-		count(*) filter(where created_at>=now()-interval '24 hours'),
-		count(*) filter(where collection_public_id_snapshot=$2 and minecraft_version=$3 and loader_type=$4 and created_at>=now()-interval '30 seconds')
-		from favorite_modpack_export_tasks where owner_user_id=$1`, userID, collectionPublicID, minecraftVersion, loader).
-		Scan(&active, &daily, &recentDuplicate); err != nil {
+	var active, daily, dailyWait, duplicateWait int
+	if err := tx.QueryRow(ctx, `with recent as materialized (
+        select created_at,collection_public_id_snapshot,minecraft_version,loader_type from favorite_modpack_export_tasks
+        where owner_user_id=$1 and created_at>statement_timestamp()-interval '24 hours'
+        order by created_at desc,id desc limit $6
+    ) select (select count(*) from (select 1 from favorite_modpack_export_tasks
+        where owner_user_id=$1 and status in ('pending','processing') limit $5) active),
+        count(*),coalesce(ceil(extract(epoch from min(created_at)+interval '24 hours'-statement_timestamp()))::int,0),
+        coalesce(ceil(extract(epoch from (max(created_at) filter(where collection_public_id_snapshot=$2 and minecraft_version=$3 and loader_type=$4))
+            +interval '30 seconds'-statement_timestamp()))::int,0) from recent`, userID, collectionPublicID, minecraftVersion, loader, maxActive, maxDaily).Scan(&active, &daily, &dailyWait, &duplicateWait); err != nil {
 		return err
 	}
-	if active >= maxActive {
-		return errFavoriteExportConcurrencyLimit
-	}
 	if daily >= maxDaily {
-		return errFavoriteExportDailyLimit
+		return &favoriteQuotaWait{errFavoriteExportDailyLimit, max(1, dailyWait)}
 	}
-	if recentDuplicate > 0 {
-		return errFavoriteExportDuplicateCooldown
+	if duplicateWait > 0 {
+		return &favoriteQuotaWait{errFavoriteExportDuplicateCooldown, duplicateWait}
+	}
+	if active >= maxActive {
+		return &favoriteQuotaWait{errFavoriteExportConcurrencyLimit, 20}
 	}
 	return nil
 }
@@ -325,26 +358,28 @@ func (s *Server) buildFavoriteModpackExportPreview(ctx context.Context, claims s
 	collectionID = strings.ToLower(strings.TrimSpace(collectionID))
 	preview := favoriteModpackExportPreview{favoriteModpackExportPreviewSnapshot: favoriteModpackExportPreviewSnapshot{}}
 	preview.CollectionPublicID, preview.MinecraftVersion, preview.Loader = collectionID, request.MinecraftVersion, request.Loader
-	if len(collectionID) != 9 {
+	if !validCatalogPublicID(collectionID) {
 		return preview, pgx.ErrNoRows
 	}
-	if err := s.db.QueryRow(ctx, `select id,name from favorite_collections where public_id=$1 and (user_id=$2 or is_public)`, collectionID, claims.Subject).Scan(&preview.CollectionID, &preview.CollectionName); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	snapshot, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
 		return preview, err
 	}
-	loaderVersion, err := resolveSynchronizedMRPackLoaderVersion(ctx, s.db, request.MinecraftVersion, request.Loader)
-	if err != nil {
-		return preview, fmt.Errorf("loader version: %w", err)
+	defer snapshot.Rollback(ctx)
+	if err = snapshot.QueryRow(ctx, `select id,name from favorite_collections where public_id=$1 and (user_id=$2 or is_public)`, collectionID, claims.Subject).Scan(&preview.CollectionID, &preview.CollectionName); err != nil {
+		return preview, err
 	}
-	preview.LoaderVersion = loaderVersion
-	rows, err := s.db.Query(ctx, `select item.id,
+	rows, err := snapshot.Query(ctx, `select item.id,
 		item.entity_type,item.entity_id,route.id,route.public_id,coalesce(`+favoriteTargetNameSQL+`,''),
-		coalesce(mods.review_status,coalesce(modpack.review_status,'')),coalesce(export_source.external_project_id,'')
+		coalesce(mods.review_status,coalesce(modpack.review_status,'')),coalesce(export_source.external_project_id,''),coalesce(mods.environment,'')
 		from favorite_collection_items item
 		`+favoriteTargetJoinsSQL+`
 		left join project_external_sources export_source on export_source.project_route_id=route.id and export_source.source_type='modrinth'
 		where item.collection_id=$1 and `+favoriteTargetVisibilitySQL("$2", "$3")+`
-		order by item.created_at,item.entity_type,item.entity_id`, preview.CollectionID, claims.Subject,
-		claimsAllow(claims, "admin.*") || claimsAllow(claims, "project.review"))
+		order by item.created_at,item.id limit $4`, preview.CollectionID, claims.Subject,
+		favoriteClaimsModerator(claims), maxFavoriteExportSourceItems+1)
 	if err != nil {
 		return preview, err
 	}
@@ -353,8 +388,11 @@ func (s *Server) buildFavoriteModpackExportPreview(ctx context.Context, claims s
 	candidates := make([]favoriteExportFileCandidate, 0)
 	for rows.Next() {
 		var itemID, internalID, routeID int64
-		var entityType, publicID, name, status, projectID string
-		if err = rows.Scan(&itemID, &entityType, &internalID, &routeID, &publicID, &name, &status, &projectID); err != nil {
+		if len(preview.Items) >= maxFavoriteExportSourceItems {
+			return preview, errFavoriteExportSourceLimit
+		}
+		var entityType, publicID, name, status, projectID, environment string
+		if err = rows.Scan(&itemID, &entityType, &internalID, &routeID, &publicID, &name, &status, &projectID, &environment); err != nil {
 			return preview, err
 		}
 		item := favoriteModpackExportItem{SourceCollectionItemID: int64Pointer(itemID), SourceProjectRouteID: int64Pointer(routeID), SourceProjectID: publicID, SourceProjectType: entityType, SourceProjectName: name}
@@ -367,13 +405,21 @@ func (s *Server) buildFavoriteModpackExportPreview(ctx context.Context, claims s
 			item.ResultType, item.ReasonCode = "skipped", exportReasonDuplicateProject
 		default:
 			seen[internalID] = struct{}{}
-			candidates = append(candidates, favoriteExportFileCandidate{ItemIndex: len(preview.Items), RouteID: routeID, ProjectID: projectID})
+			candidates = append(candidates, favoriteExportFileCandidate{ItemIndex: len(preview.Items), RouteID: routeID, ProjectID: projectID, Environment: environment})
 		}
 		preview.Items = append(preview.Items, item)
 	}
 	if err = rows.Err(); err != nil {
 		return preview, err
 	}
+	if err = snapshot.Commit(ctx); err != nil {
+		return preview, err
+	}
+	loaderVersion, err := resolveSynchronizedMRPackLoaderVersion(ctx, s.db, request.MinecraftVersion, request.Loader)
+	if err != nil {
+		return preview, fmt.Errorf("loader version: %w", err)
+	}
+	preview.LoaderVersion = loaderVersion
 	preview.CollectionItemCount = len(preview.Items)
 	var providerConfig modImportConfig
 	var providerConfigErr error
@@ -401,7 +447,7 @@ func (s *Server) buildFavoriteModpackExportPreview(ctx context.Context, claims s
 					item.ResultType = "failed"
 				}
 			} else {
-				populateFavoriteExportFile(item, resolution.File, request)
+				populateFavoriteExportFile(item, resolution.File, request, candidate.Environment)
 			}
 		}
 	}
@@ -434,12 +480,25 @@ func appendUniqueString(values []string, value string) []string {
 	return append(values, value)
 }
 
-func populateFavoriteExportFile(item *favoriteModpackExportItem, file providerProjectFile, request favoriteModpackExportRequest) {
+func populateFavoriteExportFile(item *favoriteModpackExportItem, file providerProjectFile, request favoriteModpackExportRequest, environment string) {
 	item.ResultType = "exported"
 	item.ModrinthProjectID, item.ModrinthVersionID = file.ProviderProjectID, file.ProviderVersionID
 	item.SelectedVersionName, item.SelectedFileName = file.VersionName, file.FileName
 	item.MinecraftVersion, item.Loader, item.ReleaseType = request.MinecraftVersion, request.Loader, file.ReleaseChannel
-	item.EnvironmentClient, item.EnvironmentServer = firstNonEmpty(file.ClientEnvironment, "required"), firstNonEmpty(file.ServerEnvironment, "required")
+	item.EnvironmentClient, item.EnvironmentServer = "required", "required"
+	switch environment {
+	case "clientOnly":
+		item.EnvironmentServer = "unsupported"
+	case "serverOnly":
+		item.EnvironmentClient = "unsupported"
+	case "clientOptional":
+		item.EnvironmentClient = "optional"
+	case "serverOptional":
+		item.EnvironmentServer = "optional"
+	case "bothRequired":
+	default:
+		item.EnvironmentClient, item.EnvironmentServer = firstNonEmpty(file.ClientEnvironment, "required"), firstNonEmpty(file.ServerEnvironment, "required")
+	}
 	item.FileSize, item.SHA1, item.SHA512, item.DownloadURL = file.SizeBytes, file.SHA1, file.SHA512, file.DirectURL
 }
 
@@ -480,7 +539,10 @@ func favoriteExportHasPathConflict(items []favoriteModpackExportItem) bool {
 }
 
 func (s *Server) resolveFavoriteModrinthProjectFile(ctx context.Context, projectID, minecraftVersion, loader string, cfg modImportConfig) (providerProjectFile, string, string) {
-	files, err := s.cachedProviderProjectFiles(ctx, "modrinth", projectID, cfg)
+	files, err := s.cachedModrinthExportFiles(ctx, projectID, minecraftVersion, loader, cfg)
+	if errors.Is(err, errProviderResponseTooLarge) || errors.Is(err, errModrinthBulkLimit) {
+		return providerProjectFile{}, "PROJECT_FILE_LIMIT", "Too many matching files. Choose another game version or loader, or use the paginated project files."
+	}
 	if err != nil {
 		return providerProjectFile{}, exportReasonExternalAPIError, "Modrinth API unavailable"
 	}
@@ -503,19 +565,7 @@ func (s *Server) resolveFavoriteModrinthProjectFile(ctx context.Context, project
 	if !loaderMatch {
 		return providerProjectFile{}, exportReasonNoCompatibleLoader, loader
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].Primary != candidates[j].Primary {
-			return candidates[i].Primary
-		}
-		left, right := releaseChannelRank(candidates[i].ReleaseChannel), releaseChannelRank(candidates[j].ReleaseChannel)
-		if left != right {
-			return left < right
-		}
-		if !candidates[i].PublishedAt.Equal(candidates[j].PublishedAt) {
-			return candidates[i].PublishedAt.After(candidates[j].PublishedAt)
-		}
-		return candidates[i].FileName < candidates[j].FileName
-	})
+	sort.SliceStable(candidates, func(i, j int) bool { return favoriteFilePreferred(candidates[i], candidates[j]) })
 	for _, file := range candidates {
 		_, pathErr := portableMRPackFilePathKey("mods/" + file.FileName)
 		if pathErr == nil && file.SHA1 != "" && file.SHA512 != "" && file.SizeBytes > 0 && verifiedModrinthDownloadURL(file.DirectURL, projectID, file.ProviderVersionID) {
@@ -581,6 +631,10 @@ func writeFavoriteExportError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusNotFound, "FAVORITE_COLLECTION_NOT_FOUND", "favorite collection was not found", 0, nil)
 		return
 	}
+	if errors.Is(err, errFavoriteExportSourceLimit) {
+		writeAPIError(w, 422, "MODPACK_EXPORT_SOURCE_LIMIT", "split the collection before exporting", 0, map[string]any{"maxItems": maxFavoriteExportSourceItems})
+		return
+	}
 	if errors.Is(err, errFavoriteExportDependencyLimit) {
 		writeAPIError(w, http.StatusUnprocessableEntity, "MODPACK_EXPORT_DEPENDENCY_LIMIT", "the required dependency graph exceeds the export limit", 0, nil)
 		return
@@ -617,4 +671,18 @@ func writeFavoriteExportPreviewError(w http.ResponseWriter, err error) {
 	default:
 		writeAPIError(w, http.StatusInternalServerError, "MODPACK_EXPORT_PREVIEW_UNAVAILABLE", "failed to read the confirmed export preview", 0, nil)
 	}
+}
+
+func favoriteFilePreferred(a, b providerProjectFile) bool {
+	if a.Primary != b.Primary {
+		return a.Primary
+	}
+	left, right := releaseChannelRank(a.ReleaseChannel), releaseChannelRank(b.ReleaseChannel)
+	if left != right {
+		return left < right
+	}
+	if !a.PublishedAt.Equal(b.PublishedAt) {
+		return a.PublishedAt.After(b.PublishedAt)
+	}
+	return a.FileName < b.FileName
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -282,11 +283,39 @@ func TestAuditResumeCMP007ForeignProjectGalleryRejectedWithoutMixedReferenceWrit
 	auditResumeRequireFacts(t, before, auditResumeModpackFacts(t, f))
 	// The same scanned file is lawful for its actual owner, without admin.
 	draft.SiteID = "owned-gallery-" + f.modCode
+	draft.GalleryImages[0].FileID = "  " + strings.ToUpper(foreign) + "  "
 	pack := decodeTEST022Data[modpackResponse](t, f.require(t, f.otherEditor, http.MethodPost, "/api/v1/modpacks", draft, 201))
 	f.require(t, f.reviewer, http.MethodPatch, "/api/v1/content-revisions/"+pack.SubmissionRevisionID, map[string]string{"status": "approved", "note": "Independent legitimate gallery owner"}, 200)
 	published := decodeTEST022Data[modpackResponse](t, f.require(t, "", http.MethodGet, "/api/v1/modpacks/"+pack.SiteID, nil, 200))
 	if len(published.GalleryImages) != 1 || published.GalleryImages[0].FileID != foreign {
 		t.Fatal("legitimate scanned-file owner publication lost exact image identity")
+	}
+	tx, err := f.db.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(f.ctx)
+	for _, kind := range []string{"mod", "simple"} {
+		if err = validateProjectGalleryTx(f.ctx, tx, kind, 0, f.userIDs[f.otherEditor], published.GalleryImages); !errors.Is(err, errProjectBindingChanged) {
+			t.Fatalf("cross-table gallery reuse (%s): %v", kind, err)
+		}
+	}
+	var parent, revision int64
+	if err = tx.QueryRow(f.ctx, `select modpack_id,published_revision_id from modpack_gallery_images where public_id=$1`, published.GalleryImages[0].PublicID).Scan(&parent, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if err = validateProjectGalleryTx(f.ctx, tx, "modpack", parent, f.userIDs[f.editor], published.GalleryImages); err != nil {
+		t.Fatal(err)
+	}
+	if err = syncProjectGalleryTx(f.ctx, tx, "modpack", parent, revision, f.userIDs[f.editor], published.GalleryImages); err != nil {
+		t.Fatal(err)
+	}
+	var publicID string
+	if err = tx.QueryRow(f.ctx, `select public_id from modpack_gallery_images where modpack_id=$1`, parent).Scan(&publicID); err != nil || publicID != published.GalleryImages[0].PublicID {
+		t.Fatalf("gallery lost identity %s %v", publicID, err)
+	}
+	if err = tx.Rollback(f.ctx); err != nil {
+		t.Fatal(err)
 	}
 	// File ownership is insufficient to move an existing pack's gallery into
 	// another pack, whether the caller supplies only its file or its public

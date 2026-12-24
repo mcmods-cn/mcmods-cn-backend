@@ -3,6 +3,8 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"mcmods-cn-backend/internal/diagnostic"
 	"net/http"
 	"strings"
@@ -57,20 +59,30 @@ type accessLogIngestorOptions struct {
 	WriteTimeout  time.Duration
 }
 
+type accessLogFailure struct {
+	At    time.Time `json:"at"`
+	Class string    `json:"class"`
+}
+
+// Access logging is best effort. Ambiguous writes cannot be retried safely.
 type accessLogMetrics struct {
-	Enqueued        uint64 `json:"enqueued"`
-	SampledOut      uint64 `json:"sampledOut"`
-	PolicyDropped   uint64 `json:"policyDropped"`
-	OverflowDropped uint64 `json:"overflowDropped"`
-	Flushed         uint64 `json:"flushed"`
-	Failed          uint64 `json:"failed"`
-	Batches         uint64 `json:"batches"`
-	WriteFailures   uint64 `json:"writeFailures"`
-	QueueDepth      int    `json:"queueDepth"`
-	Capacity        int    `json:"capacity"`
+	LastFailure     *accessLogFailure `json:"lastFailure,omitempty"`
+	Retries         uint64            `json:"retries"`
+	Enqueued        uint64            `json:"enqueued"`
+	SampledOut      uint64            `json:"sampledOut"`
+	PolicyDropped   uint64            `json:"policyDropped"`
+	OverflowDropped uint64            `json:"overflowDropped"`
+	Flushed         uint64            `json:"flushed"`
+	Failed          uint64            `json:"failed"`
+	Batches         uint64            `json:"batches"`
+	WriteFailures   uint64            `json:"writeFailures"`
+	QueueDepth      int               `json:"queueDepth"`
+	Capacity        int               `json:"capacity"`
 }
 
 type accessLogCounters struct {
+	lastFailure     atomic.Pointer[accessLogFailure]
+	retries         atomic.Uint64
 	enqueued        atomic.Uint64
 	sampledOut      atomic.Uint64
 	policyDropped   atomic.Uint64
@@ -136,6 +148,9 @@ func newDefaultAccessLogIngestor(db *pgxpool.Pool) *accessLogIngestor {
 }
 
 func (ingestor *accessLogIngestor) Capture(method, path string, status int, record accessLogRecord) {
+	ingestor.captureLazy(method, path, status, func() accessLogRecord { return record })
+}
+func (ingestor *accessLogIngestor) captureLazy(method, path string, status int, record func() accessLogRecord) {
 	if ingestor == nil {
 		return
 	}
@@ -150,7 +165,7 @@ func (ingestor *accessLogIngestor) Capture(method, path string, status int, reco
 	case accessLogPolicyDrop:
 		ingestor.metrics.policyDropped.Add(1)
 	default:
-		ingestor.Enqueue(record)
+		ingestor.Enqueue(record())
 	}
 }
 
@@ -184,6 +199,7 @@ func (ingestor *accessLogIngestor) Metrics() accessLogMetrics {
 		return accessLogMetrics{}
 	}
 	return accessLogMetrics{
+		LastFailure: ingestor.metrics.lastFailure.Load(), Retries: ingestor.metrics.retries.Load(),
 		Enqueued: ingestor.metrics.enqueued.Load(), SampledOut: ingestor.metrics.sampledOut.Load(),
 		PolicyDropped: ingestor.metrics.policyDropped.Load(), OverflowDropped: ingestor.metrics.overflowDropped.Load(),
 		Flushed: ingestor.metrics.flushed.Load(), Failed: ingestor.metrics.failed.Load(),
@@ -217,54 +233,60 @@ func (ingestor *accessLogIngestor) run() {
 	ticker := time.NewTicker(ingestor.flushInterval)
 	defer ticker.Stop()
 	batch := make([]accessLogRecord, 0, ingestor.batchSize)
+	var lastErr error
+	flush := func() {
+		if err := ingestor.flush(batch); err != nil {
+			lastErr = err
+		}
+		clear(batch)
+		batch = batch[:0]
+	}
 	for {
 		select {
 		case record := <-ingestor.queue:
 			batch = append(batch, record)
 			if len(batch) >= ingestor.batchSize {
-				ingestor.flush(batch)
-				batch = batch[:0]
+				flush()
 			}
 		case <-ticker.C:
-			ingestor.flush(batch)
-			batch = batch[:0]
+			flush()
 		case <-ingestor.stop:
-			err := ingestor.drain(batch)
-			ingestor.closeErrMu.Lock()
-			ingestor.closeErr = err
-			ingestor.closeErrMu.Unlock()
-			return
-		}
-	}
-}
-
-func (ingestor *accessLogIngestor) drain(batch []accessLogRecord) error {
-	for {
-		select {
-		case record := <-ingestor.queue:
-			batch = append(batch, record)
-			if len(batch) >= ingestor.batchSize {
-				if err := ingestor.flush(batch); err != nil {
-					ingestor.failQueuedRecords()
-					return err
+			before := ingestor.metrics.failed.Load()
+			// Enqueue and Close serialize admission. No sender can arrive after stop.
+			for len(ingestor.queue) > 0 {
+				batch = append(batch, <-ingestor.queue)
+				if len(batch) >= ingestor.batchSize {
+					flush()
 				}
-				batch = batch[:0]
 			}
-		default:
-			return ingestor.flush(batch)
+			flush()
+			if lastErr != nil {
+				total := ingestor.metrics.failed.Load()
+				ingestor.closeErrMu.Lock()
+				ingestor.closeErr = fmt.Errorf("access logs: %d failed (%d during drain): %w", total, total-before, lastErr)
+				ingestor.closeErrMu.Unlock()
+			}
+			return
 		}
 	}
 }
 
-func (ingestor *accessLogIngestor) failQueuedRecords() {
-	for {
-		select {
-		case <-ingestor.queue:
-			ingestor.metrics.failed.Add(1)
-		default:
-			return
+func accessLogFailureClass(err error) (string, bool) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40001", "40P01", "55P03":
+			return "transaction_aborted", true
 		}
+		return "database", false
 	}
+	if pgconn.SafeToRetry(err) {
+		return "not_sent", true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout", false
+	}
+	return "unknown", false
 }
 
 func (ingestor *accessLogIngestor) flush(records []accessLogRecord) error {
@@ -274,10 +296,29 @@ func (ingestor *accessLogIngestor) flush(records []accessLogRecord) error {
 	raw, err := json.Marshal(records)
 	if err == nil {
 		writeCtx, cancel := context.WithTimeout(context.Background(), ingestor.writeTimeout)
-		_, err = ingestor.writer.Exec(writeCtx, accessLogBatchInsertSQL, string(raw))
+		for attempt := 0; ; attempt++ {
+			_, err = ingestor.writer.Exec(writeCtx, accessLogBatchInsertSQL, string(raw))
+			if err == nil {
+				break
+			}
+			_, retry := accessLogFailureClass(err)
+			if !retry || attempt >= 2 || writeCtx.Err() != nil {
+				break
+			}
+			select {
+			case <-writeCtx.Done():
+			case <-time.After(time.Duration(10<<attempt) * time.Millisecond):
+			}
+			if writeCtx.Err() != nil {
+				break
+			}
+			ingestor.metrics.retries.Add(1)
+		}
 		cancel()
 	}
 	if err != nil {
+		class, _ := accessLogFailureClass(err)
+		ingestor.metrics.lastFailure.Store(&accessLogFailure{time.Now().UTC(), class})
 		ingestor.metrics.failed.Add(uint64(len(records)))
 		ingestor.metrics.writeFailures.Add(1)
 		return err

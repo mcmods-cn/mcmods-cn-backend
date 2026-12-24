@@ -12,9 +12,9 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -81,6 +81,9 @@ func (worker *ProjectAutomationWorker) run(ctx context.Context) {
 }
 
 func (worker *ProjectAutomationWorker) tick(ctx context.Context) error {
+	if err := worker.server.aggregateProjectSignatures(ctx); err != nil {
+		log.Printf("aggregate signed downloads: %v", err)
+	}
 	if err := worker.recoverExpiredLeases(ctx); err != nil {
 		return fmt.Errorf("recover expired project automation leases: %w", err)
 	}
@@ -88,7 +91,7 @@ func (worker *ProjectAutomationWorker) tick(ctx context.Context) error {
 		return err
 	}
 	if err := worker.promoteCleanMirrors(ctx); err != nil {
-		return fmt.Errorf("reconcile project mirror scans: %w", err)
+		log.Printf("reconcile project mirror scans: %v", err)
 	}
 	for index := 0; index < 4 && lifecycle.CanClaim(ctx); index++ {
 		processed, err := worker.processOne(ctx)
@@ -116,7 +119,7 @@ func (worker *ProjectAutomationWorker) scheduleDue(ctx context.Context) error {
 		return nil
 	}
 	rows, err := tx.Query(ctx, `select id from project_auto_update_settings setting
-		where setting.enabled and setting.next_run_at<=now() and setting.source_type is not null
+		where setting.enabled and setting.next_run_at<=now() and exists(select from project_external_sources b where b.project_route_id=setting.project_route_id and b.source_type=setting.source_type)
 		and not exists(select 1 from project_auto_update_runs run where run.setting_id=setting.id and run.status in ('pending','running'))
 		order by setting.next_run_at,setting.id for update skip locked limit 50`)
 	if err != nil {
@@ -137,7 +140,7 @@ func (worker *ProjectAutomationWorker) scheduleDue(ctx context.Context) error {
 	}
 	rows.Close()
 	for _, id := range ids {
-		if _, err = tx.Exec(ctx, `insert into project_auto_update_runs(setting_id) values($1) on conflict do nothing`, id); err != nil {
+		if _, err = tx.Exec(ctx, `insert into project_auto_update_runs(setting_id,trigger_kind) values($1,'scheduled') on conflict do nothing`, id); err != nil {
 			return fmt.Errorf("schedule project automation setting %d: %w", id, err)
 		}
 	}
@@ -148,6 +151,11 @@ func (worker *ProjectAutomationWorker) scheduleDue(ctx context.Context) error {
 }
 
 type projectAutomationJob struct {
+	Manifest        modrinthProjectFileManifest
+	SourceURL       string
+	GameVersions    []string
+	Checkpoint      automationCheckpoint
+	Next            *automationCheckpoint
 	RunID           int64
 	LeaseOwner      string
 	SettingID       int64
@@ -173,20 +181,23 @@ func (worker *ProjectAutomationWorker) processOne(ctx context.Context) (bool, er
 	}
 	defer tx.Rollback(ctx)
 	var job projectAutomationJob
+	if err = cancelStaleAutomationRuns(ctx, tx, 0); err != nil {
+		return false, err
+	}
 	err = tx.QueryRow(ctx, `select run.id,setting.id,route.id,route.internal_id,route.entity_type,route.public_id,
 		setting.update_kind,setting.source_type,source.external_project_id,setting.interval_code,setting.updated_at,
-		setting.license_override,setting.license_override_reason,setting.license_override_source
+		setting.license_override,setting.license_override_reason,setting.license_override_source,source.external_project_url,source.game_versions,run.checkpoint
 		from project_auto_update_runs run
 		join project_auto_update_settings setting on setting.id=run.setting_id
 		join public_routes route on route.id=setting.project_route_id
 		join project_external_sources source on source.project_route_id=setting.project_route_id and source.source_type=setting.source_type
-		where run.status='pending' and run.next_attempt_at<=now()
-		order by run.created_at,run.id for update of run skip locked limit 1`).Scan(
+		where run.status='pending' and run.next_attempt_at<=now() and run.source_id=source.id and run.binding_generation=source.binding_generation and run.execution_generation=setting.execution_generation and (run.trigger_kind='manual' or setting.enabled)
+		order by run.next_attempt_at,run.id for update of run skip locked limit 1`).Scan(
 		&job.RunID, &job.SettingID, &job.RouteID, &job.InternalID, &job.ProjectType, &job.ProjectPublicID,
 		&job.Kind, &job.SourceType, &job.ExternalID, &job.Interval, &job.ConfiguredAt,
-		&job.LicenseOverride, &job.OverrideReason, &job.OverrideSource)
+		&job.LicenseOverride, &job.OverrideReason, &job.OverrideSource, &job.SourceURL, &job.GameVersions, &job.Checkpoint)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return false, tx.Commit(ctx)
 	}
 	if err != nil {
 		return false, err
@@ -210,9 +221,14 @@ func (worker *ProjectAutomationWorker) processOne(ctx context.Context) (bool, er
 	}
 
 	workCtx, stopHeartbeat := worker.startLeaseHeartbeat(ctx, job, projectAutomationLease)
+	job.Next = &automationCheckpoint{}
 	result, code, runErr := worker.execute(workCtx, job)
 	if leaseErr := stopHeartbeat(); leaseErr != nil {
 		return true, leaseErr
+	}
+	result = accumulateAutomationResult(job.Checkpoint.Summary, result)
+	if runErr == nil && job.Next.more() {
+		job.Next.Summary = result
 	}
 	raw, _ := json.Marshal(result)
 	if runErr != nil {
@@ -226,7 +242,14 @@ func (worker *ProjectAutomationWorker) processOne(ctx context.Context) (bool, er
 	if err = lockProjectAutomationRunTx(ctx, tx, job); err != nil {
 		return true, err
 	}
-	if _, err = tx.Exec(ctx, `update project_auto_update_runs set status='completed',result=$2::jsonb,last_error_code='',last_error='',
+	if job.Next.more() {
+		if _, err = tx.Exec(ctx, `update project_auto_update_runs set status='pending',result=$2,checkpoint=$3,completed_batches=completed_batches+1,
+            lease_owner='',lease_expires_at=null,attempts=0,next_attempt_at=clock_timestamp(),last_error_code='',last_error='' where id=$1`, job.RunID, raw, job.Next); err != nil {
+			return true, err
+		}
+		return true, tx.Commit(ctx)
+	}
+	if _, err = tx.Exec(ctx, `update project_auto_update_runs set status='completed',completed_batches=completed_batches+1,result=$2::jsonb,last_error_code='',last_error='',
 		lease_owner='',lease_expires_at=null,finished_at=now() where id=$1`, job.RunID, raw); err != nil {
 		return true, err
 	}
@@ -253,7 +276,7 @@ func (worker *ProjectAutomationWorker) fail(ctx context.Context, job projectAuto
 	if err = tx.QueryRow(ctx, `select attempts from project_auto_update_runs where id=$1 for update`, job.RunID).Scan(&attempts); err != nil {
 		return err
 	}
-	terminal := attempts >= 5 || code == "license_denied" || code == "unsupported_source" || code == "source_binding_invalid"
+	terminal := attempts >= 5 || code == "license_denied" || code == "unsupported_source" || code == automationInvalidSource || code == "github_versions_required"
 	status := "pending"
 	if terminal {
 		status = "dead_letter"
@@ -269,6 +292,8 @@ func (worker *ProjectAutomationWorker) fail(ctx context.Context, job projectAuto
 	return tx.Commit(ctx)
 }
 
+const automationInvalidSource = "source_binding_invalid"
+
 func (worker *ProjectAutomationWorker) execute(ctx context.Context, job projectAutomationJob) (map[string]any, string, error) {
 	if _, err := authorizeAutomationProject(ctx, worker.server.db, job.ActorID, job.ProjectPublicID, false, true); err != nil {
 		return nil, "automation_permission_denied", err
@@ -281,6 +306,9 @@ func (worker *ProjectAutomationWorker) execute(ctx context.Context, job projectA
 		return nil, "credentials_invalid", err
 	}
 	if job.Kind == "site_downloads" {
+		if job.SourceType == "github" && len(job.GameVersions) == 0 {
+			return nil, "github_versions_required", errors.New("configure verified gameVersions before mirroring GitHub assets")
+		}
 		if _, err = requireProjectRedistribution(ctx, worker.server.db, job); err != nil {
 			if errors.Is(err, errRedistributionNotAllowed) {
 				return nil, "license_denied", err
@@ -289,9 +317,9 @@ func (worker *ProjectAutomationWorker) execute(ctx context.Context, job projectA
 		}
 	}
 	if job.SourceType == "modrinth" {
-		id, verifyErr := verifiedModrinthAutomationID(ctx, cfg, job.ProjectType, job.ExternalID)
+		id, verifyErr := verifyModrinthBinding(ctx, cfg, job.ProjectType, job.ExternalID, &job.Manifest)
 		if errors.Is(verifyErr, errInvalidAutomationSource) || verifyErr == nil && id != job.ExternalID {
-			return nil, "invalid_source", errInvalidAutomationSource
+			return nil, automationInvalidSource, errInvalidAutomationSource
 		}
 		if verifyErr != nil {
 			return nil, providerFailureCode(verifyErr), verifyErr
@@ -322,6 +350,17 @@ func (worker *ProjectAutomationWorker) execute(ctx context.Context, job projectA
 		releases, loadErr := worker.loadReleases(ctx, job, cfg)
 		if loadErr != nil {
 			return nil, providerFailureCode(loadErr), loadErr
+		}
+		if len(releases) > 0 && (job.Next == nil || !job.Next.more()) {
+			issues := make(map[string]string)
+			for _, release := range releases {
+				if release.Issue != "" {
+					issues[release.ID] = release.Issue
+				}
+			}
+			if len(issues) == len(releases) {
+				return map[string]any{"partial": true, "releaseIssues": issues}, "external_service_unavailable", errors.New("no releases available for this page")
+			}
 		}
 		result, updateErr := worker.syncChangelogs(ctx, job, releases)
 		if errors.Is(updateErr, errProjectAutomationParentUnavailable) {
@@ -375,6 +414,9 @@ func (worker *ProjectAutomationWorker) withMaintenanceResult(ctx context.Context
 }
 
 func providerFailureCode(err error) string {
+	if errors.Is(err, errInvalidAutomationSource) || errors.Is(err, errProviderSourceNotPublic) {
+		return automationInvalidSource
+	}
 	message := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(message, "http 401") || strings.Contains(message, "http 403"):
@@ -391,9 +433,19 @@ func providerFailureCode(err error) string {
 func (worker *ProjectAutomationWorker) loadProviderFiles(ctx context.Context, job projectAutomationJob, cfg modImportConfig) ([]providerProjectFile, error) {
 	switch job.SourceType {
 	case "modrinth":
-		return loadModrinthProjectFiles(ctx, job.ExternalID, cfg)
+		versions, err := worker.loadModrinthBatch(ctx, job, cfg)
+		if err != nil {
+			return nil, err
+		}
+		var files []providerProjectFile
+		for _, v := range versions {
+			if publicModrinthVersionStatus(v.Status) {
+				files = append(files, modrinthVersionProjectFiles(v, job.ExternalID, job.ProjectType)...)
+			}
+		}
+		return files, nil
 	case "curseforge":
-		return loadCurseForgeProjectFiles(ctx, job.ExternalID, cfg)
+		return forgeFileBatch(ctx, job, cfg)
 	case "github":
 		releases, err := worker.loadGitHubReleases(ctx, job.ExternalID, cfg)
 		if err != nil {
@@ -401,9 +453,18 @@ func (worker *ProjectAutomationWorker) loadProviderFiles(ctx context.Context, jo
 		}
 		files := make([]providerProjectFile, 0)
 		for _, release := range releases {
-			files = append(files, release.Files...)
+			for _, asset := range release.Files {
+				asset.GameVersions = job.GameVersions
+				asset.ProviderProjectID = job.ExternalID
+				files = append(files, asset)
+			}
 		}
-		return files, nil
+		offset := min(job.Checkpoint.Offset, len(files))
+		end := min(offset+projectAutomationMaxFilesPerRun, len(files))
+		if end < len(files) && job.Next != nil {
+			job.Next.Offset = end
+		}
+		return files[offset:end], nil
 	default:
 		return nil, errors.New("unsupported provider")
 	}
@@ -422,6 +483,9 @@ func (worker *ProjectAutomationWorker) mergeCompatibility(ctx context.Context, j
 	for _, loader := range catalog.Loaders {
 		loaders[strings.ToLower(loader.Code)] = true
 	}
+	if job.ProjectType != "mod" {
+		loaders = simpleProjectLoaders[job.ProjectType]
+	}
 	recognizedVersions, recognizedLoaders := map[string]bool{}, map[string]bool{}
 	unmappedVersions, unmappedLoaders := map[string]bool{}, map[string]bool{}
 	pairs := map[string][2]string{}
@@ -433,7 +497,7 @@ func (worker *ProjectAutomationWorker) mergeCompatibility(ctx context.Context, j
 				unmappedVersions[version] = true
 			}
 		}
-		for _, loader := range normalizeLoaders(file.Loaders) {
+		for _, loader := range projectLoaders(job.ProjectType, file.Loaders) {
 			loader = strings.ToLower(loader)
 			if loaders[loader] {
 				recognizedLoaders[loader] = true
@@ -445,7 +509,7 @@ func (worker *ProjectAutomationWorker) mergeCompatibility(ctx context.Context, j
 			if !versions[version] {
 				continue
 			}
-			for _, loader := range normalizeLoaders(file.Loaders) {
+			for _, loader := range projectLoaders(job.ProjectType, file.Loaders) {
 				loader = strings.ToLower(loader)
 				if loaders[loader] {
 					pairs[loader+"\x00"+version] = [2]string{loader, version}
@@ -506,13 +570,21 @@ func (worker *ProjectAutomationWorker) mergeCompatibility(ctx context.Context, j
 			return nil, err
 		}
 	}
+	if added > 0 {
+		if target.publishedRevisionID == nil {
+			return nil, errProjectAutomationParentUnavailable
+		}
+		if err = publishAutomatedCompatibility(ctx, tx, job, target.publishedRevisionID); err != nil {
+			return nil, err
+		}
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"relationsAdded": added, "versionsSeen": mapKeys(recognizedVersions), "loadersSeen": mapKeys(recognizedLoaders),
 		"unmappedVersions": mapKeys(unmappedVersions), "unmappedLoaders": mapKeys(unmappedLoaders)}
 	if len(unmappedVersions) > 0 || len(unmappedLoaders) > 0 {
-		return result, errors.New("provider returned compatibility values missing from the site registry")
+		result["partial"] = true
 	}
 	return result, nil
 }
@@ -529,6 +601,7 @@ func mapKeys(values map[string]bool) []string {
 }
 
 type projectAutomationRelease struct {
+	Issue        string
 	ID           string
 	Version      string
 	Body         string
@@ -542,15 +615,8 @@ type projectAutomationRelease struct {
 func (worker *ProjectAutomationWorker) loadReleases(ctx context.Context, job projectAutomationJob, cfg modImportConfig) ([]projectAutomationRelease, error) {
 	switch job.SourceType {
 	case "modrinth":
-		client, err := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.Modrinth.BaseURL)
+		raw, err := worker.loadModrinthBatch(ctx, job, cfg)
 		if err != nil {
-			return nil, err
-		}
-		var raw []struct {
-			modrinthProjectVersion
-			Changelog string `json:"changelog"`
-		}
-		if err = getProviderJSON(ctx, client, cfg.Modrinth.BaseURL+"/project/"+url.PathEscape(job.ExternalID)+"/version", publicProviderHeaders(cfg.UserAgent), &raw); err != nil {
 			return nil, err
 		}
 		result := make([]projectAutomationRelease, 0, len(raw))
@@ -560,7 +626,7 @@ func (worker *ProjectAutomationWorker) loadReleases(ctx context.Context, job pro
 			}
 			published, _ := time.Parse(time.RFC3339, item.DatePublished)
 			release := projectAutomationRelease{ID: item.ID, Version: firstNonEmpty(item.VersionNumber, item.Name, item.ID), Body: item.Changelog,
-				PublishedAt: published, GameVersions: item.GameVersions, Loaders: normalizeLoaders(item.Loaders), URL: "https://modrinth.com/project/" + job.ExternalID + "/version/" + item.ID}
+				PublishedAt: published, GameVersions: item.GameVersions, Loaders: projectLoaders(job.ProjectType, item.Loaders), URL: "https://modrinth.com/project/" + job.ExternalID + "/version/" + item.ID}
 			for _, file := range item.Files {
 				release.Files = append(release.Files, providerProjectFile{ID: item.ID + ":" + file.FileName, Source: "modrinth", DisplayName: item.Name,
 					FileName: file.FileName, VersionName: release.Version, ReleaseChannel: normalizeReleaseChannel(item.VersionType), GameVersions: item.GameVersions,
@@ -570,34 +636,11 @@ func (worker *ProjectAutomationWorker) loadReleases(ctx context.Context, job pro
 		}
 		return result, nil
 	case "curseforge":
-		files, err := loadCurseForgeProjectFiles(ctx, job.ExternalID, cfg)
+		files, err := forgeFileBatch(ctx, job, cfg)
 		if err != nil {
 			return nil, err
 		}
-		client, err := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.CurseForge.BaseURL)
-		if err != nil {
-			return nil, err
-		}
-		headers := providerCredentialHeaders(cfg.UserAgent, "curseforge", cfg.CurseForge.BaseURL, "", cfg.CurseForge.APIKey)
-		result := make([]projectAutomationRelease, 0, min(len(files), 100))
-		for _, file := range files {
-			if len(result) >= 100 {
-				break
-			}
-			var response struct {
-				Data *string `json:"data"`
-			}
-			if err := getProviderJSON(ctx, client, cfg.CurseForge.BaseURL+"/mods/"+url.PathEscape(job.ExternalID)+"/files/"+url.PathEscape(file.ID)+"/changelog", headers, &response); err != nil {
-				return nil, fmt.Errorf("read CurseForge file changelog: %w", err)
-			}
-			if response.Data == nil {
-				return nil, errors.New("CurseForge file changelog response omitted its text")
-			}
-			result = append(result, projectAutomationRelease{ID: file.ID, Version: firstNonEmpty(file.VersionName, file.DisplayName, file.ID), Body: *response.Data,
-				PublishedAt: file.PublishedAt, GameVersions: file.GameVersions, Loaders: file.Loaders,
-				URL: "https://www.curseforge.com/minecraft/mc-mods/" + job.ExternalID + "/files/" + file.ID, Files: []providerProjectFile{file}})
-		}
-		return result, nil
+		return worker.forgeReleases(ctx, job, cfg, files)
 	case "github":
 		return worker.loadGitHubReleases(ctx, job.ExternalID, cfg)
 	default:
@@ -620,14 +663,14 @@ func (worker *ProjectAutomationWorker) loadGitHubReleases(ctx context.Context, r
 		return nil, err
 	}
 	var raw []struct {
-		ID          int64     `json:"id"`
-		TagName     string    `json:"tag_name"`
-		Name        string    `json:"name"`
-		Body        string    `json:"body"`
-		HTMLURL     string    `json:"html_url"`
-		PublishedAt time.Time `json:"published_at"`
-		Prerelease  bool      `json:"prerelease"`
-		Draft       *bool     `json:"draft"`
+		ID          int64  `json:"id"`
+		TagName     string `json:"tag_name"`
+		Name        string `json:"name"`
+		Body        string `json:"body"`
+		HTMLURL     string `json:"html_url"`
+		PublishedAt string `json:"published_at"`
+		Prerelease  bool   `json:"prerelease"`
+		Draft       *bool  `json:"draft"`
 		Assets      []struct {
 			ID                 int64  `json:"id"`
 			Name               string `json:"name"`
@@ -645,15 +688,16 @@ func (worker *ProjectAutomationWorker) loadGitHubReleases(ctx context.Context, r
 		if item.Draft == nil || *item.Draft {
 			continue
 		}
+		published, _ := time.Parse(time.RFC3339, item.PublishedAt)
 		release := projectAutomationRelease{ID: fmt.Sprint(item.ID), Version: firstNonEmpty(item.TagName, item.Name, fmt.Sprint(item.ID)), Body: item.Body,
-			PublishedAt: item.PublishedAt, URL: item.HTMLURL}
+			PublishedAt: published, URL: item.HTMLURL}
 		channel := "release"
 		if item.Prerelease {
 			channel = "beta"
 		}
 		for _, asset := range item.Assets {
 			release.Files = append(release.Files, providerProjectFile{ID: fmt.Sprint(asset.ID), Source: "github", DisplayName: firstNonEmpty(item.Name, item.TagName),
-				FileName: asset.Name, VersionName: release.Version, ReleaseChannel: channel, PublishedAt: item.PublishedAt, SizeBytes: asset.Size,
+				FileName: asset.Name, VersionName: release.Version, ReleaseChannel: channel, PublishedAt: published, SizeBytes: asset.Size,
 				DownloadCount: asset.DownloadCount, DirectURL: asset.BrowserDownloadURL})
 		}
 		result = append(result, release)
@@ -668,8 +712,9 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 		return nil, fmt.Errorf("load Minecraft version configuration for changelog synchronization: %w", err)
 	}
 	var currentVersions []string
+	issues := map[string]string{}
 	for _, release := range releases {
-		if len(release.GameVersions) == 0 {
+		if release.Issue == "" && len(release.GameVersions) == 0 {
 			currentVersions, err = worker.currentProjectVersions(ctx, job)
 			if err != nil {
 				return nil, fmt.Errorf("load project versions for changelog synchronization: %w", err)
@@ -678,6 +723,10 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 		}
 	}
 	for _, release := range releases {
+		if release.Issue != "" {
+			issues[release.ID] = release.Issue
+			continue
+		}
 		release.PublishedAt = release.PublishedAt.UTC()
 		release.Version = strings.TrimSpace(release.Version)
 		release.URL = strings.TrimSpace(release.URL)
@@ -689,12 +738,21 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 		resolvedVersions, unmappedVersions, resolveErr := classifyMinecraftVersionCodes(catalog, candidateVersions, 100)
 		if resolveErr != nil || len(resolvedVersions) == 0 {
 			skippedUnknownVersions++
+			issues[release.ID] = "no recognized Minecraft version"
 			continue
 		}
 		release.GameVersions = resolvedVersions
 		body := strings.TrimSpace(release.Body)
 		if body == "" {
 			body = "[View the external release](" + release.URL + ")"
+		}
+		candidate := projectChangelogSnapshot{EventAt: release.PublishedAt, MinecraftVersions: release.GameVersions, ProjectVersion: release.Version, DefaultLocale: "en-US", Localizations: []projectChangelogLocalization{{Locale: "en-US", BodyMarkdown: body}}}
+		if err := normalizeProjectChangelogSnapshot(&candidate); err != nil || strings.ContainsRune(body, 0) || strings.ContainsRune(release.Version, 0) {
+			issues[release.ID] = "invalid date, version or changelog text"
+			if err != nil {
+				issues[release.ID] = err.Error()
+			}
+			continue
 		}
 		releaseMetadata := map[string]any{"minecraftVersions": release.GameVersions, "loaders": release.Loaders,
 			"rawMinecraftVersions": rawMinecraftVersions, "unmappedMinecraftVersions": unmappedVersions}
@@ -829,7 +887,7 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 		}
 	}
 	return map[string]any{"created": created, "updated": updated, "unchanged": unchanged, "manualOverrideConflicts": manualConflicts,
-		"skippedUnknownMinecraftVersions": skippedUnknownVersions}, nil
+		"partial": len(issues) > 0 || skippedUnknownVersions > 0, "releaseIssues": issues, "skippedUnknownMinecraftVersions": skippedUnknownVersions}, nil
 }
 
 func changelogReleaseHash(release projectAutomationRelease, body string, metadata map[string]any) string {
@@ -903,6 +961,38 @@ func requireProjectRedistribution(ctx context.Context, query databaseQuery, job 
 	return license, nil
 }
 
+type mirrorState struct {
+	id, size                 int64
+	status, fileStatus, scan string
+	metadata                 []byte
+	held, withdrawn          bool
+}
+
+func (worker *ProjectAutomationWorker) mirrorStates(ctx context.Context, job projectAutomationJob, files []providerProjectFile) (map[string]mirrorState, error) {
+	ids := make([]string, len(files))
+	for i, file := range files {
+		ids[i] = file.ID
+	}
+	rows, err := worker.server.db.Query(ctx, `select mirror.external_file_id,mirror.id,mirror.byte_size,mirror.status,mirror.metadata,mirror.metadata ? 'publicationHold',mirror.metadata ? 'withdrawn',
+ coalesce(file.status,''),coalesce(file.scan_status,'')
+ from mirrored_project_files mirror left join oss_files file on file.id=mirror.oss_file_id
+ where mirror.project_route_id=$1 and mirror.source_type=$2 and mirror.external_file_id=any($3::text[])`, job.RouteID, job.SourceType, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	states := make(map[string]mirrorState, len(files))
+	for rows.Next() {
+		var id string
+		var state mirrorState
+		if err = rows.Scan(&id, &state.id, &state.size, &state.status, &state.metadata, &state.held, &state.withdrawn, &state.fileStatus, &state.scan); err != nil {
+			return nil, err
+		}
+		states[id] = state
+	}
+	return states, rows.Err()
+}
+
 func (worker *ProjectAutomationWorker) mirrorFiles(ctx context.Context, job projectAutomationJob, cfg modImportConfig, files []providerProjectFile) (map[string]any, error) {
 	client, ossCfg, err := worker.server.ossClient(ctx)
 	if err != nil {
@@ -918,24 +1008,40 @@ func (worker *ProjectAutomationWorker) mirrorFiles(ctx context.Context, job proj
 			"needsReview":   review,
 		}
 	}
+	// A content digest may be listed under several versions on the same page.
+	// Process a provider file just once, including the initial unregistered case.
+	seen := make(map[string]bool, len(files))
+	files = slices.DeleteFunc(slices.Clone(files), func(f providerProjectFile) bool {
+		if seen[f.ID] {
+			return true
+		}
+		seen[f.ID] = true
+		return false
+	})
+	states, err := worker.mirrorStates(ctx, job, files)
+	if err != nil {
+		return result(), fmt.Errorf("load mirror state: %w", err)
+	}
 	for _, file := range files {
 		if queued >= projectAutomationMaxFilesPerRun {
+			// Revisit this bounded batch. Existing file IDs are skipped on
+			// the next pass, so a multi-file version cannot lose its tail.
+			if job.Next != nil {
+				*job.Next = job.Checkpoint
+				job.Next.Revisit = true
+			}
 			break
 		}
 		if file.SizeBytes <= 0 || file.SizeBytes > projectAutomationMaxFileBytes || !validProviderDownloadURL(file.DirectURL) || !projectFileExtensionAllowed(job.ProjectType, strings.ToLower(filepath.Ext(file.FileName))) {
 			review++
 			continue
 		}
-		var mirrorID, currentSize int64
-		var currentStatus, currentFileStatus, currentScanStatus string
-		var heldForPublication bool
-		var currentMetadata []byte
-		err = worker.server.db.QueryRow(ctx, `select mirror.id,mirror.byte_size,mirror.status,mirror.metadata,mirror.metadata ? 'publicationHold',
-			coalesce(file.status,''),coalesce(file.scan_status,'')
-			from mirrored_project_files mirror left join oss_files file on file.id=mirror.oss_file_id
-			where mirror.project_route_id=$1 and mirror.source_type=$2 and mirror.external_file_id=$3`, job.RouteID, job.SourceType, file.ID).
-			Scan(&mirrorID, &currentSize, &currentStatus, &currentMetadata, &heldForPublication, &currentFileStatus, &currentScanStatus)
-		if err == nil {
+		if state, ok := states[file.ID]; ok {
+			mirrorID, currentSize, currentStatus, currentMetadata, heldForPublication, currentFileStatus, currentScanStatus := state.id, state.size, state.status, state.metadata, state.held, state.fileStatus, state.scan
+			if state.withdrawn {
+				review++
+				continue
+			}
 			existing++
 			var previous providerProjectFile
 			if decodeErr := json.Unmarshal(currentMetadata, &previous); decodeErr != nil {
@@ -949,7 +1055,7 @@ func (worker *ProjectAutomationWorker) mirrorFiles(ctx context.Context, job proj
 			previousSignature, incomingSignature := providerFileHashSignature(previous), providerFileHashSignature(file)
 			if currentSize != file.SizeBytes || previousSignature != "" && incomingSignature != "" && previousSignature != incomingSignature {
 				if _, updateErr := worker.mutateProjectAutomationRun(ctx, job, `update mirrored_project_files set status='source_changed'
-					where id=$1`, mirrorID); updateErr != nil {
+					where id=$1 and metadata=$2::jsonb and not(metadata ? 'withdrawn')`, mirrorID, currentMetadata); updateErr != nil {
 					return result(), fmt.Errorf("mark changed project mirror source: %w", updateErr)
 				}
 				review++
@@ -960,16 +1066,18 @@ func (worker *ProjectAutomationWorker) mirrorFiles(ctx context.Context, job proj
 				scanFailures++
 				review++
 			case "review":
-				if !heldForPublication || previous.ProviderProjectID != job.ExternalID {
+				corrected := job.SourceType == "github" && len(job.GameVersions) > 0 && len(previous.GameVersions) == 0
+				if (!heldForPublication && !corrected) || previous.ProviderProjectID != job.ExternalID {
 					review++
 					continue
 				}
 				// Only a clean mirror held by a publication policy can be reconsidered.
 				// Other review reasons (metadata and Minecraft versions) remain manual.
 				tag, updateErr := worker.mutateProjectAutomationRun(ctx, job, `update mirrored_project_files
-					set status='scanning', metadata=metadata-'publicationHold'
-					where id=$1 and status='review' and metadata ? 'publicationHold'
-					and metadata->>'providerProjectId'=$2`, mirrorID, job.ExternalID)
+					set status='scanning', promote_after=now(), promote_attempts=0,promote_error='',
+            metadata=case when $3 then jsonb_set(metadata-'publicationHold','{gameVersions}',to_jsonb($4::text[])) else metadata-'publicationHold' end
+            where id=$1 and status='review' and (metadata ? 'publicationHold' or $3)
+            and metadata->>'providerProjectId'=$2 and not(metadata ? 'withdrawn') and metadata=$5::jsonb`, mirrorID, job.ExternalID, corrected, job.GameVersions, currentMetadata)
 				if updateErr != nil {
 					return result(), fmt.Errorf("resume project mirror publication: %w", updateErr)
 				}
@@ -982,17 +1090,10 @@ func (worker *ProjectAutomationWorker) mirrorFiles(ctx context.Context, job proj
 				review++
 			case "scanning", "ready":
 				if currentScanStatus == "rejected" || currentFileStatus == "deleted" || currentFileStatus == "" {
-					if _, updateErr := worker.mutateProjectAutomationRun(ctx, job, `update mirrored_project_files set status='failed'
-							where id=$1 and status in ('scanning','ready')`, mirrorID); updateErr != nil {
-						return result(), fmt.Errorf("mark rejected project mirror scan: %w", updateErr)
-					}
+					// Only the locked reconciler persists scan transitions.
 					scanFailures++
 					review++
 				} else if currentScanStatus == "pending" {
-					if _, updateErr := worker.mutateProjectAutomationRun(ctx, job, `update mirrored_project_files set status='scanning'
-							where id=$1 and status='ready'`, mirrorID); updateErr != nil {
-						return result(), fmt.Errorf("mark project mirror rescan pending: %w", updateErr)
-					}
 					awaitingScan++
 				} else if currentStatus == "scanning" {
 					awaitingScan++
@@ -1000,17 +1101,16 @@ func (worker *ProjectAutomationWorker) mirrorFiles(ctx context.Context, job proj
 			}
 			continue
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return result(), fmt.Errorf("check existing project mirror: %w", err)
-		}
 		objectKey := buildOSSObjectKeyForFile(ossCfg.Prefix, "project/download/automated/"+job.ProjectPublicID, file.FileName)
-		size, digest, downloadErr := worker.uploadProviderFile(ctx, client, ossCfg, objectKey, file, cfg)
+		size, digest, downloadErr := worker.uploadProviderFile(ctx, job, client, ossCfg, objectKey, file, cfg)
 		if downloadErr != nil {
 			return result(), downloadErr
 		}
-		if err = worker.registerDownloadedProjectMirror(ctx, job, ossCfg, file, objectKey, size, digest); err != nil {
-			// The registration may still commit. Only its precommitted expiry owns deletion.
-			return result(), err
+		if size > 0 {
+			if err = worker.registerDownloadedProjectMirror(ctx, job, ossCfg, file, objectKey, size, digest); err != nil {
+				// The registration may still commit. Only its precommitted expiry owns deletion.
+				return result(), err
+			}
 		}
 		queued++
 	}
@@ -1022,13 +1122,21 @@ func (worker *ProjectAutomationWorker) mirrorFiles(ctx context.Context, job proj
 
 // Verify current project authority after the external download. The run fence
 // holds the setting and bound source, including any written redistribution grant.
+var errNoReusableMirror = errors.New("no matching verified project bytes")
+
 func (worker *ProjectAutomationWorker) registerDownloadedProjectMirror(ctx context.Context, job projectAutomationJob, cfg ossConfigPayload, file providerProjectFile, objectKey string, size int64, digest string) error {
 	tx, err := worker.server.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
+	return registerProjectMirrorTx(ctx, tx, job, cfg, file, objectKey, size, digest)
+}
+
+// The mirror capacity slot pins a connection. Use that same connection for
+// the pre-upload check so saturated pools cannot deadlock waiting on themselves.
+func registerProjectMirrorTx(ctx context.Context, tx pgx.Tx, job projectAutomationJob, cfg ossConfigPayload, file providerProjectFile, objectKey string, size int64, digest string) error {
 	defer tx.Rollback(ctx)
-	if err = lockProjectAutomationRunTx(ctx, tx, job); err != nil {
+	if err := lockProjectAutomationRunTx(ctx, tx, job); err != nil {
 		return err
 	}
 	approved, err := projectFileTargetIsApprovedTx(ctx, tx, job.ProjectType, job.InternalID)
@@ -1055,19 +1163,39 @@ func (worker *ProjectAutomationWorker) registerDownloadedProjectMirror(ctx conte
 		return err
 	}
 	var ossFileID int64
-	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-        content_type,size_bytes,source_size_bytes,sha256,status,scan_status) values($1,$2,$3,$4,$5,'project_auto_update',$6,$6,
-        'application/octet-stream',$7,$7,$8,'active','pending') returning id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), file.FileName, size, digest).Scan(&ossFileID)
-	if err != nil {
-		return err
+	policy, _ := json.Marshal([]any{job.ExternalID, license, job.LicenseOverride, job.OverrideReason, job.OverrideSource})
+	boundary := fmt.Sprintf("%x", sha256.Sum256(policy))
+	if objectKey == "" {
+		err = tx.QueryRow(ctx, `select f.id from mirrored_project_files m join oss_files f on f.id=m.oss_file_id
+       where m.project_route_id=$1 and m.source_type=$2 and m.file_sha256=$3 and m.byte_size=$4 and m.license_spdx_id=$5
+       and m.license_boundary=$6 and m.status in ('scanning','ready') and not(m.metadata ? 'withdrawn')
+       and f.status='active' and f.scan_status in ('pending','clean','trusted_generated') and f.source='project_auto_update'
+       and f.sha256=$3 and f.size_bytes=$4 and f.bucket=$7 and f.api_endpoint=$8 and f.region=$9 and f.use_cname=$10
+       order by f.id limit 1 for share of f,m`, job.RouteID, job.SourceType, digest, size, license, boundary, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&ossFileID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errNoReusableMirror
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
+        content_type,size_bytes,source_size_bytes,sha256,status,scan_status,api_endpoint,use_cname) values($1,$2,$3,$4,$5,'project_auto_update',$6,$6,
+        'application/octet-stream',$7,$7,$8,'active','pending',$9,$10) returning id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), file.FileName, size, digest, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&ossFileID)
+		if err != nil {
+			return err
+		}
 	}
 	_, err = tx.Exec(ctx, `insert into mirrored_project_files(project_route_id,source_type,external_file_id,file_sha256,byte_size,oss_file_id,
-        license_spdx_id,status,metadata) values($1,$2,$3,$4,$5,$6,$7,'scanning',$8::jsonb)`, job.RouteID, job.SourceType, file.ID, digest, size, ossFileID, license, metadata)
+        license_spdx_id,status,metadata,license_boundary) values($1,$2,$3,$4,$5,$6,$7,'scanning',$8::jsonb,$9)`, job.RouteID, job.SourceType, file.ID, digest, size, ossFileID, license, metadata, boundary)
 	if err != nil {
 		return err
 	}
 	// A claimed or previously attempted deletion can still reach the provider.
 	// Register only while this exact transfer's unclaimed receipt can be canceled.
+	if objectKey == "" {
+		return tx.Commit(ctx)
+	}
 	tag, err := tx.Exec(ctx, `delete from oss_object_deletion_outbox
 		where bucket=$1 and endpoint=$2 and object_key=$3 and oss_file_id is null and reason=$4
 		  and status='pending' and attempts=0 and replay_count=0`, cfg.Bucket, cfg.Endpoint, objectKey, projectMirrorUploadExpiryReason)
@@ -1113,7 +1241,7 @@ func (file *spooledProviderFile) Close() {
 	}
 }
 
-func (worker *ProjectAutomationWorker) uploadProviderFile(ctx context.Context, client *aliyunoss.Client, ossCfg ossConfigPayload,
+func (worker *ProjectAutomationWorker) uploadProviderFile(ctx context.Context, job projectAutomationJob, client *aliyunoss.Client, ossCfg ossConfigPayload,
 	objectKey string, file providerProjectFile, cfg modImportConfig) (int64, string, error) {
 	acquireCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RequestTimeoutSeconds)*time.Second)
 	defer cancel()
@@ -1128,6 +1256,16 @@ func (worker *ProjectAutomationWorker) uploadProviderFile(ctx context.Context, c
 		return 0, "", err
 	}
 	defer spooled.Close()
+	// Empty key requests a locked lookup only. Only a miss can start a PUT.
+	tx, err := slot.connection.Begin(ctx)
+	if err != nil {
+		return 0, "", err
+	}
+	if err = registerProjectMirrorTx(ctx, tx, job, ossCfg, file, "", spooled.Size, spooled.SHA256); err == nil {
+		return 0, spooled.SHA256, nil
+	} else if !errors.Is(err, errNoReusableMirror) {
+		return 0, "", err
+	}
 	ioCtx, stop := context.WithTimeout(ctx, time.Duration(cfg.RequestTimeoutSeconds)*time.Second)
 	defer stop()
 	if err = putSpooledProjectMirror(ioCtx, slot.connection, client, ossCfg, objectKey, spooled); err != nil {
@@ -1178,7 +1316,7 @@ func downloadProviderFileWithClientFactory(ctx context.Context, file providerPro
 		return nil, err
 	}
 	request.Header.Set("User-Agent", cfg.UserAgent)
-	response, err := doProviderRequest(client, request)
+	response, err := requestProvider(client, request, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1315,10 +1453,10 @@ func (worker *ProjectAutomationWorker) promoteCleanMirrors(ctx context.Context) 
 		coalesce(file.status,''),coalesce(file.scan_status,'')
 		from mirrored_project_files mirror join public_routes route on route.id=mirror.project_route_id
 		left join oss_files file on file.id=mirror.oss_file_id
-		where (mirror.status in ('scanning','ready') and (file.id is null or file.status='deleted' or file.scan_status='rejected'))
+		where mirror.promote_after<=now() and not(mirror.metadata ? 'withdrawn') and ((mirror.status in ('scanning','ready') and (file.id is null or file.status='deleted' or file.scan_status='rejected'))
 		or (mirror.status='ready' and file.scan_status='pending')
 		or (mirror.status in ('scanning','failed') and file.status='active' and file.scan_status in ('clean','trusted_generated'))
-		order by mirror.id limit 50`)
+		) order by mirror.promote_after,mirror.id limit 50`)
 	if err != nil {
 		return fmt.Errorf("read project mirror scan transitions: %w", err)
 	}
@@ -1335,51 +1473,33 @@ func (worker *ProjectAutomationWorker) promoteCleanMirrors(ctx context.Context) 
 	if err = finishRows(rows); err != nil {
 		return fmt.Errorf("iterate project mirror transitions: %w", err)
 	}
-	var catalog minecraftVersionConfig
-	catalogLoaded := false
+	if len(items) == 0 {
+		return nil
+	}
+	catalog, err := loadMinecraftVersionConfig(ctx, worker.server.db)
+	if err != nil {
+		return fmt.Errorf("load Minecraft versions for promotion: %w", err)
+	}
+	var failures []error
 	for _, item := range items {
-		if item.scanStatus == "rejected" || item.fileStatus == "deleted" || item.ossID == 0 {
-			if _, err = worker.server.db.Exec(ctx, `update mirrored_project_files set status='failed'
-				where id=$1 and status in ('scanning','ready')`, item.id); err != nil {
-				return fmt.Errorf("persist rejected project mirror scan: %w", err)
-			}
-			continue
-		}
-		if item.mirrorStatus == "ready" && item.scanStatus == "pending" {
-			if _, err = worker.server.db.Exec(ctx, `update mirrored_project_files set status='scanning'
-				where id=$1 and status='ready'`, item.id); err != nil {
-				return fmt.Errorf("persist pending project mirror rescan: %w", err)
-			}
-			continue
-		}
-		if !catalogLoaded {
-			catalog, err = loadMinecraftVersionConfig(ctx, worker.server.db)
-			if err != nil {
-				return fmt.Errorf("load Minecraft versions for project mirror promotion: %w", err)
-			}
-			catalogLoaded = true
-		}
 		var file providerProjectFile
-		if decodeErr := json.Unmarshal(item.metadata, &file); decodeErr != nil {
-			if _, err = worker.server.db.Exec(ctx, `update mirrored_project_files set status='review'
-				where id=$1 and status in ('scanning','failed')`, item.id); err != nil {
-				return fmt.Errorf("persist corrupt project mirror metadata review: %w", err)
+		var versions []string
+		if json.Unmarshal(item.metadata, &file) == nil {
+			if v, _, e := classifyMinecraftVersionCodes(catalog, file.GameVersions, 100); e == nil {
+				versions = v
 			}
-			continue
 		}
-		resolvedVersions, _, resolveErr := classifyMinecraftVersionCodes(catalog, file.GameVersions, 100)
-		if resolveErr != nil || len(resolvedVersions) == 0 {
-			if _, err = worker.server.db.Exec(ctx, `update mirrored_project_files set status='review'
-				where id=$1 and status in ('scanning','failed')`, item.id); err != nil {
-				return fmt.Errorf("persist project mirror version review: %w", err)
+		if err = worker.promoteScannedMirror(ctx, item, file, versions); err != nil {
+			failures = append(failures, fmt.Errorf("promote project mirror %d: %w", item.id, err))
+			if _, e := worker.server.db.Exec(ctx, `update mirrored_project_files set promote_attempts=promote_attempts+1,
+            promote_after=clock_timestamp()+interval '30 seconds'*(1<<least(promote_attempts,10)),promote_error=$2,
+            status=case when promote_attempts>=9 then 'review' else status end
+            where id=$1 and status=$3 and metadata=$4::jsonb and promote_after<=now()`, item.id, truncateOSSDeletionError(err), item.mirrorStatus, item.metadata); e != nil {
+				failures = append(failures, e)
 			}
-			continue
-		}
-		if err = worker.promoteScannedMirror(ctx, item, file, resolvedVersions); err != nil {
-			return fmt.Errorf("promote project mirror %d: %w", item.id, err)
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 type projectMirrorCandidate struct {
@@ -1416,13 +1536,16 @@ func (worker *ProjectAutomationWorker) promoteScannedMirror(ctx context.Context,
 		return err
 	}
 	var lockedStatus string
-	var lockedFileID *int64
-	if err = tx.QueryRow(ctx, `select status,oss_file_id from mirrored_project_files where id=$1 for update`, item.id).
-		Scan(&lockedStatus, &lockedFileID); err != nil {
+	var same bool
+	if err = tx.QueryRow(ctx, `select status,coalesce(oss_file_id,0)=$2 and metadata=$3::jsonb and not(metadata ? 'withdrawn')
+        from mirrored_project_files where id=$1 for update`, item.id, item.ossID, item.metadata).Scan(&lockedStatus, &same); err != nil {
 		return err
 	}
-	if (lockedStatus != "scanning" && lockedStatus != "failed") || lockedFileID == nil || *lockedFileID != item.ossID {
+	if !same || lockedStatus != item.mirrorStatus || lockedStatus != "ready" && lockedStatus != "scanning" && lockedStatus != "failed" {
 		return nil
+	}
+	if _, err = tx.Exec(ctx, `update mirrored_project_files set promote_attempts=0,promote_error='',promote_after='-infinity' where id=$1 and promote_attempts>0`, item.id); err != nil {
+		return err
 	}
 	if liveStatus != "active" || liveScan != "clean" && liveScan != "trusted_generated" {
 		status := "failed"
@@ -1434,10 +1557,22 @@ func (worker *ProjectAutomationWorker) promoteScannedMirror(ctx context.Context,
 		}
 		return tx.Commit(ctx)
 	}
-	var published bool
-	if err = tx.QueryRow(ctx, `select exists(select 1 from project_files where project_type=$1 and project_internal_id=$2 and oss_file_id=$3)`,
-		item.projectType, item.internalID, item.ossID).Scan(&published); err != nil {
+	if lockedStatus == "ready" {
+		return tx.Commit(ctx)
+	}
+	if len(versions) == 0 {
+		if _, err = tx.Exec(ctx, `update mirrored_project_files set status='review' where id=$1`, item.id); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	var published, withdrawn bool
+	if err = tx.QueryRow(ctx, `select exists(select from project_files where mirror_id=$1 and status<>'deleted'),
+        exists(select from project_files where mirror_id=$1 and status='deleted')`, item.id).Scan(&published, &withdrawn); err != nil {
 		return err
+	}
+	if withdrawn {
+		return nil
 	}
 	if !published {
 		reason, policyErr := firstMirrorPublicationHold(ctx, tx, job, sourceMatches)
@@ -1454,11 +1589,11 @@ func (worker *ProjectAutomationWorker) promoteScannedMirror(ctx context.Context,
 		var filePublicID string
 		const generation = 1
 		err = tx.QueryRow(ctx, `insert into project_files(project_type,project_internal_id,oss_file_id,display_name,version_name,release_channel,
-			game_versions,loaders,file_name,content_type,size_bytes,sha256,status,publication_generation)
-			values($1,$2,$3,$4,$5,$6,$7,$8,$9,'application/octet-stream',$10,$11,'active',$12)
-			on conflict(project_type,project_internal_id,oss_file_id) do nothing returning public_id`, item.projectType, item.internalID, item.ossID,
+			game_versions,loaders,file_name,content_type,size_bytes,sha256,status,publication_generation,mirror_id)
+			values($1,$2,$3,$4,$5,$6,$7,$8,$9,'application/octet-stream',$10,$11,'active',$12,$13)
+			on conflict(mirror_id) do nothing returning public_id`, item.projectType, item.internalID, item.ossID,
 			firstNonEmpty(file.DisplayName, file.FileName), firstNonEmpty(file.VersionName, file.DisplayName), normalizeReleaseChannel(file.ReleaseChannel),
-			versions, normalizeLoaders(file.Loaders), file.FileName, item.size, item.sha, generation).Scan(&filePublicID)
+			versions, projectLoaders(job.ProjectType, file.Loaders), file.FileName, item.size, item.sha, generation, item.id).Scan(&filePublicID)
 		if err == nil {
 			if err = enqueueProjectFileUpdateEventByRouteTx(ctx, tx, item.routeID, 0, "download_added", filePublicID, generation); err != nil {
 				return err

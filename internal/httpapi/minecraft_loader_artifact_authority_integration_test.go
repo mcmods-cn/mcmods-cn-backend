@@ -4,8 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"os"
-	"strings"
+
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,17 +13,7 @@ import (
 )
 
 func TestMinecraftLoaderArtifactSnapshotsAreCatalogBoundAndOfflineReadable(t *testing.T) {
-	databaseURL := strings.TrimSpace(os.Getenv("MCMODS_TEST_DATABASE_URL"))
-	if databaseURL == "" {
-		if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
-			t.Skip("set MCMODS_TEST_DATABASE_URL or MCMODS_RUN_DB_INTEGRATION=1 to verify loader artifact authority")
-		}
-		databaseURL = "postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
-	}
-	poolConfig, err := pgxpool.ParseConfig(databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	poolConfig := httpTestDatabase.config(t, nil)
 	poolConfig.MaxConns = 1
 	pool, err := pgxpool.NewWithConfig(context.Background(), poolConfig)
 	if err != nil {
@@ -96,6 +85,34 @@ func TestMinecraftLoaderArtifactSnapshotsAreCatalogBoundAndOfflineReadable(t *te
 		MinecraftVersion: "1.21.1", Loader: "forge", LoaderVersion: "52.0.1",
 		SourceURL: forgeMavenMetadataURL, ObservedAt: observedAt.Add(time.Hour),
 	}}
+	var xmin string
+	if err = pool.QueryRow(ctx, `select xmin::text from minecraft_loader_artifact_versions`).Scan(&xmin); err != nil {
+		t.Fatal(err)
+	}
+	artifacts[0].ObservedAt = observedAt.Add(time.Hour)
+	if err = saveSynchronizedMinecraftVersionConfig(ctx, pool, current, artifacts); err != nil {
+		t.Fatal(err)
+	}
+	var same bool
+	if err = pool.QueryRow(ctx, `select xmin::text=$1 from minecraft_loader_artifact_versions`, xmin).Scan(&same); err != nil || !same {
+		t.Fatal("rewrote unchanged snapshots", err)
+	}
+	expanded := current
+	expanded.Versions = append(expanded.Versions, changed.Versions...)
+	expanded.Loaders = []minecraftLoaderOption{{Code: "Forge", Name: "Forge", Versions: []string{"1.20.1", "1.21.1"}}}
+	saved, err := saveManualMinecraftVersionConfig(ctx, pool, expanded)
+	if err != nil || len(saved.LoaderSyncs) != 1 || saved.LoaderSyncs[0].Status != "pending" || saved.LoaderSyncs[0].VersionCount != 1 {
+		t.Fatal(saved, err)
+	}
+	if v, e := resolveSynchronizedMRPackLoaderVersion(ctx, pool, "1.20.1", "forge"); e != nil || v != "47.4.10" {
+		t.Fatal(v, e)
+	}
+	if _, e := resolveSynchronizedMRPackLoaderVersion(ctx, pool, "1.21.1", "forge"); !errors.Is(e, errMinecraftLoaderArtifactUnavailable) {
+		t.Fatal(e)
+	}
+	if _, err = saveManualMinecraftVersionConfig(ctx, pool, current); err != nil {
+		t.Fatal(err)
+	}
 	var beforeFailedPublish string
 	if err = pool.QueryRow(ctx, `select value::text from system_settings where key=$1`, minecraftVersionsSettingKey).Scan(&beforeFailedPublish); err != nil {
 		t.Fatal(err)
@@ -129,4 +146,36 @@ func TestMinecraftLoaderArtifactSnapshotsAreCatalogBoundAndOfflineReadable(t *te
 	if snapshotCount != 0 {
 		t.Fatalf("manual catalog change retained %d stale snapshots", snapshotCount)
 	}
+	// A healthy window is skipped after taking the lease, including on another worker startup.
+	changed.LastSyncedAt = time.Now().UTC().Format(time.RFC3339)
+	if err = saveSynchronizedMinecraftVersionConfig(ctx, pool, changed, changedArtifacts); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if c, e := runMinecraftCatalogSync(ctx, pool, true); e != nil || c.Versions != nil || remoteRequests.Load() != 0 {
+			t.Fatal("startup repeated sync", c, e)
+		}
+	}
+	resetMinecraftSourceCacheForTest()
+	defer resetMinecraftSourceCacheForTest()
+	if _, err = saveManualMinecraftVersionConfig(ctx, pool, expanded); err != nil {
+		t.Fatal(err)
+	}
+	minecraftVersionHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != forgeMavenMetadataURL {
+			t.Error("unexpected discovery", r.URL)
+		}
+		return loaderMetadataResponse(r, 200, `<metadata><versioning><versions><version>47.5.0-1.20.1</version></versions></versioning></metadata>`), nil
+	})}
+	synced, err := runMinecraftCatalogSync(ctx, pool, true)
+	if err != nil || len(synced.LoaderSyncs) != 1 || synced.LoaderSyncs[0].Status != "synced" || synced.LoaderSyncs[0].VersionCount != 2 {
+		t.Fatal(synced, err)
+	}
+	if v, e := resolveSynchronizedMRPackLoaderVersion(ctx, pool, "1.20.1", "forge"); e != nil || v != "47.5.0" {
+		t.Fatal(v, e)
+	}
+	if v, e := resolveSynchronizedMRPackLoaderVersion(ctx, pool, "1.21.1", "forge"); e != nil || v != "52.0.1" {
+		t.Fatal(v, e)
+	}
+
 }

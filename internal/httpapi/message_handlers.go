@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -16,7 +17,8 @@ type startConversationRequest struct {
 }
 
 type sendDirectMessageRequest struct {
-	Body string `json:"body"`
+	IdempotencyKey string `json:"idempotencyKey"`
+	Body           string `json:"body"`
 }
 
 type directConversationSummary struct {
@@ -43,6 +45,7 @@ type directMessageItem struct {
 	Body           string     `json:"body"`
 	ReadAt         *time.Time `json:"readAt,omitempty"`
 	CreatedAt      time.Time  `json:"createdAt"`
+	replayed       bool
 	internalID     int64
 }
 
@@ -51,7 +54,7 @@ const advanceDirectConversationSQL = `update direct_conversations set
 	last_message_id=case when last_message_id is null or last_message_id<$2 then $2 else last_message_id end
 	where id=$1`
 
-func createDirectMessageTx(ctx context.Context, tx pgx.Tx, conversationID, senderID, recipientID int64, body string, read bool, emailEvent *notificationEvent, traceID string) (directMessageItem, error) {
+func createDirectMessageTx(ctx context.Context, tx pgx.Tx, conversationID, senderID, recipientID int64, body, key string, emailEvent *notificationEvent, traceID string) (directMessageItem, error) {
 	var item directMessageItem
 	// The incremental read cursor advances by message ID. Serialize sends in
 	// this conversation before allocating an ID so it cannot skip a late commit.
@@ -60,10 +63,19 @@ func createDirectMessageTx(ctx context.Context, tx pgx.Tx, conversationID, sende
 		return directMessageItem{}, err
 	}
 	var messageID int64
-	if err := tx.QueryRow(ctx, `insert into direct_messages(conversation_id,sender_id,recipient_id,body,read_at)
-		values($1,$2,$3,$4,case when $5 then now() else null end)
-		returning id,public_id,body,read_at,created_at`, conversationID, senderID, recipientID, body, read).
-		Scan(&messageID, &item.ID, &item.Body, &item.ReadAt, &item.CreatedAt); err != nil {
+	err := tx.QueryRow(ctx, `insert into direct_messages(conversation_id,sender_id,recipient_id,body,client_key)
+ values($1,$2,$3,$4,$5) on conflict(conversation_id,sender_id,client_key) do nothing
+ returning id,public_id,body,read_at,created_at`, conversationID, senderID, recipientID, body, key).
+		Scan(&messageID, &item.ID, &item.Body, &item.ReadAt, &item.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		item.replayed = true
+		err = tx.QueryRow(ctx, `select public_id,body,created_at from direct_messages where conversation_id=$1 and sender_id=$2 and client_key=$3 and recipient_id=$4`, conversationID, senderID, key, recipientID).Scan(&item.ID, &item.Body, &item.CreatedAt)
+		if err == nil && item.Body != body {
+			return directMessageItem{}, errIntentConflict
+		}
+		return item, err
+	}
+	if err != nil {
 		return directMessageItem{}, err
 	}
 	tag, err := tx.Exec(ctx, advanceDirectConversationSQL, conversationID, messageID)
@@ -77,7 +89,9 @@ func createDirectMessageTx(ctx context.Context, tx pgx.Tx, conversationID, sende
 		if emailEvent.Action != "email" || emailEvent.RecipientID != recipientID || emailEvent.TemplateKey == "" {
 			return directMessageItem{}, errors.New("direct message email event is invalid")
 		}
-		if err = enqueueNotificationTaskTx(ctx, tx, "notification.direct_message_email.requested", "direct_message", item.ID, traceID, *emailEvent); err != nil {
+		// Resolve the preview only after preference and unread checks at dispatch.
+		event := notificationEvent{Action: "email", RecipientID: recipientID, TemplateKey: "direct_message_email", MessageID: item.ID}
+		if err = enqueueNotificationTaskTx(ctx, tx, "notification.direct_message_email.requested", "direct_message", item.ID, traceID, event); err != nil {
 			return directMessageItem{}, err
 		}
 	}
@@ -97,12 +111,18 @@ func (s *Server) conversations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ossCfg := s.ossConfigFromSettings(r.Context())
-	for index := range page.Items {
-		page.Items[index].AvatarURL, err = s.resolveStoredOSSObjectAccessURLWithConfig(r.Context(), ossCfg, page.Items[index].AvatarURL)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, "failed to generate conversation avatar URL")
-			return
+	urls := make([]string, len(page.Items))
+	for i := range page.Items {
+		urls[i] = page.Items[i].AvatarURL
+		page.Items[i].AvatarURL = ""
+	}
+	avatars, err := s.resolveStoredOSSImageURLsWithConfig(r.Context(), ossCfg, urls)
+	if err == nil {
+		for i := range page.Items {
+			page.Items[i].AvatarURL = avatars[i]
 		}
+	} else {
+		slog.Warn("conversation avatar batch unavailable", "count", len(urls))
 	}
 	partnerIDs := make([]int64, len(page.Items))
 	for index := range page.Items {
@@ -138,24 +158,23 @@ func (s *Server) startConversation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "不能与自己创建私聊")
 		return
 	}
-	if !s.userHasPermission(r.Context(), targetUserID, "user.message.receive") {
-		writeError(w, http.StatusForbidden, "对方没有接收私聊的权限")
-		return
-	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, 500, "创建私聊失败")
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, targetUserID) {
+	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, targetUserID) || !requireRecipientTx(w, r, tx, targetUserID) {
 		return
 	}
 	low, high := orderedUserIDs(claims.Subject, targetUserID)
 	var conversationPublicID string
 	err = tx.QueryRow(r.Context(), `insert into direct_conversations(user_low_id,user_high_id)
 		values($1,$2) on conflict(user_low_id,user_high_id)
-		do update set updated_at=direct_conversations.updated_at returning public_id`, low, high).Scan(&conversationPublicID)
+		do nothing returning public_id`, low, high).Scan(&conversationPublicID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(r.Context(), `select public_id from direct_conversations where user_low_id=$1 and user_high_id=$2`, low, high).Scan(&conversationPublicID)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建私聊失败")
 		return
@@ -196,16 +215,6 @@ func (s *Server) conversationMessages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取私聊消息失败")
 		return
 	}
-	readTag, err := s.db.Exec(r.Context(), `update direct_messages set read_at=now()
-		where conversation_id=$1 and recipient_id=$2 and read_at is null`, conversationID, claims.Subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "更新私聊已读状态失败")
-		return
-	}
-	if readTag.RowsAffected() > 0 {
-		s.cache.InvalidateUnread(r.Context(), claims.Subject)
-		s.publishRealtimeUser(claims.Subject, "unread.changed", map[string]string{"kind": "messages"})
-	}
 	writeBoundedCatalogJSON(w, map[string]any{
 		"items": page.Items, "limit": request.Limit, "hasMore": page.HasMore, "nextCursor": page.NextCursor,
 	})
@@ -244,42 +253,27 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 	if claims.Subject == low {
 		recipientID = high
 	}
-	if !s.userHasPermission(r.Context(), recipientID, "user.message.receive") {
-		writeError(w, http.StatusForbidden, "对方没有接收私聊的权限")
+	key, ok := requiredRequestKey(w, r, request.IdempotencyKey)
+	if !ok {
 		return
 	}
-	activeConversation, active := s.cache.ChatPresence(r.Context(), recipientID)
-	active = active && activeConversation == conversationID
 	var recipientShowsOnline bool
-	_ = s.db.QueryRow(r.Context(), `select show_online_status from users where id=$1`, recipientID).Scan(&recipientShowsOnline)
-	var senderName, recipientPublicID string
-	if err := s.db.QueryRow(r.Context(), `select sender.username,recipient.public_id from users sender cross join users recipient
-		where sender.id=$1 and recipient.id=$2`, claims.Subject, recipientID).Scan(&senderName, &recipientPublicID); err != nil {
-		writeError(w, http.StatusInternalServerError, "发送私聊消息失败")
-		return
-	}
-	var emailEvent *notificationEvent
-	if !active {
-		preview := request.Body
-		if len([]rune(preview)) > 160 {
-			preview = string([]rune(preview)[:160]) + "..."
-		}
-		event := notificationEvent{
-			Action: "email", RecipientID: recipientID, TemplateKey: "direct_message_email",
-			TemplateValues: map[string]string{"sender": senderName, "preview": preview},
-		}
-		emailEvent = &event
-	}
+	var recipientPublicID string
+	emailEvent := &notificationEvent{Action: "email", RecipientID: recipientID, TemplateKey: "direct_message_email"}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "发送私聊消息失败")
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, recipientID) {
+	if !requireUnblockedConversationTx(w, r, tx, claims.Subject, recipientID) || !loadRecipientTx(w, r, tx, recipientID, &recipientPublicID, &recipientShowsOnline) {
 		return
 	}
-	item, err := createDirectMessageTx(r.Context(), tx, conversationID, claims.Subject, recipientID, request.Body, active, emailEvent, r.Header.Get("X-Request-ID"))
+	item, err := createDirectMessageTx(r.Context(), tx, conversationID, claims.Subject, recipientID, request.Body, key, emailEvent, r.Header.Get("X-Request-ID"))
+	if errors.Is(err, errIntentConflict) {
+		writeReceiptFailure(w, err)
+		return
+	}
 	if err == nil {
 		err = tx.Commit(r.Context())
 	}
@@ -287,10 +281,12 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "发送私聊消息失败")
 		return
 	}
-	if !active {
+	if item.replayed {
+		skipRequestActivity(r)
+	} else {
 		s.cache.InvalidateUnread(r.Context(), recipientID)
+		s.publishRealtimeUser(recipientID, "message.created", map[string]any{"conversationId": conversationPublicID, "messageId": item.ID})
 	}
-	s.publishRealtimeUser(recipientID, "message.created", map[string]any{"conversationId": conversationPublicID, "messageId": item.ID})
 	item.ConversationID = conversationPublicID
 	item.SenderID = claims.PublicSubject
 	item.RecipientID = recipientPublicID
@@ -301,7 +297,7 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 	response := map[string]any{"message": item}
 	if recipientShowsOnline {
 		response["notificationQueued"] = notificationQueued
-		response["suppressed"] = active
+		response["suppressed"] = false
 	}
 	writeJSON(w, http.StatusCreated, response)
 }
@@ -352,4 +348,78 @@ func (s *Server) pathConversationID(w http.ResponseWriter, r *http.Request) (int
 		return 0, "", false
 	}
 	return internalID, publicID, true
+}
+
+func requireRecipientTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, uid int64) bool {
+	var public string
+	var online bool
+	return loadRecipientTx(w, r, tx, uid, &public, &online)
+}
+func loadRecipientTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, uid int64, public *string, online *bool) bool {
+	var preference *bool
+	err := tx.QueryRow(r.Context(), `select message_receive_preference,public_id,show_online_status from users where id=$1 and status='active' for share`, uid).Scan(&preference, public, online)
+	if err == nil {
+		permissions, e := resolveUsersRootPermissionsQuery(r.Context(), tx, []int64{uid})
+		if e != nil {
+			writeError(w, 503, "读取私聊授权失败")
+			return false
+		}
+		if receivesMessages(permissionRulesAllow(permissions[uid].Permissions, "user.message.receive"), preference) {
+			return true
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 503, "读取私聊设置失败")
+		return false
+	}
+	writeError(w, 403, "对方没有接收私聊的权限")
+	return false
+}
+
+// Acknowledge exactly the rendered messages. Gaps (older pages, messages
+// delivered during rendering) must remain unread.
+func (s *Server) acknowledgeMessages(w http.ResponseWriter, r *http.Request) {
+	id, _, ok := s.pathConversationID(w, r)
+	if !ok {
+		return
+	}
+	user := currentClaims(r).Subject
+	member, err := s.isConversationMember(r.Context(), id, user)
+	if err != nil {
+		writeError(w, 500, "读取私聊成员失败")
+		return
+	}
+	if !member {
+		writeError(w, 403, "无权访问该私聊")
+		return
+	}
+	var req struct {
+		IDs []string `json:"messageIds"`
+	}
+	if decodeJSON(r, &req) != nil || len(req.IDs) == 0 || len(req.IDs) > directMessageMaximumPageLimit {
+		writeError(w, 400, "请提交已展示的消息 ID")
+		return
+	}
+	for i, v := range req.IDs {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if !validCatalogPublicID(v) {
+			writeError(w, 400, "消息 ID 不正确")
+			return
+		}
+		req.IDs[i] = v
+	}
+	var changed int
+	var at time.Time
+	err = s.db.QueryRow(r.Context(), `with ack as (
+ update direct_messages set read_at=statement_timestamp() where conversation_id=$1 and recipient_id=$2
+ and public_id=any($3::text[]) and read_at is null returning id)
+ select count(*),statement_timestamp() from ack`, id, user, req.IDs).Scan(&changed, &at)
+	if err != nil {
+		writeError(w, 500, "更新私聊已读状态失败")
+		return
+	}
+	if changed > 0 {
+		s.cache.InvalidateUnread(r.Context(), user)
+		s.publishRealtimeUser(user, "unread.changed", map[string]string{"kind": "messages"})
+	}
+	writeJSON(w, 200, map[string]any{"updated": changed, "readAt": at})
 }

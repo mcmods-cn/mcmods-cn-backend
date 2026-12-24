@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -54,7 +53,7 @@ func parseSimpleProjectParentFacetRequest(values url.Values, projectType string,
 		}
 		limit = parsed
 	}
-	selected, validSelected := parseCatalogList(values.Get("selected"), 20)
+	selected, validSelected := parseCatalogList(strings.Join(values["selected"], ","), 20)
 	if !validSelected {
 		return simpleProjectParentFacetRequest{}, errors.New("selected parent facets are invalid")
 	}
@@ -94,7 +93,7 @@ func decodeSimpleProjectParentFacetCursor(raw, scope string) (*simpleProjectPare
 	if raw == "" {
 		return nil, nil
 	}
-	if len(raw) > 2048 {
+	if len(raw) > 4096 {
 		return nil, errors.New("parent facet cursor is invalid")
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(raw)
@@ -115,11 +114,15 @@ func decodeSimpleProjectParentFacetCursor(raw, scope string) (*simpleProjectPare
 	return &cursor, nil
 }
 
-const simpleProjectParentFacetOptionsSQL = `with visible_refs as (
-	select ref.target_id is not null as resolved,
-		ref.target_type||':'||coalesce(nullif(parent_mod.slug,''),nullif(parent_pack.slug,''),nullif(parent_project.slug,''),ref.raw_identifier) facet_key,
-		coalesce(nullif(btrim(parent_mod.primary_name),''),nullif(btrim(parent_pack.primary_name),''),nullif(btrim(parent_project.primary_name),''),nullif(btrim(ref.raw_identifier),''),ref.target_type) facet_label
-	from simple_projects project
+func simpleParentKeySQL(alias string) string {
+	value := alias + `.target_type||':'||coalesce(nullif(parent_mod.slug,''),nullif(parent_pack.slug,''),nullif(parent_project.slug,''),` + alias + `.raw_identifier)`
+	return `(case when octet_length(` + value + `)<=80 and strpos(` + value + `,',')=0 then ` + value + ` else 'ref:'||encode(sha256(convert_to(` + value + `,'UTF8')),'hex') end)`
+}
+
+var simpleProjectParentFacetOptionsSQL = `with visible_refs as (
+    select ref.target_id is not null as resolved,` + simpleParentKeySQL("ref") + ` facet_key,
+    left(coalesce(nullif(btrim(parent_mod.primary_name),''),nullif(btrim(parent_pack.primary_name),''),nullif(btrim(parent_project.primary_name),''),nullif(btrim(ref.raw_identifier),''),ref.target_type),160) facet_label
+    from simple_projects project
 	join simple_project_parent_refs ref on ref.project_id=project.id
 	left join mods parent_mod on ref.target_type='mod' and parent_mod.id=ref.target_id and parent_mod.review_status='approved'
 	left join modpacks parent_pack on ref.target_type='modpack' and parent_pack.id=ref.target_id and parent_pack.review_status='approved'
@@ -127,28 +130,22 @@ const simpleProjectParentFacetOptionsSQL = `with visible_refs as (
 	where project.project_type=$1 and (project.review_status='approved' or project.submitted_by=$2)
 	  and (ref.target_id is null or coalesce(parent_mod.id,parent_pack.id,parent_project.id) is not null)
 ),
-parent_options as (
- select facet_key,coalesce(min(facet_label) filter(where resolved),min(facet_label)) facet_label
- from visible_refs group by facet_key
+parent_options as materialized (
+ select facet_key,coalesce(min(facet_label) filter(where resolved),min(facet_label)) facet_label from visible_refs group by facet_key
+), page as (
+    select * from parent_options where ($3='' or (lower(facet_label),facet_key)>(lower($3),$4))
+    order by lower(facet_label),facet_key limit $5
+), results as (
+    select false selected,* from page union all select true,* from parent_options where facet_key=any($6::text[])
 )
-select facet_key,facet_label from parent_options
-where facet_key<>'' %s
-order by lower(facet_label),facet_key limit $%d`
+select selected,facet_key,facet_label from results order by selected,lower(facet_label),facet_key`
 
 func simpleProjectParentFacetPageSQL(request simpleProjectParentFacetRequest) (string, []any) {
-	arguments := []any{request.ProjectType, request.ViewerID}
-	cursorPredicate := ""
+	var label, key string
 	if request.Cursor != nil {
-		cursorPredicate = `and (lower(facet_label),facet_key)>(lower($3::text),$4)`
-		arguments = append(arguments, request.Cursor.Label, request.Cursor.Key)
+		label, key = request.Cursor.Label, request.Cursor.Key
 	}
-	arguments = append(arguments, request.Limit+1)
-	return fmt.Sprintf(simpleProjectParentFacetOptionsSQL, cursorPredicate, len(arguments)), arguments
-}
-
-func simpleProjectSelectedParentFacetsSQL(request simpleProjectParentFacetRequest) (string, []any) {
-	arguments := []any{request.ProjectType, request.ViewerID, request.Selected}
-	return fmt.Sprintf(simpleProjectParentFacetOptionsSQL, `and facet_key=any($3::text[])`, 4), append(arguments, len(request.Selected))
+	return simpleProjectParentFacetOptionsSQL, []any{request.ProjectType, request.ViewerID, label, key, request.Limit + 1, request.Selected}
 }
 
 func (s *Server) simpleProjectParentFacets(w http.ResponseWriter, r *http.Request) {
@@ -184,14 +181,20 @@ func (s *Server) loadSimpleProjectParentFacetPage(ctx context.Context, request s
 	if err != nil {
 		return simpleProjectParentFacetPage{}, err
 	}
+	selected := []simpleProjectParentFacetItem{}
 	items := make([]simpleProjectParentFacetItem, 0, request.Limit+1)
 	for rows.Next() {
 		var item simpleProjectParentFacetItem
-		if err = rows.Scan(&item.Key, &item.Label); err != nil {
+		var chosen bool
+		if err = rows.Scan(&chosen, &item.Key, &item.Label); err != nil {
 			rows.Close()
 			return simpleProjectParentFacetPage{}, err
 		}
-		items = append(items, item)
+		if chosen {
+			selected = append(selected, item)
+		} else {
+			items = append(items, item)
+		}
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
@@ -201,7 +204,7 @@ func (s *Server) loadSimpleProjectParentFacetPage(ctx context.Context, request s
 	if hasMore {
 		items = items[:request.Limit]
 	}
-	page := simpleProjectParentFacetPage{Items: items, SelectedItems: []simpleProjectParentFacetItem{}, HasMore: hasMore}
+	page := simpleProjectParentFacetPage{Items: items, SelectedItems: selected, HasMore: hasMore}
 	if hasMore {
 		last := items[len(items)-1]
 		page.NextCursor = encodeSimpleProjectParentFacetCursor(simpleProjectParentFacetCursor{
@@ -211,21 +214,5 @@ func (s *Server) loadSimpleProjectParentFacetPage(ctx context.Context, request s
 			Key:     last.Key,
 		})
 	}
-	if len(request.Selected) == 0 {
-		return page, nil
-	}
-	query, arguments = simpleProjectSelectedParentFacetsSQL(request)
-	rows, err = s.db.Query(ctx, query, arguments...)
-	if err != nil {
-		return simpleProjectParentFacetPage{}, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var item simpleProjectParentFacetItem
-		if err = rows.Scan(&item.Key, &item.Label); err != nil {
-			return simpleProjectParentFacetPage{}, err
-		}
-		page.SelectedItems = append(page.SelectedItems, item)
-	}
-	return page, rows.Err()
+	return page, nil
 }

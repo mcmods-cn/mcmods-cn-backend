@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -32,6 +33,7 @@ type modContentLayoutCategoryEdit struct {
 }
 
 type modContentLayoutResourceEdit struct {
+	ResetAdvancement bool                             `json:"resetAdvancement,omitempty"`
 	ResourcePublicID string                           `json:"resourcePublicId"`
 	SectionPublicID  string                           `json:"sectionPublicId"`
 	SimilarGroupID   string                           `json:"similarGroupId,omitempty"`
@@ -47,6 +49,9 @@ type modContentAdvancementLayoutEdit struct {
 }
 
 type modContentLayoutEdit struct {
+	Generation        *int64   `json:"baseLayoutGeneration,omitempty"`
+	RemovedCategories []string `json:"removedCategories,omitempty"`
+
 	VersionPublicID     string                         `json:"versionPublicId"`
 	RootSectionPublicID string                         `json:"rootSectionPublicId"`
 	DisplayMode         string                         `json:"displayMode"`
@@ -100,36 +105,42 @@ func normalizeModContentLayoutEdit(edit *modContentLayoutEdit) error {
 		len(edit.Reason) > 500 || len(edit.Categories) > maxModContentCategories || len(edit.Resources) > maxModContentResources {
 		return errCatalogEditorInvalid
 	}
-	categoryIDs := make(map[string]struct{}, len(edit.Categories))
-	for index := range edit.Categories {
-		category := &edit.Categories[index]
+	return normalizeLayoutEntries(edit.Categories, edit.Resources)
+}
+func normalizeLayoutEntries(categories []modContentLayoutCategoryEdit, resources []modContentLayoutResourceEdit) error {
+	categoryIDs := make(map[string]struct{}, len(categories))
+	for index := range categories {
+		category := &categories[index]
 		category.PublicID = strings.ToLower(strings.TrimSpace(category.PublicID))
 		category.ParentPublicID = strings.ToLower(strings.TrimSpace(category.ParentPublicID))
-		if category.PublicID == "" || len(category.PublicID) > 80 || category.ParentPublicID == "" || category.Ordinal < 0 {
-			return errCatalogEditorInvalid
+		if category.PublicID == "" || len(category.PublicID) > 80 || category.ParentPublicID == "" || category.Ordinal < 0 || category.Ordinal >= 1000000 {
+			return fieldError("categories["+category.PublicID+"]", "invalid or duplicate category")
 		}
 		if _, duplicate := categoryIDs[category.PublicID]; duplicate {
-			return errCatalogEditorInvalid
+			return fieldError("categories["+category.PublicID+"]", "invalid or duplicate category")
 		}
 		categoryIDs[category.PublicID] = struct{}{}
 		defaultLocale, localizations, err := normalizeCatalogLocalizations(category.DefaultLocale, category.Localizations)
 		if err != nil || len(localizations) == 0 || requireCatalogCreateDefaultLocalization(defaultLocale, localizations) != nil {
-			return errCatalogEditorInvalid
+			return fieldError("categories["+category.PublicID+"]", "invalid or duplicate category")
 		}
 		category.DefaultLocale, category.Localizations = defaultLocale, localizations
 	}
-	resourceIDs := make(map[string]struct{}, len(edit.Resources))
-	for index := range edit.Resources {
-		resource := &edit.Resources[index]
+	resourceIDs := make(map[string]struct{}, len(resources))
+	for index := range resources {
+		resource := &resources[index]
 		resource.ResourcePublicID = strings.ToLower(strings.TrimSpace(resource.ResourcePublicID))
 		resource.SectionPublicID = strings.ToLower(strings.TrimSpace(resource.SectionPublicID))
 		resource.SimilarGroupID = strings.ToLower(strings.TrimSpace(resource.SimilarGroupID))
 		if !modContentPublicIDPattern.MatchString(resource.ResourcePublicID) || resource.SectionPublicID == "" ||
-			len(resource.SimilarGroupID) > 80 || resource.Ordinal < 0 {
-			return errCatalogEditorInvalid
+			len(resource.SimilarGroupID) > 80 || resource.Ordinal < 0 || resource.Ordinal >= 1000000 {
+			return fieldError("resources["+resource.ResourcePublicID+"]", "invalid resource assignment or coordinates")
 		}
 		if _, duplicate := resourceIDs[resource.ResourcePublicID]; duplicate {
-			return errCatalogEditorInvalid
+			return fieldError("resources["+resource.ResourcePublicID+"]", "invalid resource assignment or coordinates")
+		}
+		if resource.ResetAdvancement && resource.Advancement != nil {
+			return fieldError("resources["+resource.ResourcePublicID+"]", "invalid resource assignment or coordinates")
 		}
 		if resource.Advancement != nil {
 			resource.Advancement.ParentResourcePublicID = strings.ToLower(strings.TrimSpace(resource.Advancement.ParentResourcePublicID))
@@ -141,7 +152,7 @@ func normalizeModContentLayoutEdit(edit *modContentLayoutEdit) error {
 				math.IsNaN(resource.Advancement.X) || math.IsInf(resource.Advancement.X, 0) ||
 				math.IsNaN(resource.Advancement.Y) || math.IsInf(resource.Advancement.Y, 0) ||
 				math.Abs(resource.Advancement.X) > maxModContentLayoutCoordinate || math.Abs(resource.Advancement.Y) > maxModContentLayoutCoordinate {
-				return errCatalogEditorInvalid
+				return fieldError("resources["+resource.ResourcePublicID+"]", "invalid resource assignment or coordinates")
 			}
 		}
 		resourceIDs[resource.ResourcePublicID] = struct{}{}
@@ -163,17 +174,26 @@ func (s *Server) modContentSectionLayout(w http.ResponseWriter, r *http.Request)
 	if patch.RootSectionPublicID == "" {
 		patch.RootSectionPublicID = rootPublicID
 	}
-	if patch.RootSectionPublicID != rootPublicID || normalizeModContentLayoutPatch(&patch) != nil {
+	if err := normalizeModContentLayoutPatch(&patch); err != nil {
+		var field *projectFieldError
+		if errors.As(err, &field) {
+			writeAPIError(w, 422, "INVALID_LAYOUT_ITEM", err.Error(), 0, map[string]string{"field": field.Path})
+		} else {
+			writeError(w, 422, "invalid content layout")
+		}
+		return
+	}
+	if patch.RootSectionPublicID != rootPublicID {
 		writeError(w, http.StatusUnprocessableEntity, "invalid content layout")
 		return
 	}
-	var rootSectionID, versionID int64
+	var rootSectionID, versionID, generation int64
 	var versionPublicID, displayMode string
 	var publishedRevisionID *int64
-	err := s.db.QueryRow(r.Context(), `select section.id,section.version_id,version.public_id,section.display_mode,section.published_revision_id
+	err := s.db.QueryRow(r.Context(), `select section.id,section.version_id,version.public_id,section.display_mode,section.published_revision_id,section.layout_generation
 		from mod_content_sections section join mod_content_versions version on version.id=section.version_id and version.status='active'
 		where section.public_id=$1 and section.mod_id=$2 and section.parent_id is null and section.status='active'`,
-		rootPublicID, identity.ID).Scan(&rootSectionID, &versionID, &versionPublicID, &displayMode, &publishedRevisionID)
+		rootPublicID, identity.ID).Scan(&rootSectionID, &versionID, &versionPublicID, &displayMode, &publishedRevisionID, &generation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "root content section not found")
 		return
@@ -183,17 +203,25 @@ func (s *Server) modContentSectionLayout(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	requestedBaseRevisionID, baseErr := resolveRevisionPublicID(r.Context(), s.db, patch.BaseRevisionID)
-	if baseErr != nil || patch.VersionPublicID != versionPublicID || !sameRevision(requestedBaseRevisionID, publishedRevisionID) {
+	if (patch.Generation != nil && *patch.Generation != generation) || baseErr != nil || patch.VersionPublicID != versionPublicID || !sameRevision(requestedBaseRevisionID, publishedRevisionID) {
 		writeError(w, http.StatusConflict, "content layout changed; reload the editor")
 		return
 	}
+	if patch.Categories == nil && len(patch.Resources)+len(patch.CategoryChanges)+len(patch.RemovedCategories) == 0 {
+		edit := modContentLayoutEdit{RootSectionPublicID: rootPublicID, VersionPublicID: versionPublicID, Generation: &generation, DisplayMode: patch.DisplayMode, Reason: patch.Reason, BaseRevisionID: patch.BaseRevisionID}
+		s.submitExistingModContentMutation(w, r, identity, modContentSnapshot{Kind: "layout", Operation: "edit", ModID: identity.ID, ModSiteID: identity.SiteID, PublicID: rootPublicID, Layout: &edit}, publishedRevisionID)
+		return
+	}
 	edit, err := loadCurrentModContentLayout(r.Context(), s.db, identity.ID, rootSectionID, versionID,
-		rootPublicID, versionPublicID, displayMode)
+		rootPublicID, versionPublicID, displayMode, patch)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read current content layout")
 		return
 	}
-	if err = applyModContentLayoutPatch(&edit, patch); err != nil || normalizeModContentLayoutEdit(&edit) != nil {
+	old := edit
+	old.Resources = append([]modContentLayoutResourceEdit(nil), edit.Resources...)
+	old.Categories = append([]modContentLayoutCategoryEdit(nil), edit.Categories...)
+	if err = applyModContentLayoutPatch(&edit, patch); err != nil || len(edit.Resources) > maxModContentResources || len(edit.Categories) > maxModContentCategories {
 		writeError(w, http.StatusUnprocessableEntity, "invalid content layout")
 		return
 	}
@@ -214,6 +242,7 @@ func (s *Server) modContentSectionLayout(w http.ResponseWriter, r *http.Request)
 			edit.Resources[i].Advancement = nil
 		}
 	}
+	edit = layoutDelta(old, edit, generation)
 	s.submitExistingModContentMutation(w, r, identity, modContentSnapshot{
 		Kind: "layout", Operation: "edit", ModID: identity.ID, ModSiteID: identity.SiteID,
 		PublicID: rootPublicID, Layout: &edit,
@@ -340,12 +369,7 @@ func (s *Server) prepareModContentLayout(ctx context.Context, modID, versionID i
 		}
 		return left.PublicID < right.PublicID
 	})
-	nextCategoryOrdinal := make(map[string]int)
-	for index := range edit.Categories {
-		parentID := edit.Categories[index].ParentPublicID
-		edit.Categories[index].Ordinal = nextCategoryOrdinal[parentID]
-		nextCategoryOrdinal[parentID]++
-	}
+	normalizeSiblingOrder(len(edit.Categories), func(i int) (string, *int) { c := &edit.Categories[i]; return c.ParentPublicID, &c.Ordinal })
 
 	allowedSections := map[string]struct{}{edit.RootSectionPublicID: {}}
 	for publicID := range categoryByID {
@@ -443,13 +467,34 @@ func (s *Server) prepareModContentLayout(ctx context.Context, modID, versionID i
 		}
 		return left.ResourcePublicID < right.ResourcePublicID
 	})
-	nextResourceOrdinal := make(map[string]int)
-	for index := range edit.Resources {
-		sectionID := edit.Resources[index].SectionPublicID
-		edit.Resources[index].Ordinal = nextResourceOrdinal[sectionID]
-		nextResourceOrdinal[sectionID]++
-	}
+	normalizeSiblingOrder(len(edit.Resources), func(i int) (string, *int) { r := &edit.Resources[i]; return r.SectionPublicID, &r.Ordinal })
 	return nil
+}
+
+// Keep gaps in untouched siblings. Repack just the sorted sibling list
+// containing a collision or a resource displaced by a category deletion.
+func normalizeSiblingOrder(n int, at func(int) (string, *int)) {
+	for start := 0; start < n; {
+		key, first := at(start)
+		prev, compact := *first, *first >= 1000000
+		end := start + 1
+		for end < n {
+			group, ord := at(end)
+			if group != key {
+				break
+			}
+			compact = compact || *ord == prev || *ord >= 1000000
+			prev = *ord
+			end++
+		}
+		if compact {
+			for i := start; i < end; i++ {
+				_, v := at(i)
+				*v = i - start
+			}
+		}
+		start = end
+	}
 }
 
 func generateModContentPublicIDs(ctx context.Context, db modContentQuerier, count int) ([]string, error) {
@@ -694,52 +739,6 @@ func canonicalizeModContentLayoutResources(resources []modContentLayoutResourceE
 	return result
 }
 
-func readModContentDescendantSections(ctx context.Context, db modContentQuerier, modID, rootSectionID int64) ([]map[string]any, error) {
-	rows, err := db.Query(ctx, `with recursive subtree as (
-			select id,parent_id,array[ordinal::bigint,id] sort_path from mod_content_sections
-			where id=$1 and mod_id=$2 and status='active'
-			union all
-			select child.id,child.parent_id,parent.sort_path||array[child.ordinal::bigint,child.id]
-			from mod_content_sections child join subtree parent on child.parent_id=parent.id where child.status='active'
-		)
-		select section.public_id,version.public_id,template.public_id,template.code,template.builtin,template.i18n_key,
-			coalesce(parent.public_id,''),section.system_key,section.default_locale,section.display_mode,section.ordinal,section.status,
-			(select revision.public_id from content_revisions revision where revision.id=section.published_revision_id),
-			coalesce((select jsonb_agg(jsonb_build_object('locale',localization.locale,'name',localization.name,
-			 'summary',localization.description,'contentMarkdown','') order by localization.locale)
-			 from mod_content_section_localizations localization where localization.section_id=section.id),'[]'::jsonb),
-			coalesce((select count(*)::int from mod_content_section_resources resource where resource.section_id=section.id),0)
-		from subtree join mod_content_sections section on section.id=subtree.id
-		join mod_content_versions version on version.id=section.version_id
-		join mod_content_templates template on template.id=section.template_id
-		left join mod_content_sections parent on parent.id=section.parent_id
-		where section.id<>$1 order by subtree.sort_path`, rootSectionID, modID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]map[string]any, 0)
-	for rows.Next() {
-		var publicID, versionPublicID, templatePublicID, templateCode, templateI18nKey, parentPublicID, systemKey, defaultLocale, displayMode, status string
-		var templateBuiltin bool
-		var ordinal, resourceCount int
-		var revisionID *string
-		var localizations []byte
-		if err = rows.Scan(&publicID, &versionPublicID, &templatePublicID, &templateCode, &templateBuiltin, &templateI18nKey,
-			&parentPublicID, &systemKey, &defaultLocale, &displayMode, &ordinal, &status, &revisionID, &localizations, &resourceCount); err != nil {
-			return nil, err
-		}
-		items = append(items, map[string]any{
-			"publicId": publicID, "versionPublicId": versionPublicID, "templatePublicId": templatePublicID,
-			"templateCode": templateCode, "templateBuiltin": templateBuiltin, "templateI18nKey": templateI18nKey,
-			"parentPublicId": parentPublicID, "systemKey": systemKey, "defaultLocale": defaultLocale, "displayMode": displayMode,
-			"ordinal": ordinal, "status": status, "publishedRevisionId": revisionID,
-			"localizations": json.RawMessage(localizations), "resourceCount": resourceCount,
-		})
-	}
-	return items, rows.Err()
-}
-
 func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64, snapshot modContentSnapshot, actorID int64) error {
 	layout := snapshot.Layout
 	if layout == nil || layout.RootSectionPublicID != snapshot.PublicID {
@@ -754,18 +753,22 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 		from mod_content_sections section join mod_content_versions version on version.id=section.version_id
 		join mod_content_templates template on template.id=section.template_id
 		where section.public_id=$1 and section.mod_id=$2 and section.parent_id is null and section.status='active'
-		and version.public_id=$3 for update`, snapshot.PublicID, snapshot.ModID, layout.VersionPublicID).
+		and version.public_id=$3 and version.status='active' for update of section`, snapshot.PublicID, snapshot.ModID, layout.VersionPublicID).
 		Scan(&rootID, &versionID, &templateID, &templateCode, &defaultDisplayMode); err != nil {
 		return err
 	}
 	displayMode := lockedModContentDisplayMode(templateCode, defaultDisplayMode, layout.DisplayMode)
 
+	if len(layout.Categories) == 0 && len(layout.RemovedCategories) == 0 && len(layout.Resources) == 0 {
+		_, err := tx.Exec(ctx, `update mod_content_sections set display_mode=$2,published_revision_id=$3,updated_by=$4,updated_at=now(),layout_generation=layout_generation+1 where id=$1`, rootID, displayMode, revisionID, actorID)
+		return err
+	}
 	existingRows, err := tx.Query(ctx, `with recursive subtree as (
 			select id,public_id from mod_content_sections where id=$1
 			union all select child.id,child.public_id from mod_content_sections child join subtree parent on child.parent_id=parent.id
 		)
 		select section.id,section.public_id,section.system_key
-		from subtree join mod_content_sections section on section.id=subtree.id where section.id<>$1`, rootID)
+		from subtree join mod_content_sections section on section.id=subtree.id where section.id<>$1 and section.status='active'`, rootID)
 	if err != nil {
 		return err
 	}
@@ -786,26 +789,24 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 		return err
 	}
 	existingRows.Close()
-	if _, err = tx.Exec(ctx, `with recursive subtree as (
-			select id from mod_content_sections where id=$1
-			union all select child.id from mod_content_sections child join subtree parent on child.parent_id=parent.id
-		), ranked as (
-			select id,row_number() over(order by id) position from subtree where id<>$1
-		)
-		update mod_content_sections section set ordinal=1000000000+ranked.position::int,
-			system_key='__layout_staging_'||section.id::text
-		from ranked where section.id=ranked.id`, rootID); err != nil {
-		return err
+	stage := []int64{}
+	for _, c := range layout.Categories {
+		if id := existingIDs[c.PublicID]; id != 0 {
+			stage = append(stage, id)
+		}
 	}
-	if _, err = tx.Exec(ctx, `with recursive subtree as (
-			select id from mod_content_sections where id=$1
-			union all select child.id from mod_content_sections child join subtree parent on child.parent_id=parent.id
-		)
-		update mod_content_sections section set parent_id=$1
-		from subtree where subtree.id<>$1 and section.id=subtree.id`, rootID); err != nil {
-		return err
+	for _, key := range layout.RemovedCategories {
+		if id := existingIDs[key]; id != 0 {
+			stage = append(stage, id)
+		}
 	}
-
+	if len(stage) > 0 {
+		if _, err = tx.Exec(ctx, `with ranked as (select id,row_number() over(order by id) n from mod_content_sections where id=any($1::bigint[]))
+ update mod_content_sections s set parent_id=$2,ordinal=greatest(1000000,(select max(ordinal) from mod_content_sections where version_id=$3))+ranked.n::int,system_key='__layout_staging_'||s.id::text
+ from ranked where s.id=ranked.id`, stage, rootID, versionID); err != nil {
+			return err
+		}
+	}
 	categoryByID := make(map[string]modContentLayoutCategoryEdit, len(layout.Categories))
 	for _, category := range layout.Categories {
 		categoryByID[category.PublicID] = category
@@ -815,6 +816,9 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 	depth = func(publicID string) int {
 		if value, ok := depthCache[publicID]; ok {
 			return value
+		}
+		if _, ok := categoryByID[publicID]; !ok {
+			return 0
 		}
 		value := depth(categoryByID[publicID].ParentPublicID) + 1
 		depthCache[publicID] = value
@@ -842,7 +846,9 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 		return err
 	}
 	sectionIDs := map[string]int64{layout.RootSectionPublicID: rootID}
-	activeCategoryIDs := make(map[string]struct{}, len(categories))
+	for key, id := range existingIDs {
+		sectionIDs[key] = id
+	}
 	categoryIDs := make([]int64, 0, len(categories))
 	categoryPublicIDs := make([]string, 0, len(categories))
 	categoryParentIDs := make([]int64, 0, len(categories))
@@ -875,7 +881,7 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 			localizationDescriptions = append(localizationDescriptions, localization.Summary)
 		}
 		sectionIDs[category.PublicID] = categoryID
-		activeCategoryIDs[category.PublicID] = struct{}{}
+
 	}
 	if len(categoryIDs) > 0 {
 		result, upsertErr := tx.Exec(ctx, `insert into mod_content_sections(
@@ -900,7 +906,7 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 		if result.RowsAffected() != int64(len(categoryIDs)) {
 			return errCatalogEditorInvalid
 		}
-		if _, err = tx.Exec(ctx, `delete from mod_content_section_localizations where section_id=any($1::bigint[])`, categoryIDs); err != nil {
+		if _, err = tx.Exec(ctx, `delete from mod_content_section_localizations where section_id=any($1::bigint[])`, localizationSectionIDs); err != nil {
 			return err
 		}
 		if len(localizationSectionIDs) > 0 {
@@ -916,11 +922,10 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 		return err
 	}
 	archiveCategoryIDs := make([]int64, 0)
-	for publicID, categoryID := range existingIDs {
-		if _, keep := activeCategoryIDs[publicID]; keep {
-			continue
+	for _, key := range layout.RemovedCategories {
+		if id := existingIDs[key]; id != 0 {
+			archiveCategoryIDs = append(archiveCategoryIDs, id)
 		}
-		archiveCategoryIDs = append(archiveCategoryIDs, categoryID)
 	}
 	if len(archiveCategoryIDs) > 0 {
 		if _, err = tx.Exec(ctx, `update mod_content_sections set status='archived',published_revision_id=$2,
@@ -930,7 +935,8 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 	}
 	existingSystemKeyIDs := make([]int64, 0, len(existingSystemKeys))
 	existingSystemKeyValues := make([]string, 0, len(existingSystemKeys))
-	for categoryID, systemKey := range existingSystemKeys {
+	for _, categoryID := range stage {
+		systemKey := existingSystemKeys[categoryID]
 		existingSystemKeyIDs = append(existingSystemKeyIDs, categoryID)
 		existingSystemKeyValues = append(existingSystemKeyValues, systemKey)
 	}
@@ -941,7 +947,7 @@ func publishModContentLayoutTx(ctx context.Context, tx pgx.Tx, revisionID int64,
 			return err
 		}
 	}
-	_, err = tx.Exec(ctx, `update mod_content_sections set display_mode=$2,published_revision_id=$3,updated_by=$4,updated_at=now()
+	_, err = tx.Exec(ctx, `update mod_content_sections set display_mode=$2,published_revision_id=$3,updated_by=$4,updated_at=now(),layout_generation=layout_generation+1
 		where id=$1`, rootID, displayMode, revisionID, actorID)
 	return err
 }
@@ -966,13 +972,29 @@ func publishModContentLayoutResourcesTx(
 	sectionIDs map[string]int64,
 	resources []modContentLayoutResourceEdit,
 ) error {
+	if len(resources) == 0 {
+		return nil
+	}
+	publicIDs, coordinates, reset := []string{}, []string{}, []string{}
+	parents := map[string]bool{}
+	for _, r := range resources {
+		publicIDs = append(publicIDs, r.ResourcePublicID)
+		if r.ResetAdvancement {
+			reset = append(reset, r.ResourcePublicID)
+		} else if r.Advancement != nil {
+			coordinates = append(coordinates, r.ResourcePublicID)
+			if r.Advancement.ParentResourcePublicID != "" {
+				parents[r.Advancement.ParentResourcePublicID] = true
+			}
+		}
+	}
 	existingPlacementRows, err := tx.Query(ctx, `with recursive subtree as (
 		select id from mod_content_sections where id=$1
 		union all select child.id from mod_content_sections child join subtree parent on child.parent_id=parent.id
 		)
 		select placement.resource_id,placement.section_id,placement.ordinal,placement.similar_group_id
 		from mod_content_section_resources placement
-		where placement.version_id=$2 and placement.section_id in(select id from subtree)`, rootSectionID, versionID)
+		where placement.version_id=$2 and placement.section_id in(select id from subtree) and placement.resource_id in(select id from catalog_entities where public_id=any($3))`, rootSectionID, versionID, publicIDs)
 	if err != nil {
 		return err
 	}
@@ -992,15 +1014,17 @@ func publishModContentLayoutResourcesTx(
 	}
 	existingPlacementRows.Close()
 
-	publicIDs := make([]string, 0, len(resources))
-	for _, resource := range resources {
-		publicIDs = append(publicIDs, resource.ResourcePublicID)
+	if len(coordinates)+len(reset) > 0 {
+		if _, err = tx.Exec(ctx, `select d.resource_id from mod_resource_version_details d join catalog_entities e on e.id=d.resource_id
+ where d.version_id=$1 and e.public_id=any($2) order by d.resource_id for update of d`, versionID, append(coordinates, reset...)); err != nil {
+			return err
+		}
 	}
 	resourcesByPublicID := make(map[string]modContentLayoutPublishResource, len(resources))
 	if len(publicIDs) > 0 {
 		rows, queryErr := tx.Query(ctx, `select entity.public_id,entity.id,resource.kind_code,resource.canonical_id,
-		case
-			when detail.definition is not null and detail.definition<>'{}'::jsonb then detail.definition
+		case when not entity.public_id=any($4::text[]) then null
+ when detail.definition is not null and detail.definition<>'{}'::jsonb then detail.definition
 			else coalesce((select snapshot.data from resource_import_snapshots snapshot
 				join catalog_import_revisions revision on revision.id=snapshot.revision_id
 				where snapshot.resource_id=detail.resource_id and revision.target_version_id=detail.version_id
@@ -1012,7 +1036,7 @@ func publishModContentLayoutResourcesTx(
 		join mod_resource_bindings binding on binding.resource_id=entity.id and binding.mod_id=$2
 		join mod_resource_version_details detail on detail.resource_id=entity.id and detail.version_id=$3 and detail.status='active'
 		where entity.public_id=any($1::text[]) and entity.status='active'
-		for update of detail`, publicIDs, modID, versionID)
+		`, publicIDs, modID, versionID, coordinates)
 		if queryErr != nil {
 			return queryErr
 		}
@@ -1035,11 +1059,44 @@ func publishModContentLayoutResourcesTx(
 		return errCatalogEditorInvalid
 	}
 
+	missing := []string{}
+	for id := range parents {
+		if _, ok := resourcesByPublicID[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		rows, err := tx.Query(ctx, `select e.public_id,g.canonical_id from catalog_entities e join game_resources g on g.entity_id=e.id join mod_resource_version_details d on d.resource_id=e.id where d.version_id=$1 and d.status='active' and g.kind_code='minecraft.advancement' and e.public_id=any($2)`, versionID, missing)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id, name string
+			if err = rows.Scan(&id, &name); err != nil {
+				rows.Close()
+				return err
+			}
+			resourcesByPublicID[id] = modContentLayoutPublishResource{CanonicalID: name, KindCode: "minecraft.advancement"}
+		}
+		if err = finishRows(rows); err != nil {
+			return err
+		}
+	}
+	if len(reset) > 0 {
+		result, err := tx.Exec(ctx, `update mod_resource_version_details d set definition=s.data,advancement_override=null,published_revision_id=$3,updated_by=$4,updated_at=now()
+ from resource_import_snapshots s,catalog_entities e,game_resources g where e.id=d.resource_id and g.entity_id=e.id and g.kind_code='minecraft.advancement' and e.public_id=any($1) and d.version_id=$2 and d.resource_id=s.resource_id and d.import_revision_id=s.revision_id and d.projection_source='import'`, reset, versionID, revisionID, actorID)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() != int64(len(reset)) {
+			return errCatalogEditorConflict
+		}
+	}
 	placementSectionIDs := make([]int64, 0, len(resources))
 	placementResourceIDs := make([]int64, 0, len(resources))
 	placementOrdinals := make([]int32, 0, len(resources))
 	placementSimilarGroupIDs := make([]string, 0, len(resources))
-	desiredResourceIDs := make(map[int64]struct{}, len(resources))
+
 	deletePlacementIDs := make(map[int64]struct{})
 	advancementResourceIDs := make([]int64, 0, len(resources))
 	advancementDefinitions := make([]string, 0, len(resources))
@@ -1049,7 +1106,7 @@ func publishModContentLayoutResourcesTx(
 		if !sectionExists || !resourceExists {
 			return errCatalogEditorInvalid
 		}
-		desiredResourceIDs[resource.ID] = struct{}{}
+
 		desiredOrdinal := int32(edit.Ordinal)
 		currentPlacement, placementExists := existingPlacements[resource.ID]
 		if !placementExists || currentPlacement.SectionID != sectionID || currentPlacement.Ordinal != desiredOrdinal ||
@@ -1115,11 +1172,6 @@ func publishModContentLayoutResourcesTx(
 		advancementResourceIDs = append(advancementResourceIDs, resource.ID)
 		advancementDefinitions = append(advancementDefinitions, string(encoded))
 	}
-	for resourceID := range existingPlacements {
-		if _, keep := desiredResourceIDs[resourceID]; !keep {
-			deletePlacementIDs[resourceID] = struct{}{}
-		}
-	}
 	if len(deletePlacementIDs) > 0 {
 		resourceIDs := make([]int64, 0, len(deletePlacementIDs))
 		for resourceID := range deletePlacementIDs {
@@ -1142,7 +1194,9 @@ func publishModContentLayoutResourcesTx(
 		return nil
 	}
 	result, err := tx.Exec(ctx, `update mod_resource_version_details detail
-		set definition=input.definition::jsonb,published_revision_id=$3,updated_by=$4,updated_at=now()
+		set definition=input.definition::jsonb,advancement_override=jsonb_strip_nulls(jsonb_build_object(
+ 'parentId',input.definition::jsonb->'parentId','layoutGroupId',input.definition::jsonb->'layoutGroupId',
+ 'display',jsonb_build_object('x',input.definition::jsonb#>'{display,x}','y',input.definition::jsonb#>'{display,y}'))),published_revision_id=$3,updated_by=$4,updated_at=now()
 		from unnest($1::bigint[],$2::text[]) as input(resource_id,definition)
 		where detail.resource_id=input.resource_id and detail.version_id=$5 and detail.status='active'`,
 		advancementResourceIDs, advancementDefinitions, revisionID, actorID, versionID)
@@ -1181,6 +1235,9 @@ func validateModContentResourceSection(ctx context.Context, db modContentQueryRo
 }
 
 func moveModContentResourceToSectionTx(ctx context.Context, tx pgx.Tx, revisionID, modID, versionID, resourceID int64, sectionPublicID string, actorID int64) error {
+	if err := lockContentVersion(ctx, tx, versionID); err != nil {
+		return err
+	}
 	placementResourceID := resourceID
 	var kindCode, canonicalID string
 	if err := tx.QueryRow(ctx, `select kind_code,canonical_id from game_resources where entity_id=$1`,
@@ -1208,15 +1265,15 @@ func moveModContentResourceToSectionTx(ctx context.Context, tx pgx.Tx, revisionI
 			return representativeErr
 		}
 	}
+	sharesItemBlockPlacement := kindCode == "minecraft.item" || kindCode == "minecraft.block"
 	var sourceSectionID int64
 	var similarGroupID string
-	groupErr := tx.QueryRow(ctx, `select section_id,similar_group_id from mod_content_section_resources
-		where version_id=$1 and resource_id in ($2,$3) order by resource_id=$3 desc limit 1`,
-		versionID, resourceID, placementResourceID).Scan(&sourceSectionID, &similarGroupID)
+	groupErr := tx.QueryRow(ctx, `select p.section_id,p.similar_group_id from mod_content_section_resources p join game_resources r on r.entity_id=p.resource_id
+ where p.version_id=$1 and (p.resource_id in ($2,$3) or ($4 and r.kind_code in ('minecraft.item','minecraft.block') and r.canonical_id=$5))
+ order by (p.resource_id=$3) desc,p.resource_id limit 1`, versionID, resourceID, placementResourceID, sharesItemBlockPlacement, canonicalID).Scan(&sourceSectionID, &similarGroupID)
 	if groupErr != nil && !errors.Is(groupErr, pgx.ErrNoRows) {
 		return groupErr
 	}
-	sharesItemBlockPlacement := kindCode == "minecraft.item" || kindCode == "minecraft.block"
 	deleteLogicalPlacement := func() error {
 		_, deleteErr := tx.Exec(ctx, `delete from mod_content_section_resources placement
 			using mod_content_sections section,game_resources candidate
@@ -1242,12 +1299,13 @@ func moveModContentResourceToSectionTx(ctx context.Context, tx pgx.Tx, revisionI
 		return deleteErr
 	}
 	if sectionPublicID == "" {
+		if sourceSectionID == 0 {
+			return nil
+		}
 		if err := deleteLogicalPlacement(); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `update mod_content_sections set published_revision_id=$3,updated_by=$4,updated_at=now()
-			where mod_id=$1 and version_id=$2 and parent_id is null and status='active'`, modID, versionID, revisionID, actorID)
-		return err
+		return finishPlacementChange(ctx, tx, revisionID, actorID, sourceSectionID, similarGroupID, 0)
 	}
 	var targetID, rootID int64
 	if err := tx.QueryRow(ctx, `with recursive ancestors as (
@@ -1258,8 +1316,11 @@ func moveModContentResourceToSectionTx(ctx context.Context, tx pgx.Tx, revisionI
 			(select id from ancestors where parent_id is null limit 1)`, sectionPublicID, modID, versionID).Scan(&targetID, &rootID); err != nil {
 		return err
 	}
-	if sourceSectionID != targetID {
-		similarGroupID = ""
+	if sourceSectionID == targetID {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `select id from mod_content_sections where id=$1 for update`, targetID); err != nil {
+		return err
 	}
 	if err := deleteLogicalPlacement(); err != nil {
 		return err
@@ -1270,10 +1331,41 @@ func moveModContentResourceToSectionTx(ctx context.Context, tx pgx.Tx, revisionI
 		return err
 	}
 	if _, err := tx.Exec(ctx, `insert into mod_content_section_resources(section_id,version_id,resource_id,ordinal,similar_group_id,placement_source)
-		values($1,$2,$3,$4,$5,'manual')`, targetID, versionID, placementResourceID, ordinal, similarGroupID); err != nil {
+		values($1,$2,$3,$4,$5,'manual')`, targetID, versionID, placementResourceID, ordinal, ""); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `update mod_content_sections set published_revision_id=$2,updated_by=$3,updated_at=now()
-		where id=$1`, rootID, revisionID, actorID)
-	return err
+	return finishPlacementChange(ctx, tx, revisionID, actorID, sourceSectionID, similarGroupID, rootID)
+}
+
+func layoutDelta(before, after modContentLayoutEdit, generation int64) modContentLayoutEdit {
+	after.Generation = &generation
+	cats := map[string]modContentLayoutCategoryEdit{}
+	for _, v := range before.Categories {
+		cats[v.PublicID] = v
+	}
+	changed := []modContentLayoutCategoryEdit{}
+	for _, v := range after.Categories {
+		if !reflect.DeepEqual(cats[v.PublicID], v) {
+			changed = append(changed, v)
+		}
+		delete(cats, v.PublicID)
+	}
+	after.Categories = changed
+	for id := range cats {
+		after.RemovedCategories = append(after.RemovedCategories, id)
+	}
+	sort.Strings(after.RemovedCategories)
+	placements := map[string]modContentLayoutResourceEdit{}
+	for _, v := range before.Resources {
+		placements[v.ResourcePublicID] = v
+	}
+	moves := []modContentLayoutResourceEdit{}
+	for _, v := range after.Resources {
+		prev := placements[v.ResourcePublicID]
+		if v.ResetAdvancement || v.Advancement != nil || v.SectionPublicID != prev.SectionPublicID || v.Ordinal != prev.Ordinal || v.SimilarGroupID != prev.SimilarGroupID {
+			moves = append(moves, v)
+		}
+	}
+	after.Resources = moves
+	return after
 }

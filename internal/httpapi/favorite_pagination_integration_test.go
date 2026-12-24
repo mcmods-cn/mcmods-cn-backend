@@ -90,7 +90,7 @@ func TestFavoriteHandlersBoundMillionRowsAndAvoidCollectionFanoutIntegration(t *
 		icon_url text not null default '',slug text not null,review_status text not null,
 		submitted_by bigint not null,updated_at timestamptz not null);
 	create temporary table blueprints(
-		id bigint primary key,public_id text not null,title text not null,cover_object_key text not null default '',
+		id bigint primary key,public_id text not null,title text not null,cover_object_key text not null default '',cover_file_id bigint,
 		status text not null,review_status text not null,owner_id bigint not null,updated_at timestamptz not null);
 	create temporary table system_settings(key text primary key,value jsonb not null)`); err != nil {
 		t.Fatal(err)
@@ -138,8 +138,12 @@ func TestFavoriteHandlersBoundMillionRowsAndAvoidCollectionFanoutIntegration(t *
 		if response.Code != http.StatusOK {
 			t.Fatalf("collection status=%d body=%s", response.Code, response.Body.String())
 		}
-		if queries := counter.queries.Load(); queries != 2 {
-			t.Fatalf("favorite collection queries=%d want=2 (default=1,page=1)", queries)
+		want := 1
+		if cursor == "" {
+			want++
+		}
+		if queries := counter.queries.Load(); queries != int64(want) {
+			t.Fatalf("favorite collection queries=%d want=%d (default only on first page)", queries, want)
 		}
 		if response.Body.Len() > 64<<10 {
 			t.Fatalf("favorite collection page is unexpectedly large: %d bytes", response.Body.Len())
@@ -296,7 +300,7 @@ func TestFavoriteHandlersBoundMillionRowsAndAvoidCollectionFanoutIntegration(t *
 	summaryQuery, summaryArguments := favoriteMembershipSummarySQL(summaryRequest, 42, false)
 	summaryPlan, summaryWall := adminProjectScalePlan(t, ctx, pool, summaryQuery, summaryArguments...)
 	assertFavoriteSummaryScalePlan(t, summaryPlan, summaryWall)
-	t.Logf("PERF051 million-row handlers: collections=2 queries, items=2 queries, summary=1 query; deep plans=%s/%s/%s",
+	t.Logf("PERF051 million-row handlers: collections=2 first/1 subsequent, items=2 queries, summary=1 query; deep plans=%s/%s/%s",
 		collectionWall, itemWall, summaryWall)
 }
 

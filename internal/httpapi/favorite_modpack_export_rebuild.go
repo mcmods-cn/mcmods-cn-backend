@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -119,13 +118,7 @@ func (s *Server) loadFavoriteModpackExportOriginalPreview(ctx context.Context, t
 	if _, err := mrpackLoaderDependencyKey(preview.Loader); err != nil {
 		return preview, fmt.Errorf("%w: %v", errFavoriteModpackExportRebuildReportInvalid, err)
 	}
-	rows, err := s.db.Query(ctx, `select item.source_collection_item_id,item.source_project_route_id,coalesce(route.public_id,''),
-		item.source_project_type,item.source_project_name_snapshot,item.result_type,item.reason_code,item.reason_detail,
-		item.modrinth_project_id,item.modrinth_version_id,item.selected_version_name,item.selected_file_name,
-		item.minecraft_version,item.loader,item.release_type,item.env_client,item.env_server,item.file_size,item.sha1,item.sha512,
-		item.download_url,item.dependency_of
-		from favorite_modpack_export_items item left join public_routes route on route.id=item.source_project_route_id
-		where item.task_id=$1 order by item.id`, task.InternalID)
+	rows, err := s.db.Query(ctx, `select `+favoriteReportColumns+` where item.task_id=$1 order by item.id`, task.InternalID)
 	if err != nil {
 		return preview, fmt.Errorf("load original export report: %w", err)
 	}
@@ -133,17 +126,9 @@ func (s *Server) loadFavoriteModpackExportOriginalPreview(ctx context.Context, t
 	reportCounts := favoriteExportResultCounts{CollectionItems: task.CollectionItemCount}
 	paths := make(map[string]string)
 	for rows.Next() {
-		var item favoriteModpackExportItem
-		var dependencies []byte
-		if err = rows.Scan(&item.SourceCollectionItemID, &item.SourceProjectRouteID, &item.SourceProjectID,
-			&item.SourceProjectType, &item.SourceProjectName, &item.ResultType, &item.ReasonCode, &item.ReasonDetail,
-			&item.ModrinthProjectID, &item.ModrinthVersionID, &item.SelectedVersionName, &item.SelectedFileName,
-			&item.MinecraftVersion, &item.Loader, &item.ReleaseType, &item.EnvironmentClient, &item.EnvironmentServer,
-			&item.FileSize, &item.SHA1, &item.SHA512, &item.DownloadURL, &dependencies); err != nil {
-			return preview, fmt.Errorf("decode original export report: %w", err)
-		}
-		if err = json.Unmarshal(dependencies, &item.DependencyOf); err != nil {
-			return preview, fmt.Errorf("%w: invalid dependency report", errFavoriteModpackExportRebuildReportInvalid)
+		_, item, scanErr := scanFavoriteReportItem(rows)
+		if scanErr != nil {
+			return preview, fmt.Errorf("%w: decode original export report: %v", errFavoriteModpackExportRebuildReportInvalid, scanErr)
 		}
 		switch item.ResultType {
 		case "exported":
@@ -160,10 +145,7 @@ func (s *Server) loadFavoriteModpackExportOriginalPreview(ctx context.Context, t
 			file := mrpackFile{Path: "mods/" + item.SelectedFileName, Hashes: map[string]string{"sha1": item.SHA1, "sha512": item.SHA512},
 				Env:       mrpackEnvironment{Client: item.EnvironmentClient, Server: item.EnvironmentServer},
 				Downloads: []string{item.DownloadURL}, FileSize: item.FileSize}
-			if err = validateMRPackFile(&file); err != nil {
-				return preview, fmt.Errorf("%w: invalid output file: %v", errFavoriteModpackExportRebuildReportInvalid, err)
-			}
-			pathKey, pathErr := portableMRPackFilePathKey(file.Path)
+			pathKey, pathErr := validateMRPackFile(&file)
 			if pathErr != nil {
 				return preview, fmt.Errorf("%w: invalid output path: %v", errFavoriteModpackExportRebuildReportInvalid, pathErr)
 			}

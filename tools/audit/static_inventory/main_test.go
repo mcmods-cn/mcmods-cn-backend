@@ -31,3 +31,19 @@ func TestLineCountHandlesPhysicalLinesAndReadErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestBlobAndWorktreeLineEndingsAreIndependent(t *testing.T) {
+	lf, _ := scan(strings.NewReader(strings.Repeat("x", 65535) + "\ny\n"))
+	win, _ := scan(strings.NewReader(strings.Repeat("x", 65535) + "\r\ny\r\n"))
+	if lf.lf != win.lf || lf.crlf != win.sha || lf.sha == win.sha || lf.lines != win.lines {
+		t.Fatal(lf, win)
+	}
+	role, ids, _ := legacyFields([]string{"p", "h", "API inventory"})
+	if role != "API inventory" || ids != "" {
+		t.Fatal(role, ids)
+	}
+	role, ids, _ = legacyFields([]string{"p", "h", "LEGACY-001, PERF-001"})
+	if role != "" || ids != "LEGACY-001, PERF-001" {
+		t.Fatal(role, ids)
+	}
+}

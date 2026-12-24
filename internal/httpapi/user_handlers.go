@@ -2,8 +2,13 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"log"
+	"mcmods-cn-backend/internal/database"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -146,76 +151,116 @@ func loadMarkdownPlaygroundDraftRecord(ctx context.Context, db markdownDraftQuer
 	return record, err
 }
 
+// A completed upload can use a public CDN endpoint. Only a matching
+// committed receipt proves the storage provider behind that display URL.
+const userFileStorageEndpoint = `coalesce((select b.endpoint from oss_upload_byte_bindings b
+ where b.file_id=file.id and b.status='committed' and b.owner_id=file.uploader_id
+ and b.bucket=file.bucket and b.file_endpoint=file.endpoint and b.stored_object_key=file.object_key
+ and b.stored_verified_sha256=file.stored_sha256 and b.stored_verified_size_bytes=file.size_bytes),nullif(file.api_endpoint,''),file.endpoint)`
+const userFileLocks = `case
+ when exists(select from creator_claim_attachments a join creator_claims c on c.id=a.claim_id where a.oss_file_id=file.id and c.status='pending') then 'creator_claim_review'
+ when exists(select from minecraft_server_proof_files p join minecraft_servers s on s.id=p.server_id where p.oss_file_id=file.id and s.review_status='pending') then 'server_review'
+ when exists(select from project_editor_application_attachments a join project_editor_applications e on e.id=a.application_id where a.oss_file_id=file.id and e.status='pending') then 'project_editor_application_review'
+ when jobs.job_id is not null then 'catalog_import'
+ else '' end`
+const userFileJobJoin = ` left join lateral (
+ select job.id job_id,m.slug mod_slug,job.created_by from catalog_import_packages p
+ join catalog_import_jobs job on job.package_id=p.id join mods m on m.id=job.mod_id
+ where p.archive_file_id=file.id and job.status in ('queued','validating','confirmation_required','importing')
+ order by job.created_at desc,job.id desc limit 1
+ ) jobs on true `
+
+func fileMatchesConfig(cfg ossConfigPayload, bucket, endpoint, region string) bool {
+	return cfg.Enabled && bucket != "" && endpoint != "" && region != "" && storageLocation(bucket, endpoint) == storageLocation(cfg.Bucket, cfg.Endpoint) && strings.EqualFold(region, cfg.Region)
+}
+func writeFileLookupFailure(w http.ResponseWriter, err error) {
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 403, "只能操作自己的用户文件")
+		return
+	}
+	log.Print(database.RedactedError("file ownership lookup", err))
+	writeAPIError(w, 503, "FILE_LOOKUP_FAILED", "文件信息暂时不可用", 1, nil)
+}
 func (s *Server) userOSSFiles(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
-	cfg := s.ossConfigFromSettings(r.Context())
-	userPrefix := ossUserPrefix(cfg.Prefix, claims.Subject) + "/%"
-	limit := boundedLimit(r.URL.Query().Get("limit"), 100, 500)
-	rows, err := s.db.Query(
-		r.Context(),
-		`select file.public_id,file.bucket,file.endpoint,file.region,file.object_key,file.category,file.source,
-		        file.original_name,file.source_original_name,file.content_type,file.size_bytes,file.source_size_bytes,
-		        file.sha256,file.status,file.scan_status,file.created_at,file.updated_at,
-		        exists(select 1 from creator_claim_attachments attachment
-		          join creator_claims claim on claim.id=attachment.claim_id
-		          where attachment.oss_file_id=file.id and claim.status='pending'),
-		        exists(select 1 from minecraft_server_proof_files proof
-		          join minecraft_servers server on server.id=proof.server_id
-		          where proof.oss_file_id=file.id and server.review_status='pending'),
-		        exists(select 1 from project_editor_application_attachments attachment
-		          join project_editor_applications application on application.id=attachment.application_id
-		          where attachment.oss_file_id=file.id and application.status='pending')
-		 from oss_files file
-		 where file.uploader_id = $1 and file.object_key like $2 and file.status = 'active'
-		 order by created_at desc
-		 limit $3`,
-		claims.Subject,
-		userPrefix,
-		limit,
-	)
+	q := r.URL.Query()
+	name, category := strings.TrimSpace(q.Get("name")), strings.TrimSpace(q.Get("category"))
+	scope := fmt.Sprintf("files/%d/%q/%q", claims.Subject, name, category)
+	cursor, err := parseUserCursor(q.Get("cursor"), scope)
+	limit, ok := parsePageLimit(q.Get("limit"), 100, 500)
+	if !ok || err != nil || len(name) > 256 || len(category) > 256 || strings.ContainsRune(name+category, 0) || (!cursor.At.IsZero() && cursor.ID < 1) {
+		writeAPIError(w, 400, "FILE_PAGE_INVALID", "文件分页参数无效", 0, nil)
+		return
+	}
+	cfg, _ := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	rows, err := s.db.Query(r.Context(), `select file.id,file.public_id,file.bucket,file.endpoint,file.region,file.object_key,file.category,file.source,
+ file.original_name,file.source_original_name,file.content_type,file.size_bytes,file.source_size_bytes,
+ file.sha256,file.status,file.scan_status,file.created_at,file.updated_at,`+userFileStorageEndpoint+`,`+userFileLocks+`,
+ case when jobs.created_by=$1 then '/api/v1/mods/'||jobs.mod_slug||'/catalog-imports/'||jobs.job_id else '' end
+ from (select * from oss_files where uploader_id=$1 and status='active'
+ and strpos('/'||object_key,'/user/'||$1::bigint::text||'/')>0
+ and ($2='' or strpos(lower(original_name),lower($2))>0 or strpos(lower(source_original_name),lower($2))>0)
+ and ($3='' or category=$3)
+ and ($4::timestamptz is null or (created_at,id)<($4,$5))
+ order by created_at desc,id desc limit $6) file `+userFileJobJoin+` order by file.created_at desc,file.id desc`,
+		claims.Subject, name, category, nullableCursorTime(cursor.At), cursor.ID, limit+1)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取用户文件失败")
 		return
 	}
 	defer rows.Close()
 
-	files := make([]map[string]any, 0)
+	files := make([]map[string]any, 0, limit)
+	var last userPageCursor
+	next := ""
 	for rows.Next() {
 		var size, sourceSize int64
 		var id, bucket, endpoint, region, objectKey, category, source, originalName, sourceOriginalName, contentType, sha, status, scanStatus string
-		var creatorClaimLocked, serverReviewLocked, editorApplicationLocked bool
+		if len(files) == limit {
+			next = last.encode(scope)
+			break
+		}
+		var reason, progress, physicalEndpoint string
 		var createdAt, updatedAt time.Time
-		if err := rows.Scan(&id, &bucket, &endpoint, &region, &objectKey, &category, &source, &originalName, &sourceOriginalName, &contentType, &size, &sourceSize, &sha, &status, &scanStatus, &createdAt, &updatedAt, &creatorClaimLocked, &serverReviewLocked, &editorApplicationLocked); err != nil {
+		if err := rows.Scan(&last.ID, &id, &bucket, &endpoint, &region, &objectKey, &category, &source, &originalName, &sourceOriginalName, &contentType, &size, &sourceSize, &sha, &status, &scanStatus, &createdAt, &updatedAt, &physicalEndpoint, &reason, &progress); err != nil {
 			writeError(w, http.StatusInternalServerError, "解析用户文件失败")
 			return
 		}
 		record := ossFileRecord(id, bucket, endpoint, region, objectKey, category, source, originalName, sourceOriginalName, contentType, size, sourceSize, sha, status, scanStatus, createdAt, updatedAt)
-		record["locked"] = creatorClaimLocked || serverReviewLocked || editorApplicationLocked
-		if creatorClaimLocked {
-			record["lockReason"] = "creator_claim_review"
-		} else if serverReviewLocked {
-			record["lockReason"] = "server_review"
-		} else if editorApplicationLocked {
-			record["lockReason"] = "project_editor_application_review"
+		last.At = createdAt
+		record["locked"] = reason != ""
+		if reason != "" {
+			record["lockReason"] = reason
 		}
-		access, accessErr := s.resolveOSSObjectAccessWithConfig(r.Context(), cfg, objectKey, ossObjectAccessOptions{})
-		if accessErr != nil {
-			writeError(w, http.StatusBadGateway, "生成用户文件访问链接失败")
-			return
+		if progress != "" {
+			record["progressUrl"] = progress
 		}
-		record["url"] = access.URL
+		record["canDownload"] = fileMatchesConfig(cfg, bucket, physicalEndpoint, region) && isAllowedObjectKey(objectKey, ossUserPrefix(cfg.Prefix, claims.Subject))
 		files = append(files, record)
 	}
 	if err := rows.Err(); err != nil {
 		writeError(w, http.StatusInternalServerError, "读取用户文件失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, files)
+	writeJSON(w, http.StatusOK, map[string]any{"items": files, "hasMore": next != "", "nextCursor": next})
 }
 
 func (s *Server) userOSSFileQuota(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
-	cfg := s.ossConfigFromSettings(r.Context())
+	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	state, retry := "ready", 0
+	if configErr != nil {
+		state = OSSFailureState(configErr)
+		retry = 15
+		if gate := s.cfg.OSSGate; gate != nil && gate.Health().Blocked() {
+			state = gate.Health().State
+		}
+	} else if !cfg.Enabled {
+		state = "disabled"
+	}
+	if cfg.AllowedExtensions == nil {
+		cfg.AllowedExtensions = []string{}
+	}
 	usage, err := loadUserOSSFileQuotaUsage(r.Context(), s.db, claims.Subject)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取用户文件额度失败")
@@ -244,28 +289,16 @@ func (s *Server) userOSSFileQuota(w http.ResponseWriter, r *http.Request) {
 			"limitBytes": quotaLimitValue(singleLimit),
 			"unlimited":  singleLimit == maxPermissionBytes,
 		},
-		"allowedExtensions": cfg.AllowedExtensions,
+		"storageAvailable": state == "ready", "storageState": state, "retryAfter": retry, "allowedExtensions": cfg.AllowedExtensions,
 	})
 }
 
 func loadUserOSSFileQuotaUsage(ctx context.Context, query userOSSFileQuotaQuerier, userID int64) (userOSSFileQuotaUsage, error) {
 	var usage userOSSFileQuotaUsage
-	if err := query.QueryRow(
-		ctx,
-		`select coalesce((select active_source_bytes from oss_user_daily_quota_usage
-			where user_id=$1 and usage_date=current_date),0),
-			coalesce((select active_stored_bytes from oss_user_daily_quota_usage
-			where user_id=$1 and usage_date=current_date),0)`,
-		userID,
-	).Scan(&usage.DailySourceUsed, &usage.DailyStoredUsed); err != nil {
-		return userOSSFileQuotaUsage{}, err
-	}
-	if err := query.QueryRow(
-		ctx,
-		`select coalesce((select active_source_bytes from oss_user_quota_usage where user_id=$1),0),
-			coalesce((select active_stored_bytes from oss_user_quota_usage where user_id=$1),0)`,
-		userID,
-	).Scan(&usage.TotalSourceUsed, &usage.TotalStoredUsed); err != nil {
+	if err := query.QueryRow(ctx, `select coalesce(d.active_source_bytes,0),coalesce(d.active_stored_bytes,0),coalesce(t.active_source_bytes,0),coalesce(t.active_stored_bytes,0)
+ from (values($1::bigint)) u(id)
+ left join oss_user_daily_quota_usage d on d.user_id=u.id and d.usage_date=(now() at time zone 'UTC')::date
+ left join oss_user_quota_usage t on t.user_id=u.id`, userID).Scan(&usage.DailySourceUsed, &usage.DailyStoredUsed, &usage.TotalSourceUsed, &usage.TotalStoredUsed); err != nil {
 		return userOSSFileQuotaUsage{}, err
 	}
 	return usage, nil
@@ -278,7 +311,11 @@ func (s *Server) presignUserOSSFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := currentClaims(r)
-	cfg := s.ossConfigFromSettings(r.Context())
+	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if configErr != nil {
+		writeAPIError(w, 503, OSSFailureState(configErr), "存储暂不可用", 15, nil)
+		return
+	}
 	req.ObjectKey = strings.TrimSpace(req.ObjectKey)
 	req.FilePublicID = strings.ToLower(strings.TrimSpace(req.FilePublicID))
 	var fileKey string
@@ -291,7 +328,7 @@ func (s *Server) presignUserOSSFile(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, pgx.ErrNoRows) {
 				writeError(w, http.StatusForbidden, "只能访问自己的用户文件")
 			} else {
-				writeError(w, http.StatusInternalServerError, "读取文件身份失败")
+				writeFileLookupFailure(w, err)
 			}
 			return
 		}
@@ -301,7 +338,7 @@ func (s *Server) presignUserOSSFile(w http.ResponseWriter, r *http.Request) {
 	}
 	resolvedKey, aliasErr := s.resolvedOSSUploadObjectKey(r.Context(), cfg, req.ObjectKey, claims.Subject)
 	if aliasErr != nil {
-		writeError(w, http.StatusInternalServerError, "读取文件身份失败")
+		writeFileLookupFailure(w, aliasErr)
 		return
 	}
 	req.ObjectKey = resolvedKey
@@ -309,13 +346,25 @@ func (s *Server) presignUserOSSFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "文件 ID 与 ObjectKey 不一致")
 		return
 	}
+	if isAllowedObjectKey(req.ObjectKey, path.Join(ossRoot(cfg.Prefix), ossUserDirectory)) && !isAllowedObjectKey(req.ObjectKey, ossUserPrefix(cfg.Prefix, claims.Subject)) {
+		writeError(w, 400, "OSS ObjectKey 不属于用户文件目录")
+		return
+	}
+	var id int64
+	var bucket, endpoint, region, source, original, sha string
+	var updated time.Time
+	err := s.db.QueryRow(r.Context(), `select id,bucket,`+userFileStorageEndpoint+`,region,source,original_name,coalesce(nullif(stored_sha256,''),sha256),updated_at from oss_files file
+ where object_key=$1 and uploader_id=$2 and status='active' and ($3='' or public_id=$3)`, req.ObjectKey, claims.Subject, req.FilePublicID).Scan(&id, &bucket, &endpoint, &region, &source, &original, &sha, &updated)
+	if err != nil {
+		writeFileLookupFailure(w, err)
+		return
+	}
 	allowed := req.ObjectKey != "" && isAllowedObjectKey(req.ObjectKey, ossUserPrefix(cfg.Prefix, claims.Subject))
 	if !allowed && req.ObjectKey != "" {
 		// Only the uploader's exact creator-avatar purpose may extend this route
 		// outside personal files. Recheck the current creator and edit permission;
 		// do not turn ownership into a generic project-directory signing grant.
-		var source string
-		if err := s.db.QueryRow(r.Context(), `select source from oss_files where object_key=$1 and uploader_id=$2 and status='active'`, req.ObjectKey, claims.Subject).Scan(&source); err == nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(source)), "creator_avatar:") {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(source)), "creator_avatar:") {
 			if category, err := s.resolveUserOSSUploadCategory(r, "", source); err == nil {
 				allowed = isAllowedObjectKey(req.ObjectKey, ossObjectPrefix(cfg.Prefix, category))
 			}
@@ -325,13 +374,41 @@ func (s *Server) presignUserOSSFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "OSS ObjectKey 不属于用户文件目录")
 		return
 	}
-	var ownerID int64
-	err := s.db.QueryRow(r.Context(), `select uploader_id from oss_files where object_key=$1 and status='active'`, req.ObjectKey).Scan(&ownerID)
-	if err != nil || ownerID != claims.Subject {
-		writeError(w, http.StatusForbidden, "只能访问自己的用户文件")
+	if !fileMatchesConfig(cfg, bucket, endpoint, region) {
+		writeAPIError(w, 503, "FILE_LOCATION_UNAVAILABLE", "文件存储位置已变化", 15, nil)
 		return
 	}
-	s.presignOSSFileWithRequest(w, r, req)
+	payload, err := s.prepareOSSFileDownloadWithConfig(r.Context(), cfg, req, original)
+	if err != nil {
+		writeError(w, 502, "failed to generate OSS download URL")
+		return
+	}
+	parent := r.Context()
+	ctx := withOSSDownloadTransactionHook(parent, func(ctx context.Context, tx pgx.Tx) error {
+		var raw []byte
+		if err := tx.QueryRow(ctx, `select value from system_settings where key='oss.aliyun' for share`).Scan(&raw); err != nil {
+			return err
+		}
+		if sha256.Sum256(raw) != cfg.revision {
+			return errors.New("storage revision changed")
+		}
+		var check int64
+		if err := tx.QueryRow(ctx, `select id from oss_files file where id=$1 and uploader_id=$2 and status='active' and object_key=$3 and coalesce(nullif(stored_sha256,''),sha256)=$4 and updated_at=$5 and bucket=$6 and `+userFileStorageEndpoint+`=$7 and region=$8 for share`, id, claims.Subject, req.ObjectKey, sha, updated, bucket, endpoint, region).Scan(&check); err != nil {
+			return err
+		}
+		return runOSSDownloadTransactionHook(parent, tx)
+	})
+	if err = s.commitOSSDownloadTicket(r.WithContext(ctx), req.ObjectKey); err != nil {
+		writeAPIError(w, 503, "FILE_TICKET_UNAVAILABLE", "文件下载暂不可用", 1, nil)
+		return
+	}
+	writeJSON(w, 200, payload)
+}
+func nullableCursorTime(at time.Time) any {
+	if at.IsZero() {
+		return nil
+	}
+	return at
 }
 
 func (s *Server) deleteUserOSSFile(w http.ResponseWriter, r *http.Request) {
@@ -341,11 +418,15 @@ func (s *Server) deleteUserOSSFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := currentClaims(r)
-	cfg := s.ossConfigFromSettings(r.Context())
+	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if configErr != nil {
+		writeAPIError(w, 503, OSSFailureState(configErr), "存储暂不可用", 15, nil)
+		return
+	}
 	req.ObjectKey = strings.TrimSpace(req.ObjectKey)
 	resolvedKey, aliasErr := s.resolvedOSSUploadObjectKey(r.Context(), cfg, req.ObjectKey, claims.Subject)
 	if aliasErr != nil {
-		writeError(w, http.StatusInternalServerError, "读取文件身份失败")
+		writeFileLookupFailure(w, aliasErr)
 		return
 	}
 	req.ObjectKey = resolvedKey
@@ -362,31 +443,18 @@ func (s *Server) deleteUserOSSFile(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	var fileID, ownerID int64
 	var originalName string
-	var locked bool
-	err = tx.QueryRow(r.Context(), `select file.id,file.uploader_id,file.original_name,
-		exists(select 1 from creator_claim_attachments attachment
-		  join creator_claims claim on claim.id=attachment.claim_id
-		  where attachment.oss_file_id=file.id and claim.status='pending')
-		or exists(select 1 from minecraft_server_proof_files proof
-		  join minecraft_servers server on server.id=proof.server_id
-		  where proof.oss_file_id=file.id and server.review_status='pending')
-		or exists(select 1 from project_editor_application_attachments attachment
-		  join project_editor_applications application on application.id=attachment.application_id
-		  where attachment.oss_file_id=file.id and application.status='pending')
-		from oss_files file where file.object_key=$1 and file.status='active' for update`, req.ObjectKey).Scan(&fileID, &ownerID, &originalName, &locked)
-	if err != nil || ownerID != claims.Subject {
-		writeError(w, http.StatusForbidden, "只能删除自己的用户文件")
+	var reason string
+	err = tx.QueryRow(r.Context(), `select file.id,file.uploader_id,file.original_name from oss_files file where file.object_key=$1 and file.uploader_id=$2 and file.status='active' for update`, req.ObjectKey, claims.Subject).Scan(&fileID, &ownerID, &originalName)
+	if err != nil {
+		writeFileLookupFailure(w, err)
 		return
 	}
-	if !locked {
-		locked, err = catalogImportSourceHasActiveJob(r.Context(), tx, fileID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "读取文件引用失败")
-			return
-		}
+	if err = tx.QueryRow(r.Context(), `select `+userFileLocks+` from oss_files file `+userFileJobJoin+`where file.id=$1`, fileID).Scan(&reason); err != nil {
+		writeFileLookupFailure(w, err)
+		return
 	}
-	if locked {
-		writeError(w, http.StatusConflict, "文件正在用于待审核证明，审核结束后才能删除")
+	if reason != "" {
+		writeAPIError(w, 409, "FILE_LOCKED", "文件正在审核或导入，暂时无法删除", 0, map[string]string{"lockReason": reason})
 		return
 	}
 	if err = s.tombstoneOSSFileTx(r.Context(), tx, fileID, "user-delete"); err != nil {
@@ -418,13 +486,13 @@ func normalizeOSSUserFileScope(category string, source string) string {
 			return "playground"
 		case "avatar", "avatars":
 			return "avatars"
-		case "profile-background", "profile":
+		case "profile-background", "profile_background", "profile":
 			return "profile"
 		case "application", "applications":
 			return "applications"
 		case "server", "servers", "server-proof", "server-content":
 			return "servers"
-		case "minecraft-skin", "minecraft-cape", "skin", "cape":
+		case "minecraft-skin", "minecraft_skin", "minecraft_cape", "minecraft-cape", "skin", "cape":
 			return "skins"
 		case "blueprint-library", "blueprint-cover":
 			return "blueprints"

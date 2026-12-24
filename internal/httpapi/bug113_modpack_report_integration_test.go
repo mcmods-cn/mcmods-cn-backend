@@ -73,12 +73,12 @@ func TestModpackReportLifecycleIntegration(t *testing.T) {
 	if err = pool.QueryRow(ctx, `select public_id from reports where target_type='modpack' and target_public_id=$1`, modpackPublicID).Scan(&reportPublicID); err != nil {
 		t.Fatal(err)
 	}
-	claimResponse := invokeBUG113ReportAction(ctx, server, claims, reportPublicID, "claim", `{}`)
+	claimResponse := invokeBUG113ReportAction(ctx, server, claims, reportPublicID, "claim", `{"expectedVersion":1}`)
 	if claimResponse.Code != http.StatusOK {
 		t.Fatalf("claim modpack report status=%d body=%s", claimResponse.Code, claimResponse.Body.String())
 	}
 	resolveResponse := invokeBUG113ReportAction(ctx, server, claims, reportPublicID, "resolve",
-		`{"conclusion":"valid","note":"confirmed","deleteTarget":true,"idempotencyKey":"bug113-resolve"}`)
+		`{"expectedVersion":2,"conclusion":"valid","note":"confirmed","deleteTarget":true,"idempotencyKey":"bug113-resolve"}`)
 	if resolveResponse.Code != http.StatusOK {
 		t.Fatalf("resolve modpack report status=%d body=%s", resolveResponse.Code, resolveResponse.Body.String())
 	}

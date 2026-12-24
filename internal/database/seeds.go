@@ -41,152 +41,153 @@ const defaultRolesSettingKey = "permission.default_roles"
 
 var seedPermissions = []seedPermission{
 	{Code: "*", Module: "security", Name: "All permissions", Description: "Internal wildcard used by fail-closed security roles.", AccessType: "security"},
-	{Code: "admin.*", Module: "admin", Name: "All administration permissions", Description: "Grants access to every administration capability."},
-	{Code: "admin.access", Module: "admin", Name: "Access administration", Description: "Allows access to the administration console."},
-	{Code: "admin.config.read", Module: "settings", Name: "Read system configuration", Description: "Allows reading system configuration."},
-	{Code: "admin.config.write", Module: "settings", Name: "Write system configuration", Description: "Allows modifying system configuration."},
-	{Code: "security.anti-abuse.read", Module: "security", Name: "Read anti-abuse events", Description: "Allows viewing anti-abuse summaries, rules and redacted events."},
-	{Code: "security.anti-abuse.write", Module: "security", Name: "Manage anti-abuse controls", Description: "Allows changing anti-abuse rules and restrictions."},
-	{Code: "security.anti-abuse.sensitive", Module: "security", Name: "Read sensitive anti-abuse identifiers", Description: "Allows viewing complete hashed network and device identifiers."},
-	{Code: "security.anti-abuse.rate_multiplier.<num>", Module: "security", Name: "Anti-abuse rate limit allowance", Description: "Numeric permission; replace <num> with the percentage of the normal request-count allowance."},
-	{Code: "security.anti-abuse.rate_multiplier.100", Module: "security", Name: "Anti-abuse rate limit allowance: 100%", Description: "Default request-count allowance for registered users."},
-	{Code: "security.anti-abuse.rate_multiplier.1000", Module: "security", Name: "Anti-abuse rate limit allowance: 1000%", Description: "High request-count allowance reserved for trusted internal automation."},
-	{Code: "security.anti-abuse.rate_multiplier.review_submit.<num>", Module: "security", Name: "Review submission rate limit allowance", Description: "Numeric permission; replace <num> with the percentage allowance for review.submit requests."},
-	{Code: "security.anti-abuse.rate_multiplier.review_submit.1000", Module: "security", Name: "Review submission rate limit allowance: 1000%", Description: "High review submission allowance reserved for trusted internal automation."},
+	{Code: "admin.*", Module: "admin", Name: "All administration permissions", Description: "Grants access to every administration capability.", AccessType: "administration"},
+	{Code: "admin.access", Module: "admin", Name: "Access administration", Description: "Allows access to the administration console.", AccessType: "administration"},
+	{Code: "admin.config.read", Module: "settings", Name: "Read system configuration", Description: "Allows reading system configuration.", AccessType: "read"},
+	{Code: "admin.config.write", Module: "settings", Name: "Write system configuration", Description: "Allows modifying system configuration.", AccessType: "write"},
+	{Code: "security.anti-abuse.read", Module: "security", Name: "Read anti-abuse events", Description: "Allows viewing anti-abuse summaries, rules and redacted events.", AccessType: "security"},
+	{Code: "security.anti-abuse.write", Module: "security", Name: "Manage anti-abuse controls", Description: "Allows changing anti-abuse rules and restrictions.", AccessType: "security"},
+	{Code: "security.anti-abuse.sensitive", Module: "security", Name: "Read sensitive anti-abuse identifiers", Description: "Allows viewing complete hashed network and device identifiers.", AccessType: "security"},
+	{Code: "security.anti-abuse.rate_multiplier.<num>", Module: "security", Name: "Anti-abuse rate limit allowance", Description: "Numeric permission; replace <num> with the percentage of the normal request-count allowance.", AccessType: "security"},
+	{Code: "security.anti-abuse.rate_multiplier.100", Module: "security", Name: "Anti-abuse rate limit allowance: 100%", Description: "Default request-count allowance for registered users.", AccessType: "security"},
+	{Code: "security.anti-abuse.rate_multiplier.1000", Module: "security", Name: "Anti-abuse rate limit allowance: 1000%", Description: "High request-count allowance reserved for trusted internal automation.", AccessType: "security"},
+	{Code: "security.anti-abuse.rate_multiplier.review_submit.<num>", Module: "security", Name: "Review submission rate limit allowance", Description: "Numeric permission; replace <num> with the percentage allowance for review.submit requests.", AccessType: "security"},
+	{Code: "security.anti-abuse.rate_multiplier.review_submit.1000", Module: "security", Name: "Review submission rate limit allowance: 1000%", Description: "High review submission allowance reserved for trusted internal automation.", AccessType: "security"},
 
-	{Code: "user.read", Module: "user", Name: "Read users", Description: "Allows reading user accounts and login information."},
-	{Code: "user.write", Module: "user", Name: "Manage users", Description: "Allows modifying user accounts, status and security settings."},
-	{Code: "user.follow.create", Module: "user", Name: "Follow users", Description: "Allows following another user."},
-	{Code: "user.follow.receive", Module: "user", Name: "Receive followers", Description: "Allows the account to be followed."},
-	{Code: "user.message.send", Module: "user", Name: "Send direct messages", Description: "Allows sending direct messages."},
-	{Code: "user.message.receive", Module: "user", Name: "Receive direct messages", Description: "Allows receiving direct messages."},
-	{Code: "user.avatar.update", Module: "user", Name: "Update avatar", Description: "Allows changing the account avatar."},
-	{Code: "user.avatar.animated", Module: "user", Name: "Use animated avatar", Description: "Allows GIF or APNG avatars."},
-	{Code: "user.ai.daily_token_limit.<num>", Module: "user", Name: "Daily AI token limit", Description: "Numeric permission; replace <num> with the daily token allowance."},
-	{Code: "user.ai.daily_token_limit.20000", Module: "user", Name: "Daily AI token limit: 20,000", Description: "Default daily AI translation allowance for registered users."},
-	{Code: "user.file.daily_limit.<num>", Module: "user", Name: "Daily upload limit", Description: "Numeric permission; replace <num> with MiB allowed per day."},
-	{Code: "user.file.total_limit.<num>", Module: "user", Name: "Total upload limit", Description: "Numeric permission; replace <num> with the total stored MiB."},
-	{Code: "user.file.single_limit.<num>", Module: "user", Name: "Single file limit", Description: "Numeric permission; replace <num> with maximum MiB per file."},
-	{Code: "user.draft.retention_seconds.<num>", Module: "user", Name: "Draft retention period", Description: "Numeric permission; replace <num> with the number of seconds that each autosaved draft remains available."},
-	{Code: "user.draft.retention_seconds.2592000", Module: "user", Name: "Draft retention: 30 days", Description: "Keeps registered users' autosaved drafts for 2,592,000 seconds."},
+	{Code: "user.diagnostics.read", Module: "user", Name: "Read account diagnostics", Description: "Read private login and registration details for an audited purpose.", AccessType: "security"},
+	{Code: "user.read", Module: "user", Name: "Read users", Description: "Allows reading user accounts and login information.", AccessType: "read"},
+	{Code: "user.write", Module: "user", Name: "Manage users", Description: "Allows modifying user accounts, status and security settings.", AccessType: "write"},
+	{Code: "user.follow.create", Module: "user", Name: "Follow users", Description: "Allows following another user.", AccessType: "write"},
+	{Code: "user.follow.receive", Module: "user", Name: "Receive followers", Description: "Allows the account to be followed.", AccessType: "read"},
+	{Code: "user.message.send", Module: "user", Name: "Send direct messages", Description: "Allows sending direct messages.", AccessType: "write"},
+	{Code: "user.message.receive", Module: "user", Name: "Receive direct messages", Description: "Allows receiving direct messages.", AccessType: "read"},
+	{Code: "user.avatar.update", Module: "user", Name: "Update avatar", Description: "Allows changing the account avatar.", AccessType: "write"},
+	{Code: "user.avatar.animated", Module: "user", Name: "Use animated avatar", Description: "Allows GIF or APNG avatars.", AccessType: "read"},
+	{Code: "user.ai.daily_token_limit.<num>", Module: "user", Name: "Daily AI token limit", Description: "Numeric permission; replace <num> with the daily token allowance.", AccessType: "read"},
+	{Code: "user.ai.daily_token_limit.20000", Module: "user", Name: "Daily AI token limit: 20,000", Description: "Default daily AI translation allowance for registered users.", AccessType: "read"},
+	{Code: "user.file.daily_limit.<num>", Module: "user", Name: "Daily upload limit", Description: "Numeric permission; replace <num> with MiB allowed per day.", AccessType: "read"},
+	{Code: "user.file.total_limit.<num>", Module: "user", Name: "Total upload limit", Description: "Numeric permission; replace <num> with the total stored MiB.", AccessType: "read"},
+	{Code: "user.file.single_limit.<num>", Module: "user", Name: "Single file limit", Description: "Numeric permission; replace <num> with maximum MiB per file.", AccessType: "read"},
+	{Code: "user.draft.retention_seconds.<num>", Module: "user", Name: "Draft retention period", Description: "Numeric permission; replace <num> with the number of seconds that each autosaved draft remains available.", AccessType: "read"},
+	{Code: "user.draft.retention_seconds.2592000", Module: "user", Name: "Draft retention: 30 days", Description: "Keeps registered users' autosaved drafts for 2,592,000 seconds.", AccessType: "read"},
 
-	{Code: "skin.library.upload", Module: "skin", Name: "Upload skin library assets", Description: "Allows uploading skins and capes to the user's library."},
-	{Code: "skin.library.limit.<num>", Module: "skin", Name: "Skin library asset limit", Description: "Numeric permission; replace <num> with the maximum number of active skin library assets."},
-	{Code: "skin.profile.create", Module: "skin", Name: "Create player profiles", Description: "Allows creating Minecraft player profiles."},
-	{Code: "skin.profile.write", Module: "skin", Name: "Manage player profiles", Description: "Allows editing owned Minecraft player profiles and their textures."},
-	{Code: "skin.launcher.login", Module: "skin", Name: "Use launcher login", Description: "Allows authenticating through the third-party Yggdrasil service."},
-	{Code: "skin.profile.limit.<num>", Module: "skin", Name: "Player profile limit", Description: "Numeric permission; replace <num> with the maximum number of player profiles."},
-	{Code: "skin.admin", Module: "skin", Name: "Manage the skin service", Description: "Allows moderating skin assets, player profiles and launcher sessions."},
+	{Code: "skin.library.upload", Module: "skin", Name: "Upload skin library assets", Description: "Allows uploading skins and capes to the user's library.", AccessType: "write"},
+	{Code: "skin.library.limit.<num>", Module: "skin", Name: "Skin library asset limit", Description: "Numeric permission; replace <num> with the maximum number of active skin library assets.", AccessType: "read"},
+	{Code: "skin.profile.create", Module: "skin", Name: "Create player profiles", Description: "Allows creating Minecraft player profiles.", AccessType: "write"},
+	{Code: "skin.profile.write", Module: "skin", Name: "Manage player profiles", Description: "Allows editing owned Minecraft player profiles and their textures.", AccessType: "write"},
+	{Code: "skin.launcher.login", Module: "skin", Name: "Use launcher login", Description: "Allows authenticating through the third-party Yggdrasil service.", AccessType: "read"},
+	{Code: "skin.profile.limit.<num>", Module: "skin", Name: "Player profile limit", Description: "Numeric permission; replace <num> with the maximum number of player profiles.", AccessType: "read"},
+	{Code: "skin.admin", Module: "skin", Name: "Manage the skin service", Description: "Allows moderating skin assets, player profiles and launcher sessions.", AccessType: "administration"},
 
-	{Code: "permission.read", Module: "permission", Name: "Read permissions", Description: "Allows reading permission groups, nodes and assignments."},
-	{Code: "permission.write", Module: "permission", Name: "Manage permissions", Description: "Allows changing permission groups, nodes and assignments."},
+	{Code: "permission.read", Module: "permission", Name: "Read permissions", Description: "Allows reading permission groups, nodes and assignments.", AccessType: "read"},
+	{Code: "permission.write", Module: "permission", Name: "Manage permissions", Description: "Allows changing permission groups, nodes and assignments.", AccessType: "administration"},
 
-	{Code: "creator.create", Module: "creator", Name: "Create authors and teams", Description: "Allows creating author or team profiles."},
-	{Code: "creator.edit", Module: "creator", Name: "Edit authors and teams", Description: "Allows administrative changes to author or team profiles."},
-	{Code: "creator.claim", Module: "creator", Name: "Claim personal authors", Description: "Allows submitting a personal-author identity claim."},
-	{Code: "creator.claim.review", Module: "creator", Name: "Review author claims", Description: "Allows approving or rejecting personal-author claims."},
-	{Code: "project.editor.apply", Module: "project", Name: "Apply as project editor", Description: "Allows applying for a project-scoped site editor assignment."},
+	{Code: "creator.create", Module: "creator", Name: "Create authors and teams", Description: "Allows creating author or team profiles.", AccessType: "write"},
+	{Code: "creator.edit", Module: "creator", Name: "Edit authors and teams", Description: "Allows administrative changes to author or team profiles.", AccessType: "write"},
+	{Code: "creator.claim", Module: "creator", Name: "Claim personal authors", Description: "Allows submitting a personal-author identity claim.", AccessType: "write"},
+	{Code: "creator.claim.review", Module: "creator", Name: "Review author claims", Description: "Allows approving or rejecting personal-author claims.", AccessType: "moderation"},
+	{Code: "project.editor.apply", Module: "project", Name: "Apply as project editor", Description: "Allows applying for a project-scoped site editor assignment.", AccessType: "write"},
 	{Code: "project.editor.review", Module: "project", Name: "Review project editor applications", Description: "Allows approving and revoking project-scoped editor assignments.", AccessType: "moderation"},
 	{Code: "project.authorship.manage", Module: "project", Name: "Manage project authorship", Description: "Allows changing permission-granting project author relations.", AccessType: "administration"},
 	{Code: "project.team_relation.manage", Module: "project", Name: "Manage project team relations", Description: "Allows changing permission-granting project team relations.", AccessType: "administration"},
 	{Code: "team.members.manage", Module: "creator", Name: "Manage team authors", Description: "Allows changing the authors contained in a team.", AccessType: "administration"},
 	{Code: "team.members.review", Module: "creator", Name: "Review team author changes", Description: "Allows approving permission-sensitive team membership changes.", AccessType: "moderation"},
-	{Code: "creator.role.write", Module: "creator", Name: "Manage team roles", Description: "Allows creating custom team role definitions."},
+	{Code: "creator.role.write", Module: "creator", Name: "Manage team roles", Description: "Allows creating custom team role definitions.", AccessType: "write"},
 
-	{Code: "activity.read", Module: "activity", Name: "Read user activity", Description: "Allows searching the batched user operation log."},
+	{Code: "activity.read", Module: "activity", Name: "Read user activity", Description: "Allows searching the batched user operation log.", AccessType: "read"},
 
-	{Code: "economy.read", Module: "economy", Name: "Read economy settings", Description: "Allows reading currencies, balances and economy configuration."},
-	{Code: "economy.write", Module: "economy", Name: "Manage economy settings", Description: "Allows modifying currencies and economy configuration."},
-	{Code: "economy.balance.write", Module: "economy", Name: "Adjust user balances", Description: "Allows changing a user's currency balance while recording an immutable ledger entry."},
-	{Code: "economy.checkin", Module: "economy", Name: "Check in", Description: "Allows claiming the configured daily check-in reward."},
-	{Code: "economy.transfer", Module: "economy", Name: "Transfer currency", Description: "Allows transferring currency to another user."},
+	{Code: "economy.read", Module: "economy", Name: "Read economy settings", Description: "Allows reading currencies, balances and economy configuration.", AccessType: "read"},
+	{Code: "economy.write", Module: "economy", Name: "Manage economy settings", Description: "Allows modifying currencies and economy configuration.", AccessType: "write"},
+	{Code: "economy.balance.write", Module: "economy", Name: "Adjust user balances", Description: "Allows changing a user's currency balance while recording an immutable ledger entry.", AccessType: "write"},
+	{Code: "economy.checkin", Module: "economy", Name: "Check in", Description: "Allows claiming the configured daily check-in reward.", AccessType: "write"},
+	{Code: "economy.transfer", Module: "economy", Name: "Transfer currency", Description: "Allows transferring currency to another user.", AccessType: "write"},
 
-	{Code: "shop.read", Module: "shop", Name: "Read shop settings", Description: "Allows reading all shop items and configuration."},
-	{Code: "shop.write", Module: "shop", Name: "Manage shop settings", Description: "Allows creating and modifying shop items."},
-	{Code: "shop.purchase", Module: "shop", Name: "Purchase shop items", Description: "Allows purchasing an item from the site shop."},
-	{Code: "shop.use", Module: "shop", Name: "Use shop items", Description: "Allows using an owned shop item."},
-	{Code: "shop.profile_background.purchase", Module: "shop", Name: "Purchase profile background", Description: "Allows purchasing the profile background item."},
-	{Code: "shop.profile_background.use", Module: "shop", Name: "Use profile background", Description: "Allows applying a custom profile background."},
-	{Code: "shop.project_heat_boost.purchase", Module: "shop", Name: "Purchase project heat boost", Description: "Allows purchasing a project heat boost item."},
-	{Code: "shop.project_heat_boost.use", Module: "shop", Name: "Use project heat boost", Description: "Allows applying an owned heat boost to an editable project."},
-	{Code: "shop.server_heat_boost.purchase", Module: "shop", Name: "Purchase server heat boost", Description: "Allows purchasing a server heat boost item."},
-	{Code: "shop.server_heat_boost.use", Module: "shop", Name: "Use server heat boost", Description: "Allows applying an owned heat boost to an editable server."},
+	{Code: "shop.read", Module: "shop", Name: "Read shop settings", Description: "Allows reading all shop items and configuration.", AccessType: "read"},
+	{Code: "shop.write", Module: "shop", Name: "Manage shop settings", Description: "Allows creating and modifying shop items.", AccessType: "write"},
+	{Code: "shop.purchase", Module: "shop", Name: "Purchase shop items", Description: "Allows purchasing an item from the site shop.", AccessType: "write"},
+	{Code: "shop.use", Module: "shop", Name: "Use shop items", Description: "Allows using an owned shop item.", AccessType: "write"},
+	{Code: "shop.profile_background.purchase", Module: "shop", Name: "Purchase profile background", Description: "Allows purchasing the profile background item.", AccessType: "write"},
+	{Code: "shop.profile_background.use", Module: "shop", Name: "Use profile background", Description: "Allows applying a custom profile background.", AccessType: "write"},
+	{Code: "shop.project_heat_boost.purchase", Module: "shop", Name: "Purchase project heat boost", Description: "Allows purchasing a project heat boost item.", AccessType: "write"},
+	{Code: "shop.project_heat_boost.use", Module: "shop", Name: "Use project heat boost", Description: "Allows applying an owned heat boost to an editable project.", AccessType: "write"},
+	{Code: "shop.server_heat_boost.purchase", Module: "shop", Name: "Purchase server heat boost", Description: "Allows purchasing a server heat boost item.", AccessType: "write"},
+	{Code: "shop.server_heat_boost.use", Module: "shop", Name: "Use server heat boost", Description: "Allows applying an owned heat boost to an editable server.", AccessType: "write"},
 
-	{Code: "level.read", Module: "level", Name: "Read level settings", Description: "Allows reading level thresholds and role-track binding."},
-	{Code: "level.write", Module: "level", Name: "Manage level settings", Description: "Allows modifying level thresholds and role-track binding."},
-	{Code: "task.read", Module: "task", Name: "Read task settings", Description: "Allows reading all task definitions and progress rules."},
-	{Code: "task.write", Module: "task", Name: "Manage task settings", Description: "Allows creating and modifying task definitions."},
+	{Code: "level.read", Module: "level", Name: "Read level settings", Description: "Allows reading level thresholds and role-track binding.", AccessType: "read"},
+	{Code: "level.write", Module: "level", Name: "Manage level settings", Description: "Allows modifying level thresholds and role-track binding.", AccessType: "write"},
+	{Code: "task.read", Module: "task", Name: "Read task settings", Description: "Allows reading all task definitions and progress rules.", AccessType: "read"},
+	{Code: "task.write", Module: "task", Name: "Manage task settings", Description: "Allows creating and modifying task definitions.", AccessType: "write"},
 
-	{Code: "mail.read", Module: "mail", Name: "Read mail configuration", Description: "Allows reading mail service configuration and templates."},
-	{Code: "mail.write", Module: "mail", Name: "Manage mail configuration", Description: "Allows modifying SMTP settings, templates and sending tests."},
-	{Code: "oss.read", Module: "oss", Name: "Read OSS", Description: "Allows reading OSS settings, files, scans and statistics."},
-	{Code: "oss.write", Module: "oss", Name: "Manage OSS", Description: "Allows modifying OSS settings and managing private objects."},
-	{Code: "log.read", Module: "log", Name: "Read logs", Description: "Allows searching system, user, security, API and task logs."},
-	{Code: "log.write", Module: "log", Name: "Manage logs", Description: "Allows modifying log retention and cleanup policies."},
-	{Code: "ai.read", Module: "ai", Name: "Read AI system", Description: "Allows reading AI providers, models, tasks and usage."},
-	{Code: "ai.write", Module: "ai", Name: "Manage AI system", Description: "Allows modifying AI providers, models and task bindings."},
-	{Code: "ai.task.enqueue", Module: "ai", Name: "Enqueue AI tasks", Description: "Allows enqueueing asynchronous AI work."},
-	{Code: "ai.task.consume", Module: "ai", Name: "Consume AI tasks", Description: "Allows workers to consume asynchronous AI work."},
-	{Code: "notification.system.publish", Module: "notification", Name: "Publish system notifications", Description: "Allows publishing a system notification to users."},
-	{Code: "notification.translate", Module: "notification", Name: "Translate notifications", Description: "Allows AI translation of received notifications."},
-	{Code: "notification.template.manage", Module: "notification", Name: "Manage notification templates", Description: "Allows editing localized system notification templates."},
-	{Code: "favorite.modpack_export", Module: "favorite", Name: "Export favorite collection", Description: "Allows exporting compatible favorite Mods as a Modrinth modpack."},
-	{Code: "favorite.modpack_export.view_own", Module: "favorite", Name: "View own export reports", Description: "Allows reading the account's own collection export tasks and reports."},
-	{Code: "sticker.view", Module: "sticker", Name: "View stickers", Description: "Allows resolving enabled system sticker metadata."},
-	{Code: "sticker.manage", Module: "sticker", Name: "Manage stickers", Description: "Allows managing sticker packs, translations and publication state."},
-	{Code: "sticker.upload", Module: "sticker", Name: "Upload sticker images", Description: "Allows attaching validated PNG and GIF assets to system stickers."},
-	{Code: "project.follow", Module: "project", Name: "Follow projects", Description: "Allows subscribing to public project updates."},
-	{Code: "project.follow.view_own", Module: "project", Name: "View own project follows", Description: "Allows reading and managing the account's own project subscriptions."},
-	{Code: "content.review", Module: "review", Name: "Review content", Description: "Allows reviewing content changes, files and reports."},
-	{Code: "content.write", Module: "content", Name: "Manage content", Description: "Allows creating and editing site content."},
-	{Code: "content.no-review", Module: "content", Name: "Bypass content review", Description: "Allows catalog and localized content changes to publish without review."},
-	{Code: "content.translate", Module: "content", Name: "Translate content", Description: "Allows requesting quota-backed AI translations for unsupported content languages."},
-	{Code: "global_resource.list", Module: "content", Name: "List global resources", Description: "Allows browsing the administration-only global resource directory."},
-	{Code: "global_resource.view", Module: "content", Name: "View global resources", Description: "Allows reading administration-only global resource technical details."},
-	{Code: "global_resource.binding.view", Module: "content", Name: "View global resource bindings", Description: "Allows reading the projects and data versions bound to a global resource."},
-	{Code: "log_share.list", Module: "log_share", Name: "List log shares", Description: "Allows administrators to list sanitized log shares."},
-	{Code: "log_share.view", Module: "log_share", Name: "View log shares", Description: "Allows administrators to inspect sanitized log-share metadata and content."},
-	{Code: "log_share.moderate", Module: "log_share", Name: "Moderate log shares", Description: "Allows administrators to moderate sanitized log shares."},
-	{Code: "log_share.delete", Module: "log_share", Name: "Delete log shares", Description: "Allows administrators to invalidate another user's log share."},
-	{Code: "log_share.redaction_reprocess", Module: "log_share", Name: "Reprocess log redaction", Description: "Allows administrators to request redaction with the current rule version."},
-	{Code: "rating.create", Module: "rating", Name: "Rate projects", Description: "Allows submitting, updating and removing the account's own project and server ratings."},
-	{Code: "rating.read", Module: "rating", Name: "Read rating details", Description: "Allows opening the individual ratings and messages submitted by other users."},
-	{Code: "community.tutorial.create", Module: "community", Name: "Publish tutorials", Description: "Allows submitting tutorials."},
-	{Code: "community.issue.create", Module: "community", Name: "Publish issue reports", Description: "Allows submitting bug and feature reports."},
-	{Code: "community.news.create", Module: "community", Name: "Publish news", Description: "Allows submitting news articles."},
-	{Code: "community.discussion.create", Module: "community", Name: "Publish questions", Description: "Allows submitting questions and discussion posts."},
-	{Code: "community.edit", Module: "community", Name: "Edit community posts", Description: "Allows editing all community publications."},
-	{Code: "community.no-review", Module: "community", Name: "Bypass community review", Description: "Allows publishing community posts without review."},
-	{Code: "modpack.create", Module: "modpack", Name: "Submit modpacks", Description: "Allows creating modpack projects."},
-	{Code: "reference.unresolved.read", Module: "content", Name: "Read unresolved references", Description: "Allows viewing the site-wide list of referenced projects and resources that have not been collected yet."},
+	{Code: "mail.read", Module: "mail", Name: "Read mail configuration", Description: "Allows reading mail service configuration and templates.", AccessType: "read"},
+	{Code: "mail.write", Module: "mail", Name: "Manage mail configuration", Description: "Allows modifying SMTP settings, templates and sending tests.", AccessType: "write"},
+	{Code: "oss.read", Module: "oss", Name: "Read OSS", Description: "Allows reading OSS settings, files, scans and statistics.", AccessType: "read"},
+	{Code: "oss.write", Module: "oss", Name: "Manage OSS", Description: "Allows modifying OSS settings and managing private objects.", AccessType: "write"},
+	{Code: "log.read", Module: "log", Name: "Read logs", Description: "Allows searching system, user, security, API and task logs.", AccessType: "read"},
+	{Code: "log.write", Module: "log", Name: "Manage logs", Description: "Allows modifying log retention and cleanup policies.", AccessType: "write"},
+	{Code: "ai.read", Module: "ai", Name: "Read AI system", Description: "Allows reading AI providers, models, tasks and usage.", AccessType: "read"},
+	{Code: "ai.write", Module: "ai", Name: "Manage AI system", Description: "Allows modifying AI providers, models and task bindings.", AccessType: "write"},
+	{Code: "ai.task.enqueue", Module: "ai", Name: "Enqueue AI tasks", Description: "Allows enqueueing asynchronous AI work.", AccessType: "write"},
+	{Code: "ai.task.consume", Module: "ai", Name: "Consume AI tasks", Description: "Allows workers to consume asynchronous AI work.", AccessType: "write"},
+	{Code: "notification.system.publish", Module: "notification", Name: "Publish system notifications", Description: "Allows publishing a system notification to users.", AccessType: "write"},
+	{Code: "notification.translate", Module: "notification", Name: "Translate notifications", Description: "Allows AI translation of received notifications.", AccessType: "write"},
+	{Code: "notification.template.manage", Module: "notification", Name: "Manage notification templates", Description: "Allows editing localized system notification templates.", AccessType: "write"},
+	{Code: "favorite.modpack_export", Module: "favorite", Name: "Export favorite collection", Description: "Allows exporting compatible favorite Mods as a Modrinth modpack.", AccessType: "write"},
+	{Code: "favorite.modpack_export.view_own", Module: "favorite", Name: "View own export reports", Description: "Allows reading the account's own collection export tasks and reports.", AccessType: "read"},
+	{Code: "sticker.view", Module: "sticker", Name: "View stickers", Description: "Allows resolving enabled system sticker metadata.", AccessType: "read"},
+	{Code: "sticker.manage", Module: "sticker", Name: "Manage stickers", Description: "Allows managing sticker packs, translations and publication state.", AccessType: "write"},
+	{Code: "sticker.upload", Module: "sticker", Name: "Upload sticker images", Description: "Allows attaching validated PNG and GIF assets to system stickers.", AccessType: "write"},
+	{Code: "project.follow", Module: "project", Name: "Follow projects", Description: "Allows subscribing to public project updates.", AccessType: "write"},
+	{Code: "project.follow.view_own", Module: "project", Name: "View own project follows", Description: "Allows reading and managing the account's own project subscriptions.", AccessType: "read"},
+	{Code: "content.review", Module: "review", Name: "Review content", Description: "Allows reviewing content changes, files and reports.", AccessType: "moderation"},
+	{Code: "content.write", Module: "content", Name: "Manage content", Description: "Allows creating and editing site content.", AccessType: "write"},
+	{Code: "content.no-review", Module: "content", Name: "Bypass content review", Description: "Allows catalog and localized content changes to publish without review.", AccessType: "read"},
+	{Code: "content.translate", Module: "content", Name: "Translate content", Description: "Allows requesting quota-backed AI translations for unsupported content languages.", AccessType: "write"},
+	{Code: "global_resource.list", Module: "content", Name: "List global resources", Description: "Allows browsing the administration-only global resource directory.", AccessType: "read"},
+	{Code: "global_resource.view", Module: "content", Name: "View global resources", Description: "Allows reading administration-only global resource technical details.", AccessType: "read"},
+	{Code: "global_resource.binding.view", Module: "content", Name: "View global resource bindings", Description: "Allows reading the projects and data versions bound to a global resource.", AccessType: "read"},
+	{Code: "log_share.list", Module: "log_share", Name: "List log shares", Description: "Allows administrators to list sanitized log shares.", AccessType: "read"},
+	{Code: "log_share.view", Module: "log_share", Name: "View log shares", Description: "Allows administrators to inspect sanitized log-share metadata and content.", AccessType: "read"},
+	{Code: "log_share.moderate", Module: "log_share", Name: "Moderate log shares", Description: "Allows administrators to moderate sanitized log shares.", AccessType: "moderation"},
+	{Code: "log_share.delete", Module: "log_share", Name: "Delete log shares", Description: "Allows administrators to invalidate another user's log share.", AccessType: "write"},
+	{Code: "log_share.redaction_reprocess", Module: "log_share", Name: "Reprocess log redaction", Description: "Allows administrators to request redaction with the current rule version.", AccessType: "write"},
+	{Code: "rating.create", Module: "rating", Name: "Rate projects", Description: "Allows submitting, updating and removing the account's own project and server ratings.", AccessType: "write"},
+	{Code: "rating.read", Module: "rating", Name: "Read rating details", Description: "Allows opening the individual ratings and messages submitted by other users.", AccessType: "read"},
+	{Code: "community.tutorial.create", Module: "community", Name: "Publish tutorials", Description: "Allows submitting tutorials.", AccessType: "write"},
+	{Code: "community.issue.create", Module: "community", Name: "Publish issue reports", Description: "Allows submitting bug and feature reports.", AccessType: "write"},
+	{Code: "community.news.create", Module: "community", Name: "Publish news", Description: "Allows submitting news articles.", AccessType: "write"},
+	{Code: "community.discussion.create", Module: "community", Name: "Publish questions", Description: "Allows submitting questions and discussion posts.", AccessType: "write"},
+	{Code: "community.edit", Module: "community", Name: "Edit community posts", Description: "Allows editing all community publications.", AccessType: "write"},
+	{Code: "community.no-review", Module: "community", Name: "Bypass community review", Description: "Allows publishing community posts without review.", AccessType: "read"},
+	{Code: "modpack.create", Module: "modpack", Name: "Submit modpacks", Description: "Allows creating modpack projects.", AccessType: "write"},
+	{Code: "reference.unresolved.read", Module: "content", Name: "Read unresolved references", Description: "Allows viewing the site-wide list of referenced projects and resources that have not been collected yet.", AccessType: "read"},
 
-	{Code: "server.create", Module: "server", Name: "Submit servers", Description: "Allows submitting a reachable Minecraft server for review."},
-	{Code: "server.create.no-review", Module: "server", Name: "Publish servers without review", Description: "Allows submitted Minecraft servers to be published immediately."},
-	{Code: "server.review", Module: "server", Name: "Review servers", Description: "Allows reviewing server submissions and their proof files."},
-	{Code: "server.edit.<serverID>", Module: "server", Name: "Edit one server", Description: "Variable permission; replace <serverID> with a server public ID."},
+	{Code: "server.create", Module: "server", Name: "Submit servers", Description: "Allows submitting a reachable Minecraft server for review.", AccessType: "write"},
+	{Code: "server.create.no-review", Module: "server", Name: "Publish servers without review", Description: "Allows submitted Minecraft servers to be published immediately.", AccessType: "write"},
+	{Code: "server.review", Module: "server", Name: "Review servers", Description: "Allows reviewing server submissions and their proof files.", AccessType: "moderation"},
+	{Code: "server.edit.<serverID>", Module: "server", Name: "Edit one server", Description: "Variable permission; replace <serverID> with a server public ID.", AccessType: "write"},
 
-	{Code: "project.create", Module: "project", Name: "Create projects", Description: "Allows creating mods and other projects."},
-	{Code: "project.create.plugin", Module: "project", Name: "Submit plugins", Description: "Allows creating plugin projects."},
-	{Code: "project.create.map", Module: "project", Name: "Submit maps", Description: "Allows creating map projects."},
-	{Code: "project.create.resource_pack", Module: "project", Name: "Submit resource packs", Description: "Allows creating resource-pack projects."},
-	{Code: "project.create.shader_pack", Module: "project", Name: "Submit shader packs", Description: "Allows creating shader-pack projects."},
-	{Code: "project.create.datapack", Module: "project", Name: "Submit data packs", Description: "Allows creating data-pack projects."},
-	{Code: "project.create.addon", Module: "project", Name: "Submit add-on resources", Description: "Allows creating add-on resource projects."},
-	{Code: "project.edit", Module: "project", Name: "Edit projects and project content", Description: "Allows editing every project and all content scoped to those projects."},
-	{Code: "project.review", Module: "project", Name: "Review projects", Description: "Allows reviewing project changes."},
-	{Code: "project.no-review", Module: "project", Name: "Bypass project review", Description: "Allows project changes to publish without review."},
-	{Code: "project.edit.<projectID>", Module: "project", Name: "Edit one project and its content", Description: "Variable permission; replace <projectID> with a project unique ID to edit that project and all content scoped to it."},
-	{Code: "project.review.<projectID>", Module: "project", Name: "Project review template", Description: "Variable permission; replace <projectID> with a project unique ID."},
-	{Code: "project.delete.<projectID>", Module: "project", Name: "Project delete template", Description: "Variable permission; replace <projectID> with a project unique ID."},
-	{Code: "project.no-review.<projectID>", Module: "project", Name: "Project review bypass template", Description: "Variable permission; replace <projectID> with a project unique ID."},
-	{Code: "project.download.upload.<projectID>", Module: "project", Name: "Project file upload template", Description: "Variable permission; replace <projectID> with a project unique ID to upload and manage on-site download files."},
+	{Code: "project.create", Module: "project", Name: "Create projects", Description: "Allows creating mods and other projects.", AccessType: "write"},
+	{Code: "project.create.plugin", Module: "project", Name: "Submit plugins", Description: "Allows creating plugin projects.", AccessType: "write"},
+	{Code: "project.create.map", Module: "project", Name: "Submit maps", Description: "Allows creating map projects.", AccessType: "write"},
+	{Code: "project.create.resource_pack", Module: "project", Name: "Submit resource packs", Description: "Allows creating resource-pack projects.", AccessType: "write"},
+	{Code: "project.create.shader_pack", Module: "project", Name: "Submit shader packs", Description: "Allows creating shader-pack projects.", AccessType: "write"},
+	{Code: "project.create.datapack", Module: "project", Name: "Submit data packs", Description: "Allows creating data-pack projects.", AccessType: "write"},
+	{Code: "project.create.addon", Module: "project", Name: "Submit add-on resources", Description: "Allows creating add-on resource projects.", AccessType: "write"},
+	{Code: "project.edit", Module: "project", Name: "Edit projects and project content", Description: "Allows editing every project and all content scoped to those projects.", AccessType: "write"},
+	{Code: "project.review", Module: "project", Name: "Review projects", Description: "Allows reviewing project changes.", AccessType: "moderation"},
+	{Code: "project.no-review", Module: "project", Name: "Bypass project review", Description: "Allows project changes to publish without review.", AccessType: "read"},
+	{Code: "project.edit.<projectID>", Module: "project", Name: "Edit one project and its content", Description: "Variable permission; replace <projectID> with a project unique ID to edit that project and all content scoped to it.", AccessType: "write"},
+	{Code: "project.review.<projectID>", Module: "project", Name: "Project review template", Description: "Variable permission; replace <projectID> with a project unique ID.", AccessType: "moderation"},
+	{Code: "project.delete.<projectID>", Module: "project", Name: "Project delete template", Description: "Variable permission; replace <projectID> with a project unique ID.", AccessType: "write"},
+	{Code: "project.no-review.<projectID>", Module: "project", Name: "Project review bypass template", Description: "Variable permission; replace <projectID> with a project unique ID.", AccessType: "read"},
+	{Code: "project.download.upload.<projectID>", Module: "project", Name: "Project file upload template", Description: "Variable permission; replace <projectID> with a project unique ID to upload and manage on-site download files.", AccessType: "write"},
 
-	{Code: "comment.create", Module: "comment", Name: "Publish comments", Description: "Allows publishing comments and replies."},
-	{Code: "comment.edit.own", Module: "comment", Name: "Edit own comments", Description: "Allows editing comments authored by the current user."},
-	{Code: "comment.delete.own", Module: "comment", Name: "Delete own comments", Description: "Allows deleting comments authored by the current user."},
-	{Code: "comment.react", Module: "comment", Name: "React to comments", Description: "Allows adding and removing reactions on comments."},
+	{Code: "comment.create", Module: "comment", Name: "Publish comments", Description: "Allows publishing comments and replies.", AccessType: "write"},
+	{Code: "comment.edit.own", Module: "comment", Name: "Edit own comments", Description: "Allows editing comments authored by the current user.", AccessType: "write"},
+	{Code: "comment.delete.own", Module: "comment", Name: "Delete own comments", Description: "Allows deleting comments authored by the current user.", AccessType: "write"},
+	{Code: "comment.react", Module: "comment", Name: "React to comments", Description: "Allows adding and removing reactions on comments.", AccessType: "write"},
 	{Code: "report.create", Module: "moderation", Name: "Create reports", Description: "Allows reporting supported site content, comments and profiles.", AccessType: "write"},
-	{Code: "report.view_own", Module: "moderation", Name: "View own reports", Description: "Allows reading reports created by the current user."},
+	{Code: "report.view_own", Module: "moderation", Name: "View own reports", Description: "Allows reading reports created by the current user.", AccessType: "read"},
 	{Code: "report.review", Module: "moderation", Name: "Review reports", Description: "Allows claiming and resolving the report queue.", AccessType: "moderation"},
 	{Code: "report.snapshot.view", Module: "moderation", Name: "View report snapshots", Description: "Allows viewing immutable reported-content snapshots.", AccessType: "moderation"},
 	{Code: "report.evidence.view", Module: "moderation", Name: "View report evidence", Description: "Allows issuing short-lived access to private evidence.", AccessType: "security"},
@@ -200,22 +201,22 @@ var seedPermissions = []seedPermission{
 	{Code: "account.banned", Module: "security", Name: "Account is banned", Description: "Marker permission used by the mutation firewall.", AccessType: "security"},
 	{Code: "site_affairs.about.manage", Module: "site_affairs", Name: "Manage about page", Description: "Allows editing localized about-site content.", AccessType: "administration"},
 	{Code: "site_affairs.changelog.manage", Module: "site_affairs", Name: "Manage site changelog", Description: "Allows publishing localized site changelog entries.", AccessType: "administration"},
-	{Code: "seed_crawler.view", Module: "automation", Name: "View seed crawler", Description: "Allows viewing crawler configuration and runs."},
+	{Code: "seed_crawler.view", Module: "automation", Name: "View seed crawler", Description: "Allows viewing crawler configuration and runs.", AccessType: "read"},
 	{Code: "seed_crawler.configure", Module: "automation", Name: "Configure seed crawler", Description: "Allows changing seed crawler policy.", AccessType: "administration"},
 	{Code: "seed_crawler.run", Module: "automation", Name: "Run seed crawler", Description: "Allows dry-running or scheduling the seed crawler.", AccessType: "administration"},
-	{Code: "project.auto_update.view", Module: "automation", Name: "View project auto update", Description: "Allows viewing update settings and runs."},
+	{Code: "project.auto_update.view", Module: "automation", Name: "View project auto update", Description: "Allows viewing update settings and runs.", AccessType: "read"},
 	{Code: "project.auto_update.configure", Module: "automation", Name: "Configure project auto update", Description: "Allows configuring updates for an authorized project.", AccessType: "write"},
 	{Code: "project.auto_update.run", Module: "automation", Name: "Run project auto update", Description: "Allows checking an authorized project immediately.", AccessType: "write"},
-	{Code: "project.auto_update.view_logs", Module: "automation", Name: "View project update logs", Description: "Allows reading update execution logs."},
+	{Code: "project.auto_update.view_logs", Module: "automation", Name: "View project update logs", Description: "Allows reading update execution logs.", AccessType: "read"},
 	{Code: "project.auto_update.redistribution_override", Module: "automation", Name: "Override redistribution policy", Description: "Allows documented license overrides.", AccessType: "administration"},
 	{Code: "project.external_source.bind", Module: "automation", Name: "Bind external project source", Description: "Allows binding a verified external source.", AccessType: "write"},
-	{Code: "comment.watch", Module: "comment", Name: "Watch comments", Description: "Allows watching comment branches for replies."},
-	{Code: "comment.moderate", Module: "comment", Name: "Moderate all comments", Description: "Allows editing and deleting comments on every target."},
-	{Code: "comment.pin", Module: "comment", Name: "Pin all comments", Description: "Allows pinning root comments on every target."},
-	{Code: "project.comment.moderate.<projectID>", Module: "comment", Name: "Moderate project comments", Description: "Variable permission; replace <projectID> with a project unique ID to moderate its comments."},
-	{Code: "project.comment.pin.<projectID>", Module: "comment", Name: "Pin project comments", Description: "Variable permission; replace <projectID> with a project unique ID to pin its root comments."},
-	{Code: "project.comment.role.developer.<projectID>", Module: "comment", Name: "Show verified project developer badge", Description: "Variable permission; controls the verified developer badge beside this project's comments."},
-	{Code: "project.comment.role.editor.<projectID>", Module: "comment", Name: "Show project editor badge", Description: "Variable permission; controls the project editor badge beside this project's comments."},
+	{Code: "comment.watch", Module: "comment", Name: "Watch comments", Description: "Allows watching comment branches for replies.", AccessType: "write"},
+	{Code: "comment.moderate", Module: "comment", Name: "Moderate all comments", Description: "Allows editing and deleting comments on every target.", AccessType: "moderation"},
+	{Code: "comment.pin", Module: "comment", Name: "Pin all comments", Description: "Allows pinning root comments on every target.", AccessType: "moderation"},
+	{Code: "project.comment.moderate.<projectID>", Module: "comment", Name: "Moderate project comments", Description: "Variable permission; replace <projectID> with a project unique ID to moderate its comments.", AccessType: "moderation"},
+	{Code: "project.comment.pin.<projectID>", Module: "comment", Name: "Pin project comments", Description: "Variable permission; replace <projectID> with a project unique ID to pin its root comments.", AccessType: "moderation"},
+	{Code: "project.comment.role.developer.<projectID>", Module: "comment", Name: "Show verified project developer badge", Description: "Variable permission; controls the verified developer badge beside this project's comments.", AccessType: "read"},
+	{Code: "project.comment.role.editor.<projectID>", Module: "comment", Name: "Show project editor badge", Description: "Variable permission; controls the project editor badge beside this project's comments.", AccessType: "read"},
 }
 
 var seedRoles = []seedRole{
@@ -239,7 +240,7 @@ var administratorSeed = seedUser{
 	Status:   "active",
 	Permissions: []string{
 		"admin.*", "admin.access", "admin.config.read", "admin.config.write",
-		"user.read", "user.write", "permission.read", "permission.write",
+		"user.read", "user.diagnostics.read", "user.write", "permission.read", "permission.write",
 		"creator.create", "creator.edit", "creator.claim", "creator.claim.review", "creator.role.write",
 		"project.editor.apply", "project.editor.review", "project.authorship.manage", "project.team_relation.manage", "team.members.manage", "team.members.review",
 		"activity.read", "economy.read", "economy.write", "economy.balance.write", "economy.checkin", "economy.transfer",
@@ -281,28 +282,49 @@ var autobotSeed = seedUser{
 // seedNewDatabase runs inside Initialize's schema transaction. A later boot
 // never re-applies account, role, permission or policy defaults.
 func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
-	for _, permission := range seedPermissions {
-		if _, err := tx.Exec(ctx, `insert into permissions(code,module,name,description,access_type) values($1,$2,$3,$4,$5)`,
-			permission.Code, permission.Module, permission.Name, permission.Description, seedPermissionAccessType(permission)); err != nil {
-			return err
+	var codes, modules, names, descriptions, kinds []string
+	for _, p := range seedPermissions {
+		if p.AccessType == "" {
+			return errors.New("missing permission type for " + p.Code)
+		}
+		codes = append(codes, p.Code)
+		modules = append(modules, p.Module)
+		names = append(names, p.Name)
+		descriptions = append(descriptions, p.Description)
+		kinds = append(kinds, seedPermissionAccessType(p))
+	}
+	if _, err := tx.Exec(ctx, `insert into permissions(code,module,name,description,access_type)
+ select * from unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[])`, codes, modules, names, descriptions, kinds); err != nil {
+		return err
+	}
+	var roles, titles, details, roleCodes, nodes []string
+	var weights []int
+	var grants []bool
+	for _, r := range seedRoles {
+		roles = append(roles, r.Code)
+		titles = append(titles, r.Name)
+		details = append(details, r.Description)
+		weights = append(weights, r.Weight)
+		for i, set := range [][]string{r.Permissions, r.Denials} {
+			for _, node := range set {
+				roleCodes = append(roleCodes, r.Code)
+				nodes = append(nodes, node)
+				grants = append(grants, i == 0)
+			}
 		}
 	}
-	for _, role := range seedRoles {
-		var roleID int64
-		if err := tx.QueryRow(ctx, `insert into roles(code,name,description,weight,status) values($1,$2,$3,$4,'active') returning id`,
-			role.Code, role.Name, role.Description, role.Weight).Scan(&roleID); err != nil {
-			return err
-		}
-		for _, permission := range role.Permissions {
-			if _, err := tx.Exec(ctx, `insert into role_permissions(role_id,permission_id,allow) values($1,(select id from permissions where code=$2),true)`, roleID, permission); err != nil {
-				return err
-			}
-		}
-		for _, permission := range role.Denials {
-			if _, err := tx.Exec(ctx, `insert into role_permissions(role_id,permission_id,allow) values($1,(select id from permissions where code=$2),false)`, roleID, permission); err != nil {
-				return err
-			}
-		}
+	if _, err := tx.Exec(ctx, `insert into roles(code,name,description,weight,status)
+ select *,'active' from unnest($1::text[],$2::text[],$3::text[],$4::int[])`, roles, titles, details, weights); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `insert into role_permissions(role_id,permission_id,allow)
+ select r.id,p.id,b.allowed from unnest($1::text[],$2::text[],$3::boolean[]) b(role_code,node,allowed)
+ join roles r on r.code=b.role_code join permissions p on p.code=b.node`, roleCodes, nodes, grants)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != int64(len(nodes)) {
+		return errors.New("incomplete seed role bindings")
 	}
 	if _, err := tx.Exec(ctx, `insert into system_settings(key,value,updated_at)
 		values($1,'{"registeredRole":"registered"}'::jsonb,now())`, defaultRolesSettingKey); err != nil {
@@ -343,11 +365,13 @@ func insertSeedUser(ctx context.Context, tx pgx.Tx, user seedUser, passwordHash 
 		values($1,$2,$3,$4,$5) returning id`, user.Username, user.Email, passwordHash, emailVerified, user.Status).Scan(&userID); err != nil {
 		return err
 	}
-	for _, permission := range user.Permissions {
-		if _, err := tx.Exec(ctx, `insert into user_permissions(user_id,permission_id,allow,source,source_key,updated_at)
-		 values($1,(select id from permissions where code=$2),true,'system_seed','default_users',now())`, userID, permission); err != nil {
-			return err
-		}
+	tag, err := tx.Exec(ctx, `insert into user_permissions(user_id,permission_id,allow,source,source_key,updated_at)
+ select $1,id,true,'system_seed','default_users',now() from permissions where code=any($2)`, userID, user.Permissions)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != int64(len(user.Permissions)) {
+		return errors.New("incomplete user seed bindings")
 	}
 	return nil
 }

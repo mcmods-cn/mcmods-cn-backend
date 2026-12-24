@@ -14,12 +14,14 @@ import (
 var errCatalogImportArtifactState = errors.New("catalog import artifact state changed")
 
 type modExportUploadAsset struct {
-	ObjectKey   string
-	Original    string
-	Digest      string
-	ContentType string
-	ByteLength  int64
-	Data        []byte
+	ObjectKey     string
+	Original      string
+	Digest        string
+	ContentType   string
+	ByteLength    int64
+	Data          []byte
+	Width, Height int
+	Reused        bool
 }
 
 // registerCatalogImportArtifacts records both the pending OSS file and its
@@ -41,6 +43,14 @@ func (s *Server) registerCatalogImportArtifacts(
 	}
 	byObjectKey := make(map[string]modExportUploadAsset, len(assets))
 	for _, asset := range assets {
+		if len(asset.Data) > 0 && (int64(len(asset.Data)) != asset.ByteLength || sha256Hex(asset.Data) != asset.Digest) {
+			return nil, errCatalogImportArtifactState
+		}
+		if asset.Width > 0 || asset.Height > 0 {
+			if asset.ContentType != "image/png" || asset.Width < 1 || asset.Height < 1 || asset.ByteLength != int64(len(asset.Data)) {
+				return nil, errors.New("catalog media digest or dimensions invalid")
+			}
+		}
 		asset.ObjectKey = strings.TrimSpace(asset.ObjectKey)
 		if asset.ObjectKey == "" || asset.Digest == "" || asset.ByteLength < 0 || asset.ContentType == "" {
 			return nil, errors.New("catalog import artifact metadata is incomplete")
@@ -64,42 +74,85 @@ func (s *Server) registerCatalogImportArtifacts(
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	// COPY and validate before taking the lease row. All writes below are
+	// ordered sets and the reconciliation query fences retries and collisions.
+	if _, err = tx.Exec(ctx, `create temp table import_objects(k text primary key,category text,original text,mime text,n bigint,digest text,w int,h int,reused bigint) on commit drop`); err != nil {
+		return nil, err
+	}
+	if err = copyImportRows(ctx, tx, "import_objects", []string{"k", "category", "original", "mime", "n", "digest", "w", "h"}, len(objectKeys), func(i int) ([]any, error) {
+		k := objectKeys[i]
+		a := byObjectKey[k]
+		return []any{k, ossCategoryFromObjectKey(k, cfg.Prefix), a.Original, a.ContentType, a.ByteLength, a.Digest, a.Width, a.Height}, nil
+	}); err != nil {
+		return nil, err
+	}
 	if err = lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
 		return nil, err
 	}
-	for _, objectKey := range objectKeys {
-		asset := byObjectKey[objectKey]
-		var fileID int64
-		err = tx.QueryRow(ctx, `insert into oss_files(
-			bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-			content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-			values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','clean')
-			on conflict(object_key) do nothing returning id`,
-			cfg.Bucket, cfg.Endpoint, cfg.Region, objectKey,
-			ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, asset.Original,
-			asset.ContentType, asset.ByteLength, asset.Digest, nullableUserID(uploaderID)).Scan(&fileID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			err = tx.QueryRow(ctx, `select file.id from catalog_import_job_artifacts artifact
-				join oss_files file on file.id=artifact.oss_file_id
-				where artifact.job_id=$1 and artifact.run_token=$2 and artifact.object_key=$3
-				  and artifact.status='planned' and file.status='pending'
-				  and file.sha256=$4 and file.size_bytes=$5 and file.content_type=$6`,
-				jobID, runToken, objectKey, asset.Digest, asset.ByteLength, asset.ContentType).Scan(&fileID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, fmt.Errorf("catalog import artifact object key is already owned: %s", objectKey)
-			}
-		}
-		if err != nil {
+	if uploaderID > 0 {
+		if _, err = tx.Exec(ctx, `with matches as materialized(
+ select o.k,match.id from import_objects o cross join lateral(
+ select f.id from oss_files f
+ join catalog_import_media m on m.oss_file_id=f.id join catalog_import_revisions r on r.id=m.revision_id
+ join catalog_import_jobs j on j.mod_id=r.mod_id
+ left join catalog_media_keys mk on mk.file_id=f.id
+ where j.id=$1 and j.run_token=$2 and j.created_by=$3 and f.uploader_id=$3 and r.status in ('ready','partial','superseded')
+ and f.bucket=$4 and f.endpoint=$5 and f.source=$6 and f.status='active' and f.scan_status='clean'
+ and f.sha256=o.digest and f.size_bytes=o.n and f.content_type=o.mime
+ and m.content_type=o.mime and m.sha256=o.digest and m.byte_length=o.n
+ and ((o.w>0 and m.media_kind='png' and m.width=o.w and m.height=o.h and mk.encoder=$7 and mk.width=o.w and mk.height=o.h and mk.digest=o.digest)
+ or (o.mime='application/gzip' and m.media_kind='translation_bundle' and lower(m.asset_path)='_locales/' || o.original))
+ order by f.id limit 1 for share of f
+ ) match
+ ), held as (insert into catalog_media_holds(job_id,run_token,file_id) select distinct $1,$2,id from matches order by id on conflict do nothing)
+ update import_objects o set reused=m.id from matches m where m.k=o.k`, jobID, runToken, uploaderID, cfg.Bucket, cfg.Endpoint, source, catalogPNGEncoder); err != nil {
 			return nil, err
 		}
-		if _, err = tx.Exec(ctx, `insert into catalog_import_job_artifacts(job_id,run_token,object_key,oss_file_id)
-			values($1,$2,$3,$4) on conflict(job_id,run_token,object_key) do nothing`, jobID, runToken, objectKey, fileID); err != nil {
+	}
+	if _, err = tx.Exec(ctx, `with files as (
+ insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
+ select $1,$2,$3,k,category,$4,original,original,mime,n,n,digest,$5,'pending','clean',$2,$6 from import_objects where reused is null order by k
+ on conflict(object_key) do nothing returning id,object_key
+ ), artifacts as(
+ insert into catalog_import_job_artifacts(job_id,run_token,object_key,oss_file_id)
+ select $7,$8,object_key,id from files order by object_key)
+ insert into catalog_media_keys(file_id,encoder,width,height,digest)
+ select f.id,$9,o.w,o.h,o.digest from files f join import_objects o on o.k=f.object_key where o.w>0`,
+		cfg.Bucket, cfg.Endpoint, cfg.Region, source, nullableUserID(uploaderID), cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), jobID, runToken, catalogPNGEncoder); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `select o.k,coalesce(o.reused,f.id),o.reused is not null from import_objects o
+ left join catalog_import_job_artifacts a on a.job_id=$1 and a.run_token=$2 and a.object_key=o.k and a.status='planned'
+ left join oss_files f on f.id=a.oss_file_id and f.object_key=o.k and f.status='pending' and f.sha256=o.digest and f.size_bytes=o.n
+ and f.content_type=o.mime and f.bucket=$3 and f.endpoint=$4 and f.uploader_id is not distinct from $5 and f.source=$6
+ where o.reused is not null or f.id is not null`, jobID, runToken, cfg.Bucket, cfg.Endpoint, nullableUserID(uploaderID), source)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var key string
+		var id int64
+		var reused bool
+		if err = rows.Scan(&key, &id, &reused); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		result[objectKey] = fileID
+		result[key] = id
+		item := byObjectKey[key]
+		item.Reused = reused
+		byObjectKey[key] = item
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(result) != len(objectKeys) {
+		return nil, fmt.Errorf("%w: object key is already owned", errCatalogImportArtifactState)
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+	for i := range assets {
+		assets[i].Reused = byObjectKey[assets[i].ObjectKey].Reused
 	}
 	return result, nil
 }
@@ -132,7 +185,7 @@ func activateCatalogImportArtifactsTx(ctx context.Context, tx pgx.Tx, jobID, run
 	tag, err := tx.Exec(ctx, `update oss_files set status='active',updated_at=now()
 		where status='pending' and id in (
 			select oss_file_id from catalog_import_job_artifacts
-			where job_id=$1 and run_token=$2 and status='planned'
+			where job_id=$1 and run_token=$2 and status='planned' and uploaded_at is not null and cleanup_reason is null
 		)`, jobID, runToken)
 	if err != nil {
 		return err
@@ -152,49 +205,47 @@ func activateCatalogImportArtifactsTx(ctx context.Context, tx pgx.Tx, jobID, run
 }
 
 func (s *Server) compensateCatalogImportArtifactsTx(ctx context.Context, tx pgx.Tx, jobID, runToken, reason string) error {
-	// Match finalization's job -> artifact -> file lock order. Uploads hold a
-	// shared artifact lock until PUT returns, so deletion cannot overtake PUT.
+	// Never retire an object during PUT. Mark outstanding claims for the
+	// recovery worker, including when a new generation takes over the job.
 	var lockedJobID string
 	if err := tx.QueryRow(ctx, `select id from catalog_import_jobs where id=$1 for update`, jobID).Scan(&lockedJobID); err != nil {
 		return err
 	}
-	query := `select artifact.oss_file_id from catalog_import_job_artifacts artifact
-		where artifact.job_id=$1 and artifact.status='planned'`
-	arguments := []any{jobID}
-	if runToken != "" {
-		query += ` and artifact.run_token=$2`
-		arguments = append(arguments, runToken)
-	}
-	query += ` order by artifact.oss_file_id for update of artifact`
-	rows, err := tx.Query(ctx, query, arguments...)
+	rows, err := tx.Query(ctx, `update catalog_import_job_artifacts set cleanup_reason=coalesce(cleanup_reason,$3)
+ where job_id=$1 and ($2='' or run_token=$2) and status='planned'
+ returning oss_file_id,cleanup_reason,coalesce(upload_until>clock_timestamp(),false)`, jobID, runToken, reason)
 	if err != nil {
 		return err
 	}
-	fileIDs := make([]int64, 0)
+	type retired struct {
+		id     int64
+		reason string
+	}
+	var pending []retired
 	for rows.Next() {
-		var fileID int64
-		if err = rows.Scan(&fileID); err != nil {
+		var item retired
+		var live bool
+		if err = rows.Scan(&item.id, &item.reason, &live); err != nil {
 			rows.Close()
 			return err
 		}
-		fileIDs = append(fileIDs, fileID)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	for _, fileID := range fileIDs {
-		if err = s.tombstoneOSSFileTx(ctx, tx, fileID, reason); err != nil {
-			return err
+		if !live {
+			pending = append(pending, item)
 		}
 	}
-	updateQuery := `update catalog_import_job_artifacts set status='abandoned',updated_at=now()
-		where job_id=$1 and status='planned'`
-	if runToken != "" {
-		updateQuery += ` and run_token=$2`
+	if err = rows.Err(); err != nil {
+		return err
 	}
-	if _, err = tx.Exec(ctx, updateQuery, arguments...); err != nil {
+	sort.Slice(pending, func(i, j int) bool { return pending[i].id < pending[j].id })
+	ids := make([]int64, 0, len(pending))
+	for _, item := range pending {
+		if err = s.tombstoneOSSFileTx(ctx, tx, item.id, item.reason); err != nil {
+			return err
+		}
+		ids = append(ids, item.id)
+	}
+	if _, err = tx.Exec(ctx, `update catalog_import_job_artifacts set status='abandoned',upload_until=null,upload_token=null,updated_at=now()
+ where oss_file_id=any($1) and status='planned'`, ids); err != nil {
 		return err
 	}
 	return nil
@@ -216,7 +267,8 @@ func (s *Server) recoverOrphanedCatalogImportArtifacts(ctx context.Context) (boo
 		from catalog_import_job_artifacts artifact
 		join catalog_import_jobs job on job.id=artifact.job_id
 		where artifact.status='planned'
-		  and (job.status not in ('validating','importing') or job.run_token<>artifact.run_token)
+		  and (artifact.upload_until is null or artifact.upload_until<=clock_timestamp())
+ and (artifact.cleanup_reason is not null or job.status not in ('validating','importing') or job.run_token<>artifact.run_token)
 		order by artifact.oss_file_id for update of job skip locked limit 1`).Scan(&jobID, &runToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -246,32 +298,43 @@ func lockCatalogImportAttemptTx(ctx context.Context, tx pgx.Tx, jobID, runToken 
 
 func (s *Server) catalogImportUploadGuard(jobID, runToken string) func(context.Context, string, func(context.Context) error) error {
 	return func(ctx context.Context, objectKey string, upload func(context.Context) error) error {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		tx, err := s.db.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(context.Background())
-		if err = lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
-			return err
-		}
-		var fileID int64
-		err = tx.QueryRow(ctx, `select artifact.oss_file_id
-			from catalog_import_job_artifacts artifact
-			join catalog_import_jobs job on job.id=artifact.job_id
-			where artifact.job_id=$1 and artifact.run_token=$2 and artifact.object_key=$3
-			  and artifact.status='planned' and job.run_token=$2 and job.status in ('validating','importing')
-			for share of artifact`, jobID, runToken, objectKey).Scan(&fileID)
+		// A statement-level shared lock orders the claim against cancellation.
+		// The provider receives neither a connection nor a transaction.
+		var token string
+		err := s.db.QueryRow(ctx, `with current_job as materialized (
+ select id from catalog_import_jobs where id=$1 and run_token=$2 and status in ('validating','importing')
+ and coalesce(heartbeat_at,updated_at)>clock_timestamp()-$4::interval for share)
+ update catalog_import_job_artifacts a set upload_token=gen_random_uuid(),upload_until=clock_timestamp()+interval '60 seconds'
+ from current_job j where a.job_id=j.id and a.run_token=$2 and a.object_key=$3 and a.status='planned'
+ and a.upload_token is null and a.uploaded_at is null and a.cleanup_reason is null returning a.upload_token::text`,
+			jobID, runToken, objectKey, pgInterval(modExportStaleAfter)).Scan(&token)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errModExportLeaseLost
 		}
 		if err != nil {
 			return err
 		}
-		if err = upload(ctx); err != nil {
-			return err
+		putCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		putErr := upload(putCtx)
+		// A cancelled caller still needs to release its own claim. Losing either
+		// fence leaves a durable cleanup request, never a publishable file.
+		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		var confirmed bool
+		err = s.db.QueryRow(finish, `with job as materialized (
+ select run_token=$2 and status in ('validating','importing') and coalesce(heartbeat_at,updated_at)>clock_timestamp()-$4::interval valid
+ from catalog_import_jobs where id=$1 for share),
+ result as (select a.oss_file_id,job.valid and $6 and a.cleanup_reason is null and a.upload_until>clock_timestamp() ok
+ from catalog_import_job_artifacts a cross join job where a.job_id=$1 and a.run_token=$2 and a.object_key=$3 and a.upload_token=$5::uuid and a.status='planned')
+ update catalog_import_job_artifacts a set upload_token=null,upload_until=null,
+ uploaded_at=case when result.ok then clock_timestamp() end,
+ cleanup_reason=case when not result.ok then coalesce(a.cleanup_reason,'catalog-import-unconfirmed') end
+ from result where result.oss_file_id=a.oss_file_id and a.upload_token=$5::uuid and a.status='planned'
+ returning a.uploaded_at is not null`, jobID, runToken, objectKey, pgInterval(modExportStaleAfter), token, putErr == nil && putCtx.Err() == nil).Scan(&confirmed)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && !confirmed && putErr == nil {
+			err = errModExportLeaseLost
 		}
-		return tx.Commit(ctx)
+		return errors.Join(putErr, err)
 	}
 }

@@ -25,6 +25,9 @@ func ownerOnly() (*windows.SECURITY_DESCRIPTOR, error) {
 
 func createBackup(path string) (*os.File, error) {
 	temporary := filepath.Join(filepath.Dir(path), ".repair-"+rand.Text()+".tmp")
+	return createPrivate(temporary)
+}
+func createPrivate(temporary string) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(temporary)
 	if err != nil {
 		return nil, err
@@ -67,12 +70,12 @@ func publishBackup(temporary, path string) error {
 	return windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH)
 }
 
-func checkPermissions(path string, _ os.FileInfo) error {
+func checkPermissions(file *os.File, _ os.FileInfo) error {
 	want, err := ownerOnly()
 	if err != nil {
 		return err
 	}
-	actual, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, backupSecurity)
+	actual, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT, backupSecurity)
 	if err != nil {
 		return err
 	}

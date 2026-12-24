@@ -20,7 +20,7 @@ func TestReportResolutionUsesCurrentActionGrantAfterAssignmentLockIntegration(t 
 	report := decodeTEST022Data[struct{ ID string }](t, f.require(t, f.editor, http.MethodPost, "/api/v1/reports",
 		map[string]string{"targetType": "mod", "targetId": f.modCode, "reasonCode": "copyright_theft"}, http.StatusCreated))
 	path := "/api/v1/admin/reports/" + report.ID
-	f.require(t, f.reviewer, http.MethodPost, path+"/claim", nil, http.StatusOK)
+	f.require(t, f.reviewer, http.MethodPost, path+"/claim", map[string]int{"expectedVersion": 1}, http.StatusOK)
 	ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
 	defer cancel()
 	tx, err := f.db.Begin(ctx)
@@ -40,7 +40,7 @@ func TestReportResolutionUsesCurrentActionGrantAfterAssignmentLockIntegration(t 
 	done := make(chan response, 1)
 	go func() {
 		status, body, err := test048HTTPRequest(ctx, f.origin.Client(), f.origin.URL, f.reviewer, http.MethodPost, path+"/resolve",
-			`{"conclusion":"valid","deleteTarget":true,"note":"reviewed","idempotencyKey":"governance-grant-review"}`)
+			`{"expectedVersion":2,"conclusion":"valid","deleteTarget":true,"note":"reviewed","idempotencyKey":"governance-grant-review"}`)
 		done <- response{status, body, err}
 	}()
 	for {

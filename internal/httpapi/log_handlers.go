@@ -3,18 +3,20 @@ package httpapi
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"log/slog"
 	"mcmods-cn-backend/internal/diagnostic"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -33,6 +35,7 @@ type responseRecorder struct {
 }
 
 type logRetentionConfig struct {
+	Revision     int64          `json:"revision"`
 	Enabled      bool           `json:"enabled"`
 	DefaultDays  int            `json:"defaultDays"`
 	CategoryDays map[string]int `json:"categoryDays"`
@@ -41,8 +44,6 @@ type logRetentionConfig struct {
 type logRetentionConfigQueryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
-
-var appLogRetentionCategories = []string{"system", "user_interaction", "admin_operation", "api_access", "ai_call", "download"}
 
 func (r *responseRecorder) WriteHeader(status int) {
 	if r.status == 0 && (status >= 200 || status == http.StatusSwitchingProtocols) {
@@ -110,10 +111,7 @@ func (r *responseRecorder) Unwrap() http.ResponseWriter {
 
 func (s *Server) logAccess(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/") {
-			next.ServeHTTP(w, r)
-			return
-		}
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		r = r.WithContext(diagnostic.RequestTrace(r.Context(), r.Header.Get("traceparent"), r.Header.Get("X-Request-ID")))
 		tr := diagnostic.From(r.Context())
 		w.Header().Set("X-Request-ID", tr.Request)
@@ -124,7 +122,7 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 		started := time.Now()
 		recorder := &responseRecorder{ResponseWriter: w}
 		if s.Metrics != nil {
-			finish := s.Metrics.Begin()
+			finish := s.Metrics.BeginRequest(r.Method == http.MethodGet && r.URL.Path == "/api/v1/realtime/events")
 			defer func() {
 				status := recorder.status
 				if status == 0 {
@@ -133,7 +131,32 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 				finish(status)
 			}()
 		}
-		next.ServeHTTP(recorder, r)
+		abort := false
+		func() {
+			defer func() {
+				if failure := recover(); failure != nil {
+					requestPanics.Add(1)
+					slog.Error("request aborted", "request_id", tr.Request, "committed", recorder.status != 0)
+					if recorder.status != 0 || failure == http.ErrAbortHandler {
+						recorder.status = http.StatusInternalServerError
+						abort = true
+						return
+					}
+					for _, key := range []string{"Content-Length", "Content-Encoding", "Content-Disposition", "Location", "ETag", "Set-Cookie"} {
+						w.Header().Del(key)
+					}
+					w.Header().Set("Cache-Control", "private, no-store")
+					writeAPIError(recorder, 500, "internal_error", "internal server error", 0, nil)
+				}
+			}()
+			next.ServeHTTP(recorder, r)
+		}()
+		if abort {
+			defer func() { panic(http.ErrAbortHandler) }()
+		}
+		if !isAPI {
+			return
+		}
 		// Bot classification can attach a child context to a cloned request.
 		// Resolve the pattern without dispatching again or storing a raw path.
 		if r.Pattern == "" && s.mux != nil {
@@ -153,7 +176,7 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 			slog.Info("request completed", "trace_id", tr.ID, "span_id", tr.Span, "request_id", tr.Request, "route", r.Pattern, "status", status, "duration_ms", time.Since(started).Milliseconds())
 		}
 		if s.accessLogs != nil {
-			s.accessLogs.Capture(r.Method, r.URL.Path, status, s.accessLogRecord(r, status, time.Since(started), recorder.bytes))
+			s.accessLogs.captureLazy(r.Method, r.URL.Path, status, func() accessLogRecord { return s.accessLogRecord(r, status, time.Since(started), recorder.bytes) })
 		}
 		if status >= http.StatusOK && status < http.StatusBadRequest {
 			s.recordRequestActivity(r, annotation)
@@ -199,10 +222,15 @@ func boundedAccessLogText(value string, maximumBytes int) string {
 }
 
 type runtimeLogResponse struct {
-	Items       []runtimelog.Entry `json:"items"`
-	LastID      uint64             `json:"lastId"`
-	OldestID    uint64             `json:"oldestId"`
-	ResetNeeded bool               `json:"resetNeeded"`
+	InstanceID   string             `json:"instanceId"`
+	BootID       string             `json:"bootId"`
+	HasMore      bool               `json:"hasMore"`
+	OmittedCount int                `json:"omittedCount"`
+	ResetReason  string             `json:"resetReason,omitempty"`
+	Items        []runtimelog.Entry `json:"items"`
+	LastID       uint64             `json:"lastId"`
+	OldestID     uint64             `json:"oldestId"`
+	ResetNeeded  bool               `json:"resetNeeded"`
 }
 
 func (s *Server) adminRuntimeLogs(w http.ResponseWriter, r *http.Request) {
@@ -213,38 +241,135 @@ func (s *Server) adminRuntimeLogs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid runtime log level")
 		return
 	}
-	afterID, _ := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("afterId")), 10, 64)
-	limit := boundedLimit(r.URL.Query().Get("limit"), 300, 1000)
-	from, hasFrom := parseLogTime(r.URL.Query().Get("from"), false)
-	to, hasTo := parseLogTime(r.URL.Query().Get("to"), true)
+	v := r.URL.Query()
+	for k, values := range v {
+		switch k {
+		case "limit", "afterId", "from", "to", "targetInstanceId", "instanceId", "bootId", "q", "level":
+		default:
+			writeError(w, 400, "invalid parameter "+k)
+			return
+		}
+		if len(values) != 1 {
+			writeError(w, 400, "duplicate "+k)
+			return
+		}
+	}
+	if target := v.Get("targetInstanceId"); target != "" && target != runtimeInstance {
+		writeAPIError(w, 409, "LOG_INSTANCE_MISMATCH", "当前副本与目标实例不匹配", 0, map[string]string{"instanceId": runtimeInstance, "bootId": runtimeBoot})
+		return
+	}
+	var after uint64
+	var err error
+	if v.Has("afterId") {
+		after, err = strconv.ParseUint(v.Get("afterId"), 10, 64)
+		if err != nil {
+			writeError(w, 400, "invalid afterId")
+			return
+		}
+	}
+	limit, ok := parsePageLimit(v.Get("limit"), 300, 1000)
+	if !ok || v.Has("limit") && v.Get("limit") == "" {
+		writeError(w, 400, "invalid limit")
+		return
+	}
+	if len(query) > 800 {
+		writeError(w, 400, "invalid q")
+		return
+	}
+	from, hasFrom := parseLogTime(v.Get("from"), false)
+	to, hasTo := parseLogTime(v.Get("to"), true)
+	if v.Has("from") && !hasFrom {
+		writeError(w, 400, "invalid from")
+		return
+	}
+	if v.Has("to") && !hasTo || hasFrom && hasTo && !from.Before(to) {
+		writeError(w, 400, "invalid to")
+		return
+	}
+	resp := runtimePage(runtimelog.Entries(), after, limit, v.Get("instanceId"), v.Get("bootId"), func(e runtimelog.Entry) bool {
+		return (level == "" || level == e.Level) && (!hasFrom || !e.CreatedAt.Before(from)) && (!hasTo || e.CreatedAt.Before(to))
+	}, query)
+	writeJSON(w, 200, resp)
+}
 
-	all := runtimelog.Entries()
-	response := runtimeLogResponse{Items: make([]runtimelog.Entry, 0, min(limit, len(all)))}
+var runtimeBoot = rand.Text()
+var runtimeInstance = func() string {
+	if p := os.Getenv("POD_NAME"); p != "" {
+		return p
+	}
+	host, _ := os.Hostname()
+	return host
+}()
+var runtimeRedactions struct {
+	sync.Mutex
+	entries [1024]struct {
+		id      uint64
+		version int
+		line    string
+		at      time.Time
+	}
+}
+
+func runtimeLine(e runtimelog.Entry) string {
+	c := &runtimeRedactions
+	slot := &c.entries[e.ID%uint64(len(c.entries))]
+	c.Lock()
+	if slot.id == e.ID && slot.version == logRedactionVersion && slot.at.Equal(e.CreatedAt) {
+		line := slot.line
+		c.Unlock()
+		return line
+	}
+	c.Unlock()
+	line, _ := redactLogText(e.Line)
+	c.Lock()
+	slot.id, slot.version, slot.line, slot.at = e.ID, logRedactionVersion, line, e.CreatedAt
+	c.Unlock()
+	return line
+}
+
+func runtimePage(all []runtimelog.Entry, after uint64, limit int, instance, boot string, match func(runtimelog.Entry) bool, q string) runtimeLogResponse {
+	out := runtimeLogResponse{InstanceID: runtimeInstance, BootID: runtimeBoot, Items: []runtimelog.Entry{}}
 	if len(all) > 0 {
-		response.OldestID = all[0].ID
-		response.LastID = all[len(all)-1].ID
-		response.ResetNeeded = afterID > 0 && afterID < response.OldestID-1
+		out.OldestID = all[0].ID
+		out.LastID = all[len(all)-1].ID
 	}
-	for _, item := range all {
-		if afterID > 0 && item.ID <= afterID {
-			continue
-		}
-		if level != "" && item.Level != level {
-			continue
-		}
-		if hasFrom && item.CreatedAt.Before(from) || hasTo && item.CreatedAt.After(to) {
-			continue
-		}
-		item.Line, _ = redactLogText(item.Line)
-		if query != "" && !strings.Contains(strings.ToLower(item.Line), query) {
-			continue
-		}
-		response.Items = append(response.Items, item)
+	switch {
+	case (after > 0 || instance != "" || boot != "") && (instance != runtimeInstance || boot != runtimeBoot):
+		out.ResetReason = "source_changed"
+	case after > out.LastID:
+		out.ResetReason = "ahead"
+	case after > 0 && out.OldestID > after+1:
+		out.ResetReason = "evicted"
 	}
-	if len(response.Items) > limit {
-		response.Items = response.Items[len(response.Items)-limit:]
+	out.ResetNeeded = out.ResetReason != ""
+	initial := out.ResetNeeded || after == 0 && boot == ""
+	for _, e := range all {
+		if !initial && e.ID <= after || !match(e) {
+			continue
+		}
+		if q != "" {
+			e.Line = runtimeLine(e)
+			if !strings.Contains(strings.ToLower(e.Line), q) {
+				continue
+			}
+		}
+		if !initial && len(out.Items) == limit {
+			out.LastID = out.Items[limit-1].ID
+			out.HasMore = true
+			break
+		}
+		out.Items = append(out.Items, e)
 	}
-	writeJSON(w, http.StatusOK, response)
+	if len(out.Items) > limit {
+		out.OmittedCount = len(out.Items) - limit
+		out.Items = out.Items[out.OmittedCount:]
+	}
+	if q == "" {
+		for i, e := range out.Items {
+			out.Items[i].Line = runtimeLine(e)
+		}
+	}
+	return out
 }
 
 func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
@@ -280,17 +405,35 @@ func (s *Server) updateLogConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload = normalizeLogConfig(payload)
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "日志清理配置格式不正确")
-		return
-	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, 500, "failed to start log configuration update")
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtext('mcmods-log-retention'))`); err != nil {
+		writeError(w, 503, "log policy lock unavailable")
+		return
+	}
+	current, err := loadLogRetentionConfig(r.Context(), tx)
+	if err != nil {
+		writeAPIError(w, 500, "LOG_RETENTION_CONFIG_READ_FAILED", "读取日志清理配置失败", 0, nil)
+		return
+	}
+	if payload.Revision <= 0 {
+		writeAPIError(w, 428, "LOG_RETENTION_REVISION_REQUIRED", "请先读取日志保留策略", 0, nil)
+		return
+	}
+	if current.Revision != payload.Revision {
+		writeAPIError(w, 409, "LOG_RETENTION_CONFLICT", "日志保留策略已更新", 0, current)
+		return
+	}
+	payload.Revision++
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		writeError(w, 400, "invalid log policy")
+		return
+	}
 	_, err = tx.Exec(
 		r.Context(),
 		`insert into system_settings (key, value, updated_by, updated_at)
@@ -318,20 +461,50 @@ func (s *Server) updateLogConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runLogCleanup(w http.ResponseWriter, r *http.Request) {
-	payload, err := loadLogRetentionConfig(r.Context(), s.db)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "LOG_RETENTION_CONFIG_READ_FAILED", "读取日志清理配置失败", 0, nil)
-		return
+	var request struct {
+		Revision int64 `json:"revision"`
 	}
-	deleted, failedCategories, cleanupErr := s.cleanupLogs(r.Context(), payload)
-	if cleanupErr != nil {
-		log.Printf("manual log cleanup failed: %v", cleanupErr)
-		writeAPIError(w, http.StatusInternalServerError, "LOG_CLEANUP_FAILED", "部分日志清理失败", 0, map[string]any{
-			"config": payload, "deleted": deleted, "failedCategories": failedCategories,
-		})
-		return
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &request); err != nil {
+			writeError(w, 400, "invalid revision")
+			return
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"config": payload, "deleted": deleted})
+	c, cancel := context.WithTimeout(r.Context(), logRetentionRunBudget)
+	defer cancel()
+	result := newLogCleanupResult()
+	var cfg logRetentionConfig
+	var configErr error
+	err := database.WithAdvisoryLock(c, s.db, "mcmods-log-retention", true, func(conn *pgxpool.Conn) error {
+		cfg, configErr = loadLogRetentionConfig(c, conn)
+		if configErr != nil {
+			return configErr
+		}
+		result.Config = cfg
+		if request.Revision != cfg.Revision {
+			return errLogRetentionConflict
+		}
+		if !cfg.Enabled {
+			result.Disabled = true
+			return nil
+		}
+		statements := logCleanupStatements(cfg, logCleanupBatchSize)
+		batchErr := runLogBatches(c, conn, statements, &result)
+		return errors.Join(batchErr, measureLogBacklog(c, conn, statements, &result))
+	})
+	switch {
+	case configErr != nil:
+		writeAPIError(w, 500, "LOG_RETENTION_CONFIG_READ_FAILED", "读取日志清理配置失败", 0, nil)
+	case errors.Is(err, errLogRetentionConflict) && request.Revision <= 0:
+		writeAPIError(w, 428, "LOG_RETENTION_REVISION_REQUIRED", "请先读取日志保留策略", 0, nil)
+	case errors.Is(err, errLogRetentionConflict):
+		writeAPIError(w, 409, "LOG_RETENTION_CONFLICT", "日志保留策略已更新", 0, cfg)
+	case err != nil:
+		result.HasMore = true
+		writeAPIError(w, 500, "LOG_CLEANUP_FAILED", "部分日志清理失败", 0, result)
+	default:
+		writeJSON(w, 200, result)
+	}
 }
 
 func (s *Server) writeAppLog(ctx context.Context, category string, level string, action string, target string, actorID int64, r *http.Request, status int, latency time.Duration, payload any) {
@@ -438,7 +611,7 @@ func parseLogTime(value string, endOfDay bool) (time.Time, bool) {
 	}
 	if parsed, err := time.Parse("2006-01-02", value); err == nil {
 		if endOfDay {
-			parsed = parsed.Add(24*time.Hour - time.Nanosecond)
+			parsed = parsed.AddDate(0, 0, 1)
 		}
 		return parsed, true
 	}
@@ -465,22 +638,13 @@ func loadLogRetentionConfig(ctx context.Context, queryer logRetentionConfigQuery
 }
 
 func defaultLogConfig() logRetentionConfig {
-	return logRetentionConfig{
-		Enabled:     true,
-		DefaultDays: 180,
-		CategoryDays: map[string]int{
-			"api_access":        90,
-			"login_security":    365,
-			"permission_change": 1095,
-			"admin_operation":   365,
-			"file_upload":       365,
-			"file_scan":         365,
-			"ai_call":           180,
-			"system":            180,
-			"user_interaction":  180,
-			"download":          90,
-		},
+	out := logRetentionConfig{Enabled: true, Revision: 1, DefaultDays: 180, CategoryDays: map[string]int{}}
+	for _, source := range logSources {
+		if source.days > 0 {
+			out.CategoryDays[source.label] = source.days
+		}
 	}
+	return out
 }
 
 func normalizeLogConfig(payload logRetentionConfig) logRetentionConfig {
@@ -500,7 +664,7 @@ func normalizeLogConfig(payload logRetentionConfig) logRetentionConfig {
 	seen := make(map[string]bool, len(keys))
 	for _, rawCategory := range keys {
 		category := strings.TrimSpace(rawCategory)
-		if category == "" || seen[category] {
+		if category == "" || category == "security" || seen[category] {
 			continue
 		}
 		// Explicit canonical keys take precedence over whitespace aliases. If
@@ -522,28 +686,6 @@ func normalizeLogConfig(payload logRetentionConfig) logRetentionConfig {
 	}
 	payload.CategoryDays = normalized
 	return payload
-}
-
-func (s *Server) cleanupLogs(ctx context.Context, cfg logRetentionConfig) (map[string]int64, []string, error) {
-	deleted := map[string]int64{}
-	if !cfg.Enabled {
-		return deleted, nil, nil
-	}
-	failedCategories := make([]string, 0)
-	failures := make([]error, 0)
-	err := database.WithAdvisoryLock(ctx, s.db, "mcmods-log-retention", true, func(conn *pgxpool.Conn) error {
-		for _, statement := range logCleanupStatements(cfg, logCleanupBatchSize) {
-			tag, err := conn.Exec(ctx, statement.SQL, statement.Args...)
-			if err != nil {
-				failedCategories = append(failedCategories, statement.Label)
-				failures = append(failures, fmt.Errorf("%s: %w", statement.Label, err))
-				continue
-			}
-			deleted[statement.Label] = tag.RowsAffected()
-		}
-		return errors.Join(failures...)
-	})
-	return deleted, failedCategories, err
 }
 
 func boundedLimit(raw string, fallback int, max int) int {

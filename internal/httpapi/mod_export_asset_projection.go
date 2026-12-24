@@ -163,7 +163,7 @@ func exportTextJSONRule() *exportJSONRule {
 func exportDisplayJSONRule() *exportJSONRule {
 	icon := exportObjectRule(map[string]*exportJSONRule{
 		"item": exportStringRule(), "id": exportStringRule(), "count": exportNumberRule(),
-		"nbt": exportStringRule(), "has_stack_tag": {booleans: true, nonNull: true},
+		"nbt": {nonNull: true, strings: true, validString: func(value string) bool { return len(value) <= maxModContentJSONFieldBytes }}, "has_stack_tag": {booleans: true, nonNull: true},
 		"nbt_snbt": {nonNull: true, strings: true, validString: func(value string) bool { return len(value) <= maxModContentJSONFieldBytes }},
 	})
 	icon.afterProject = projectAdvancementIconTag

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -11,10 +12,12 @@ import (
 )
 
 type adminBalanceAdjustmentRequest struct {
-	CurrencyCode string `json:"currencyCode"`
-	Mode         string `json:"mode"`
-	Amount       int64  `json:"amount"`
-	Reason       string `json:"reason"`
+	CurrencyCode    string `json:"currencyCode"`
+	Mode            string `json:"mode"`
+	IdempotencyKey  string `json:"idempotencyKey"`
+	ExpectedBalance *int64 `json:"expectedBalance,omitempty"`
+	Amount          *int64 `json:"amount"`
+	Reason          string `json:"reason"`
 }
 
 func (s *Server) adminUserBalances(w http.ResponseWriter, r *http.Request) {
@@ -65,11 +68,13 @@ func (s *Server) adjustAdminUserBalance(w http.ResponseWriter, r *http.Request) 
 	request.CurrencyCode = normalizeCode(request.CurrencyCode)
 	request.Mode = strings.ToLower(strings.TrimSpace(request.Mode))
 	request.Reason = strings.TrimSpace(request.Reason)
-	if request.Mode == "" {
-		request.Mode = "set"
+	key, ok := economyIdempotencyKey(w, r, request.IdempotencyKey)
+	if !ok {
+		return
 	}
 	if request.CurrencyCode == "" || (request.Mode != "set" && request.Mode != "adjust") ||
-		(request.Mode == "set" && request.Amount < 0) || (request.Mode == "adjust" && request.Amount == 0) ||
+		request.Amount == nil || (request.Mode == "set" && (*request.Amount < 0 || *request.Amount > maxCurrencyBalance || request.ExpectedBalance == nil || *request.ExpectedBalance < 0)) ||
+		(request.Mode == "adjust" && (*request.Amount == 0 || request.ExpectedBalance != nil)) ||
 		request.Reason == "" || len(request.Reason) > 500 {
 		writeError(w, http.StatusBadRequest, "invalid balance adjustment")
 		return
@@ -80,8 +85,17 @@ func (s *Server) adjustAdminUserBalance(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer tx.Rollback(r.Context())
+	claims, allowed := requireCurrentWritePermission(w, r, tx, "economy.balance.write")
+	if !allowed {
+		return
+	}
+	actor := claims.Subject
+	receipt, ok := claimEconomyReceipt(w, r, tx, actor, key, []any{"admin_adjustment", identity.InternalID, request.CurrencyCode, request.Mode, *request.Amount, request.ExpectedBalance, request.Reason})
+	if !ok {
+		return
+	}
 	var currencyID int64
-	if err = tx.QueryRow(r.Context(), `select id from currencies where code=$1 and status='active'`, request.CurrencyCode).Scan(&currencyID); err != nil {
+	if err = tx.QueryRow(r.Context(), `select id from currencies where code=$1 and status='active' for share`, request.CurrencyCode).Scan(&currencyID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusBadRequest, "currency not found or disabled")
 			return
@@ -94,51 +108,43 @@ func (s *Server) adjustAdminUserBalance(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "failed to lock user balance")
 		return
 	}
-	delta := request.Amount
+	delta := *request.Amount
 	if request.Mode == "set" {
-		delta = request.Amount - current
+		if current != *request.ExpectedBalance {
+			writeAPIError(w, 409, "BALANCE_CHANGED", "balance changed since it was read", 0, map[string]any{"balance": current, "currencyCode": request.CurrencyCode})
+			return
+		}
+		delta -= current
 	}
-	if delta == 0 {
-		if err = activity.EnqueueDurableTx(r.Context(), tx, activity.Event{UserID: currentClaims(r).Subject,
-			ActionID: inferredActivityAction(r), ObjectTypeID: inferredActivityObject(r.URL.Path), ObjectPublicID: identity.PublicID}); err != nil {
+	next := current
+	if delta != 0 {
+		next, err = applyLockedCurrencyBalanceChangeTx(r.Context(), tx, identity.InternalID, currencyID, current, delta,
+			"admin_adjustment", nil, "admin_adjustment", strconv.FormatInt(receipt, 10), map[string]any{
+				"reason": request.Reason, "administratorId": currentClaims(r).Subject,
+			})
+		if errors.Is(err, errCurrencyOutOfRange) {
+			writeError(w, 409, "balance exceeds limit")
+			return
+		}
+		if errors.Is(err, errInsufficientBalance) {
+			writeError(w, http.StatusConflict, "balance cannot be negative")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to adjust user balance")
+			return
+		}
+		if err = activity.EnqueueDurableTx(r.Context(), tx, activity.Event{UserID: currentClaims(r).Subject, ActionID: activity.ActionEdit,
+			ObjectTypeID: activity.ObjectEconomy, ObjectEntityType: "user", ObjectInternalID: identity.InternalID}); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to persist balance activity")
 			return
 		}
-		if err = tx.Commit(r.Context()); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to commit user balance")
-			return
-		}
-		skipRequestActivity(r)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"currencyCode": request.CurrencyCode, "previousBalance": current,
-			"balance": current, "amountDelta": int64(0),
-		})
-		return
 	}
-	next, err := applyLockedCurrencyBalanceChangeTx(r.Context(), tx, identity.InternalID, currencyID, current, delta,
-		"admin_adjustment", nil, "admin_adjustment", "", map[string]any{
-			"reason": request.Reason, "administratorId": currentClaims(r).Subject,
-		})
-	if errors.Is(err, errInsufficientBalance) {
-		writeError(w, http.StatusConflict, "balance cannot be negative")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to adjust user balance")
-		return
-	}
-	if err = activity.EnqueueDurableTx(r.Context(), tx, activity.Event{UserID: currentClaims(r).Subject, ActionID: activity.ActionEdit,
-		ObjectTypeID: activity.ObjectEconomy, ObjectEntityType: "user", ObjectInternalID: identity.InternalID}); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist balance activity")
-		return
-	}
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to commit user balance")
+	response := map[string]any{"currencyCode": request.CurrencyCode, "previousBalance": current, "balance": next, "amountDelta": delta}
+	if err = commitEconomyReceipt(r.Context(), tx, receipt, response); err != nil {
+		writeError(w, 500, "failed to commit user balance")
 		return
 	}
 	skipRequestActivity(r)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"currencyCode": request.CurrencyCode, "previousBalance": current,
-		"balance": next, "amountDelta": delta,
-	})
+	writeJSON(w, 200, response)
 }

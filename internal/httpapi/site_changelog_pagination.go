@@ -37,27 +37,36 @@ type siteChangelogPageCursor struct {
 }
 
 type siteChangelogPublicItem struct {
-	InternalID   int64     `json:"-"`
-	ID           string    `json:"id"`
-	ChangeDate   time.Time `json:"changeDate"`
-	Locale       string    `json:"locale"`
-	Title        string    `json:"title"`
-	BodyMarkdown string    `json:"bodyMarkdown"`
+	InternalID int64     `json:"-"`
+	ID         string    `json:"id"`
+	ChangeDate time.Time `json:"changeDate"`
+	Locale     string    `json:"locale"`
+	Title      string    `json:"title"`
+	Summary    string    `json:"summary"`
+	Revision   int64     `json:"revision"`
 }
 
 type siteChangelogTranslation struct {
-	Title        string `json:"title"`
-	BodyMarkdown string `json:"bodyMarkdown"`
-	Status       string `json:"status"`
+	Revision          int64  `json:"revision"`
+	PublishedRevision int64  `json:"publishedRevision"`
+	Title             string `json:"title"`
+	BodyMarkdown      string `json:"bodyMarkdown"`
+	Status            string `json:"status"`
 }
 
 type siteChangelogAdminItem struct {
-	InternalID   int64                               `json:"-"`
-	ID           string                              `json:"id"`
-	ChangeDate   string                              `json:"changeDate"`
-	Status       string                              `json:"status"`
-	Translations map[string]siteChangelogTranslation `json:"translations"`
-	UpdatedAt    time.Time                           `json:"updatedAt"`
+	Locale             string `json:"locale"`
+	MissingTranslation bool   `json:"missingTranslation"`
+	Title              string `json:"title"`
+	TranslationStatus  string `json:"translationStatus"`
+	Revision           int64  `json:"revision"`
+	PublishedRevision  int64  `json:"publishedRevision"`
+	InternalID         int64  `json:"-"`
+	ID                 string `json:"id"`
+	ChangeDate         string `json:"changeDate"`
+	Status             string `json:"status"`
+
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 type siteChangelogPublicPage struct {
@@ -78,17 +87,17 @@ const siteChangelogPublicPageSQL = `with page as materialized (
 	select changelog.id,changelog.public_id,changelog.change_date
 	from site_changelogs changelog
 	where changelog.status='published'
-	  and exists(select 1 from site_changelog_translations visible where visible.changelog_id=changelog.id and visible.status='published')
+	  and exists(select 1 from site_changelog_translations visible where visible.changelog_id=changelog.id and visible.published_revision>0)
 	  and ($2::date is null or (changelog.change_date,changelog.id)<($2::date,$3::bigint))
 	order by changelog.change_date desc,changelog.id desc
 	limit $4
 )
-select page.id,page.public_id,page.change_date,translation.locale,translation.title,translation.body_markdown
+select page.id,page.public_id,page.change_date,translation.locale,translation.published_title,translation.published_summary,translation.published_revision
 from page
 join lateral (
-	select value.locale,value.title,value.body_markdown
+	select value.locale,value.published_title,value.published_summary,value.published_revision
 	from site_changelog_translations value
-	where value.changelog_id=page.id and value.status='published'
+	where value.changelog_id=page.id and value.published_revision>0
 	order by ` + siteAffairsTranslationOrder + `
 	limit 1
 ) translation on true
@@ -101,21 +110,17 @@ const siteChangelogAdminPageSQL = `with page as materialized (
 	order by changelog.change_date desc,changelog.id desc
 	limit $3
 )
-select page.id,page.public_id,page.change_date,page.status,translation.translations,page.updated_at
-from page
-join lateral (
-	select coalesce(jsonb_object_agg(value.locale,jsonb_build_object(
-		'title',value.title,'bodyMarkdown',value.body_markdown,'status',value.status)),'{}'::jsonb) translations
-	from site_changelog_translations value
-	where value.changelog_id=page.id
-) translation on true
-order by page.change_date desc,page.id desc`
+select page.id,page.public_id,page.change_date,page.status,translation.summary,page.updated_at
+ from page left join lateral (
+ select jsonb_build_object('title',value.title,'status',value.status,'locale',value.locale,'missing',value.locale<>$4,'revision',value.revision,'publishedRevision',value.published_revision) summary
+ from site_changelog_translations value where value.changelog_id=page.id
+ order by case value.locale when $4 then 0 when 'zh-CN' then 1 when 'en-US' then 2 else 3 end,value.locale limit 1
+ ) translation on true
+ order by page.change_date desc,page.id desc`
 
 func parseSiteChangelogPageRequest(values url.Values, admin bool) (siteChangelogPageRequest, error) {
 	allowed := map[string]bool{"limit": true, "cursor": true}
-	if !admin {
-		allowed["locale"] = true
-	}
+	allowed["locale"] = true
 	for name, entries := range values {
 		if !allowed[name] || len(entries) != 1 {
 			return siteChangelogPageRequest{}, errors.New("站点更新分页参数不正确")
@@ -125,11 +130,15 @@ func parseSiteChangelogPageRequest(values url.Values, admin bool) (siteChangelog
 	if !validLimit {
 		return siteChangelogPageRequest{}, errors.New("站点更新分页大小不正确")
 	}
-	locale := ""
-	scope := "admin"
-	if !admin {
-		locale = normalizedSiteAffairsLocale(values.Get("locale"))
-		scope = "public:" + locale
+	locale := normalizedSiteAffairsLocale(values.Get("locale"))
+	scope := "public:" + locale
+	if admin {
+		if v := values.Get("locale"); v != "" {
+			if _, ok := normalizedSiteAffairsAdminLocale(v); !ok {
+				return siteChangelogPageRequest{}, errors.New("站务语言不正确")
+			}
+		}
+		scope = "admin:" + locale
 	}
 	cursor, err := decodeSiteChangelogPageCursor(values.Get("cursor"), scope, limit)
 	if err != nil {
@@ -185,7 +194,7 @@ func collectPublicSiteChangelogRows(rows checkedRows, capacity int) ([]siteChang
 	items := make([]siteChangelogPublicItem, 0, capacity)
 	for rows.Next() {
 		var item siteChangelogPublicItem
-		if err := rows.Scan(&item.InternalID, &item.ID, &item.ChangeDate, &item.Locale, &item.Title, &item.BodyMarkdown); err != nil {
+		if err := rows.Scan(&item.InternalID, &item.ID, &item.ChangeDate, &item.Locale, &item.Title, &item.Summary, &item.Revision); err != nil {
 			return nil, fmt.Errorf("scan public site changelog: %w", err)
 		}
 		items = append(items, item)
@@ -197,12 +206,17 @@ func collectPublicSiteChangelogRows(rows checkedRows, capacity int) ([]siteChang
 }
 
 func decodeSiteChangelogTranslations(raw []byte) (map[string]siteChangelogTranslation, error) {
-	if _, err := decodeStoredJSONObject(raw, "site changelog translations"); err != nil {
-		return nil, err
-	}
-	translations := make(map[string]siteChangelogTranslation)
+	var translations map[string]siteChangelogTranslation
 	if err := json.Unmarshal(raw, &translations); err != nil {
 		return nil, fmt.Errorf("decode site changelog translations: %w", err)
+	}
+	if translations == nil {
+		return nil, errors.New("missing changelog translations")
+	}
+	for locale, t := range translations {
+		if locale == "" || t.Title == "" || (t.Status != "draft" && t.Status != "published") {
+			return nil, errors.New("invalid changelog translation")
+		}
 	}
 	return translations, nil
 }
@@ -217,11 +231,16 @@ func collectAdminSiteChangelogRows(rows checkedRows, capacity int) ([]siteChange
 		if err := rows.Scan(&item.InternalID, &item.ID, &date, &item.Status, &translations, &item.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan admin site changelog: %w", err)
 		}
-		var err error
-		item.Translations, err = decodeSiteChangelogTranslations(translations)
-		if err != nil {
-			return nil, fmt.Errorf("site changelog %s: %w", item.ID, err)
+		var choice struct {
+			siteChangelogTranslation
+			Locale  string
+			Missing bool
 		}
+		if err := json.Unmarshal(translations, &choice); err != nil || choice.Locale == "" || choice.Title == "" || choice.Revision <= 0 || (choice.Status != "draft" && choice.Status != "published") {
+			return nil, fmt.Errorf("site changelog %s has invalid locale summary", item.ID)
+		}
+		item.Title, item.Locale, item.TranslationStatus, item.MissingTranslation = choice.Title, choice.Locale, choice.Status, choice.Missing
+		item.Revision, item.PublishedRevision = choice.Revision, choice.PublishedRevision
 		item.ChangeDate = date.Format("2006-01-02")
 		items = append(items, item)
 	}
@@ -251,7 +270,7 @@ func loadAdminSiteChangelogDetail(
 	var changeDate time.Time
 	var translations []byte
 	err := queryer.QueryRow(ctx, `select changelog.change_date,changelog.status,changelog.updated_at,
-		coalesce(jsonb_object_agg(translation.locale,jsonb_build_object('title',translation.title,'bodyMarkdown',translation.body_markdown,'status',translation.status)) filter(where translation.locale is not null),'{}'::jsonb)
+		coalesce(jsonb_object_agg(translation.locale,jsonb_build_object('title',translation.title,'bodyMarkdown',translation.body_markdown,'status',translation.status,'revision',translation.revision,'publishedRevision',translation.published_revision)) filter(where translation.locale is not null),'{}'::jsonb)
 		from site_changelogs changelog left join site_changelog_translations translation on translation.changelog_id=changelog.id
 		where changelog.public_id=$1 group by changelog.id`, publicID).Scan(&changeDate, &detail.Status, &detail.UpdatedAt, &translations)
 	if err != nil {
@@ -292,7 +311,7 @@ func (s *Server) queryPublicSiteChangelogPage(ctx context.Context, request siteC
 
 func (s *Server) queryAdminSiteChangelogPage(ctx context.Context, request siteChangelogPageRequest) (siteChangelogAdminPage, error) {
 	changeDate, id := siteChangelogPagePosition(request)
-	rows, err := s.db.Query(ctx, siteChangelogAdminPageSQL, changeDate, id, request.Limit+1)
+	rows, err := s.db.Query(ctx, siteChangelogAdminPageSQL, changeDate, id, request.Limit+1, request.Locale)
 	if err != nil {
 		return siteChangelogAdminPage{}, err
 	}

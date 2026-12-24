@@ -2,7 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"github.com/jackc/pgx/v5"
+	"html"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,12 +65,7 @@ func userContributionRecentActivityQuery() string {
 }
 
 func publicContributionTargetVisibilitySQL(route string) string {
-	return strings.Replace(
-		followProjectTargetVisibilitySQL(route, "0", "false"),
-		"visibility in ('public','unlisted')",
-		"visibility='public'",
-		1,
-	)
+	return publicProjectVisibility(route, false)
 }
 
 const userShowcaseProjectsQuery = `with qualified_access as materialized (
@@ -100,7 +100,7 @@ const userShowcaseProjectsQuery = `with qualified_access as materialized (
 		on access.project_type='minecraft_server' and server.id=access.project_id
 	where server.review_status='approved'
 	union all
-	select access.project_id,access.project_type,blueprint.title,blueprint.description_markdown,blueprint.cover_object_key,blueprint.updated_at,
+	select access.project_id,access.project_type,blueprint.title,blueprint.description_markdown,coalesce((select public_id from oss_files where id=blueprint.cover_file_id),''),blueprint.updated_at,
 		access.is_developer,access.is_editor
 	from qualified_access access join blueprints blueprint
 		on access.project_type='blueprint' and blueprint.id=access.project_id
@@ -119,105 +119,75 @@ const userShowcaseProjectsQuery = `with qualified_access as materialized (
 		on access.project_type='community_post' and post.id=access.project_id
 	where post.status='active' and post.review_status='approved'
 )
-select project.entity_type,route.public_id,project.name,project.summary,project.icon_url,
+select project.entity_type,route.public_id,project.name,left(project.summary,4096),project.icon_url,
 	route.canonical_path,project.is_developer,project.is_editor,project.updated_at
 from projects project
 join public_routes route on route.entity_type=project.entity_type and route.internal_id=project.id
-order by project.updated_at desc,project.id desc
-limit 100`
+order by project.updated_at desc,project.entity_type desc,route.public_id desc`
 
 func (s *Server) userShowcase(w http.ResponseWriter, r *http.Request) {
-	identity, ok := s.pathUserIdentity(w, r)
+	identity, ok := s.visibleProfileIdentity(w, r)
 	if !ok {
 		return
 	}
-	projects, err := s.loadUserShowcaseProjects(r.Context(), identity.InternalID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load user projects")
+	q := r.URL.Query()
+	limit, ok := parsePageLimit(q.Get("limit"), 20, 100)
+	if !ok {
+		writeAPIError(w, 400, "SHOWCASE_PAGE_INVALID", "invalid showcase page", 0, nil)
 		return
 	}
-	claimedAuthors, err := s.loadUserClaimedAuthors(r.Context(), identity.InternalID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load claimed authors")
-		return
-	}
-	developerProjects := make([]userShowcaseItem, 0, len(projects))
-	editorProjects := make([]userShowcaseItem, 0, len(projects))
-	for _, project := range projects {
-		isDeveloper := false
-		isEditor := false
-		for _, role := range project.Roles {
-			switch role {
-			case "developer":
-				isDeveloper = true
-			case "editor":
-				isEditor = true
-			}
+	response := map[string]any{}
+	pages := map[string]any{}
+	for _, section := range []string{"claimedAuthors", "developerProjects", "editorProjects", "uploads", "posts"} {
+		scope := fmt.Sprintf("showcase/%d/%s", identity.InternalID, section)
+		cursor, err := parseUserCursor(q.Get(section+"Cursor"), scope)
+		if err != nil || !cursor.At.IsZero() && (!validCatalogPublicID(cursor.PublicID) || cursor.Kind == "") {
+			writeAPIError(w, 400, "SHOWCASE_PAGE_INVALID", "invalid showcase cursor", 0, nil)
+			return
 		}
-		if isDeveloper {
-			project.Roles = []string{"developer"}
-			developerProjects = append(developerProjects, project)
-		} else if isEditor {
-			project.Roles = []string{"editor"}
-			editorProjects = append(editorProjects, project)
+		items, err := s.showcasePage(r.Context(), identity.InternalID, section, cursor, limit)
+		if err != nil {
+			writeError(w, 500, "failed to load showcase")
+			return
 		}
-	}
-	uploads, err := s.loadUserShowcaseUploads(r.Context(), identity.InternalID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load user uploads")
-		return
-	}
-	posts, err := s.loadUserShowcasePosts(r.Context(), identity.InternalID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load user posts")
-		return
+		next := ""
+		if len(items) > limit {
+			items = items[:limit]
+			last := items[limit-1]
+			next = userPageCursor{At: last.UpdatedAt, Kind: last.EntityType, PublicID: last.PublicID}.encode(scope)
+		}
+		response[section] = items
+		pages[section] = map[string]any{"hasMore": next != "", "nextCursor": next}
 	}
 	contributions, err := s.loadUserContributions(r.Context(), identity.InternalID, time.Now().UTC().Year())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load user contributions")
+		writeError(w, 500, "failed to load contributions")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"claimedAuthors":    claimedAuthors,
-		"developerProjects": developerProjects,
-		"editorProjects":    editorProjects,
-		"uploads":           uploads,
-		"posts":             posts,
-		"contributions":     contributions,
-	})
+	response["contributions"] = contributions
+	response["pages"] = pages
+	writeJSON(w, 200, response)
 }
-
-func (s *Server) loadUserClaimedAuthors(ctx context.Context, userID int64) ([]userShowcaseItem, error) {
-	rows, err := s.db.Query(ctx, `select author.public_id,author.name,author.description_markdown,
-		author.avatar_url,route.canonical_path,author.updated_at
-		from creator_claims claim
-		join creators author on author.id=claim.creator_id and author.kind='author' and author.review_status='approved'
-		join public_routes route on route.entity_type='author' and route.internal_id=author.id
-		where claim.user_id=$1 and claim.status='approved'
-		order by author.updated_at desc,author.id desc`, userID)
+func (s *Server) visibleProfileIdentity(w http.ResponseWriter, r *http.Request) (publicIdentity, bool) {
+	id, ok := s.pathUserIdentity(w, r)
+	if !ok {
+		return id, false
+	}
+	var uid int64
+	err := s.db.QueryRow(r.Context(), `select id from users where id=$1 and status<>'deleted'`, id.InternalID).Scan(&uid)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "用户不存在")
+		return id, false
+	}
 	if err != nil {
-		return nil, err
+		writeError(w, 503, "读取用户资料失败")
+		return id, false
 	}
-	defer rows.Close()
-	items := make([]userShowcaseItem, 0)
-	for rows.Next() {
-		var item userShowcaseItem
-		item.EntityType = "author"
-		if err = rows.Scan(&item.PublicID, &item.Name, &item.Summary, &item.IconURL, &item.Href, &item.UpdatedAt); err != nil {
-			return nil, err
-		}
-		item.Roles = []string{"claimed_author"}
-		items = append(items, item)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	return s.resolveShowcaseImages(ctx, items)
+	return id, true
 }
 
 func (s *Server) userContributions(w http.ResponseWriter, r *http.Request) {
-	identity, ok := s.pathUserIdentity(w, r)
+	identity, ok := s.visibleProfileIdentity(w, r)
 	if !ok {
 		return
 	}
@@ -234,41 +204,28 @@ func (s *Server) userContributions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, contributions)
 }
 
-func (s *Server) loadUserShowcaseProjects(ctx context.Context, userID int64) ([]userShowcaseItem, error) {
-	rows, err := s.db.Query(ctx, userShowcaseProjectsQuery, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]userShowcaseItem, 0)
-	for rows.Next() {
-		var item userShowcaseItem
-		var isDeveloper, isEditor bool
-		if err = rows.Scan(&item.EntityType, &item.PublicID, &item.Name, &item.Summary, &item.IconURL,
-			&item.Href, &isDeveloper, &isEditor, &item.UpdatedAt); err != nil {
-			return nil, err
+func (s *Server) showcasePage(ctx context.Context, uid int64, section string, cursor userPageCursor, limit int) ([]userShowcaseItem, error) {
+	var query, role string
+	switch section {
+	case "claimedAuthors":
+		role = "claimed_author"
+		query = `select 'author'::text,a.public_id,a.name,left(a.description_markdown,4096),a.avatar_url,r.canonical_path,a.updated_at
+ from creator_claims c join creators a on a.id=c.creator_id and a.kind='author' and a.review_status='approved'
+ join public_routes r on r.entity_type='author' and r.internal_id=a.id where c.user_id=$1 and c.status='approved'`
+	case "developerProjects", "editorProjects":
+		role = "developer"
+		where := "developer"
+		if section == "editorProjects" {
+			role = "editor"
+			where = "editor and not developer"
 		}
-		item.Roles = make([]string, 0, 2)
-		if isDeveloper {
-			item.Roles = append(item.Roles, "developer")
-		}
-		if isEditor {
-			item.Roles = append(item.Roles, "editor")
-		}
-		items = append(items, item)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	return s.resolveShowcaseImages(ctx, items)
-}
-
-func (s *Server) loadUserShowcaseUploads(ctx context.Context, userID int64) ([]userShowcaseItem, error) {
-	rows, err := s.db.Query(ctx, `select upload.entity_type,route.public_id,upload.name,upload.summary,upload.icon_url,route.canonical_path,upload.updated_at
-		from (
+		query = `select kind,pid,name,summary,icon,href,at from (` + userShowcaseProjectsQuery + `) project(kind,pid,name,summary,icon,href,developer,editor,at) where ` + where
+	case "uploads":
+		role = "uploader"
+		query = `select upload.entity_type,route.public_id,upload.name,left(upload.summary,4096),upload.icon_url,route.canonical_path,upload.updated_at
+ from (
 			select blueprint.id,'blueprint'::text entity_type,blueprint.title name,
-				blueprint.description_markdown summary,blueprint.cover_object_key icon_url,blueprint.updated_at
+				blueprint.description_markdown summary,coalesce((select public_id from oss_files where id=blueprint.cover_file_id),'') icon_url,blueprint.updated_at
 			from blueprints blueprint
 			where blueprint.owner_id=$1 and blueprint.status in ('ready','partial')
 			  and blueprint.review_status in ('not_required','approved')
@@ -279,19 +236,29 @@ func (s *Server) loadUserShowcaseUploads(ctx context.Context, userID int64) ([]u
 			  and asset.visibility='public'
 		) upload
 		join public_routes route on route.entity_type=upload.entity_type and route.internal_id=upload.id
-		order by upload.updated_at desc
-		limit 100`, userID)
+		`
+	case "posts":
+		role = "author"
+		query = `select p.kind,r.public_id,p.title,left(p.body_markdown,4096),'',r.canonical_path,p.updated_at
+ from community_posts p join public_routes r on r.entity_type='community_post' and r.internal_id=p.id
+ where p.author_id=$1 and p.status='active' and p.review_status='approved'`
+	default:
+		return nil, errors.New("unknown showcase section")
+	}
+	rows, err := s.db.Query(ctx, `select * from (`+query+`) page(kind,pid,name,summary,icon,href,at)
+ where $2::timestamptz is null or (at,kind,pid)<($2,$3,$4) order by at desc,kind desc,pid desc limit $5`, uid, nullableCursorTime(cursor.At), cursor.Kind, cursor.PublicID, limit+1)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := make([]userShowcaseItem, 0)
+	items := []userShowcaseItem{}
 	for rows.Next() {
 		var item userShowcaseItem
 		if err = rows.Scan(&item.EntityType, &item.PublicID, &item.Name, &item.Summary, &item.IconURL, &item.Href, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
-		item.Roles = []string{"uploader"}
+		item.Summary = markdownSummary(item.Summary)
+		item.Roles = []string{role}
 		items = append(items, item)
 	}
 	if err = rows.Err(); err != nil {
@@ -299,6 +266,19 @@ func (s *Server) loadUserShowcaseUploads(ctx context.Context, userID int64) ([]u
 	}
 	rows.Close()
 	return s.resolveShowcaseImages(ctx, items)
+}
+
+var (
+	summaryEmphasis = regexp.MustCompile(`(^|[[:space:]])_([^_\n]+)_([[:space:]]|$)`)
+	summaryLink     = regexp.MustCompile(`!?\[([^\]]*)\](?:\((?:[^()\n]|\([^()]*\))*\)|\[[^\]]*\])`)
+	summaryMarkup   = regexp.MustCompile("(?m)^[ \\t]*([#>+-]+|[0-9]+\\.)[ \\t]+|<[^>\\n]*>|[*~``]+|__|https?://[^\\s]+")
+)
+
+func markdownSummary(raw string) string {
+	text := summaryLink.ReplaceAllString(truncateUTF8(raw, 4096), "$1")
+	text = summaryEmphasis.ReplaceAllString(text, "$1$2$3")
+	text = html.UnescapeString(summaryMarkup.ReplaceAllString(text, ""))
+	return truncateUTF8(strings.Join(strings.Fields(text), " "), 180)
 }
 
 // Blueprints and skins serve their media through routes that check the current
@@ -312,7 +292,7 @@ func (s *Server) resolveShowcaseImages(ctx context.Context, items []userShowcase
 		switch {
 		case item.IconURL == "":
 		case item.EntityType == "blueprint":
-			urls[i] = blueprintCoverPath(item.PublicID, item.UpdatedAt)
+			urls[i] = blueprintCoverPath(item.PublicID, item.IconURL)
 		case item.EntityType == "skin":
 			urls[i] = skinTexturePath(item.IconURL)
 		default:
@@ -327,29 +307,6 @@ func (s *Server) resolveShowcaseImages(ctx context.Context, items []userShowcase
 		items[i].IconURL = resolved[i]
 	}
 	return items, nil
-}
-
-func (s *Server) loadUserShowcasePosts(ctx context.Context, userID int64) ([]userShowcaseItem, error) {
-	rows, err := s.db.Query(ctx, `select post.kind,route.public_id,post.title,route.canonical_path,post.updated_at
-		from community_posts post
-		join public_routes route on route.entity_type='community_post' and route.internal_id=post.id
-		where post.author_id=$1 and post.status='active' and post.review_status='approved'
-		order by post.published_at desc nulls last,post.updated_at desc,post.id desc
-		limit 100`, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]userShowcaseItem, 0)
-	for rows.Next() {
-		var item userShowcaseItem
-		if err = rows.Scan(&item.EntityType, &item.PublicID, &item.Name, &item.Href, &item.UpdatedAt); err != nil {
-			return nil, err
-		}
-		item.Roles = []string{"author"}
-		items = append(items, item)
-	}
-	return items, rows.Err()
 }
 
 func (s *Server) loadUserContributions(ctx context.Context, userID int64, year int) (userContributionsPayload, error) {

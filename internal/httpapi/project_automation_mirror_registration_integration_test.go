@@ -101,6 +101,21 @@ func TestDownloadedMirrorUsesCurrentRedistributionDecisionIntegration(t *testing
 	if err = f.db.QueryRow(f.ctx, `select status,license_spdx_id,metadata->>'providerProjectId' from mirrored_project_files where project_route_id=$1 and external_file_id=$2`, job.RouteID, file.ID).Scan(&state, &license, &project); err != nil || state != "scanning" || license != "ARR" || project != job.ExternalID {
 		t.Fatalf("register authorized mirror: state=%s license=%s project=%s err=%v", state, license, project, err)
 	}
+	copyFile := file
+	copyFile.ID = "shared-bytes"
+	if err = worker.registerDownloadedProjectMirror(f.ctx, job, cfg, copyFile, "", 4, digest); err != nil {
+		t.Fatal(err)
+	}
+	var shared bool
+	if err = f.db.QueryRow(f.ctx, `select count(*)=2 and count(distinct oss_file_id)=1 from mirrored_project_files where project_route_id=$1`, job.RouteID).Scan(&shared); err != nil || !shared {
+		t.Fatalf("mirror bytes not reused: %v", err)
+	}
+	copyFile.ID = "separate-domain"
+	another := cfg
+	another.Bucket = "different"
+	if err = worker.registerDownloadedProjectMirror(f.ctx, job, another, copyFile, "", 4, digest); !errors.Is(err, errNoReusableMirror) {
+		t.Fatalf("cross-domain reuse: %v", err)
+	}
 	// An earlier delete can arrive after its retry has gone back to pending.
 	const retiredKey = "owned/already-attempted.jar"
 	id, err := scheduleOSSUploadExpiry(f.ctx, f.db, cfg, retiredKey, projectMirrorUploadExpiryReason, nil)

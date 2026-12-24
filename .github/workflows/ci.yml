@@ -42,12 +42,19 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+      - name: Check load driver contracts and private browser tooling
+        run: node --test scripts/load-test-cli.test.mjs scripts/load-test-contract.test.mjs tools/testing/*.test.mjs
       - name: Validate Kubernetes overlays and lab offline
         run: |
           if ! /usr/bin/python3 -B -c 'import yaml'; then
             sudo apt-get update
             sudo apt-get install --no-install-recommends -y python3-yaml
           fi
+          python3 -B deploy/release/baseline.py
           bash -n deploy/release/smoke-image.sh
           python3 -B local-lab/lab.py render > "$RUNNER_TEMP/lab.json"
           /usr/bin/python3 -B -m unittest discover -s deploy/tests -p '*_test.py' -v
@@ -58,7 +65,7 @@ jobs:
       - name: Verify isolated setup and review evidence tooling
         run: |
           python3 -B -m unittest discover -s tools/testing -p '*_test.py' -v
-          python3 -B -m unittest discover -s tools/audit -p 'test_review_*.py' -v
+          python3 -B -m unittest discover -s tools/audit -p 'test_*.py' -v
       - name: Initialize the owned job database
         uses: ./.github/actions/initialize-test-database
         with:
@@ -84,6 +91,10 @@ jobs:
           retention-days: 30
 
   postgres-integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -125,7 +136,9 @@ jobs:
         run: |
           set -euo pipefail
           go build -o "$RUNNER_TEMP/db-initialize" ./cmd/db-initialize
-          "$RUNNER_TEMP/db-initialize"
+          "$RUNNER_TEMP/db-initialize" -verify
+          go test -count=1 -v ./internal/database -run '^TestGeneration179CatalogAndServerUpgradeIntegration$' | tee "$RUNNER_TEMP/upgrade.log"
+          grep -q -- '--- PASS: TestGeneration179CatalogAndServerUpgradeIntegration' "$RUNNER_TEMP/upgrade.log"
           docker exec "$PG_SERVICE" createdb -U "$PGUSER" -T template0 "$RESTORED_DB"
           docker exec "$PG_SERVICE" pg_dump -U "$PGUSER" --format=custom --no-owner --no-privileges "$SOURCE_DB" |
             docker exec -i "$PG_SERVICE" pg_restore -U "$PGUSER" --single-transaction --exit-on-error --no-owner --no-privileges -d "$RESTORED_DB"
@@ -137,10 +150,13 @@ jobs:
           test "$original" = "$(bot_id "$RESTORED_DB")"
           DATABASE_URL=$(python3 -c 'import os, urllib.parse as u; print(u.urlsplit(os.environ["DATABASE_URL"])._replace(path="/"+os.environ["RESTORED_DB"]).geturl())')
           "$RUNNER_TEMP/db-initialize"
+          "$RUNNER_TEMP/db-initialize" -verify
       - name: Run every discovered test in isolated serial PostgreSQL batches
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           result=0
-          go run ./tools/testing/db_suite -race || result=$?
+          go run ./tools/testing/db_suite -race -shards 4 -shard "$SHARD" -history tools/testing/db_suite/history.json || result=$?
           printf 'DB_SUITE runner_exit=%d\n' "$result"
           exit "$result"
 
@@ -177,9 +193,22 @@ jobs:
         run: go test -race ./... -count=1
 
   container:
+    permissions:
+      contents: read
+      packages: read
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - name: Build the production image
-        run: docker build --pull --tag mcmods-cn-backend:ci .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_PROTECTED" == true ]]; then
+            echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          fi
+          docker buildx create --driver docker-container --use
+          docker buildx build --pull --load --cache-from "type=registry,ref=$image:trusted-buildcache-amd64" \
+            --tag mcmods-cn-backend:ci .

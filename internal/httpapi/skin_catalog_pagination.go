@@ -83,7 +83,7 @@ func parseSkinCatalogPageRequest(values url.Values) (skinCatalogPageRequest, err
 	}
 	sort, validSort := parseCatalogSort(rawSort)
 	direction, validDirection := parseCatalogSortDirection(values.Get("order"), sort)
-	if !validSort || !validDirection {
+	if !validSort || !validDirection || sort == catalogSortRating || sort == catalogSortFavorites {
 		return skinCatalogPageRequest{}, errors.New("invalid skin catalog sort")
 	}
 	// The previous generic order builder treated relevance as heat and collected

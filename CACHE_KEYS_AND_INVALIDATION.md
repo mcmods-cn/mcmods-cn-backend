@@ -10,7 +10,7 @@
 | `auth:user-version:{publicId}`、`authz:user-version:{id}` | 用户认证及授权版本的兼容发布提示 | 10s | 凭据、账号状态或用户授权变化后由写者发布 |
 | `versions:rbac`、`versions:project-acl` | 全站权限及项目 ACL 版本的兼容发布提示 | 10s | 角色/权限或项目关系变化后由写者发布。当前鉴权从主库读取所有版本 |
 | `authz:2:v{rbacVersion}:acl{projectACLVersion}:user:{id}:p{permissionVersion}` | 有效来源均无到期时间的角色和权限结果 | 120s | 任一授权版本变化自动换 Key，涉及临时授权的结果每次访问回源 |
-| `limit:{action}:{dimensionHash}` | Lua 原子固定窗口计数 | 窗口长度 | 自动过期；Redis 故障用更严格本地额度 |
+| `limit:{action}:{dimensionHash}` | Lua 原子固定窗口计数 | 窗口长度 | 自动过期。故障行为见下表 |
 | `presence:user:{id}:sessions` | sessionHash -> 过期时间的 ZSET | 150s 滑动 | 心跳清理过期成员；登出删除会话成员 |
 | `presence:users` | userId -> 最晚过期时间 ZSET | 成员分值 | 批量 ZMSCORE；不使用 KEYS/SCAN |
 | `chat-presence:user:{id}` | conversationId | 30s | 心跳覆盖，TTL 自然离线 |
@@ -29,7 +29,7 @@
 ## 故障降级
 
 - 每次会话认证读取主库。稳定 RBAC 结果按当前版本共享，临时授权由当前调用单独核验。设置和卡片沿用各自的热点回源合并。
-- 认证限流：切换更严格的有界本地计数，记录 `rateLimitFallbacks`，不无限放行。
+- 认证限流与统一反滥用共享[故障策略](#限流故障策略)。
 - Presence：使用单机短期状态；不把每个心跳改写 PostgreSQL，对外遵守隐藏/安全降级。
 - 未读：短期进程缓存命中则使用；否则一次合并 PG 查询重建，禁止恢复成前端每 20 秒两个 COUNT；后台游标批次与管理员接口可主动校准。
 - Redis 重启后，从当前 PostgreSQL 事实重建可缓存结果。安全版本提示在后续成功发布时恢复，Presence 由新心跳形成。
@@ -37,3 +37,12 @@
 ## 指标
 
 管理接口 `/api/v1/admin/infrastructure/metrics` 返回 Redis请求、L1+Redis缓存命中/未命中、Redis命中/未命中及命中率、错误、超时、P95、PostgreSQL回源、限流降级、Presence写入和未读重建。该接口要求 `admin.config.read`。
+
+## 限流故障策略
+
+| 部署条件 | Redis 不可用 | 排查指标 |
+|---|---|---|
+| 仅单副本开发且 `REDIS_RATE_LIMIT_FAIL_CLOSED=false` | 进程内有界固定窗口，使用更严格额度 | `rateLimitFallbacks` |
+| `APP_SHARED_MODE=true`、多副本或独立 api / worker | 强制启用 Redis、required、认证限流和 fail closed。计数器不可用时返回 503、`rate_limit_unavailable` 和 `Retry-After` | `rateLimitFailClosed`、`mcmods_rate_limit_unavailable_total` |
+
+已确认超额返回 429。依赖采样摘流后的请求在外层收到 503，连续两次恢复样本通过后重新接流。详见[配置与恢复](docs/redis-rate-limiting.md)。

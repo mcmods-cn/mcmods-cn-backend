@@ -84,7 +84,7 @@ func TestOAuthGitHubEmailFailurePreservesLinkAndFirstLoginRetryIntegration(t *te
 	if err := f.db.QueryRow(f.ctx, "select count(*) from users").Scan(&usersBefore); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.server.findOrCreateOAuthUser(f.ctx, profile, clientLocation{}); !errors.Is(err, errOAuthIdentityUnavailable) || !errors.Is(err, errProvider) {
+	if _, err := f.server.bindOAuth(f.ctx, profile, clientLocation{}, 0, 0, true); !errors.Is(err, errOAuthIdentityUnavailable) || !errors.Is(err, errProvider) {
 		t.Fatalf("missing provider state=%v", err)
 	}
 	var usersAfter, bindings int64
@@ -95,12 +95,12 @@ func TestOAuthGitHubEmailFailurePreservesLinkAndFirstLoginRetryIntegration(t *te
 	if err := f.db.QueryRow(f.ctx, "select email from users where id=$1", knownID).Scan(&email); err != nil {
 		t.Fatal(err)
 	}
-	account, err := f.server.findOrCreateOAuthUser(f.ctx, profile, clientLocation{})
+	account, err := f.server.bindOAuth(f.ctx, profile, clientLocation{}, 0, 0, true)
 	if err != nil || account.ID != knownID {
 		t.Fatalf("verified email retry matched id=%d expected=%d err=%v", account.ID, knownID, err)
 	}
 	email = ""
-	account, err = f.server.findOrCreateOAuthUser(f.ctx, profile, clientLocation{})
+	account, err = f.server.bindOAuth(f.ctx, profile, clientLocation{}, 0, 0, true)
 	if err != nil || account.ID != knownID || reads != 2 {
 		t.Fatalf("existing binding id=%d reads=%d err=%v", account.ID, reads, err)
 	}

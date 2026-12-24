@@ -27,7 +27,8 @@ func TestOCT02CommunityRevisionFailuresDoNotExposeStoreDiagnosticsIntegration(t 
 	reject()
 	const path = "/api/v1/community/posts"
 	snapshot := communityPostSnapshot{Kind: "tutorial", Category: "general", Title: "Synthetic original", SourceLocale: "en-US", BodyMarkdown: "Synthetic content"}
-	checkFailure(http.MethodPost, path, snapshot)
+	create := communityPostMutationRequest{communityPostSnapshot: snapshot, IdempotencyKey: "oct02-community-create"}
+	checkFailure(http.MethodPost, path, create)
 	var posts int
 	if err := f.db.QueryRow(f.ctx, `select count(*) from community_posts where author_id=$1`, authorID).Scan(&posts); err != nil || posts != 0 {
 		t.Fatalf("failed create persisted posts=%d err=%v", posts, err)
@@ -35,14 +36,14 @@ func TestOCT02CommunityRevisionFailuresDoNotExposeStoreDiagnosticsIntegration(t 
 	if _, err := f.db.Exec(f.ctx, `alter table content_revisions drop constraint oct02_private_store_diagnostic`); err != nil {
 		t.Fatal(err)
 	}
-	f.require(t, f.editor, http.MethodPost, path, snapshot, http.StatusCreated)
+	f.require(t, f.editor, http.MethodPost, path, create, http.StatusCreated)
 	var publicID, revisionID string
 	if err := f.db.QueryRow(f.ctx, `select post.public_id,revision.public_id from community_posts post join content_revisions revision on revision.id=post.published_revision_id where post.author_id=$1`, authorID).Scan(&publicID, &revisionID); err != nil {
 		t.Fatal(err)
 	}
 
 	reject()
-	edit := communityPostMutationRequest{communityPostSnapshot: snapshot, BaseRevisionID: &revisionID}
+	edit := communityPostMutationRequest{communityPostSnapshot: snapshot, BaseRevisionID: &revisionID, IdempotencyKey: "oct02-community-update"}
 	edit.Title = "Synthetic rejected edit"
 	checkFailure(http.MethodPut, path+"/"+publicID, edit)
 	var title, publishedRevision string

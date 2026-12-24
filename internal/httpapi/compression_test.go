@@ -113,7 +113,7 @@ func TestCompressionFlushPropagatesGzipWriteErrors(t *testing.T) {
 	failure := errors.New("controlled compressed write failure")
 	underlying := &compressionFlushErrorWriter{ResponseRecorder: httptest.NewRecorder(), writeError: failure}
 	writer := &compressedResponseWriter{ResponseWriter: underlying, statusCode: http.StatusOK}
-	writer.Header().Set("Content-Type", "text/event-stream")
+	writer.Header().Set("Content-Type", "text/plain")
 	if err := http.NewResponseController(writer).Flush(); !errors.Is(err, failure) {
 		t.Fatalf("Flush error=%v, want controlled gzip write error", err)
 	}

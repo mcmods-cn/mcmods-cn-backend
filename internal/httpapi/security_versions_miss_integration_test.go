@@ -70,7 +70,7 @@ func TestSecurityVersionDelayedRequestCannotAuthorizeNextRequestIntegration(t *t
 				grantTEST044Permissions(t, ctx, db, id, permission)
 				h := b.requirePermission("permission.write", b.updateUserPermissions)
 				revoke = func() {
-					response := performTEST044Request(ctx, h, adminToken, http.MethodPut, "/api/v1/admin/users/"+publicID+"/permissions", `{"permissions":[]}`, map[string]string{"id": publicID})
+					response := performTEST044Request(ctx, h, adminToken, http.MethodPut, "/api/v1/admin/users/"+publicID+"/permissions", testGrantClear(t, ctx, db, publicID), map[string]string{"id": publicID})
 					if response.Code != http.StatusOK {
 						t.Fatalf("admin permission update status=%d", response.Code)
 					}

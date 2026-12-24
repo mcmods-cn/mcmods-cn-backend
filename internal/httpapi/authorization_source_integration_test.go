@@ -115,7 +115,7 @@ func TestRoleDeletionBlockersCoverGlobalAuthorizationDependencies(t *testing.T) 
 	defer func() { _ = tx.Rollback(ctx) }()
 	for _, statement := range []string{
 		`create temp table roles(id bigint primary key,code text not null unique,parents text[] not null default '{}') on commit drop`,
-		`create temp table user_role_bindings(user_id bigint not null,role_id bigint not null) on commit drop`,
+		`create temp table user_role_bindings(user_id bigint not null,role_id bigint not null,expires_at timestamptz,source text default 'manual') on commit drop`,
 		`create temp table permission_role_track_roles(track_code text not null,role_id bigint not null) on commit drop`,
 		`create temp table system_settings(key text primary key,value jsonb not null) on commit drop`,
 		`insert into roles values(1,'target','{}'),(2,'child','{target}'),(3,'free','{}')`,

@@ -50,14 +50,19 @@ func TestStickerLifecycleUsesStructuredReferencesAndTransactionLocks(t *testing.
 		"lockstickercatalogbudgettx",
 		"select count(*)<$1 from sticker_packs",
 		"select (select count(*) from stickers where pack_id=$1)<$2",
-		"limits.maxcatalogitems+1",
-		"limits.maxcatalogitems+limits.maxpacks+1",
+		"maxitems+1",
+		"hardstickercatalog, hardstickersperpack",
+		"limit+1",
+		"len(p.stickers) >= maxperpack",
 		"if err = rows.err(); err != nil",
 		"failed to decode sticker translations",
 		"sticker_packs_code_key",
 		"sticker_derived",
 		"sticker_source_consumed",
-		"cleanupunboundstickerimage",
+		"storegeneratedobject(",
+		"bindstickertx(",
+		"errstickerbindrejected",
+		"image.sourcesha256",
 	} {
 		if !strings.Contains(definition, required) {
 			t.Fatalf("sticker lifecycle is missing %q", required)

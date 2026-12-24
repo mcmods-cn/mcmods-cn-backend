@@ -275,9 +275,21 @@ func TestTEST017NewChangelogPendingRejectionAndApprovalHTTPIntegration(t *testin
 	proposal := f.submit(t, f.editor, http.MethodPost, path, test017Snapshot("Never published rejected body"), http.StatusCreated)
 	f.detail(t, "", proposal.ID, http.StatusNotFound)
 	f.detail(t, f.otherEditor, proposal.ID, http.StatusNotFound)
-	f.detail(t, f.denied, proposal.ID, http.StatusOK)
+	if item := f.detail(t, f.denied, proposal.ID, http.StatusOK); item.Recoverable != nil {
+		t.Fatal("reviewer received the author's private editor state")
+	}
+	assertDraft := func(status string) {
+		t.Helper()
+		item := f.detail(t, f.editor, proposal.ID, 200)
+		draft := item.Recoverable
+		if draft == nil || draft.RevisionID == "" || draft.ReviewStatus != status || draft.BaseRevisionID != nil || len(draft.Snapshot.Localizations) == 0 || draft.Snapshot.Localizations[0].BodyMarkdown != "Never published rejected body" {
+			t.Fatalf("cannot resume %s draft: %+v", status, draft)
+		}
+	}
+	assertDraft("pending")
 	f.review(t, f.denied, proposal, "rejected", http.StatusOK)
 	f.assertResolution(t, proposal, f.denied, "rejected")
+	assertDraft("rejected")
 	f.detail(t, "", proposal.ID, http.StatusNotFound)
 	var published int
 	if err := f.db.QueryRow(f.ctx, `select count(*) from project_changelog_localizations`).Scan(&published); err != nil || published != 0 {

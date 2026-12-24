@@ -213,7 +213,7 @@ func TestSecurityVersionCommittedPropagationFailureAcrossReplicasIntegration(t *
 			t.Errorf("publication response HTTP %d, code=%s committed=%v", w.Code, response.Code, response.Details.Committed)
 		}
 	}
-	committed(performTEST044Request(ctx, put, admin, http.MethodPut, "/api/v1/admin/users/"+publicID+"/permissions", `{"permissions":[]}`, map[string]string{"id": publicID}))
+	committed(performTEST044Request(ctx, put, admin, http.MethodPut, "/api/v1/admin/users/"+publicID+"/permissions", testGrantClear(t, ctx, db, publicID), map[string]string{"id": publicID}))
 	check("other replica after committed permission revoke", view, token, http.StatusForbidden)
 	check("permission revoke preserves session", auth, token, http.StatusNoContent)
 	committed(performTEST044Request(ctx, logout, token, http.MethodPost, "/api/v1/auth/logout", "", nil))

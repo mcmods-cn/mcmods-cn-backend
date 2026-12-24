@@ -7,11 +7,8 @@ import (
 
 // Increment when an indexed field or document shape changes after deployment.
 // The worker will build new collections and switch aliases without downtime.
-// Version 6 additionally excludes nonapproved canonical resource localizations.
-// Rebuild existing version-5 documents so old pending/rejected terms are removed.
-// Retain the earlier public-source and optional-empty-field corrections.
-// The collection shape and public search contract are stable.
-const projectionSchemaVersion = 6
+// Version 7 removes unapproved project authors and orders bounded terms.
+const projectionSchemaVersion = 7
 
 type searchDocumentLoader func(context.Context, *Worker, []int64) ([]map[string]any, error)
 
@@ -34,6 +31,7 @@ var searchRegistry = []searchCollectionRegistration{
 		kind: "projects",
 		schema: CollectionSchema{
 			Fields: []Field{
+				{Name: "internal_id", Type: "int64"},
 				{Name: "entity_type", Type: "string", Facet: true},
 				{Name: "public_id", Type: "string", Infix: true},
 				{Name: "slug", Type: "string", Infix: true},
@@ -55,23 +53,17 @@ var searchRegistry = []searchCollectionRegistration{
 			{
 				documentType: "mod",
 				idPageQuery:  `select document.id from mods document where document.id>$1 order by document.id limit $2`,
-				load: func(ctx context.Context, worker *Worker, ids []int64) ([]map[string]any, error) {
-					return worker.loadProjectDocuments(ctx, ids, "mod")
-				},
+				load:         projectLoader("mod", modSQL),
 			},
 			{
 				documentType: "modpack",
 				idPageQuery:  `select document.id from modpacks document where document.id>$1 order by document.id limit $2`,
-				load: func(ctx context.Context, worker *Worker, ids []int64) ([]map[string]any, error) {
-					return worker.loadProjectDocuments(ctx, ids, "modpack")
-				},
+				load:         projectLoader("modpack", modpackSQL),
 			},
 			{
 				documentType: "simple_project",
 				idPageQuery:  `select document.id from simple_projects document where document.id>$1 order by document.id limit $2`,
-				load: func(ctx context.Context, worker *Worker, ids []int64) ([]map[string]any, error) {
-					return worker.loadProjectDocuments(ctx, ids, "simple_project")
-				},
+				load:         projectLoader("simple_project", simpleProjectSQL),
 			},
 		},
 	},
@@ -79,6 +71,7 @@ var searchRegistry = []searchCollectionRegistration{
 		kind: "community",
 		schema: CollectionSchema{
 			Fields: []Field{
+				{Name: "internal_id", Type: "int64"},
 				{Name: "kind", Type: "string", Facet: true},
 				{Name: "title", Type: "string[]", Infix: true},
 				{Name: "body", Type: "string[]"},
@@ -104,6 +97,7 @@ var searchRegistry = []searchCollectionRegistration{
 		kind: "creators",
 		schema: CollectionSchema{
 			Fields: []Field{
+				{Name: "internal_id", Type: "int64"},
 				{Name: "kind", Type: "string", Facet: true},
 				{Name: "name", Type: "string", Infix: true},
 				{Name: "text", Type: "string[]"},
@@ -126,6 +120,7 @@ var searchRegistry = []searchCollectionRegistration{
 		kind: "resources",
 		schema: CollectionSchema{
 			Fields: []Field{
+				{Name: "internal_id", Type: "int64"},
 				{Name: "public_id", Type: "string", Infix: true},
 				{Name: "kind_code", Type: "string", Facet: true},
 				{Name: "namespace", Type: "string", Facet: true},

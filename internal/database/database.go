@@ -29,6 +29,13 @@ func ConnectWorkers(ctx context.Context, cfg config.Config) (*pgxpool.Pool, erro
 	return connectBudgeted(ctx, cfg, max(0, cfg.DB.MinConns-(cfg.DB.MaxConns-maxConns)), maxConns, "mcmods-cn-workers")
 }
 
+func ConnectMaintenanceTarget(ctx context.Context, target string) (*pgxpool.Pool, error) {
+	if target == "" {
+		return nil, errors.New("explicit maintenance database required")
+	}
+	return connectPool(ctx, config.DBConfig{URL: target}, 0, 1, "mcmods-cn-maintenance")
+}
+
 func ConnectMaintenance(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {
 	return connectBudgeted(ctx, cfg, 0, int32(cfg.ConnectionBudget().Maintenance), "mcmods-cn-maintenance")
 }

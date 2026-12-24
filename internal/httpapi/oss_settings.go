@@ -3,10 +3,15 @@ package httpapi
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 
 	"github.com/jackc/pgx/v5"
 )
+
+func ossEditRevision(payload ossConfigPayload) string {
+	return hex.EncodeToString(payload.revision[:])
+}
 
 type OSSConfigError struct {
 	State string
@@ -44,12 +49,26 @@ func (s *Server) ossConfigFromSettingsWithQueryer(ctx context.Context, db ossCon
 
 func (s *Server) ossConfigFromSettingsStrictWithQueryer(ctx context.Context, db ossConfigQueryRower) (ossConfigPayload, error) {
 	cfg, err := readOSSConfig(ctx, db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+	return s.checkOSSSetting(ctx, db, cfg, err)
+}
+func (s *Server) checkOSSSetting(ctx context.Context, db ossConfigQueryRower, cfg ossConfigPayload, err error) (ossConfigPayload, error) {
 	gate := s.cfg.OSSGate
 	if err != nil {
 		return cfg, err
 	}
 	if gate != nil && cfg.Enabled {
 		health := gate.Health()
+		if health.State == "ready" && health.Revision != cfg.revision {
+			// A snapshot may straddle a committed settings swap. Wait only for
+			// publication, then re-read both identities before issuing a capability.
+			gate.Switch.RLock()
+			gate.Switch.RUnlock()
+			cfg, err = readOSSConfig(ctx, db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
+			if err != nil {
+				return cfg, err
+			}
+			health = gate.Health()
+		}
 		if health.State != "ready" || health.Revision != cfg.revision {
 			state := health.State
 			if state == "ready" || state == "unconfigured" || state == "disabled" {
@@ -62,9 +81,12 @@ func (s *Server) ossConfigFromSettingsStrictWithQueryer(ctx context.Context, db 
 }
 
 func readOSSConfig(ctx context.Context, db ossConfigQueryRower, encryptionKey string, previous ...string) (ossConfigPayload, error) {
-	payload := defaultOSSConfig()
 	var raw []byte
 	err := db.QueryRow(ctx, `select value from system_settings where key = 'oss.aliyun'`).Scan(&raw)
+	return decodeOSSSetting(raw, err, encryptionKey, previous...)
+}
+func decodeOSSSetting(raw []byte, err error, encryptionKey string, previous ...string) (ossConfigPayload, error) {
+	payload := defaultOSSConfig()
 	if errors.Is(err, pgx.ErrNoRows) {
 		return payload, nil
 	}

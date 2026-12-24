@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,8 +51,14 @@ type publicCardMetrics struct {
 	Values map[string]int64 `json:"values"`
 }
 
-func publicUserCardCacheKey(userID int64) string {
-	return fmt.Sprintf("user-card:metrics:v1:%d", userID)
+// Read the revision with the public slots. A failed Redis invalidation or
+// a concurrent fill cannot make a pre-commit card visible under a new revision.
+func publicUserCardCacheKey(userID int64, revision *int64) string {
+	var version int64
+	if revision != nil {
+		version = *revision
+	}
+	return fmt.Sprintf("user-card:metrics:v2:%d:%d", userID, version)
 }
 
 func normalizePublicCardSlots(values []string) ([]string, error) {
@@ -84,9 +91,10 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 	var status string
 	var slots []string
 	var showOnline bool
-	err := s.db.QueryRow(r.Context(), `select account.id,account.status,account.show_online_status,account.username,account.avatar_url,account.public_card_stat_slots
+	var revision *int64
+	err := s.db.QueryRow(r.Context(), `select account.id,account.status,account.show_online_status,account.username,account.avatar_url,account.public_card_stat_slots,account.profile_revision_id
 		from public_routes route join users account on account.id=route.internal_id
-		where route.public_id=$1 and route.entity_type='user'`, publicID).Scan(&userID, &status, &showOnline, &response.Username, &response.AvatarURL, &slots)
+		where route.public_id=$1 and route.entity_type='user'`, publicID).Scan(&userID, &status, &showOnline, &response.Username, &response.AvatarURL, &slots, &revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusBadRequest, "用户 ID 不正确")
 		return
@@ -100,15 +108,16 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	loader := func(ctx context.Context) ([]byte, error) {
-		cached, loadErr := s.loadPublicCardMetrics(ctx, userID)
+		cached, loadErr := s.loadPublicCardMetrics(ctx, userID, slots)
 		if loadErr != nil {
 			return nil, loadErr
 		}
 		return json.Marshal(cached)
 	}
 	var raw []byte
-	if s.cache.Config().UserCardCacheEnabled {
-		raw, err = s.cache.GetOrLoadTTL(r.Context(), publicUserCardCacheKey(userID), s.cache.Config().UserCardTTL, loader)
+	// Visibility may change independently of the author's profile revision.
+	if s.cache.Config().UserCardCacheEnabled && !slices.Contains(slots, "favorite_count") {
+		raw, err = s.cache.GetOrLoadTTL(r.Context(), publicUserCardCacheKey(userID, revision), s.cache.Config().UserCardTTL, loader)
 	} else {
 		raw, err = loader(r.Context())
 	}
@@ -122,7 +131,7 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 	}
 	var cached publicCardMetrics
 	if err = json.Unmarshal(raw, &cached); err != nil {
-		s.cache.Delete(r.Context(), publicUserCardCacheKey(userID))
+		s.cache.Delete(r.Context(), publicUserCardCacheKey(userID, revision))
 		writeError(w, http.StatusServiceUnavailable, "failed to decode user card cache")
 		return
 	}
@@ -147,14 +156,14 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (s *Server) loadPublicCardMetrics(ctx context.Context, userID int64) (publicCardMetrics, error) {
+func (s *Server) loadPublicCardMetrics(ctx context.Context, userID int64, slots []string) (publicCardMetrics, error) {
 	var metrics publicCardMetrics
 	var err error
 	metrics.Level, err = s.loadUserLevelSummary(ctx, userID)
 	if err != nil {
 		return metrics, err
 	}
-	metrics.Values, err = s.loadPublicCardStatisticValues(ctx, userID)
+	metrics.Values, err = s.loadPublicCardStatisticValues(ctx, userID, slots)
 	return metrics, err
 }
 
@@ -162,7 +171,7 @@ func (s *Server) loadUserLevelSummary(ctx context.Context, userID int64) (userLe
 	var result userLevelSummary
 	var thresholds []int64
 	err := s.db.QueryRow(ctx, `select coalesce(experience.experience,0),
-		coalesce((select sum(greatest(amount_delta,0)) from experience_transactions where user_id=account.id),0),
+		coalesce((select total from user_lifetime_experience where user_id=account.id),0),
 		coalesce((select level_thresholds from level_system_config where singleton),'{}'::bigint[])
 		from users account left join user_experience experience on experience.user_id=account.id where account.id=$1`, userID).
 		Scan(&result.Experience, &result.LifetimeExperience, &thresholds)
@@ -188,33 +197,41 @@ func (s *Server) loadUserLevelSummary(ctx context.Context, userID int64) (userLe
 	return result, nil
 }
 
-func (s *Server) loadPublicCardStatisticValues(ctx context.Context, userID int64) (map[string]int64, error) {
+// Only constant SQL fragments are selectable. Aggregate related metrics
+// together so six slots never require six scans of creation facts.
+func (s *Server) loadPublicCardStatisticValues(ctx context.Context, userID int64, slots []string) (map[string]int64, error) {
+	result := map[string]int64{}
+	wanted := stringSet(slots...)
+	queries := []string{}
+	add := func(keys []string, sql string) {
+		for _, key := range keys {
+			if _, ok := wanted[key]; ok {
+				queries = append(queries, sql)
+				return
+			}
+		}
+	}
 	keys := publicCardStatisticOptionKeys
-	values := make([]int64, len(keys))
-	err := s.db.QueryRow(ctx, `select
-		(select count(*) from comments where author_id=$1 and status='published'),
-		(select count(*) from comments where author_id=$1 and parent_id is not null and status='published'),
-		(select count(*) from comment_reactions reaction join comments comment on comment.id=reaction.comment_id
-			where comment.author_id=$1 and reaction.user_id<>$1 and reaction.reaction in ('thumbs_up','heart')),
-		(select count(*) from user_content_creation_facts where user_id=$1 and content_type='mod' and current_exists and review_status='approved'),
-		(select count(*) from user_content_creation_facts where user_id=$1 and content_type='plugin' and current_exists and review_status='approved'),
-		(select count(*) from user_content_creation_facts where user_id=$1 and content_type='map' and current_exists and review_status='approved'),
-		(select count(*) from user_content_creation_facts where user_id=$1 and content_type='server' and current_exists and review_status='approved'),
-		(select count(*) from user_content_creation_facts where user_id=$1 and content_type='tutorial' and current_exists and review_status='approved'),
-		coalesce((select edit_count from user_statistics_totals where user_id=$1),0),
-		coalesce((select markdown_added_bytes+markdown_deleted_bytes from user_statistics_totals where user_id=$1),0),
-		(select count(*) from user_statistics_daily where user_id=$1 and action_count>0),
-		(select count(*) from community_posts post join comments comment on comment.id=post.accepted_comment_id where comment.author_id=$1),
-		(select count(*) from favorite_collection_items item join favorite_collections collection on collection.id=item.collection_id where collection.user_id=$1),
-		(select count(*) from user_follows where followed_id=$1)`, userID).Scan(
-		&values[0], &values[1], &values[2], &values[3], &values[4], &values[5], &values[6],
-		&values[7], &values[8], &values[9], &values[10], &values[11], &values[12], &values[13])
-	if err != nil {
-		return nil, err
+	add(keys[:2], `(select jsonb_build_object('comment_count',count(*) filter(where parent_id is null),'reply_count',count(*) filter(where parent_id is not null)) from comments where author_id=$1 and status='published')`)
+	add(keys[2:3], `jsonb_build_object('received_likes',`+receivedLikesSQL+`)`)
+	add(keys[3:8], `(select jsonb_build_object('mod_count',count(*) filter(where content_type='mod'),'plugin_count',count(*) filter(where content_type='plugin'),
+ 'map_count',count(*) filter(where content_type='map'),'server_count',count(*) filter(where content_type='server'),'tutorial_count',count(*) filter(where content_type='tutorial'))
+ from user_content_creation_facts where user_id=$1 and current_exists and review_status='approved')`)
+	add(keys[8:10], `coalesce((select jsonb_build_object('edit_count',edit_count,'edit_bytes',markdown_added_bytes+markdown_deleted_bytes) from user_statistics_totals where user_id=$1),'{}')`)
+	add(keys[10:11], `jsonb_build_object('active_days',(select count(*) from user_statistics_daily where user_id=$1 and action_count>0))`)
+	add(keys[11:12], `jsonb_build_object('accepted_answers',(select count(*) from community_posts post join comments c on c.id=post.accepted_comment_id where c.author_id=$1))`)
+	add(keys[12:13], `jsonb_build_object('favorite_count',`+favoriteCountSQL(false)+`)`)
+	add(keys[13:14], `jsonb_build_object('follower_count',`+activeFollowersSQL+`)`)
+	if len(queries) == 0 {
+		return result, nil
 	}
-	result := make(map[string]int64, len(keys))
-	for index, key := range keys {
-		result[key] = values[index]
+	err := s.db.QueryRow(ctx, "select "+strings.Join(queries, " || "), userID).Scan(&result)
+	for _, key := range slots {
+		if _, ok := publicCardStatisticKeys[key]; ok {
+			if _, found := result[key]; !found {
+				result[key] = 0
+			}
+		}
 	}
-	return result, nil
+	return result, err
 }

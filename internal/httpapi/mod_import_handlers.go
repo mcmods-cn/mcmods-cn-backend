@@ -27,16 +27,17 @@ type modMetadataImportMessage struct {
 }
 
 type modMetadataImportJobResponse struct {
-	ID          string          `json:"id"`
-	ProjectType string          `json:"projectType"`
-	Provider    string          `json:"provider"`
-	SourceURL   string          `json:"sourceUrl"`
-	Status      string          `json:"status"`
-	Progress    int             `json:"progress"`
-	Result      json.RawMessage `json:"result,omitempty"`
-	Error       string          `json:"error,omitempty"`
-	CreatedAt   time.Time       `json:"createdAt"`
-	UpdatedAt   time.Time       `json:"updatedAt"`
+	ResultExpired bool            `json:"resultExpired,omitempty"`
+	ID            string          `json:"id"`
+	ProjectType   string          `json:"projectType"`
+	Provider      string          `json:"provider"`
+	SourceURL     string          `json:"sourceUrl"`
+	Status        string          `json:"status"`
+	Progress      int             `json:"progress"`
+	Result        json.RawMessage `json:"result,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	CreatedAt     time.Time       `json:"createdAt"`
+	UpdatedAt     time.Time       `json:"updatedAt"`
 }
 
 func (s *Server) createModMetadataImport(w http.ResponseWriter, r *http.Request) {
@@ -91,20 +92,24 @@ func (s *Server) createProjectMetadataImport(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	userID := currentClaims(r).Subject
-	var job modMetadataImportJobResponse
-	tx, txErr := s.db.Begin(r.Context())
-	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "创建模组导入任务失败")
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, 500, "创建模组导入任务失败")
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if err = tx.QueryRow(r.Context(),
-		`insert into mod_metadata_import_jobs(user_id,project_type,provider,source_url,status,progress)
-		 values($1,$2,$3,$4,'queued',0)
-		 returning public_id,project_type,provider,source_url,status,progress,created_at,updated_at`,
-		userID, projectType, provider, sourceURL,
-	).Scan(&job.ID, &job.ProjectType, &job.Provider, &job.SourceURL, &job.Status, &job.Progress, &job.CreatedAt, &job.UpdatedAt); err != nil {
-		writeError(w, http.StatusInternalServerError, "创建模组导入任务失败")
+	job, reused, err := reserveMetadataImport(r.Context(), tx, userID, projectType, provider, sourceURL)
+	if err != nil {
+		writeError(w, 500, "创建模组导入任务失败")
+		return
+	}
+	if reused {
+		if tx.Commit(r.Context()) != nil {
+			writeError(w, 500, "读取导入任务失败")
+			return
+		}
+		skipRequestActivity(r)
+		writeJSON(w, 202, job)
 		return
 	}
 	message := modMetadataImportMessage{JobID: job.ID}
@@ -133,7 +138,28 @@ func (s *Server) getModpackMetadataImport(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) writeProjectMetadataImportJob(w http.ResponseWriter, r *http.Request, projectType string) {
-	job, err := s.modMetadataImportJob(r.Context(), strings.TrimSpace(r.PathValue("jobId")), currentClaims(r).Subject, projectType)
+	id := strings.TrimSpace(r.PathValue("jobId"))
+	if id == "latest" {
+		provider, source := "", ""
+		if query := r.URL.Query(); query.Get("url") != "" {
+			var err error
+			provider, source, _, err = parseProjectImportSource(projectType, query.Get("provider"), query.Get("url"))
+			if err != nil {
+				writeError(w, 400, err.Error())
+				return
+			}
+		}
+		err := s.db.QueryRow(r.Context(), `select public_id from mod_metadata_import_jobs where user_id=$1 and project_type=$2 and ($3='' or (provider=$3 and source_url=$4)) order by created_at desc,id desc limit 1`, currentClaims(r).Subject, projectType, provider, source).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, 404, "模组导入任务不存在")
+			return
+		}
+		if err != nil {
+			writeError(w, 503, "读取模组导入任务失败")
+			return
+		}
+	}
+	job, err := s.modMetadataImportJob(r.Context(), id, currentClaims(r).Subject, projectType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "模组导入任务不存在")
 		return
@@ -160,6 +186,7 @@ func (s *Server) modMetadataImportJob(ctx context.Context, jobID string, userID 
 	if err != nil {
 		return modMetadataImportJobResponse{}, err
 	}
+	job.ResultExpired = job.Status == "completed" && string(result) == "null"
 	if string(result) != "null" {
 		// Recheck the live source before exposing a stored result. Shared provider
 		// credentials are never authority for this site's importing user.
@@ -322,4 +349,23 @@ func isSafeImportReferenceSegment(value string) bool {
 		}
 	}
 	return true
+}
+
+func reserveMetadataImport(ctx context.Context, tx pgx.Tx, userID int64, kind, provider, source string) (modMetadataImportJobResponse, bool, error) {
+	var job modMetadataImportJobResponse
+	lock := fmt.Sprintf("metadata:%d:%s:%s:%s", userID, kind, provider, source)
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1,0))`, lock); err != nil {
+		return job, false, err
+	}
+	const fields = `public_id,project_type,provider,source_url,status,progress,created_at,updated_at`
+	scan := func(row pgx.Row) error {
+		return row.Scan(&job.ID, &job.ProjectType, &job.Provider, &job.SourceURL, &job.Status, &job.Progress, &job.CreatedAt, &job.UpdatedAt)
+	}
+	err := scan(tx.QueryRow(ctx, `select `+fields+` from mod_metadata_import_jobs where user_id=$1 and project_type=$2 and provider=$3 and md5(source_url)=md5($4) and source_url=$4 and status in ('queued','running') for update`, userID, kind, provider, source))
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return job, true, err
+	}
+	err = scan(tx.QueryRow(ctx, `insert into mod_metadata_import_jobs(user_id,project_type,provider,source_url,status,progress)
+ values($1,$2,$3,$4,'queued',0) returning `+fields, userID, kind, provider, source))
+	return job, false, err
 }

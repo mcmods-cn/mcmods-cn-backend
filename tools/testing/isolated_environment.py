@@ -57,27 +57,49 @@ def container_name(service, owner):
 
 
 @contextmanager
-def lifecycle_lock(state):
-    # A down racing the gap between recording the plan and docker create
-    # could otherwise confirm absence and discard the only copy of the plan.
+def lifecycle_lock(state, shared=False):
+    busy = "environment creation or cleanup is already running or an active user holds a lease"
     if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
         try:
-            descriptor = os.open(state / ".resources.lock",
-                                 os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY, 0o600)
-        except FileExistsError as error:
-            raise RuntimeError("environment creation or cleanup is already running") from error
+            descriptor = os.open(state / ".resources.lock", os.O_CREAT | os.O_RDWR | os.O_TEMPORARY, 0o600)
+        except PermissionError as exc:
+            # Windows may already mark a conflicting handle for delete-on-close.
+            raise RuntimeError(busy) from exc
     else:
         descriptor = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if os.name != "nt":
+        if os.name == "nt":
+            lock = ctypes.WinDLL("kernel32", use_last_error=True).LockFileEx
+            lock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                             ctypes.c_void_p]
+            offset = ctypes.create_string_buffer(32)
+            if not lock(msvcrt.get_osfhandle(descriptor), 1 if shared else 3, 0, 1, 0, offset):
+                raise RuntimeError(busy)
+        else:
             import fcntl
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(descriptor, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise RuntimeError("environment creation or cleanup is already running") from error
+                raise RuntimeError(busy) from error
         yield
     finally:
         os.close(descriptor)
+
+
+LOCAL_TOPOLOGY = {"REDIS_MODE": "standalone", "REDIS_DB": "0", "REDIS_ADDRS": "",
+                  "REDIS_SENTINEL_USERNAME": "", "REDIS_SENTINEL_PASSWORD": "", "REDIS_MASTER_NAME": "",
+                  "REDIS_TLS_ENABLED": "false", "REDIS_TLS_SERVER_NAME": "", "REDIS_TLS_CA_FILE": "",
+                  "REDIS_TLS_CERT_FILE": "", "REDIS_TLS_KEY_FILE": ""}
+
+
+def child_environment(owned):
+    allowed = ("PATH", "HOME", "TMPDIR", "TMP", "TEMP", "USERPROFILE", "SYSTEMROOT", "LANG", "TZ",
+               "GOROOT", "GOPATH", "GOCACHE", "GOMODCACHE", "GOTMPDIR", "GOTOOLCHAIN", "CGO_ENABLED",
+               "MCMODS_GO_BINARY", "PLAYWRIGHT_BROWSERS_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR")
+    return {k: os.environ[k] for k in allowed if k in os.environ} | owned | LOCAL_TOPOLOGY
 
 
 def verify_container(name, owner):
@@ -217,6 +239,7 @@ def create_services(state, go_binary, real_services):
         ports[service] = int(binding["HostPort"])
     url = f"postgres://mcmods:{database_password}@127.0.0.1:{ports['postgres']}/{database}?sslmode=disable"
     environment = {
+        **LOCAL_TOPOLOGY,
         "MCMODS_SKIP_DOTENV": "true",
         "APP_ENV": "test", "APP_ADDR": "127.0.0.1:8080", "DATABASE_URL": url,
         "MCMODS_TEST_DATABASE_URL": url,
@@ -267,19 +290,18 @@ def create_services(state, go_binary, real_services):
                 raise
             time.sleep(1)
     _, verified_environment = read_owned_state(state)
-    subprocess.run([go_binary, "run", "./cmd/db-initialize", "--bootstrap-admin"],
-                   cwd=REPOSITORY, env=os.environ | verified_environment, check=True)
+    for flags in ([], ["--bootstrap-admin"]):
+        subprocess.run([go_binary, "run", "./cmd/db-initialize", *flags], cwd=REPOSITORY,
+                       env=child_environment(verified_environment), check=True)
     print("Owned services and full schema initialized. Activate:", state / "activate.sh")
 
 
 def run(state, command):
     if not command:
         raise RuntimeError("run requires a command after --")
-    _, environment = read_owned_state(state)
-    controlled = {"MCMODS_TEST_NATS_URL", "MCMODS_TEST_TYPESENSE_URL", "MCMODS_TEST_TYPESENSE_API_KEY",
-                  "MCMODS_TEST_REDIS_BINARY", "MCMODS_TEST_TYPESENSE_BINARY"}
-    inherited = {key: value for key, value in os.environ.items() if key not in controlled}
-    return subprocess.run(command, cwd=REPOSITORY, env=inherited | environment).returncode
+    with lifecycle_lock(state, shared=True):
+        _, environment = read_owned_state(state)
+        return subprocess.run(command, cwd=REPOSITORY, env=child_environment(environment)).returncode
 
 
 def down(state):

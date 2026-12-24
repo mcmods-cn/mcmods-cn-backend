@@ -117,7 +117,7 @@ func TestKeyRotationPreservesDatabaseAuthorityIntegration(t *testing.T) {
 		t.Fatalf("SMTP failed to read old settings: %v", err)
 	}
 	mail.Password = ""
-	if _, err := next.saveMailConfig(ctx, mail, false, actor); err != nil {
+	if _, err := next.saveMailConfig(ctx, mailSettingsChange{mailConfigPayload: mail, ExpectedRevision: &mail.revision}, actor); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := old.mailConfigFromSettings(ctx); err == nil {

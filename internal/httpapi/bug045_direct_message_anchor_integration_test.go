@@ -100,7 +100,7 @@ func TestBUG045DirectMessageAfterAnchorMustBelongToConversationIntegration(t *te
 		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "m00000011") || !strings.Contains(response.Body.String(), "second") {
 			t.Fatalf("valid anchor status=%d body=%s", response.Code, response.Body.String())
 		}
-		assertUnread(t, 0)
+		assertUnread(t, 2)
 	})
 
 	t.Run("valid latest anchor is distinguishable from an invalid anchor", func(t *testing.T) {
@@ -109,6 +109,6 @@ func TestBUG045DirectMessageAfterAnchorMustBelongToConversationIntegration(t *te
 		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"items":[]`) {
 			t.Fatalf("latest anchor status=%d body=%s", response.Code, response.Body.String())
 		}
-		assertUnread(t, 0)
+		assertUnread(t, 2)
 	})
 }

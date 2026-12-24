@@ -94,42 +94,6 @@ func usesUserUploadQuota(scope string) bool {
 	return scope == "user" || project
 }
 
-func (s *Server) loadOSSUserQuotaAdmissionSnapshots(ctx context.Context, userID int64) (ossUserQuotaSnapshot, ossUserQuotaSnapshot, error) {
-	var total, daily ossUserQuotaSnapshot
-	if err := s.db.QueryRow(ctx, `select active_source_bytes,active_stored_bytes,reserved_source_bytes,reserved_stored_bytes
-		from oss_user_quota_usage where user_id=$1`, userID).Scan(
-		&total.activeSource, &total.activeStored, &total.reservedSource, &total.reservedStored,
-	); errors.Is(err, pgx.ErrNoRows) {
-		total = ossUserQuotaSnapshot{}
-	} else if err != nil {
-		return ossUserQuotaSnapshot{}, ossUserQuotaSnapshot{}, err
-	}
-	if err := s.db.QueryRow(ctx, `select active_source_bytes,active_stored_bytes,reserved_source_bytes,reserved_stored_bytes
-		from oss_user_daily_quota_usage where user_id=$1 and usage_date=current_date`, userID).Scan(
-		&daily.activeSource, &daily.activeStored, &daily.reservedSource, &daily.reservedStored,
-	); errors.Is(err, pgx.ErrNoRows) {
-		daily = ossUserQuotaSnapshot{}
-	} else if err != nil {
-		return ossUserQuotaSnapshot{}, ossUserQuotaSnapshot{}, err
-	}
-	return total, daily, nil
-}
-
-func (s *Server) reserveUserOSSUploadQuota(
-	ctx context.Context, userID int64, objectKey string,
-	sourceBytes, storedBytes int64, expiresAt time.Time, limits ossUserQuotaLimits,
-) error {
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if err = reserveUserOSSUploadQuotaTx(ctx, tx, userID, objectKey, sourceBytes, storedBytes, expiresAt, limits); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
 func reserveUserOSSUploadQuotaTx(
 	ctx context.Context, tx pgx.Tx, userID int64, objectKey string,
 	sourceBytes, storedBytes int64, expiresAt time.Time, limits ossUserQuotaLimits,
@@ -238,7 +202,7 @@ func lockOSSUserQuotaTx(ctx context.Context, tx pgx.Tx, userID int64) (time.Time
 		return time.Time{}, err
 	}
 	var usageDate time.Time
-	if err := tx.QueryRow(ctx, `select current_date`).Scan(&usageDate); err != nil {
+	if err := tx.QueryRow(ctx, `select (current_timestamp at time zone 'UTC')::date`).Scan(&usageDate); err != nil {
 		return time.Time{}, err
 	}
 	if _, err := tx.Exec(ctx, `insert into oss_user_daily_quota_usage(user_id,usage_date) values($1,$2) on conflict do nothing`, userID, usageDate); err != nil {
@@ -248,28 +212,25 @@ func lockOSSUserQuotaTx(ctx context.Context, tx pgx.Tx, userID int64) (time.Time
 }
 
 func cleanupExpiredOSSUserQuotaReservationsTx(ctx context.Context, tx pgx.Tx, userID int64) error {
-	rows, err := tx.Query(ctx, `delete from oss_user_upload_quota_reservations
-		where user_id=$1 and expires_at<=now()
-		returning usage_date,source_bytes,stored_bytes`, userID)
+	var consistent bool
+	err := tx.QueryRow(ctx, `with expired as (
+        delete from oss_user_upload_quota_reservations where user_id=$1 and expires_at<=now()
+        returning usage_date,source_bytes,stored_bytes
+    ), days as (
+        select usage_date,sum(source_bytes)::bigint src,sum(stored_bytes)::bigint dst from expired group by usage_date
+    ), daily as (
+        update oss_user_daily_quota_usage u set reserved_source_bytes=u.reserved_source_bytes-d.src,
+        reserved_stored_bytes=u.reserved_stored_bytes-d.dst,updated_at=now() from days d
+        where u.user_id=$1 and u.usage_date=d.usage_date and u.reserved_source_bytes>=d.src and u.reserved_stored_bytes>=d.dst returning 1
+    ), totals as (
+        update oss_user_quota_usage u set reserved_source_bytes=u.reserved_source_bytes-t.src,reserved_stored_bytes=u.reserved_stored_bytes-t.dst,updated_at=now()
+        from (select sum(src)::bigint src,sum(dst)::bigint dst from days) t where u.user_id=$1 and u.reserved_source_bytes>=t.src and u.reserved_stored_bytes>=t.dst returning 1
+    ) select not exists(select from days) or (exists(select from totals) and (select count(*) from days)=(select count(*) from daily))`, userID).Scan(&consistent)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	reservations := make([]ossUserQuotaReservation, 0)
-	for rows.Next() {
-		var reservation ossUserQuotaReservation
-		if err = rows.Scan(&reservation.usageDate, &reservation.sourceBytes, &reservation.storedBytes); err != nil {
-			return err
-		}
-		reservations = append(reservations, reservation)
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	for _, reservation := range reservations {
-		if err = adjustOSSUserReservedQuotaTx(ctx, tx, userID, reservation, -1); err != nil {
-			return err
-		}
+	if !consistent {
+		return errors.New("inconsistent expired OSS quota counters")
 	}
 	return nil
 }

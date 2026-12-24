@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
@@ -118,14 +120,18 @@ func prepareExportLocaleBundles(
 		seenRevisionIDs[revisionID] = struct{}{}
 		revisionIDs = append(revisionIDs, revisionID)
 	}
+	if len(revisionIDs) == 0 {
+		return nil, nil, nil
+	}
 	sort.Strings(revisionIDs)
 	result := make([]modExportLocaleBundleMedia, 0, len(revisionIDs))
+	digest := sha256Hex(payload)
+	category := ossProjectTextCategory("mod", projectPublicID, revisionIDs[0], "translations")
 	for _, revisionID := range revisionIDs {
-		category := ossProjectTextCategory("mod", projectPublicID, revisionID, "translations")
 		result = append(result, modExportLocaleBundleMedia{
 			RevisionID: revisionID, Locale: translation.Locale, TranslationCount: len(translation.Values),
-			AssetPath: assetPath, ObjectKey: path.Join(ossObjectPrefix(cfg.Prefix, category), original),
-			Original: original, Digest: sha256Hex(payload), ContentType: exportLocaleBundleContentType,
+			AssetPath: assetPath, ObjectKey: path.Join(ossObjectPrefix(cfg.Prefix, category), digest+"-"+original),
+			Original: original, Digest: digest, ContentType: exportLocaleBundleContentType,
 			ByteLength: int64(len(payload)),
 		})
 	}
@@ -198,24 +204,33 @@ func (s *Server) loadExportLocaleBundle(ctx context.Context, revisionID, locale 
 	if !valid {
 		return map[string]string{}, nil
 	}
-	cacheKey := "export-locale-bundle:v2:" + revisionID + ":" + locale
-	raw, err := s.cache.GetOrLoad(ctx, cacheKey, func(loadContext context.Context) ([]byte, error) {
-		var bucket, objectKey string
-		queryErr := s.db.QueryRow(loadContext, `select file.bucket,file.object_key
+	var bucket, objectKey, digest, endpoint string
+	var n int64
+	queryErr := s.db.QueryRow(ctx, `select file.bucket,file.object_key,file.sha256,file.size_bytes,file.endpoint
 			from catalog_import_locales imported_locale
 			join catalog_import_media media on media.revision_id=imported_locale.revision_id
 			 and media.asset_path=('_locales/'||imported_locale.locale||'.json.gz')
 			 and media.media_kind=$3
 			join oss_files file on file.id=media.oss_file_id
 			where imported_locale.revision_id=$1
-			  and imported_locale.locale=$2`,
-			revisionID, locale, exportLocaleBundleKind).Scan(&bucket, &objectKey)
-		if errors.Is(queryErr, pgx.ErrNoRows) {
-			return []byte("{}"), nil
-		}
-		if queryErr != nil {
-			return nil, queryErr
-		}
+			  and imported_locale.locale=$2 and file.status='active' and file.scan_status in ('clean','trusted_generated')
+ and file.sha256=media.sha256 and file.content_type=media.content_type and file.size_bytes=media.byte_length
+ and media.content_type='application/gzip' and media.byte_length between 1 and 33554432`,
+		revisionID, locale, exportLocaleBundleKind).Scan(&bucket, &objectKey, &digest, &n, &endpoint)
+	if errors.Is(queryErr, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if queryErr != nil {
+		return nil, queryErr
+	}
+	cfg := s.ossConfigFromSettings(ctx)
+	if bucket != cfg.Bucket || endpoint != cfg.Endpoint {
+		return nil, nil
+	}
+	if hit := s.localeBundles.get(digest); hit != nil {
+		return hit, nil
+	}
+	raw, err := s.cache.GetOrLoad(ctx, "export-locale-bundle:v3:"+digest, func(loadContext context.Context) ([]byte, error) {
 		client, _, clientErr := s.ossClient(loadContext)
 		if clientErr != nil {
 			return nil, clientErr
@@ -227,7 +242,11 @@ func (s *Server) loadExportLocaleBundle(ctx context.Context, revisionID, locale 
 			return nil, getErr
 		}
 		defer result.Body.Close()
-		reader, gzipErr := gzip.NewReader(result.Body)
+		compressed, err := readVerifiedExportMedia(result.Body, n, digest)
+		if err != nil {
+			return nil, err
+		}
+		reader, gzipErr := gzip.NewReader(bytes.NewReader(compressed))
 		if gzipErr != nil {
 			return nil, gzipErr
 		}
@@ -251,6 +270,7 @@ func (s *Server) loadExportLocaleBundle(ctx context.Context, revisionID, locale 
 	if err = json.Unmarshal(raw, &values); err != nil {
 		return nil, err
 	}
+	s.localeBundles.add(digest, values, len(raw))
 	return values, nil
 }
 
@@ -260,6 +280,16 @@ func (s *Server) decorateExportTranslationNames(ctx context.Context, revisionID,
 		return nil
 	}
 	locale = canonical
+	needed := false
+	for _, item := range items {
+		if key, _ := item["translationKey"].(string); strings.TrimSpace(key) != "" {
+			needed = true
+			break
+		}
+	}
+	if !needed {
+		return nil
+	}
 	values, err := s.loadExportLocaleBundle(ctx, revisionID, locale)
 	if err != nil {
 		return err
@@ -286,4 +316,53 @@ func (s *Server) decorateExportTranslationNames(ctx context.Context, revisionID,
 		item["names"] = names
 	}
 	return nil
+}
+
+// Values are immutable and shared only after rechecking the live file binding.
+type exportLocaleCache struct {
+	mu      sync.Mutex
+	entries map[string]map[string]string
+	bytes   int
+}
+
+func (c *exportLocaleCache) get(digest string) map[string]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entries[digest]
+}
+func (c *exportLocaleCache) add(digest string, m map[string]string, n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries[digest] != nil {
+		return
+	}
+	size := n + len(m)*80
+	if size > 64<<20 {
+		return
+	}
+	if c.entries == nil || c.bytes+size > 64<<20 || len(c.entries) >= 32 {
+		c.entries = map[string]map[string]string{}
+		c.bytes = 0
+	}
+	c.entries[digest] = m
+	c.bytes += size
+}
+func (s *Server) writeTranslatedExportPage(w http.ResponseWriter, r *http.Request, revisionID, locale string, payload []byte) {
+	// Cache the page independently from the revocable dictionary.
+	var page struct {
+		Data struct {
+			Items  []map[string]any `json:"items"`
+			Total  int              `json:"total"`
+			Limit  int              `json:"limit"`
+			Offset int              `json:"offset"`
+		} `json:"data"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber()
+	if decoder.Decode(&page) != nil || s.decorateExportTranslationNames(r.Context(), revisionID, locale, page.Data.Items) != nil {
+		writeError(w, 500, "failed to read translated entries")
+		return
+	}
+	setPublicCacheControlIfAllowed(w, "private, no-cache, must-revalidate")
+	writeJSON(w, http.StatusOK, page.Data)
 }

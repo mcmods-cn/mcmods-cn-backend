@@ -14,17 +14,9 @@ if not (process.stat().st_uid==os.getuid()):
  raise ValueError('Fixture process owner mismatch')
 if not (b'TestAuditLiveRecipeGeometryFixture' in (process/'cmdline').read_bytes()):
  raise ValueError('Fixture process identity mismatch')
-env=dict(os.environ)
-for key in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(key,None)
-docker=['docker','--host=unix:///var/run/docker.sock'];container='mcmods-audit-20261024-postgres18'
-labels=json.loads(subprocess.check_output(docker+['inspect','--format','{{json .Config.Labels}}',container],text=True,env=env))
-if not (labels.get('mcmods.audit.task')=='20261024'):
- raise ValueError('Docker container ownership label mismatch')
-def sql(query):
- return subprocess.check_output(docker+['exec','-i',container,'psql','-U','mcmods_audit','-d','mcmods_audit_test','-X','-qAt','-v','ON_ERROR_STOP=1'],input=query,text=True,env=env).strip()
-owner,marker=sql(f"select pg_get_userbyid(nspowner),obj_description(oid,'pg_namespace') from pg_namespace where nspname='{schema}'").split('|',1)
-if not (owner=='mcmods_audit' and re.fullmatch('mcmods-owned-test:'+schema.removeprefix('mcmods_audit_')+'[0-9a-f]{16}',marker)):
- raise ValueError('Database schema ownership mismatch')
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from fixture_clients import owned_sql, read_api, check_recipes
+sql, _, _ = owned_sql(r)
 out.mkdir(mode=0o700,exist_ok=False)
 raw=sql(f'''begin transaction isolation level repeatable read read only;
 set local search_path={schema},public;
@@ -47,7 +39,7 @@ for expected in r['gr010']['cases']:
  if not (row['kind']==expected['kind'] and row['amount']==expected['amount'] and row['rect']==expected['expectedOutputRect'] and row['visualRect']==expected['expectedOutputVisualRect']):
   raise ValueError('Imported geometry differs from the fixture')
  path='/api/v1/catalog/recipes/'+expected['recipePublicId']+'/render'
- with urllib.request.urlopen(r['apiOrigin']+path) as response:body=response.read();value=json.loads(body)['data']
+ body=read_api(r, path);value=json.loads(body)['data']
  slots=value['layout']['slots']
  if not (len(slots)==2):
   raise ValueError('Expected two rendered slots')

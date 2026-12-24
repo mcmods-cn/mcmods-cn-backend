@@ -1,6 +1,7 @@
 package main
 
 import (
+	"mcmods-cn-backend/internal/repairbackup"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,24 +23,29 @@ func TestMaintenancePlanFileIsPrivateSingleStrictJSON(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "plan.json")
-			if err := os.WriteFile(path, []byte(test.body), test.mode); err != nil {
-				t.Fatal(err)
-			}
-			// Creation mode is filtered by the runner's private umask. Set and
-			// verify the intended fixture mode before asserting the CLI contract.
-			if err := os.Chmod(path, test.mode); err != nil {
-				t.Fatal(err)
-			}
-			stat, err := os.Stat(path)
-			if err == nil && runtime.GOOS == "windows" && stat.Mode().Perm() != test.mode {
-				// A filesystem without POSIX privacy bits cannot admit a plan.
-				if _, readErr := readPlan(path); readErr == nil {
-					t.Fatal("plan admitted without a private file mode")
+			if test.mode == 0600 {
+				f, err := repairbackup.CreatePrivate(path)
+				if err != nil {
+					t.Fatal(err)
 				}
-				t.Skip("Windows cannot establish the requested POSIX plan mode")
-			}
-			if err != nil || stat.Mode().Perm() != test.mode {
-				t.Fatalf("fixture mode not established: %v", err)
+				if _, err = f.WriteString(test.body); err != nil {
+					t.Fatal(err)
+				}
+				if err = f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err = repairbackup.CheckPrivate(path); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.WriteFile(path, []byte(test.body), test.mode); err != nil {
+					t.Fatal(err)
+				}
+				if runtime.GOOS != "windows" {
+					if err := os.Chmod(path, test.mode); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			if _, err := readPlan(path); (err == nil) != test.valid {
 				t.Fatalf("strict private plan valid=%v error=%v", test.valid, err)

@@ -112,6 +112,23 @@ func TestImportedRecipeVersionsFollowPublicationIncludingMissingLayouts(t *testi
 			assertVersions("1.20.1")
 			f.reviewGR(t, observed, tc.decision)
 			assertVersions(tc.final...)
+			if tc.decision == "approved" {
+				// The published observation survives removing support in the
+				// target version. It must not remain an applicable binding.
+				if _, err := f.db.Exec(f.ctx, `update mod_content_versions set minecraft_versions=array['1.20.1'] where public_id=$1`, f.versionPublic); err != nil {
+					t.Fatal(err)
+				}
+				assertVersions("1.20.1")
+				raw := f.require(t, "", http.MethodGet, "/api/v1/catalog/recipes/"+recipePublic, nil, http.StatusOK)
+				result := decodeTEST022Data[struct{ ObservedVersions []struct{ ID string } }](t, raw)
+				var observed []string
+				for _, v := range result.ObservedVersions {
+					observed = append(observed, v.ID)
+				}
+				if !slices.Contains(observed, tc.nextVersion) {
+					t.Fatalf("lost observed version history %v", observed)
+				}
+			}
 		})
 	}
 }

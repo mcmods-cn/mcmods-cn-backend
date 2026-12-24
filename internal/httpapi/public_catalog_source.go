@@ -44,3 +44,7 @@ func (s *Server) requirePublicCatalogEntity(w http.ResponseWriter, r *http.Reque
 	}
 	return true
 }
+
+func visibleResourceSQL(alias string) string {
+	return alias + ".status='active' and " + alias + ".archived_at is null and " + publicCatalogEntitySQL(alias, "resource")
+}

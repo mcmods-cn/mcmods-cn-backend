@@ -62,6 +62,56 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 	if namespace == "public" || generation != schemaGeneration || !modsExist {
 		t.Fatalf("ephemeral namespace=%q generation=%d modsExist=%t", namespace, generation, modsExist)
 	}
+	if !t.Run("References", func(t *testing.T) { assertEphemeralReferences(t, ctx, pool) }) {
+		return
+	}
+	if !t.Run("Messages", func(t *testing.T) { assertEphemeralMessages(t, ctx, pool) }) {
+		return
+	}
+	if !t.Run("Search", func(t *testing.T) { assertEphemeralSearch(t, ctx, pool) }) {
+		return
+	}
+	if !t.Run("Popularity", func(t *testing.T) { assertEphemeralPopularity(t, ctx, pool) }) {
+		return
+	}
+	if !t.Run("Comments", func(t *testing.T) { assertEphemeralComments(t, ctx, pool) }) {
+		return
+	}
+	if !t.Run("Skins", func(t *testing.T) { assertEphemeralSkins(t, ctx, pool) }) {
+		return
+	}
+	if err = DropEphemeralSchema(ctx, pool); err != nil {
+		pool.Close()
+		t.Fatal(err)
+	}
+	cleaned = true
+	pool.Close()
+
+	verificationPool, err := pgxpool.New(ctx, loaded.DB.ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verificationPool.Close()
+	var publicGenerationAfter int
+	var temporaryRelationsRemain, temporaryRoutinesRemain bool
+	if err = verificationPool.QueryRow(ctx, `select
+		(select generation from public.schema_metadata where singleton),exists(
+			select 1 from pg_class relation join pg_namespace namespace_row on namespace_row.oid=relation.relnamespace
+			where namespace_row.nspname=$1
+		),exists(
+			select 1 from pg_proc routine join pg_namespace namespace_row on namespace_row.oid=routine.pronamespace
+			where namespace_row.nspname=$1
+		)`, namespace).Scan(&publicGenerationAfter, &temporaryRelationsRemain, &temporaryRoutinesRemain); err != nil {
+		t.Fatal(err)
+	}
+	if publicGenerationAfter != publicGenerationBefore || temporaryRelationsRemain || temporaryRoutinesRemain {
+		t.Fatalf("public generation %d -> %d; temporary relations retained=%t routines retained=%t",
+			publicGenerationBefore, publicGenerationAfter, temporaryRelationsRemain, temporaryRoutinesRemain)
+	}
+}
+func assertEphemeralReferences(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var err error
 	if _, err = pool.Exec(ctx, `
 		insert into unresolved_references(
 			id,source_type,source_id,field_path,reference_type,raw_identifier,normalized_identifier)
@@ -72,7 +122,7 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 			id,source_entity_id,field_path,kind_code,raw_resource_id)
 		values(987059003,987059002,'ingredient','minecraft.item','minecraft:missing059')
 	`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var projectedRows, projectedResources int
@@ -80,14 +130,14 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		and source_public_id='rperf059a') from unresolved_reference_catalog
 		where (origin=0 and source_row_id=987059001) or (origin=1 and source_row_id=987059003)`).
 		Scan(&projectedRows, &projectedResources); err != nil || projectedRows != 2 || projectedResources != 1 {
-		pool.Close()
+
 		t.Fatalf("unresolved projection insert rows=%d resources=%d err=%v", projectedRows, projectedResources, err)
 	}
 	if _, err = pool.Exec(ctx, `
 		update unresolved_references set status='ignored' where id=987059001;
 		update catalog_entities set identity_key='minecraft:renamed059' where id=987059002
 	`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var projectedIgnored, projectedRenamed int
@@ -95,43 +145,48 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		count(*) filter(where origin=1 and source_label='minecraft:renamed059')
 		from unresolved_reference_catalog where source_row_id in (987059001,987059003)`).
 		Scan(&projectedIgnored, &projectedRenamed); err != nil || projectedIgnored != 1 || projectedRenamed != 1 {
-		pool.Close()
+
 		t.Fatalf("unresolved projection update ignored=%d renamed=%d err=%v", projectedIgnored, projectedRenamed, err)
 	}
 	if _, err = pool.Exec(ctx, `delete from unresolved_references where id=987059001;
 		delete from catalog_entities where id=987059002`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select count(*) from unresolved_reference_catalog
 		where source_row_id in (987059001,987059003)`).Scan(&projectedRows); err != nil || projectedRows != 0 {
-		pool.Close()
+
 		t.Fatalf("unresolved projection delete rows=%d err=%v", projectedRows, err)
 	}
+}
+
+func assertEphemeralMessages(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var err error
 	if _, err = pool.Exec(ctx, `
 		insert into users(id,public_id,username,email,password_hash)
 		values(987654,'uperf029a','PERF 029','perf029@example.test','not-a-real-hash');
 		insert into notifications(id,public_id,recipient_id,kind)
 		values(98765001,'nperf029a',null,'system'),(98765002,'nperf029b',987654,'review')
 	`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var broadcastCount, maxBroadcastID int64
 	if err = pool.QueryRow(ctx, `select live_count,max_notification_id from notification_broadcast_state where singleton`).
 		Scan(&broadcastCount, &maxBroadcastID); err != nil || broadcastCount != 1 || maxBroadcastID != 98765001 {
-		pool.Close()
+
 		t.Fatalf("broadcast state after insert count=%d max=%d err=%v", broadcastCount, maxBroadcastID, err)
 	}
 	if _, err = pool.Exec(ctx, `delete from notifications where id=98765001;
 		update notifications set recipient_id=null where id=98765002;
 		update notifications set recipient_id=987654 where id=98765002`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select live_count,max_notification_id from notification_broadcast_state where singleton`).
 		Scan(&broadcastCount, &maxBroadcastID); err != nil || broadcastCount != 0 || maxBroadcastID != 98765002 {
-		pool.Close()
+
 		t.Fatalf("broadcast state after delete/moves count=%d max=%d err=%v", broadcastCount, maxBroadcastID, err)
 	}
 	if _, err = pool.Exec(ctx, `
@@ -142,40 +197,40 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		insert into direct_messages(id,public_id,conversation_id,sender_id,recipient_id,body)
 		values(987670,'mperf030a',987660,987655,987654,'unread')
 	`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var directUnread int64
 	if err = pool.QueryRow(ctx, `select unread_count from direct_conversation_unread_counts
 		where conversation_id=987660 and user_id=987654`).Scan(&directUnread); err != nil || directUnread != 1 {
-		pool.Close()
+
 		t.Fatalf("direct unread after insert=%d err=%v", directUnread, err)
 	}
 	if _, err = pool.Exec(ctx, `update direct_messages set read_at=clock_timestamp() where id=987670`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var unreadRows int
 	if err = pool.QueryRow(ctx, `select count(*) from direct_conversation_unread_counts
 		where conversation_id=987660 and user_id=987654`).Scan(&unreadRows); err != nil || unreadRows != 0 {
-		pool.Close()
+
 		t.Fatalf("direct unread after read rows=%d err=%v", unreadRows, err)
 	}
 	if _, err = pool.Exec(ctx, `update direct_messages set read_at=null,recipient_id=987655 where id=987670`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select unread_count from direct_conversation_unread_counts
 		where conversation_id=987660 and user_id=987655`).Scan(&directUnread); err != nil || directUnread != 1 {
-		pool.Close()
+
 		t.Fatalf("direct unread after recipient move=%d err=%v", directUnread, err)
 	}
 	if _, err = pool.Exec(ctx, `delete from direct_messages where id=987670`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select count(*) from direct_conversation_unread_counts where conversation_id=987660`).Scan(&unreadRows); err != nil || unreadRows != 0 {
-		pool.Close()
+
 		t.Fatalf("direct unread after delete rows=%d err=%v", unreadRows, err)
 	}
 	if _, err = pool.Exec(ctx, `
@@ -184,27 +239,32 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		update direct_conversations set last_message_id=987671 where id=987660;
 		delete from direct_conversations where id=987660
 	`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var directMessageRows int
 	if err = pool.QueryRow(ctx, `select count(*) from direct_messages where conversation_id=987660`).Scan(&directMessageRows); err != nil || directMessageRows != 0 {
-		pool.Close()
+
 		t.Fatalf("direct conversation cascade left messages=%d err=%v", directMessageRows, err)
 	}
+}
+
+func assertEphemeralSearch(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var err error
 	if _, err = pool.Exec(ctx, `
 		insert into public_routes(public_id,entity_type,internal_id,canonical_path)
 		values('sperf021a','minecraft_server',4242,'/servers/sperf021a');
 		delete from search_index_queue;
 		insert into content_popularity_stats(object_route_id)
 		select id from public_routes where public_id='sperf021a'`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var queuedOperation string
 	if err = pool.QueryRow(ctx, `select operation from search_index_queue
 		where document_type='server' and document_id=4242`).Scan(&queuedOperation); err != nil || queuedOperation != "upsert" {
-		pool.Close()
+
 		t.Fatalf("server popularity projection operation=%q err=%v", queuedOperation, err)
 	}
 	if _, err = pool.Exec(ctx, `
@@ -213,7 +273,7 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		insert into user_login_logs(id,user_id,account,success,reason) values(987682,987654,'perf033@example.test',false,'perf033needle');
 		insert into oss_upload_logs(id,uploader_id,object_key,result,message) values(987683,987654,'perf033/object','failed','perf033needle')
 	`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var searchableLogRows int
@@ -222,24 +282,29 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		(select count(*) from permission_audit_logs where search_document @@ websearch_to_tsquery('simple','perf033needle'))+
 		(select count(*) from user_login_logs where search_document @@ websearch_to_tsquery('simple','perf033needle'))+
 		(select count(*) from oss_upload_logs where search_document @@ websearch_to_tsquery('simple','perf033needle'))`).Scan(&searchableLogRows); err != nil || searchableLogRows != 4 {
-		pool.Close()
+
 		t.Fatalf("write-maintained searchable log rows=%d err=%v", searchableLogRows, err)
 	}
+}
+
+func assertEphemeralPopularity(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var err error
 	var popularityModID, popularityRouteID int64
 	if err = pool.QueryRow(ctx, `insert into mods(project_code,slug,primary_name,review_status)
 		values('pperf034a','perf-034-incremental','PERF 034','approved') returning id`).Scan(&popularityModID); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select id from public_routes where entity_type='mod' and internal_id=$1`, popularityModID).Scan(&popularityRouteID); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `with updated_project as (
 		update mods set primary_name='PERF 036 searchable project',updated_at=clock_timestamp() where id=$1 returning id
 	) insert into content_route_metrics(object_route_id,total_view_count,edit_count,created_at)
 		select $2,13,2,clock_timestamp() from updated_project`, popularityModID, popularityRouteID); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var adminCatalogName string
@@ -250,7 +315,7 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		from admin_project_catalog where object_route_id=$1`, popularityRouteID).
 		Scan(&adminCatalogName, &adminCatalogViews, &adminCatalogEdits, &adminCatalogSearchable); err != nil ||
 		adminCatalogName != "PERF 036 searchable project" || adminCatalogViews != 13 || adminCatalogEdits != 2 || !adminCatalogSearchable {
-		pool.Close()
+
 		t.Fatalf("PERF036 project projection name=%q views=%d edits=%d searchable=%t err=%v",
 			adminCatalogName, adminCatalogViews, adminCatalogEdits, adminCatalogSearchable, err)
 	}
@@ -289,7 +354,7 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 	assertGlobalRatingStats("insert", 1, 4, 4)
 	if _, err = pool.Exec(ctx, `update content_rating_global_stats set rating_count=77,rating_sum=77,average_rating=1
 		where entity_type='mod'; select pg_temp.rebuild_content_rating_global_stats('mod')`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	assertGlobalRatingStats("set rebuild", 1, 4, 4)
@@ -300,29 +365,29 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		unique_view_count,page_count,download_count,favorite_count,comment_count,effective_commenter_count,rating_count,rating_sum
 		from content_popularity_lifetime_facts where object_route_id=$1`, popularityRouteID).
 		Scan(&factViews, &factUnique, &factPages, &factDownloads, &factFavorites, &factComments, &factCommenters, &factRatings, &factRatingSum); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select rating_count,score_sum from content_popularity_rating_dimension_facts
 		where object_route_id=$1 and dimension_code='quality'`, popularityRouteID).Scan(&dimensionCount, &dimensionSum); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if factViews != 9 || factUnique != 1 || factPages != 1 || factDownloads != 4 || factFavorites != 1 ||
 		factComments != 1 || factCommenters != 1 || factRatings != 1 || factRatingSum != 4 || dimensionCount != 1 || dimensionSum != 5 {
-		pool.Close()
+
 		t.Fatalf("incremental facts views=%d unique=%d pages=%d downloads=%d favorites=%d comments=%d commenters=%d ratings=%d sum=%d dimension=%d/%d",
 			factViews, factUnique, factPages, factDownloads, factFavorites, factComments, factCommenters, factRatings, factRatingSum, dimensionCount, dimensionSum)
 	}
 	if _, err = pool.Exec(ctx, `select pg_temp.refresh_content_popularity($1::bigint)`, popularityRouteID); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var projectedViews, projectedFavorites, projectedComments, projectedRatings int64
 	if err = pool.QueryRow(ctx, `select view_count,favorite_count,comment_count,rating_count from content_popularity_stats where object_route_id=$1`, popularityRouteID).
 		Scan(&projectedViews, &projectedFavorites, &projectedComments, &projectedRatings); err != nil ||
 		projectedViews != 9 || projectedFavorites != 1 || projectedComments != 1 || projectedRatings != 1 {
-		pool.Close()
+
 		t.Fatalf("projected incremental facts views=%d favorites=%d comments=%d ratings=%d err=%v",
 			projectedViews, projectedFavorites, projectedComments, projectedRatings, err)
 	}
@@ -332,7 +397,7 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		from admin_project_catalog where object_route_id=$1`, popularityRouteID).
 		Scan(&adminCatalogFavorites, &adminCatalogComments, &adminCatalogRating); err != nil ||
 		adminCatalogFavorites != 1 || adminCatalogComments != 1 || adminCatalogRating != 4 {
-		pool.Close()
+
 		t.Fatalf("PERF036 popularity projection favorites=%d comments=%d rating=%v err=%v",
 			adminCatalogFavorites, adminCatalogComments, adminCatalogRating, err)
 	}
@@ -371,11 +436,11 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		(select count(*) from content_popularity_rating_dimension_facts where object_route_id=$1)
 		from content_popularity_lifetime_facts where object_route_id=$1`, popularityRouteID).
 		Scan(&factViews, &factDownloads, &factFavorites, &factComments, &factCommenters, &factRatings, &factRatingSum, &dimensionCount); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if factViews != 11 || factDownloads != 6 || factFavorites != 0 || factComments != 0 || factCommenters != 0 || factRatings != 0 || factRatingSum != 0 || dimensionCount != 0 {
-		pool.Close()
+
 		t.Fatalf("incremental mutation facts views=%d downloads=%d favorites=%d comments=%d commenters=%d ratings=%d sum=%d dimensionRows=%d",
 			factViews, factDownloads, factFavorites, factComments, factCommenters, factRatings, factRatingSum, dimensionCount)
 	}
@@ -383,11 +448,11 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		unique_view_count=77,page_count=77,download_count=77,favorite_count=77,
 		comment_count=77,effective_commenter_count=77,rating_count=77,rating_sum=77
 		where object_route_id=$1`, popularityRouteID); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `select pg_temp.rebuild_content_popularity_lifetime_facts($1::bigint)`, popularityRouteID); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var calibrated bool
@@ -395,18 +460,18 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		comment_count,effective_commenter_count,rating_count,rating_sum,calibrated_at is not null
 		from content_popularity_lifetime_facts where object_route_id=$1`, popularityRouteID).
 		Scan(&factUnique, &factPages, &factDownloads, &factFavorites, &factComments, &factCommenters, &factRatings, &factRatingSum, &calibrated); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	if factUnique != 1 || factPages != 1 || factDownloads != 6 || factFavorites != 0 || factComments != 0 ||
 		factCommenters != 0 || factRatings != 0 || factRatingSum != 0 || !calibrated {
-		pool.Close()
+
 		t.Fatalf("calibrated facts unique=%d pages=%d downloads=%d favorites=%d comments=%d commenters=%d ratings=%d sum=%d calibrated=%t",
 			factUnique, factPages, factDownloads, factFavorites, factComments, factCommenters, factRatings, factRatingSum, calibrated)
 	}
 	if _, err = pool.Exec(ctx, `alter table content_unique_views rename to content_unique_views_history;
 		create temporary table content_unique_views(sample_id bigint not null)`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	var previousScale int64
@@ -414,39 +479,44 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		command, insertErr := pool.Exec(ctx, `insert into content_unique_views(sample_id)
 			select value from generate_series($1::bigint+1,$2::bigint) value`, previousScale, scale)
 		if insertErr != nil {
-			pool.Close()
+
 			t.Fatalf("populate PERF034 history trap at %d rows: %v", scale, insertErr)
 		}
 		if command.RowsAffected() != scale-previousScale {
-			pool.Close()
+
 			t.Fatalf("populate PERF034 history trap at %d rows affected=%d", scale, command.RowsAffected())
 		}
 		if _, err = pool.Exec(ctx, `discard plans`); err != nil {
-			pool.Close()
+
 			t.Fatal(err)
 		}
 		started := time.Now()
 		var refreshPlan string
 		if err = pool.QueryRow(ctx, `explain(analyze,buffers,format json)
 			select pg_temp.refresh_content_popularity($1::bigint)`, popularityRouteID).Scan(&refreshPlan); err != nil {
-			pool.Close()
+
 			t.Fatalf("refresh PERF034 with %d history rows: %v", scale, err)
 		}
 		elapsed := time.Since(started)
 		if elapsed > time.Second {
-			pool.Close()
+
 			t.Fatalf("refresh PERF034 with %d history rows took %s", scale, elapsed)
 		}
 		if strings.Contains(strings.ToLower(refreshPlan), "content_unique_views") {
-			pool.Close()
+
 			t.Fatalf("refresh PERF034 plan touched lifetime history at %d rows: %s", scale, refreshPlan)
 		}
 		t.Logf("PERF034 historyRows=%d refreshPlanWall=%s", scale, elapsed)
 		previousScale = scale
 	}
+}
+
+func assertEphemeralComments(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var err error
 	if _, err = pool.Exec(ctx, `insert into comments(id,public_id,target_type,target_id,author_id,body,status)
 		values(987045001,'cperf045a','mod',987045,987654,'counter fact','published')`); err != nil {
-		pool.Close()
+
 		t.Fatalf("insert PERF045 counter fixture: %v", err)
 	}
 	var targetCommentCount, authorCommentCount int64
@@ -456,30 +526,35 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 		(select visible_count from comment_target_author_counts
 			where target_type='mod' and target_id=987045 and target_version_key=0 and author_id=987654)`).
 		Scan(&targetCommentCount, &authorCommentCount); err != nil || targetCommentCount != 1 || authorCommentCount != 1 {
-		pool.Close()
+
 		t.Fatalf("PERF045 counters after insert target=%d author=%d err=%v", targetCommentCount, authorCommentCount, err)
 	}
 	if _, err = pool.Exec(ctx, `update comments set status='hidden' where id=987045001`); err != nil {
-		pool.Close()
+
 		t.Fatalf("hide PERF045 counter fixture: %v", err)
 	}
 	var countersRemain bool
 	if err = pool.QueryRow(ctx, `select exists(select 1 from comment_target_counts
 		where target_type='mod' and target_id=987045 and target_version_key=0)`).Scan(&countersRemain); err != nil || countersRemain {
-		pool.Close()
+
 		t.Fatalf("PERF045 hidden counter remains=%t err=%v", countersRemain, err)
 	}
 	if _, err = pool.Exec(ctx, `update comments set status='deleted' where id=987045001;
 		update comment_target_counts set visible_count=99 where target_type='mod' and target_id=987045;
 		select pg_temp.rebuild_comment_target_counts()`); err != nil {
-		pool.Close()
+
 		t.Fatalf("rebuild PERF045 counters: %v", err)
 	}
 	if err = pool.QueryRow(ctx, `select visible_count from comment_target_counts
 		where target_type='mod' and target_id=987045 and target_version_key=0`).Scan(&targetCommentCount); err != nil || targetCommentCount != 1 {
-		pool.Close()
+
 		t.Fatalf("PERF045 rebuilt target count=%d err=%v", targetCommentCount, err)
 	}
+}
+
+func assertEphemeralSkins(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var err error
 	if _, err = pool.Exec(ctx, `insert into oss_files(
 		id,public_id,object_key,category,content_type,size_bytes,source_size_bytes,uploader_id,status,scan_status)
 		values(987048001,'fperf048a','perf048/texture','skin_texture','image/png',64,64,987654,'active','clean');
@@ -489,19 +564,19 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 			visibility,review_status,status,downloads)
 		values(987048002,'sperf048a',987654,repeat('f',64),'skin','slim','PERF048 searchable',
 			'perf048needle description',array['catalog048'],'public','approved','active',7)`); err != nil {
-		pool.Close()
+
 		t.Fatalf("insert PERF048 skin projection fixture: %v", err)
 	}
 	var skinRouteID int64
 	if err = pool.QueryRow(ctx, `select id from public_routes where entity_type='skin' and internal_id=987048002`).Scan(&skinRouteID); err != nil {
-		pool.Close()
+
 		t.Fatalf("load PERF048 skin route: %v", err)
 	}
 	if _, err = pool.Exec(ctx, `insert into content_popularity_stats(
 		object_route_id,view_count,favorite_count,comment_count,rating_count,rating_sum,
 		rating_average,bayesian_rating,heat_score)
 		values($1,11,3,4,2,9,4.5,4.25,12.5)`, skinRouteID); err != nil {
-		pool.Close()
+
 		t.Fatalf("update PERF048 popularity projection: %v", err)
 	}
 	assertSkinProjection := func(stage string, wantRows, wantViews int64) {
@@ -511,50 +586,22 @@ func TestInstallEphemeralSchemaStaysInSessionTemporaryNamespaceIntegration(t *te
 			count(*) filter(where search_document@@websearch_to_tsquery('simple','perf048needle'))
 			from skin_public_catalog where asset_id=987048002`).Scan(&rows, &views, &searchable); err != nil ||
 			rows != wantRows || views != wantViews || searchable != wantRows {
-			pool.Close()
+
 			t.Fatalf("PERF048 %s rows=%d views=%d searchable=%d want=%d/%d/%d err=%v",
 				stage, rows, views, searchable, wantRows, wantViews, wantRows, err)
 		}
 	}
 	assertSkinProjection("insert/popularity", 1, 11)
 	if _, err = pool.Exec(ctx, `update skin_assets set visibility='private' where id=987048002`); err != nil {
-		pool.Close()
+
 		t.Fatal(err)
 	}
 	assertSkinProjection("hidden", 0, 0)
 	if _, err = pool.Exec(ctx, `update skin_assets set visibility='public' where id=987048002;
 		update skin_public_catalog set view_count=999 where asset_id=987048002;
 		select pg_temp.rebuild_skin_public_catalog()`); err != nil {
-		pool.Close()
+
 		t.Fatalf("rebuild PERF048 skin projection: %v", err)
 	}
 	assertSkinProjection("rebuild", 1, 11)
-	if err = DropEphemeralSchema(ctx, pool); err != nil {
-		pool.Close()
-		t.Fatal(err)
-	}
-	cleaned = true
-	pool.Close()
-
-	verificationPool, err := pgxpool.New(ctx, loaded.DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer verificationPool.Close()
-	var publicGenerationAfter int
-	var temporaryRelationsRemain, temporaryRoutinesRemain bool
-	if err = verificationPool.QueryRow(ctx, `select
-		(select generation from public.schema_metadata where singleton),exists(
-			select 1 from pg_class relation join pg_namespace namespace_row on namespace_row.oid=relation.relnamespace
-			where namespace_row.nspname=$1
-		),exists(
-			select 1 from pg_proc routine join pg_namespace namespace_row on namespace_row.oid=routine.pronamespace
-			where namespace_row.nspname=$1
-		)`, namespace).Scan(&publicGenerationAfter, &temporaryRelationsRemain, &temporaryRoutinesRemain); err != nil {
-		t.Fatal(err)
-	}
-	if publicGenerationAfter != publicGenerationBefore || temporaryRelationsRemain || temporaryRoutinesRemain {
-		t.Fatalf("public generation %d -> %d; temporary relations retained=%t routines retained=%t",
-			publicGenerationBefore, publicGenerationAfter, temporaryRelationsRemain, temporaryRoutinesRemain)
-	}
 }

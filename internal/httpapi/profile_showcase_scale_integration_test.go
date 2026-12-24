@@ -45,8 +45,9 @@ func TestUserShowcaseProjectsAccessFirstFunctionAndScalePlanIntegration(t *testi
 			id bigint primary key,project_type text,primary_name text,summary text,icon_url text,updated_at timestamptz,review_status text);
 		create temporary table minecraft_servers(
 			id bigint primary key,name text,body_markdown text,updated_at timestamptz,review_status text);
-		create temporary table blueprints(
-			id bigint primary key,title text,description_markdown text,cover_object_key text,updated_at timestamptz,status text,review_status text);
+		create temporary table oss_files(id bigint primary key,public_id text not null);
+create temporary table blueprints(
+			id bigint primary key,title text,description_markdown text,cover_object_key text,updated_at timestamptz,status text,review_status text,cover_file_id bigint);
 		create temporary table skin_assets(
 			id bigint primary key,display_name text,description text,blob_hash text,updated_at timestamptz,status text,visibility text,review_status text);
 		create temporary table skin_texture_blobs(hash text primary key,object_key text);

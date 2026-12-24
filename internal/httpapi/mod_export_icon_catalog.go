@@ -95,10 +95,17 @@ func collectExportIconCatalogCandidates(media []modExportPNGMedia) []exportIconC
 		}
 		iconRank := map[int]int{32: 3, 128: 2, 256: 1}[size]
 		previewRank := map[int]int{256: 3, 128: 2, 32: 1}[size]
-		if iconRank > candidate.iconRank {
+		if iconRank == 0 {
+			iconRank = 1
+			previewRank = 1
+		} else {
+			iconRank += 1
+			previewRank += 1
+		}
+		if iconRank > candidate.iconRank || iconRank == candidate.iconRank && item.AssetPath < candidate.IconPath {
 			candidate.IconPath, candidate.iconRank = item.AssetPath, iconRank
 		}
-		if previewRank > candidate.previewRank {
+		if previewRank > candidate.previewRank || previewRank == candidate.previewRank && item.AssetPath < candidate.PreviewPath {
 			candidate.PreviewPath, candidate.previewRank = item.AssetPath, previewRank
 		}
 	}

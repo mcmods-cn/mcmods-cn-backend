@@ -7,10 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/gif"
 	"image/png"
-	"io"
-	"log"
 	"net/http"
 	"path"
 	"path/filepath"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -94,14 +92,18 @@ type stickerMutation struct {
 }
 
 type stickerImageMeta struct {
-	FileID        int64
-	SourceFileID  int64
-	ContentType   string
-	Size          int64
-	SHA256        string
-	Width         int
-	Height        int
-	SanitizedData []byte
+	FileID                   int64
+	SourceFileID             int64
+	SourceSHA256, SourceKind string
+	SourceSize               int64
+	Config                   ossConfigPayload
+	Reuse                    bool
+	ContentType              string
+	Size                     int64
+	SHA256                   string
+	Width                    int
+	Height                   int
+	SanitizedData            []byte
 }
 
 type stickerReferenceQueryer interface {
@@ -172,185 +174,214 @@ func normalizeStickerStatus(value string) (string, bool) {
 	return value, value == "active" || value == "disabled"
 }
 
+type stickerPageCursor struct {
+	Scope     string `json:"scope"`
+	PackOrder int32  `json:"packOrder"`
+	PackID    int64  `json:"packId"`
+	ItemOrder int32  `json:"itemOrder"`
+	ItemID    int64  `json:"itemId"`
+}
+
+type stickerCatalogPack struct {
+	id           int64
+	order        int32
+	Code         string                 `json:"code"`
+	Name         string                 `json:"name,omitempty"`
+	Status       string                 `json:"status,omitempty"`
+	SortOrder    *int32                 `json:"sortOrder,omitempty"`
+	Translations *stickerTranslationMap `json:"translations,omitempty"`
+	Stickers     []map[string]any       `json:"stickers"`
+}
+
 func (s *Server) publicStickerCatalog(w http.ResponseWriter, r *http.Request) {
-	limits := normalizedStickerLimits(s.cfg.Sticker)
-	locale := normalizeContentLocale(r.URL.Query().Get("locale"))
+	s.stickerCatalog(w, r, false)
+}
+func (s *Server) adminStickerCatalog(w http.ResponseWriter, r *http.Request) {
+	s.stickerCatalog(w, r, true)
+}
+
+func (s *Server) stickerCatalog(w http.ResponseWriter, r *http.Request, admin bool) {
+	q := r.URL.Query()
+	locale := normalizeContentLocale(q.Get("locale"))
 	if _, ok := supportedEditableContentLocales[locale]; !ok {
 		locale = "zh-CN"
 	}
-	rows, err := s.db.Query(r.Context(), `select p.code,p.sort_order,
-		coalesce(pt.name,zh.name,en.name,p.code),s.code,s.sort_order,
-		coalesce(st.name,stzh.name,sten.name,s.code),f.public_id,s.mime_type,s.width,s.height
-		from sticker_packs p
-		join stickers s on s.pack_id=p.id and s.status='active'
-		join oss_files f on f.id=s.image_file_id and f.status='active' and f.scan_status='trusted_generated' and f.source='sticker_derived'
-		left join sticker_pack_translations pt on pt.pack_id=p.id and pt.locale=$1
-		left join sticker_pack_translations zh on zh.pack_id=p.id and zh.locale='zh-CN'
-		left join sticker_pack_translations en on en.pack_id=p.id and en.locale='en-US'
-		left join sticker_translations st on st.sticker_id=s.id and st.locale=$1
-		left join sticker_translations stzh on stzh.sticker_id=s.id and stzh.locale='zh-CN'
-		left join sticker_translations sten on sten.sticker_id=s.id and sten.locale='en-US'
-		where p.status='active' order by p.sort_order,p.id,s.sort_order,s.id limit $2`, locale, limits.MaxCatalogItems+1)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load sticker catalog")
-		return
-	}
-	defer rows.Close()
-	type item struct {
-		Code     string `json:"code"`
-		Name     string `json:"name"`
-		ImageURL string `json:"imageURL"`
-		MimeType string `json:"mimeType"`
-		Width    int    `json:"width"`
-		Height   int    `json:"height"`
-	}
-	type pack struct {
-		Code     string `json:"code"`
-		Name     string `json:"name"`
-		Stickers []item `json:"stickers"`
-	}
-	packs := make([]pack, 0)
-	packIndex := map[string]int{}
-	rowCount := 0
-	for rows.Next() {
-		rowCount++
-		if rowCount > limits.MaxCatalogItems {
-			writeError(w, http.StatusInternalServerError, "sticker catalog exceeds the configured item budget")
-			return
-		}
-		var packCode, packName, code, name, fileID, mimeType string
-		var packSort, stickerSort, width, height int
-		if err = rows.Scan(&packCode, &packSort, &packName, &code, &stickerSort, &name, &fileID, &mimeType, &width, &height); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to read sticker catalog")
-			return
-		}
-		index, ok := packIndex[packCode]
-		if !ok {
-			if len(packs) >= limits.MaxPacks {
-				writeError(w, http.StatusInternalServerError, "sticker catalog exceeds the configured pack budget")
-				return
-			}
-			index = len(packs)
-			packIndex[packCode] = index
-			packs = append(packs, pack{Code: packCode, Name: packName, Stickers: []item{}})
-		}
-		if len(packs[index].Stickers) >= limits.MaxStickersPerPack {
-			writeError(w, http.StatusInternalServerError, "sticker pack exceeds the configured item budget")
-			return
-		}
-		packs[index].Stickers = append(packs[index].Stickers, item{Code: code, Name: name, ImageURL: "/api/v1/oss/files/" + fileID + "/content", MimeType: mimeType, Width: width, Height: height})
-	}
-	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read sticker catalog")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "packs": packs})
-}
-
-func (s *Server) adminStickerCatalog(w http.ResponseWriter, r *http.Request) {
 	limits := normalizedStickerLimits(s.cfg.Sticker)
-	rows, err := s.db.Query(r.Context(), `select p.code,p.status,p.sort_order,
-		coalesce((select jsonb_object_agg(locale,name) from sticker_pack_translations where pack_id=p.id),'{}'::jsonb),
-		s.code,s.status,s.sort_order,f.public_id,s.mime_type,s.width,s.height,s.file_size,s.checksum,
-		coalesce((select jsonb_object_agg(locale,name) from sticker_translations where sticker_id=s.id),'{}'::jsonb)
-		from sticker_packs p left join stickers s on s.pack_id=p.id left join oss_files f on f.id=s.image_file_id
-		order by p.sort_order,p.id,s.sort_order,s.id limit $1`, limits.MaxCatalogItems+limits.MaxPacks+1)
+	maxPacks, maxItems, maxPerPack := min(limits.MaxPacks, 64), limits.MaxCatalogItems, limits.MaxStickersPerPack
+	if admin {
+		maxPacks, maxItems, maxPerPack = 8, hardStickerCatalog, hardStickersPerPack
+	}
+	limit, ok := parsePageLimit(q.Get("limit"), maxPacks, 64)
+	if !ok {
+		writeError(w, 400, "invalid sticker pack limit")
+		return
+	}
+	limit = min(limit, maxPacks)
+	scope := fmt.Sprintf("%t/%s/%d", admin, locale, limit)
+	var after stickerPageCursor
+	if raw := q.Get("cursor"); raw != "" && (decodeFavoritePageCursor(raw, &after) != nil || after.Scope != scope || after.PackID <= 0 || after.ItemID < 0) {
+		writeError(w, 400, "invalid sticker cursor")
+		return
+	}
+	ctx := r.Context()
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load sticker administration data")
+		writeError(w, 500, "failed to open sticker catalog")
+		return
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `select p.id,p.sort_order,p.code,p.status,
+        case when $1 then coalesce((select jsonb_object_agg(locale,name) from sticker_pack_translations where pack_id=p.id),'{}'::jsonb) end,
+        coalesce(pt.name,zh.name,en.name,p.code)
+        from sticker_packs p left join sticker_pack_translations pt on pt.pack_id=p.id and pt.locale=$2
+        left join sticker_pack_translations zh on zh.pack_id=p.id and zh.locale='zh-CN'
+        left join sticker_pack_translations en on en.pack_id=p.id and en.locale='en-US'
+        where ($3::bigint=0 or (p.sort_order,p.id)>($4,$3) or (p.id=$3 and $5::bigint>0)) and
+        ($1 or (p.status='active' and exists(select 1 from stickers s join oss_files f on f.id=s.image_file_id
+        where s.pack_id=p.id and s.status='active' and f.status='active' and f.scan_status='trusted_generated' and f.source='sticker_derived'
+        and (p.id<>$3 or (s.sort_order,s.id)>($6,$5)))))
+        order by p.sort_order,p.id limit $7`, admin, locale, after.PackID, after.PackOrder, after.ItemID, after.ItemOrder, limit+1)
+	if err != nil {
+		writeError(w, 500, "failed to load sticker packs")
 		return
 	}
 	defer rows.Close()
-	type adminSticker struct {
-		Code         string                `json:"code"`
-		Status       string                `json:"status"`
-		ImageFileID  string                `json:"imageFileId"`
-		MimeType     string                `json:"mimeType"`
-		Checksum     string                `json:"checksum"`
-		SortOrder    int                   `json:"sortOrder"`
-		Width        int                   `json:"width"`
-		Height       int                   `json:"height"`
-		FileSize     int64                 `json:"fileSize"`
-		Translations stickerTranslationMap `json:"translations"`
-	}
-	type adminPack struct {
-		Code         string                `json:"code"`
-		Status       string                `json:"status"`
-		SortOrder    int                   `json:"sortOrder"`
-		Translations stickerTranslationMap `json:"translations"`
-		Stickers     []adminSticker        `json:"stickers"`
-	}
-	packs := make([]adminPack, 0)
-	indexes := map[string]int{}
-	rowCount := 0
+	packs := make([]stickerCatalogPack, 0, limit)
+	ids := make([]int64, 0, limit)
+	more, partial := false, false
 	for rows.Next() {
-		rowCount++
-		if rowCount > limits.MaxCatalogItems+limits.MaxPacks {
-			writeError(w, http.StatusInternalServerError, "sticker administration catalog exceeds the configured budget")
+		if len(packs) == limit {
+			more = true
+			break
+		}
+		p := stickerCatalogPack{Stickers: []map[string]any{}}
+		var status, name string
+		var raw []byte
+		if err = rows.Scan(&p.id, &p.order, &p.Code, &status, &raw, &name); err != nil {
+			writeError(w, 500, "failed to read pack")
 			return
 		}
-		var packCode, packStatus string
-		var packSort int
-		var packTranslations []byte
-		var code, status, filePublicID, mimeType, checksum *string
-		var sortOrder, width, height *int
-		var fileSize *int64
-		var translations []byte
-		if err = rows.Scan(&packCode, &packStatus, &packSort, &packTranslations, &code, &status, &sortOrder, &filePublicID, &mimeType, &width, &height, &fileSize, &checksum, &translations); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to read sticker administration data")
-			return
+		if admin {
+			p.Status, p.SortOrder = status, &p.order
+			if err = json.Unmarshal(raw, &p.Translations); err != nil {
+				writeError(w, 500, "failed to decode sticker pack translations")
+				return
+			}
+		} else {
+			p.Name = name
 		}
-		index, ok := indexes[packCode]
-		if !ok {
-			var names stickerTranslationMap
-			if err = json.Unmarshal(packTranslations, &names); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to decode sticker pack translations")
-				return
-			}
-			index = len(packs)
-			if index >= limits.MaxPacks {
-				writeError(w, http.StatusInternalServerError, "sticker administration catalog exceeds the configured pack budget")
-				return
-			}
-			indexes[packCode] = index
-			packs = append(packs, adminPack{Code: packCode, Status: packStatus, SortOrder: packSort, Translations: names, Stickers: []adminSticker{}})
-		}
-		if code != nil {
-			var names stickerTranslationMap
-			if err = json.Unmarshal(translations, &names); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to decode sticker translations")
-				return
-			}
-			if len(packs[index].Stickers) >= limits.MaxStickersPerPack {
-				writeError(w, http.StatusInternalServerError, "sticker pack exceeds the configured item budget")
-				return
-			}
-			packs[index].Stickers = append(packs[index].Stickers, adminSticker{Code: *code, Status: stickerStringValue(status), SortOrder: stickerIntValue(sortOrder), ImageFileID: stickerStringValue(filePublicID), MimeType: stickerStringValue(mimeType), Width: stickerIntValue(width), Height: stickerIntValue(height), FileSize: stickerInt64Value(fileSize), Checksum: stickerStringValue(checksum), Translations: names})
-		}
+		packs = append(packs, p)
+		ids = append(ids, p.id)
 	}
+	rows.Close()
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read sticker administration data")
+		writeError(w, 500, "failed to load sticker packs")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"locales": editableStickerLocales(), "packs": packs})
+	// Fetch only the selected packs. An oversized pack can continue from
+	// its last visible item without starving later packs.
+	rows, err = tx.Query(ctx, `select selected.ord,s.id,s.sort_order,s.code,s.status,coalesce(f.public_id,''),s.mime_type,
+        s.width,s.height,s.file_size,s.checksum,coalesce(st.name,zh.name,en.name,s.code),
+        case when $2 then coalesce((select jsonb_object_agg(locale,name) from sticker_translations where sticker_id=s.id),'{}'::jsonb) end
+        from unnest($1::bigint[]) with ordinality selected(id,ord)
+        join stickers s on s.pack_id=selected.id left join oss_files f on f.id=s.image_file_id
+        left join sticker_translations st on st.sticker_id=s.id and st.locale=$3
+        left join sticker_translations zh on zh.sticker_id=s.id and zh.locale='zh-CN'
+        left join sticker_translations en on en.sticker_id=s.id and en.locale='en-US'
+        where ($2 or (s.status='active' and f.status='active' and f.scan_status='trusted_generated' and f.source='sticker_derived'))
+        and (s.pack_id<>$4 or $5::bigint=0 or (s.sort_order,s.id)>($6,$5))
+        order by selected.ord,s.sort_order,s.id limit $7`, ids, admin, locale, after.PackID, after.ItemID, after.ItemOrder, maxItems+1)
+	if err != nil {
+		writeError(w, 500, "failed to load stickers")
+		return
+	}
+	defer rows.Close()
+	var last stickerPageCursor
+	total := 0
+	for rows.Next() {
+		var ord, width, height int
+		var id, size int64
+		var order int32
+		var code, status, file, mime, checksum, name string
+		var raw []byte
+		if err = rows.Scan(&ord, &id, &order, &code, &status, &file, &mime, &width, &height, &size, &checksum, &name, &raw); err != nil {
+			writeError(w, 500, "failed to read sticker")
+			return
+		}
+		p := &packs[ord-1]
+		if total >= maxItems || len(p.Stickers) >= maxPerPack {
+			more = true
+			if len(p.Stickers) > 0 {
+				partial = true
+				packs = packs[:ord]
+			} else {
+				packs = packs[:ord-1]
+				last.ItemID = 0
+			}
+			break
+		}
+		item := map[string]any{"code": code, "mimeType": mime, "width": width, "height": height}
+		if admin {
+			var names stickerTranslationMap
+			if err = json.Unmarshal(raw, &names); err != nil {
+				writeError(w, 500, "failed to decode sticker translations")
+				return
+			}
+			item["translations"], item["status"], item["sortOrder"], item["fileSize"], item["checksum"], item["imageFileId"] = names, status, order, size, checksum, file
+		} else {
+			item["name"], item["imageURL"] = name, "/api/v1/oss/files/"+file+"/content"
+		}
+		p.Stickers = append(p.Stickers, item)
+		total++
+		last = stickerPageCursor{Scope: scope, PackOrder: p.order, PackID: p.id, ItemOrder: order, ItemID: id}
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		writeError(w, 500, "failed to read sticker catalog")
+		return
+	}
+	next := ""
+	if more && len(packs) > 0 {
+		p := packs[len(packs)-1]
+		if !partial {
+			last = stickerPageCursor{Scope: scope, PackOrder: p.order, PackID: p.id}
+		}
+		next = encodeFavoritePageCursor(last)
+	}
+	response := map[string]any{"packs": packs, "limit": limit, "hasMore": more, "nextCursor": next, "truncated": more}
+	if admin {
+		var count, items, oversized, excess int
+		if err = tx.QueryRow(ctx, `select count(*),coalesce(sum(n),0),count(*) filter(where n>$1),coalesce(sum(greatest(0,n-$1)),0)
+            from (select p.id,count(s.id) n from sticker_packs p left join stickers s on s.pack_id=p.id group by p.id) sizes`, limits.MaxStickersPerPack).Scan(&count, &items, &oversized, &excess); err != nil {
+			writeError(w, 500, "failed to inspect catalog limits")
+			return
+		}
+		response["locales"] = editableStickerLocales()
+		response["capacity"] = map[string]int{"packs": count, "items": items, "maxPacks": limits.MaxPacks, "maxItems": limits.MaxCatalogItems, "maxPerPack": limits.MaxStickersPerPack,
+			"excessPacks": max(0, count-limits.MaxPacks), "excessItems": max(0, items-limits.MaxCatalogItems), "oversizedPacks": oversized, "excessPerPackItems": excess}
+	} else {
+		response["locale"] = locale
+	}
+	if err = tx.Commit(ctx); err != nil {
+		writeError(w, 500, "failed to read sticker catalog")
+		return
+	}
+	writeJSON(w, 200, response)
 }
 
-func stickerStringValue(value *string) string {
-	if value == nil {
-		return ""
+func saveStickerNames(ctx context.Context, tx pgx.Tx, pack bool, id int64, names stickerTranslationMap) error {
+	raw, err := json.Marshal(names)
+	if err != nil {
+		return err
 	}
-	return *value
-}
-func stickerIntValue(value *int) int {
-	if value == nil {
-		return 0
+	query := `insert into sticker_translations(sticker_id,locale,name) select $1,key,value from jsonb_each_text($2::jsonb)
+        on conflict(sticker_id,locale) do update set name=excluded.name where sticker_translations.name is distinct from excluded.name`
+	if pack {
+		query = `insert into sticker_pack_translations(pack_id,locale,name) select $1,key,value from jsonb_each_text($2::jsonb)
+        on conflict(pack_id,locale) do update set name=excluded.name where sticker_pack_translations.name is distinct from excluded.name`
 	}
-	return *value
-}
-func stickerInt64Value(value *int64) int64 {
-	if value == nil {
-		return 0
-	}
-	return *value
+	_, err = tx.Exec(ctx, query, id, raw)
+	return err
 }
 
 func (s *Server) createStickerPack(w http.ResponseWriter, r *http.Request) {
@@ -392,11 +423,9 @@ func (s *Server) createStickerPack(w http.ResponseWriter, r *http.Request) {
 		writeStickerPackCreateDatabaseError(w, err)
 		return
 	}
-	for locale, name := range names {
-		if _, err = tx.Exec(r.Context(), `insert into sticker_pack_translations(pack_id,locale,name) values($1,$2,$3)`, packID, locale, name); err != nil {
-			writeError(w, 500, "failed to save sticker pack translations")
-			return
-		}
+	if err = saveStickerNames(r.Context(), tx, true, packID, names); err != nil {
+		writeError(w, 500, "failed to save sticker pack translations")
+		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeError(w, 500, "failed to save sticker pack")
@@ -432,11 +461,9 @@ func (s *Server) updateStickerPack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "failed to update sticker pack")
 		return
 	}
-	for locale, name := range names {
-		if _, err = tx.Exec(r.Context(), `insert into sticker_pack_translations(pack_id,locale,name) values($1,$2,$3) on conflict(pack_id,locale) do update set name=excluded.name`, packID, locale, name); err != nil {
-			writeError(w, 500, "failed to update sticker translations")
-			return
-		}
+	if err = saveStickerNames(r.Context(), tx, true, packID, names); err != nil {
+		writeError(w, 500, "failed to save sticker pack translations")
+		return
 	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeError(w, 500, "failed to save sticker pack")
@@ -516,77 +543,149 @@ func (s *Server) mutateSticker(w http.ResponseWriter, r *http.Request, update bo
 		return
 	}
 	var image stickerImageMeta
+	if !update && strings.TrimSpace(request.ImageFileID) == "" {
+		writeAPIError(w, 400, "STICKER_IMAGE_REQUIRED", "a validated PNG or GIF is required", 0, nil)
+		return
+	}
 	if strings.TrimSpace(request.ImageFileID) != "" {
 		if !claimsAllow(currentClaims(r), "sticker.upload") {
 			writeError(w, http.StatusForbidden, "sticker upload permission is required to replace an image")
 			return
 		}
+		previous, ok := s.preflightSticker(w, r, packCode, code, update)
+		if !ok {
+			return
+		}
 		image, err = s.validateStickerOSSFile(r.Context(), request.ImageFileID, currentClaims(r).Subject)
 		if err != nil {
+			if errors.Is(err, errMediaRead) {
+				writeMediaReadFailure(w, err)
+				return
+			}
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeAPIError(w, 404, "STICKER_NOT_FOUND", "uploaded sticker is unavailable", 0, nil)
+				return
+			}
 			writeAPIError(w, 422, "STICKER_IMAGE_INVALID", err.Error(), 0, nil)
 			return
 		}
-		image, err = s.persistSanitizedStickerImage(r.Context(), image, currentClaims(r).Subject, packCode, code)
+		if previous.id > 0 && previous.hash == image.SHA256 && previous.mime == image.ContentType && previous.version == stickerSanitizerVersion && previous.available {
+			image.FileID, image.Reuse = previous.id, true
+		}
+	}
+	bind := func(tx pgx.Tx, receipt generatedOSSReceipt) error {
+		if receipt.id > 0 {
+			image.FileID = receipt.id
+		}
+		if !s.bindStickerTx(w, r, tx, update, packCode, code, status, request.SortOrder, names, image) {
+			return errStickerBindRejected
+		}
+		return nil
+	}
+	if len(image.SanitizedData) > 0 && !image.Reuse {
+		err = s.persistSanitizedStickerImage(r.Context(), image, currentClaims(r).Subject, packCode, code, bind)
+		if errors.Is(err, errStickerBindRejected) {
+			return
+		}
 		if err != nil {
-			writeError(w, http.StatusBadGateway, "failed to persist sanitized sticker image")
+			writeError(w, 502, "failed to persist sanitized sticker image")
+			return
+		}
+	} else {
+		tx, err := s.db.Begin(r.Context())
+		if err != nil {
+			writeError(w, 500, "failed to start sticker update")
+			return
+		}
+		defer tx.Rollback(r.Context())
+		if bind(tx, generatedOSSReceipt{}) != nil {
+			return
+		}
+		if err = tx.Commit(r.Context()); err != nil {
+			writeError(w, 500, "failed to save sticker")
 			return
 		}
 	}
-	imageBound := false
-	if image.FileID > 0 {
-		defer func() {
-			if imageBound {
-				return
-			}
-			cleanupContext, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
-			defer cancel()
-			if cleanupErr := s.cleanupUnboundStickerImage(cleanupContext, image.FileID); cleanupErr != nil {
-				log.Printf("cleanup unbound sticker derivative %d: %v", image.FileID, cleanupErr)
-			}
-		}()
+	writeJSON(w, map[bool]int{true: 200, false: 201}[update], map[string]any{"packCode": packCode, "code": code})
+}
+
+const stickerSanitizerVersion = 1
+
+var errStickerBindRejected = errors.New("sticker binding rejected")
+
+type stickerPriorImage struct {
+	id         int64
+	hash, mime string
+	version    int
+	available  bool
+}
+
+func (s *Server) preflightSticker(w http.ResponseWriter, r *http.Request, pack, code string, update bool) (stickerPriorImage, bool) {
+	limits := normalizedStickerLimits(s.cfg.Sticker)
+	var previous stickerPriorImage
+	var full bool
+	err := s.db.QueryRow(r.Context(), `select coalesce(s.image_file_id,0),coalesce(s.checksum,''),coalesce(s.mime_type,''),coalesce(s.sanitizer_version,0),
+        coalesce(f.status='active' and f.scan_status='trusted_generated' and f.source='sticker_derived' and f.stored_sha256=s.checksum,false),
+        case when $3 then false else (select count(*) from stickers where pack_id=p.id)>=$4 or (select count(*) from stickers)>=$5 end
+        from sticker_packs p left join stickers s on s.pack_id=p.id and s.code=$2 left join oss_files f on f.id=s.image_file_id
+        where p.code=$1`, pack, code, update, limits.MaxStickersPerPack, limits.MaxCatalogItems).Scan(&previous.id, &previous.hash, &previous.mime, &previous.version, &previous.available, &full)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		writeError(w, 404, "sticker pack does not exist")
+	case err != nil:
+		writeError(w, 500, "failed to inspect sticker")
+	case update && previous.id == 0:
+		writeError(w, 404, "sticker does not exist")
+	case !update && previous.id != 0:
+		writeAPIError(w, 409, "STICKER_CODE_EXISTS", "sticker code already exists in this pack", 0, nil)
+	case full:
+		writeAPIError(w, 409, "STICKER_CATALOG_LIMIT", "the configured sticker catalog limit has been reached", 0, nil)
+	default:
+		return previous, true
 	}
-	tx, err := s.db.Begin(r.Context())
-	if err != nil {
-		writeError(w, 500, "failed to start sticker update")
-		return
-	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
+	return previous, false
+}
+
+// The generated-object registration callback owns this transaction. A failed
+// bind rolls back both the active file and adoption of the cleanup intent.
+func (s *Server) bindStickerTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, update bool, packCode, code, status string, sortOrder int, names stickerTranslationMap, image stickerImageMeta) bool {
+	var err error
 	limits := normalizedStickerLimits(s.cfg.Sticker)
 	if !update {
 		if err = lockStickerCatalogBudgetTx(r.Context(), tx); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to lock sticker catalog budget")
-			return
+			return false
 		}
 	}
 	var packID, stickerID, previousImageFileID int64
 	if err = tx.QueryRow(r.Context(), `select id from sticker_packs where code=$1 for update`, packCode).Scan(&packID); errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 404, "sticker pack does not exist")
-		return
+		return false
 	} else if err != nil {
 		writeError(w, 500, "failed to load sticker pack")
-		return
+		return false
 	}
 	if !update {
 		var packBudgetAvailable, catalogBudgetAvailable bool
 		if err = tx.QueryRow(r.Context(), `select (select count(*) from stickers where pack_id=$1)<$2,
 			(select count(*) from stickers)<$3`, packID, limits.MaxStickersPerPack, limits.MaxCatalogItems).Scan(&packBudgetAvailable, &catalogBudgetAvailable); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to inspect sticker catalog budget")
-			return
+			return false
 		}
 		if !packBudgetAvailable || !catalogBudgetAvailable {
 			writeAPIError(w, http.StatusConflict, "STICKER_CATALOG_LIMIT", "the configured sticker catalog limit has been reached", 0, nil)
-			return
+			return false
 		}
 	}
 	if update {
 		err = tx.QueryRow(r.Context(), `select id,image_file_id from stickers where pack_id=$1 and code=$2`, packID, code).Scan(&stickerID, &previousImageFileID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, 404, "sticker does not exist")
-			return
+			return false
 		}
 		if err != nil {
 			writeError(w, 500, "failed to lock sticker")
-			return
+			return false
 		}
 	}
 	if err = lockStickerImageFilesTx(r.Context(), tx, image.FileID, previousImageFileID, image.FileID, image.SourceFileID); err != nil {
@@ -595,72 +694,87 @@ func (s *Server) mutateSticker(w http.ResponseWriter, r *http.Request, update bo
 		} else {
 			writeError(w, http.StatusInternalServerError, "failed to lock sticker image")
 		}
-		return
+		return false
+	}
+	if image.SourceFileID != 0 {
+		var current bool
+		err = tx.QueryRow(r.Context(), `select exists(select 1 from oss_files where id=$1 and status='active' and uploader_id=$2
+            and stored_sha256=$3 and size_bytes=$4 and source=$5 and scan_status in ('pending','clean','trusted_generated'))`, image.SourceFileID, currentClaims(r).Subject, image.SourceSHA256, image.SourceSize, image.SourceKind).Scan(&current)
+		if err != nil {
+			writeError(w, 500, "failed to inspect source image")
+			return false
+		}
+		if !current || !isTemporaryStickerUploadSource(image.SourceKind) || image.Reuse && previousImageFileID != image.FileID {
+			writeAPIError(w, 409, "STICKER_IMAGE_INVALID", "source or bound image has changed", 0, nil)
+			return false
+		}
+		if err = s.lockOSSSettingsRevision(r.Context(), tx, image.Config); err != nil {
+			writeError(w, 503, "storage settings changed")
+			return false
+		}
 	}
 	if update {
 		var lockedStickerID, lockedImageFileID int64
 		err = tx.QueryRow(r.Context(), `select id,image_file_id from stickers where pack_id=$1 and code=$2 for update`, packID, code).Scan(&lockedStickerID, &lockedImageFileID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, 404, "sticker does not exist")
-			return
+			return false
 		}
 		if err != nil || lockedStickerID != stickerID || lockedImageFileID != previousImageFileID {
 			writeError(w, 409, "sticker changed while its image was being locked")
-			return
+			return false
 		}
 	}
 	actor, ok := requireCurrentWritePermission(w, r, tx, "sticker.manage")
 	if !ok {
-		return
+		return false
 	}
 	if (!update || image.FileID > 0) && !claimsAllow(actor, "sticker.upload") {
 		writeError(w, 403, "sticker upload permission is required")
-		return
+		return false
 	}
 	if update {
 		if image.FileID > 0 {
-			_, err = tx.Exec(r.Context(), `update stickers set image_file_id=$2,mime_type=$3,width=$4,height=$5,file_size=$6,checksum=$7,status=$8,sort_order=$9,updated_at=now() where id=$1`, stickerID, image.FileID, image.ContentType, image.Width, image.Height, image.Size, image.SHA256, status, request.SortOrder)
+			_, err = tx.Exec(r.Context(), `update stickers set image_file_id=$2,mime_type=$3,width=$4,height=$5,file_size=$6,checksum=$7,status=$8,sort_order=$9,sanitizer_version=$10,updated_at=now() where id=$1`, stickerID, image.FileID, image.ContentType, image.Width, image.Height, image.Size, image.SHA256, status, sortOrder, stickerSanitizerVersion)
 		} else {
-			_, err = tx.Exec(r.Context(), `update stickers set status=$2,sort_order=$3,updated_at=now() where id=$1`, stickerID, status, request.SortOrder)
+			_, err = tx.Exec(r.Context(), `update stickers set status=$2,sort_order=$3,updated_at=now() where id=$1`, stickerID, status, sortOrder)
 		}
 	} else {
 		if image.FileID == 0 {
 			writeAPIError(w, 400, "STICKER_IMAGE_REQUIRED", "a validated PNG or GIF is required", 0, nil)
-			return
+			return false
 		}
-		err = tx.QueryRow(r.Context(), `insert into stickers(pack_id,code,image_file_id,mime_type,width,height,file_size,checksum,status,sort_order,created_by) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`, packID, code, image.FileID, image.ContentType, image.Width, image.Height, image.Size, image.SHA256, status, request.SortOrder, actor.Subject).Scan(&stickerID)
+		err = tx.QueryRow(r.Context(), `insert into stickers(pack_id,code,image_file_id,mime_type,width,height,file_size,checksum,status,sort_order,created_by,sanitizer_version) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`, packID, code, image.FileID, image.ContentType, image.Width, image.Height, image.Size, image.SHA256, status, sortOrder, actor.Subject, stickerSanitizerVersion).Scan(&stickerID)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 404, "sticker does not exist")
-		return
+		return false
 	} else if err != nil {
 		writeStickerMutationDatabaseError(w, err)
-		return
+		return false
 	}
-	for locale, name := range names {
-		if _, err = tx.Exec(r.Context(), `insert into sticker_translations(sticker_id,locale,name) values($1,$2,$3) on conflict(sticker_id,locale) do update set name=excluded.name`, stickerID, locale, name); err != nil {
-			writeError(w, 500, "failed to save sticker translations")
-			return
-		}
+	if err = saveStickerNames(r.Context(), tx, false, stickerID, names); err != nil {
+		writeError(w, 500, "failed to save sticker translations")
+		return false
 	}
-	if image.FileID > 0 {
-		if err = s.tombstoneUnreferencedStickerFileTx(r.Context(), tx, image.SourceFileID, "sticker_source_consumed"); err != nil {
-			writeError(w, 500, "failed to retire the private sticker upload")
-			return
-		}
-		if update && previousImageFileID > 0 && previousImageFileID != image.FileID {
-			if err = s.tombstoneUnreferencedStickerFileTx(r.Context(), tx, previousImageFileID, "sticker_image_replaced"); err != nil {
-				writeError(w, 500, "failed to queue replaced sticker image deletion")
-				return
-			}
-		}
+	if err = s.retireStickerImages(r.Context(), tx, image, previousImageFileID); err != nil {
+		writeError(w, 500, "failed to retire sticker images")
+		return false
 	}
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, 500, "failed to save sticker")
-		return
+	return true
+}
+
+func (s *Server) retireStickerImages(ctx context.Context, tx pgx.Tx, image stickerImageMeta, previous int64) error {
+	if image.SourceFileID == 0 {
+		return nil
 	}
-	imageBound = image.FileID > 0
-	writeJSON(w, map[bool]int{true: 200, false: 201}[update], map[string]any{"packCode": packCode, "code": code})
+	if err := s.tombstoneOSSFileTx(ctx, tx, image.SourceFileID, "sticker_source_consumed"); err != nil {
+		return err
+	}
+	if previous > 0 && previous != image.FileID {
+		return s.tombstoneUnreferencedStickerFileTx(ctx, tx, previous, "sticker_image_replaced")
+	}
+	return nil
 }
 
 func writeStickerMutationDatabaseError(w http.ResponseWriter, err error) {
@@ -736,13 +850,13 @@ func (s *Server) deleteUnusedStickerPack(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to lock sticker pack")
 		return
 	}
-	var used bool
-	if err = tx.QueryRow(r.Context(), `select exists(select 1 from stickers where pack_id=$1)`, packID).Scan(&used); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to inspect sticker pack")
+	var remaining, referenced int
+	if err = tx.QueryRow(r.Context(), `select count(*),count(*) filter(where exists(select 1 from sticker_content_references ref where ref.pack_code=$2 and ref.sticker_code=s.code)) from stickers s where s.pack_id=$1`, packID, code).Scan(&remaining, &referenced); err != nil {
+		writeError(w, 500, "failed to inspect sticker pack")
 		return
 	}
-	if used {
-		writeAPIError(w, http.StatusConflict, "STICKER_PACK_NOT_EMPTY", "disable or remove unused stickers before deleting the pack", 0, nil)
+	if remaining > 0 {
+		writeAPIError(w, 409, "STICKER_PACK_NOT_EMPTY", "Only empty packs can be deleted. Remove unused stickers or disable the pack to preserve historical references.", 0, map[string]any{"remaining": remaining, "referenced": referenced, "canDisablePack": true})
 		return
 	}
 	tag, err := tx.Exec(r.Context(), `delete from sticker_packs where id=$1`, packID)
@@ -854,41 +968,19 @@ func (s *Server) tombstoneUnreferencedStickerFileTx(ctx context.Context, tx pgx.
 	return s.tombstoneOSSFileTx(ctx, tx, fileID, reason)
 }
 
-func (s *Server) persistSanitizedStickerImage(ctx context.Context, image stickerImageMeta, uploaderID int64, packCode, code string) (stickerImageMeta, error) {
-	if image.SourceFileID <= 0 || len(image.SanitizedData) == 0 {
-		return image, errors.New("sanitized sticker image is empty")
-	}
+func (s *Server) persistSanitizedStickerImage(ctx context.Context, image stickerImageMeta, uploaderID int64, packCode, code string, bind func(pgx.Tx, generatedOSSReceipt) error) error {
 	extension := ".png"
 	if image.ContentType == "image/gif" {
 		extension = ".gif"
 	}
-	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, s.db)
-	if err != nil {
-		return image, err
-	}
-	objectKey := buildOSSObjectKeyForFile(cfg.Prefix, path.Join("stickers", "derived", packCode, code), code+extension)
-	fileID, err := s.writeGeneratedOSSObject(ctx, objectKey, code+extension, image.ContentType, image.SanitizedData, uploaderID, "sticker_derived")
-	if err != nil {
-		return image, err
-	}
-	image.FileID = fileID
-	image.SanitizedData = nil
-	return image, nil
-}
-
-func (s *Server) cleanupUnboundStickerImage(ctx context.Context, fileID int64) error {
-	tx, err := s.db.Begin(ctx)
+	cfg := image.Config
+	client, err := configuredOSSClient(cfg, cfg.UseCName)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
-	if err = lockStickerImageFilesTx(ctx, tx, 0, fileID); err != nil {
-		return err
-	}
-	if err = s.tombstoneUnreferencedStickerFileTx(ctx, tx, fileID, "unbound_sticker_derivative"); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	key := buildOSSObjectKeyForFile(cfg.Prefix, path.Join("stickers", "derived", packCode, code), code+extension)
+	_, err = s.storeGeneratedObject(ctx, client, cfg, key, code+extension, image.ContentType, image.SanitizedData, uploaderID, "sticker_derived", bind)
+	return err
 }
 
 func sanitizeStickerImage(data []byte, declaredContentType string, limits config.StickerConfig) ([]byte, int, int, error) {
@@ -930,7 +1022,7 @@ func sanitizeStickerImage(data []byte, declaredContentType string, limits config
 		}
 		animation, err := decodeGIFAnimationWithBudget(data, limits.MaxGIFFrames, limits.MaxGIFDecodedPixels, limits.MaxGIFDuration)
 		if err != nil {
-			return nil, 0, 0, errors.New("GIF frame count is invalid")
+			return nil, 0, 0, fmt.Errorf("%w (max frames %d, decoded pixels %d, duration %s)", err, limits.MaxGIFFrames, limits.MaxGIFDecodedPixels, limits.MaxGIFDuration)
 		}
 		totalPixels, duration := int64(0), 0
 		for index, frame := range animation.Image {
@@ -959,16 +1051,17 @@ func sanitizeStickerImage(data []byte, declaredContentType string, limits config
 func (s *Server) validateStickerOSSFile(ctx context.Context, publicID string, uploaderID int64) (stickerImageMeta, error) {
 	limits := normalizedStickerLimits(s.cfg.Sticker)
 	var result stickerImageMeta
+	var bucket, endpoint, region string
 	var originalName, sourceObjectKey, sourceContentType, sourceSHA256, source string
 	var sourceSize int64
-	err := s.db.QueryRow(ctx, `select id,object_key,content_type,size_bytes,sha256,original_name,source from oss_files
-		where public_id=$1 and uploader_id=$2 and status='active'`, strings.TrimSpace(publicID), uploaderID).
-		Scan(&result.SourceFileID, &sourceObjectKey, &sourceContentType, &sourceSize, &sourceSHA256, &originalName, &source)
-	if err != nil {
-		return result, errors.New("uploaded sticker file does not exist")
+	err := s.db.QueryRow(ctx, `select id,object_key,content_type,size_bytes,stored_sha256,original_name,source,bucket,`+userFileStorageEndpoint+`,region from oss_files file
+		where public_id=$1 and uploader_id=$2 and status='active' and scan_status in ('pending','clean','trusted_generated') and length(stored_sha256)=64`, strings.TrimSpace(publicID), uploaderID).
+		Scan(&result.SourceFileID, &sourceObjectKey, &sourceContentType, &sourceSize, &sourceSHA256, &originalName, &source, &bucket, &endpoint, &region)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return result, fmt.Errorf("%w: %w", errMediaRead, err)
 	}
-	if !isTemporaryStickerUploadSource(source) {
-		return result, errors.New("uploaded sticker file does not exist")
+	if err != nil || !isTemporaryStickerUploadSource(source) {
+		return result, pgx.ErrNoRows
 	}
 	ext := strings.ToLower(filepath.Ext(originalName))
 	if ext != ".png" && ext != ".gif" {
@@ -978,21 +1071,15 @@ func (s *Server) validateStickerOSSFile(ctx context.Context, publicID string, up
 		return result, errors.New("sticker file exceeds the configured size limit")
 	}
 	client, cfg, err := s.ossClient(ctx)
-	if err != nil {
-		return result, errors.New("sticker storage is unavailable")
+	if err != nil || !fileMatchesConfig(cfg, bucket, endpoint, region) {
+		return result, errMediaRead
 	}
-	object, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(sourceObjectKey)})
-	if err != nil {
-		return result, errors.New("failed to read uploaded sticker")
-	}
-	defer object.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(object.Body, limits.MaxBytes+1))
-	if err != nil || int64(len(data)) != sourceSize {
-		return result, errors.New("sticker file size does not match upload")
-	}
-	digest := sha256.Sum256(data)
-	if hex.EncodeToString(digest[:]) != sourceSHA256 {
+	data, err := readBoundedOSSRaster(ctx, client, cfg, sourceObjectKey, sourceSize, sourceSHA256, limits.MaxBytes)
+	if errors.Is(err, errOSSByteMismatch) {
 		return result, errors.New("sticker file hash does not match upload")
+	}
+	if err != nil {
+		return result, fmt.Errorf("%w: %w", errMediaRead, err)
 	}
 	declared := normalizeRasterContentType(sourceContentType)
 	if ext == ".png" && declared != "image/png" || ext == ".gif" && declared != "image/gif" {
@@ -1002,6 +1089,7 @@ func (s *Server) validateStickerOSSFile(ctx context.Context, publicID string, up
 	if err != nil {
 		return result, err
 	}
+	result.SourceSHA256, result.SourceSize, result.SourceKind, result.Config = sourceSHA256, sourceSize, source, cfg
 	result.ContentType = declared
 	result.Size = int64(len(result.SanitizedData))
 	sanitizedDigest := sha256.Sum256(result.SanitizedData)

@@ -252,18 +252,31 @@ func TestAuditFixCMP003LogShareOccupiedSourceKeepsPartial207(t *testing.T) {
 			result := decodeTEST022Data[struct {
 				Items []map[string]any `json:"items"`
 			}](t, auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/log-shares/files", body, 207))
-			if len(result.Items) != 2 || result.Items[0]["fileId"] != occupied || result.Items[0]["status"] != "failed" || result.Items[1]["fileId"] != fresh || result.Items[1]["status"] != "ready" {
+			expected := "failed"
+			wantCount := 2
+			if mode == "expired-ready" {
+				expected = "ready"
+				wantCount = 3
+			}
+			if len(result.Items) != 2 || result.Items[0]["fileId"] != occupied || result.Items[0]["status"] != expected || result.Items[1]["fileId"] != fresh || result.Items[1]["status"] != "ready" {
 				t.Fatalf("partial result=%v", result.Items)
 			}
 			if got := auditFixActivityIntentCount(t, f.test013Fixture, f.editor, activity.ActionCreate, activity.ObjectFile); got != beforeEvents+1 {
 				t.Fatalf("new activity=%d before=%d", got, beforeEvents)
 			}
-			var after string
-			if err := f.db.QueryRow(f.ctx, `select row_to_json(s)::text from log_shares s where source_file_id=(select id from oss_files where public_id=$1)`, occupied).Scan(&after); err != nil || after != original {
-				t.Fatalf("occupied share changed: %v", err)
+			if mode == "expired-ready" {
+				var rotated bool
+				if err := f.db.QueryRow(f.ctx, `select count(*) filter(where status='expired' and original_name='' and title='')=1 and count(*) filter(where status='ready' and expires_at>now())=1 from log_shares where source_file_id=(select id from oss_files where public_id=$1)`, occupied).Scan(&rotated); err != nil || !rotated {
+					t.Fatalf("expired slot was not rotated: %v", err)
+				}
+			} else {
+				var after string
+				if err := f.db.QueryRow(f.ctx, `select row_to_json(s)::text from log_shares s where source_file_id=(select id from oss_files where public_id=$1)`, occupied).Scan(&after); err != nil || after != original {
+					t.Fatalf("occupied share changed: %v", err)
+				}
 			}
 			var shares, entries int
-			if err := f.db.QueryRow(f.ctx, `select (select count(*) from log_shares),(select count(*) from log_share_entries)`).Scan(&shares, &entries); err != nil || shares != 2 || entries != 2 {
+			if err := f.db.QueryRow(f.ctx, `select (select count(*) from log_shares),(select count(*) from log_share_entries)`).Scan(&shares, &entries); err != nil || shares != wantCount || entries != wantCount {
 				t.Fatalf("accepted share lost shares=%d entries=%d err=%v", shares, entries, err)
 			}
 		})

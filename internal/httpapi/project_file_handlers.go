@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -98,6 +99,14 @@ func (s *Server) projectFiles(w http.ResponseWriter, r *http.Request) {
 	}
 
 	request, err := parseProjectFilePageRequest(r.URL.Query(), project)
+	if errors.Is(err, errFileSourceMissing) || errors.Is(err, errFileSourceUnsupported) {
+		code := "PROJECT_FILE_SOURCE_UNSUPPORTED"
+		if errors.Is(err, errFileSourceMissing) {
+			code = "PROJECT_FILE_SOURCE_REQUIRED"
+		}
+		writeAPIError(w, 400, code, err.Error(), 0, map[string]any{"allowed": []string{"internal", "modrinth", "curseforge"}})
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -122,6 +131,10 @@ func (s *Server) projectFiles(w http.ResponseWriter, r *http.Request) {
 		} else if project.ModrinthProjectID != "" {
 			page, err = s.loadModrinthProjectFilePage(r.Context(), project, request, cfg)
 			if err != nil {
+				if errors.Is(err, errProjectFileAnchorGone) {
+					writeAPIError(w, 409, "PROJECT_FILE_CURSOR_EXPIRED", err.Error(), 0, map[string]any{"source": "modrinth", "resetCursor": true})
+					return
+				}
 				warnings["modrinth"] = "Modrinth file list is temporarily unavailable"
 				page = projectFilePage{Items: []projectFileItem{}}
 			}
@@ -170,11 +183,28 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	var previousStatus string
+	restoring := r.Method == http.MethodPatch
+	var previousStatus, scan, storage string
 	var publicationGeneration int
-	err = tx.QueryRow(r.Context(), `select status,publication_generation from project_files
-		where public_id=$1 and project_type=$2 and project_internal_id=$3 and status<>'deleted' for update`,
-		publicID, project.ProjectType, project.ProjectInternalID).Scan(&previousStatus, &publicationGeneration)
+	var mirrorID *int64
+	var retain *time.Time
+	var released *time.Time
+	var restorable bool
+	var job projectAutomationJob
+	var sourceMatches bool
+	if restoring || r.Method == http.MethodGet {
+		job, sourceMatches, err = loadRestorationPolicy(r.Context(), tx, project, publicID)
+		if err != nil {
+			writeError(w, 500, "failed to verify file policy")
+			return
+		}
+	}
+	err = tx.QueryRow(r.Context(), `select p.status,p.publication_generation,p.mirror_id,p.retain_until,p.released_at,
+        coalesce(p.retain_until>clock_timestamp() and p.released_at is null,false),o.scan_status,o.status
+        from oss_files o join project_files p on p.oss_file_id=o.id
+        where p.public_id=$1 and p.project_type=$2 and p.project_internal_id=$3
+        for share of o for update of p`, publicID, project.ProjectType, project.ProjectInternalID).
+		Scan(&previousStatus, &publicationGeneration, &mirrorID, &retain, &released, &restorable, &scan, &storage)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "project file not found")
 		return
@@ -191,19 +221,90 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 	if !project.requireCurrentUploader(w, r, tx) {
 		return
 	}
-	if _, err = tx.Exec(r.Context(), `update project_files set status='deleted',updated_at=now() where public_id=$1`, publicID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to delete project file")
+	clean := storage == "active" && (scan == "clean" || scan == "trusted_generated")
+	canRestore := previousStatus == "deleted" && restorable && clean && approved
+	var hold string
+	if canRestore && mirrorID != nil && (restoring || r.Method == http.MethodGet) {
+		hold, err = firstMirrorPublicationHold(r.Context(), tx, job, sourceMatches)
+		if err != nil {
+			reviewReadError(w, err, "redistribution policy")
+			return
+		}
+		canRestore = hold == ""
+	}
+	if r.Method == http.MethodGet {
+		switch {
+		case released != nil:
+			hold = "released"
+		case previousStatus == "deleted" && !restorable:
+			hold = "retention_expired"
+		case previousStatus == "processing":
+			hold = "scan_pending"
+		case previousStatus == "rejected":
+			hold = "scan_rejected"
+		case !clean:
+			hold = "storage_unavailable"
+		case !approved:
+			hold = "project_unavailable"
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeJSON(w, 200, map[string]any{"id": publicID, "status": previousStatus, "scanStatus": scan, "retainUntil": retain, "releasedAt": released, "canRestore": canRestore, "reasonCode": hold})
 		return
+	}
+	action, event := "delete", "download_removed"
+	if restoring {
+		if !canRestore {
+			writeAPIError(w, 409, "PROJECT_FILE_NOT_RESTORABLE", firstNonEmpty(hold, "file must be retained, clean and approved"), 0, nil)
+			return
+		}
+		if mirrorID != nil {
+			tag, e := tx.Exec(r.Context(), `update mirrored_project_files set status='ready',metadata=metadata-'withdrawn' where id=$1 and metadata ? 'withdrawn' and metadata->>'providerProjectId'=$2`, *mirrorID, job.ExternalID)
+			if e != nil {
+				reviewReadError(w, e, "mirror restoration")
+				return
+			}
+			if tag.RowsAffected() != 1 {
+				writeAPIError(w, 409, "PROJECT_FILE_NOT_RESTORABLE", "mirror no longer available", 0, nil)
+				return
+			}
+		}
+		publicationGeneration++
+		action, event = "restore", "download_added"
+		tag, e := tx.Exec(r.Context(), `update project_files set status='active',publication_generation=$2,retain_until=null,check_after=null,updated_at=now()
+            where public_id=$1 and retain_until>clock_timestamp()`, publicID, publicationGeneration)
+		if e != nil {
+			writeError(w, 500, "failed to restore project file")
+			return
+		}
+		if tag.RowsAffected() != 1 {
+			writeAPIError(w, 409, "PROJECT_FILE_NOT_RESTORABLE", "retention expired", 0, nil)
+			return
+		}
+		retain = nil
+	} else {
+		if previousStatus == "deleted" {
+			writeError(w, 404, "project file not found")
+			return
+		}
+		err = tx.QueryRow(r.Context(), `update project_files set status='deleted',retain_until=now()+interval '30 days',
+           check_after=now()+interval '30 days',updated_at=now() where public_id=$1 returning retain_until`, publicID).Scan(&retain)
+		if err == nil && mirrorID != nil {
+			_, err = tx.Exec(r.Context(), `update mirrored_project_files set status='review',metadata=metadata||'{"withdrawn":true}'::jsonb where id=$1`, *mirrorID)
+		}
+		if err != nil {
+			writeError(w, 500, "failed to withdraw project file")
+			return
+		}
 	}
 	if _, err = tx.Exec(r.Context(), `insert into audit_events(aggregate_type,aggregate_key,actor_id,action,ip,user_agent,metadata)
-		values('project_file',$1,$2,'delete',$3,$4,jsonb_build_object('projectType',$5::text,'projectId',$6::text))`,
-		publicID, currentClaims(r).Subject, s.requestClientLocation(r).IP, r.UserAgent(), project.ProjectType, project.ProjectID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist project file deletion audit")
+		values('project_file',$1,$2,$7,$3,$4,jsonb_build_object('projectType',$5::text,'projectId',$6::text))`,
+		publicID, currentClaims(r).Subject, s.requestClientLocation(r).IP, r.UserAgent(), project.ProjectType, project.ProjectID, action); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to persist project file audit")
 		return
 	}
-	if approved && previousStatus == "active" {
+	if approved && (restoring || previousStatus == "active") {
 		if err = enqueueProjectFileUpdateEventTx(r.Context(), tx, project, currentClaims(r).Subject,
-			"download_removed", publicID, publicationGeneration); err != nil {
+			event, publicID, publicationGeneration); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to enqueue project update")
 			return
 		}
@@ -216,7 +317,7 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to commit project file deletion")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": !restoring, "retainUntil": retain})
 }
 
 func (s *Server) createProjectFile(w http.ResponseWriter, r *http.Request, project projectFileContext) {
@@ -246,7 +347,7 @@ func (s *Server) createProjectFile(w http.ResponseWriter, r *http.Request, proje
 		writeError(w, http.StatusBadRequest, "invalid release channel")
 		return
 	}
-	if len(request.DisplayName) > 200 || len(request.VersionName) > 120 {
+	if utf8.RuneCountInString(request.DisplayName) > 200 || utf8.RuneCountInString(request.VersionName) > 120 {
 		writeError(w, http.StatusBadRequest, "project file metadata is too long")
 		return
 	}
@@ -530,11 +631,12 @@ func (s *Server) downloadProjectFile(w http.ResponseWriter, r *http.Request) {
 		}
 		defer tx.Rollback(r.Context())
 		var objectKey, fileName string
-		err := tx.QueryRow(r.Context(), `select oss.object_key,project_file.file_name
+		var internalID int64
+		err := tx.QueryRow(r.Context(), `select oss.object_key,project_file.file_name,project_file.id
 			from project_files project_file join oss_files oss
 				on oss.id=project_file.oss_file_id and oss.status='active' and oss.scan_status in ('clean','trusted_generated')
-			where project_file.public_id=$1 and project_file.project_type=$2 and project_file.project_internal_id=$3 and project_file.status='active' for share of oss`,
-			strings.ToLower(fileID), project.ProjectType, project.ProjectInternalID).Scan(&objectKey, &fileName)
+			where project_file.public_id=$1 and project_file.project_type=$2 and project_file.project_internal_id=$3 and project_file.status='active' for share of oss,project_file`,
+			strings.ToLower(fileID), project.ProjectType, project.ProjectInternalID).Scan(&objectKey, &fileName, &internalID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "project file not found")
 			return
@@ -557,19 +659,9 @@ func (s *Server) downloadProjectFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, "failed to generate OSS download URL")
 			return
 		}
-		command, countErr := tx.Exec(r.Context(), `update project_files set download_count=download_count+1,updated_at=now()
-			where public_id=$1 and project_type=$2 and project_internal_id=$3 and status='active'`, strings.ToLower(fileID), project.ProjectType, project.ProjectInternalID)
-		if countErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to persist project download count")
-			return
-		}
-		if command.RowsAffected() != 1 {
-			writeError(w, http.StatusNotFound, "project file not found")
-			return
-		}
-		if err = persistOSSDownloadStat(r.Context(), tx, objectKey); err != nil {
+		if _, err = tx.Exec(r.Context(), `insert into project_file_signatures(event_key,file_id) values($1,$2)`, newExportID(), internalID); err != nil {
 			s.observeOSSWriteFailure("download_stat", objectKey, err)
-			writeError(w, http.StatusInternalServerError, "failed to persist project download statistics")
+			writeError(w, 500, "failed to record project file signature")
 			return
 		}
 		if err = enqueueRequestActivityTx(r, tx); err != nil {
@@ -846,18 +938,32 @@ func curseForgeReleaseChannel(value int) string {
 	}
 }
 
-func curseForgeFileCompatibility(values []string) ([]string, []string) {
-	loaders := normalizeLoaders(values)
-	versions := make([]string, 0, len(values))
-	for _, value := range values {
-		trimmed := strings.TrimSpace(value)
-		lower := strings.ToLower(trimmed)
-		if trimmed == "" || len(normalizeLoaders([]string{trimmed})) > 0 || strings.HasPrefix(lower, "java ") || lower == "client" || lower == "server" {
-			continue
-		}
-		versions = append(versions, trimmed)
+func projectLoaders(kind string, raw []string) []string {
+	if kind == "mod" || kind == "modpack" || kind == "" {
+		return normalizeLoaders(raw)
 	}
-	return uniqueTrimmed(loaders, 30), uniqueTrimmed(versions, 100)
+	out := []string{}
+	for _, v := range normalizedSimpleProjectOptions(raw) {
+		if simpleProjectLoaders[kind][v] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func curseForgeFileCompatibility(values []string, kinds ...string) ([]string, []string) {
+	kind := "mod"
+	if len(kinds) != 0 {
+		kind = kinds[0]
+	}
+	versions := []string{}
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if isMinecraftVersionLabel(v) && !strings.HasPrefix(strings.ToLower(v), "java") {
+			versions = append(versions, v)
+		}
+	}
+	return projectLoaders(kind, values), uniqueTrimmed(versions, 100)
 }
 
 func validProviderDownloadURL(value string) bool {

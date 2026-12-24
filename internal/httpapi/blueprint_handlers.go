@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"path"
@@ -14,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -66,6 +64,7 @@ func appendBlueprintMaterialNamespace(namespaces []string, seen map[string]struc
 }
 
 type blueprintContentSnapshot struct {
+	ExpectedCoverID      *string                   `json:"expectedCoverFileId,omitempty"`
 	PublicID             string                    `json:"publicId"`
 	Title                string                    `json:"title"`
 	Description          string                    `json:"description"`
@@ -119,7 +118,10 @@ func createPendingBlueprintTx(ctx context.Context, tx pgx.Tx, ownerID int64, ori
 	if !uploadExpiresAt.After(time.Now()) {
 		return 0, "", errors.New("blueprint upload expiry must be in the future")
 	}
-	title := strings.TrimSuffix(filepath.Base(originalName), filepath.Ext(originalName))
+	title := strings.TrimSpace(strings.TrimSuffix(filepath.Base(originalName), filepath.Ext(originalName)))
+	if title == "" || len([]rune(title)) > 120 {
+		title = "Untitled blueprint"
+	}
 	var id int64
 	var err error
 	// Uploads are private until normalization creates an approved revision or
@@ -251,18 +253,17 @@ func queueBlueprintRetryTx(ctx context.Context, tx pgx.Tx, blueprintID, actorID 
 	return jobID, err
 }
 
-func (s *Server) userOwnsPendingBlueprintObject(ctx context.Context, ownerID int64, objectKey string) bool {
+func (s *Server) userOwnsBlueprintObject(ctx context.Context, ownerID int64, objectKey string, cfg ossConfigPayload) (bool, error) {
 	var exists bool
-	_ = s.db.QueryRow(ctx, `select exists(select 1 from blueprints where owner_id=$1 and original_object_key=$2 and status='uploading')`, ownerID, objectKey).Scan(&exists)
-	return exists
+	root := path.Join(ossRoot(cfg.Prefix), ossProjectDirectory, normalizeOSSProjectKind("blueprint")) + "/"
+	err := s.db.QueryRow(ctx, `select exists(select 1 from blueprints where owner_id=$1 and status<>'deleted'
+ and ((status='uploading' and original_object_key=$2) or starts_with($2,$3||public_id||'/')))`, ownerID, objectKey, root).Scan(&exists)
+	return exists, err
 }
 
-func (s *Server) userOwnsBlueprintObject(ctx context.Context, ownerID int64, objectKey string) bool {
-	var exists bool
-	blueprintRoot := path.Join(ossRoot(s.ossConfigFromSettings(ctx).Prefix), ossProjectDirectory, normalizeOSSProjectKind("blueprint")) + "/"
-	_ = s.db.QueryRow(ctx, `select exists(select 1 from blueprints where owner_id=$1 and status<>'deleted'
-		and $2 like $3 || public_id || '/%')`, ownerID, objectKey, blueprintRoot).Scan(&exists)
-	return exists
+func blueprintReceipt(id, status, kind string) map[string]any {
+	action := map[string]string{"new": "edit", "owned": "resume", "public": "view"}[kind]
+	return map[string]any{"id": id, "status": status, "disposition": kind, "canEdit": kind != "public", "nextAction": action}
 }
 
 func (s *Server) blueprintForExistingFileTx(ctx context.Context, tx pgx.Tx, fileID, ownerID int64) (map[string]any, error) {
@@ -272,7 +273,7 @@ func (s *Server) blueprintForExistingFileTx(ctx context.Context, tx pgx.Tx, file
 	var publicID, status string
 	err := tx.QueryRow(ctx, `select public_id,status from blueprints where owner_id=$1 and original_file_id=$2 and status<>'deleted' order by created_at limit 1 for update`, ownerID, fileID).Scan(&publicID, &status)
 	if err == nil {
-		return map[string]any{"id": publicID, "status": status}, nil
+		return blueprintReceipt(publicID, status, "owned"), nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
@@ -299,26 +300,34 @@ func (s *Server) blueprintForExistingFileTx(ctx context.Context, tx pgx.Tx, file
 	return s.completeBlueprintUploadTx(ctx, tx, fileID, ownerID, objectKey, originalName, contentType, size, sha)
 }
 
-func (s *Server) reusableBlueprintByHash(ctx context.Context, sha string, size, requesterID int64) (map[string]any, error) {
+func (s *Server) reusableBlueprintByHash(ctx context.Context, sha string, size, requesterID int64, loc ...ossConfigPayload) (map[string]any, error) {
 	if sha == "" || size <= 0 {
 		return nil, nil
 	}
 	var publicID, status string
-	err := s.db.QueryRow(ctx, `select blueprint.public_id,blueprint.status
-		from blueprints blueprint
+	var cfg ossConfigPayload
+	if len(loc) > 0 {
+		cfg = loc[0]
+	}
+	var owned bool
+	err := s.db.QueryRow(ctx, `select blueprint.public_id,blueprint.status,blueprint.owner_id=$3
+        from blueprints blueprint
 		join oss_files file on file.id=blueprint.original_file_id and file.status='active'
 		where file.sha256=$1 and file.source_hash_verified and coalesce(nullif(file.source_size_bytes,0),file.size_bytes)=$2
-		  and `+ossCommittedSourceHashProofSQL+`
+		  and ($4::text='' or (file.bucket=$4 and file.region=$5 and `+userFileStorageEndpoint+`=$6)) and `+ossCommittedSourceHashProofSQL+`
 		  and blueprint.status<>'deleted'
-		  and (blueprint.owner_id=$3 or (blueprint.status='ready' and blueprint.review_status in ('not_required','approved')))
-		order by (blueprint.owner_id=$3) desc,blueprint.created_at asc limit 1`, sha, size, requesterID).Scan(&publicID, &status)
+		  and (blueprint.owner_id=$3 or (file.scan_status in ('clean','trusted_generated') and blueprint.status in ('ready','partial') and blueprint.review_status in ('not_required','approved')))
+		order by (blueprint.owner_id=$3) desc,blueprint.created_at asc limit 1`, sha, size, requesterID, cfg.Bucket, cfg.Region, cfg.Endpoint).Scan(&publicID, &status, &owned)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("find reusable blueprint by hash: %w", err)
 	}
-	return map[string]any{"id": publicID, "status": status}, nil
+	if owned {
+		return blueprintReceipt(publicID, status, "owned"), nil
+	}
+	return blueprintReceipt(publicID, status, "public"), nil
 }
 
 func (s *Server) completeBlueprintUpload(ctx context.Context, fileID, ownerID int64, objectKey, originalName, contentType string, size int64, sha string) (map[string]any, error) {
@@ -383,8 +392,8 @@ func (s *Server) blueprints(w http.ResponseWriter, r *http.Request) {
 		coalesce(popularity.heat_score,0)::text,coalesce(popularity.download_count,0)::text,
 		coalesce(popularity.favorite_count,0)::text,coalesce(popularity.bayesian_rating,0)::text,
 		coalesce(popularity.rating_count,0),coalesce(popularity.view_count,0)::text,
-		coalesce(popularity.comment_count,0)::text
-		from blueprints b join users u on u.id=b.owner_id
+		coalesce(popularity.comment_count,0)::text,coalesce((select public_id from oss_files where id=b.cover_file_id),'')
+ from blueprints b join users u on u.id=b.owner_id
 		left join public_routes popularity_route on popularity_route.entity_type='blueprint' and popularity_route.internal_id=b.id
 		left join content_popularity_stats popularity on popularity.object_route_id=popularity_route.id
 		where `+strings.Join(where, " and ")+` `+cursorPredicate+`
@@ -401,7 +410,7 @@ func (s *Server) blueprints(w http.ResponseWriter, r *http.Request) {
 		if err = rows.Scan(&item.InternalID, &item.PublicID, &item.Title, &item.Description, &item.Format, &item.Status,
 			&item.SizeX, &item.SizeY, &item.SizeZ, &item.BlockCount, &item.PaletteCount, &item.CreatedAt, &item.UpdatedAt,
 			&item.UploaderPublicID, &item.Username, &item.Avatar, &item.SortName, &item.Heat, &item.Downloads,
-			&item.Favorites, &item.Rating, &item.RatingCount, &item.Views, &item.Comments); err != nil {
+			&item.Favorites, &item.Rating, &item.RatingCount, &item.Views, &item.Comments, &item.CoverVersion); err != nil {
 			writeError(w, http.StatusInternalServerError, "解析蓝图库失败")
 			return
 		}
@@ -441,7 +450,7 @@ func (s *Server) blueprints(w http.ResponseWriter, r *http.Request) {
 		item.Avatar = avatarURLs[index]
 		items = append(items, map[string]any{"id": item.PublicID, "title": item.Title, "description": item.Description, "sourceFormat": item.Format, "status": item.Status,
 			"size": []int{item.SizeX, item.SizeY, item.SizeZ}, "blockCount": item.BlockCount, "paletteCount": item.PaletteCount, "createdAt": item.CreatedAt, "updatedAt": item.UpdatedAt,
-			"coverUrl": blueprintCoverPath(item.PublicID, item.UpdatedAt), "requiredMods": requiredMods[item.InternalID],
+			"coverUrl": blueprintCoverPath(item.PublicID, item.CoverVersion), "requiredMods": requiredMods[item.InternalID],
 			"uploader": map[string]any{"id": item.UploaderPublicID, "username": item.Username, "avatarUrl": item.Avatar}})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -511,16 +520,19 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	admin := claimsAllow(claims, "admin.*")
 	var blueprintID, ownerID int64
-	var title, description, format, status, reviewStatus, normalizedKey, coverKey, coverSource, lastError, uploaderPublicID, username, avatar string
+	var coverPublicID, title, description, format, status, reviewStatus, normalizedKey, coverKey, coverSource, lastError, uploaderPublicID, username, avatar string
 	var sizeX, sizeY, sizeZ, paletteCount, entityCount, dataVersion int
 	var blockCount int64
 	var createdAt, updatedAt time.Time
 	err := s.db.QueryRow(r.Context(), `select b.id,b.owner_id,b.title,b.description_markdown,b.source_format,b.status,b.review_status,
-		b.normalized_object_key,b.cover_object_key,coalesce(cover.source,''),b.size_x,b.size_y,b.size_z,b.block_count,b.palette_count,b.entity_count,b.data_version,case when b.owner_id=$2 or $3 then b.last_error else '' end,b.created_at,b.updated_at,
+		case when exists(select from oss_files file where file.id=b.normalized_file_id and file.object_key=b.normalized_object_key
+  and file.source='blueprint_normalized' and `+trustedBlueprintFileSQL+`)
+  and exists(select from oss_files original where `+liveBlueprintOriginalSQL+`)
+  then b.normalized_object_key else '' end,b.cover_object_key,coalesce(cover.source,''),coalesce(cover.public_id,''),b.size_x,b.size_y,b.size_z,b.block_count,b.palette_count,b.entity_count,b.data_version,case when b.owner_id=$2 or $3 then b.last_error else '' end,b.created_at,b.updated_at,
 		u.public_id,u.username,u.avatar_url from blueprints b join users u on u.id=b.owner_id
 		left join oss_files cover on cover.id=b.cover_file_id where b.public_id=$1 and b.status<>'deleted'
 		and (b.review_status in ('not_required','approved') or b.owner_id=$2 or $3)`, publicID, claims.Subject, admin).
-		Scan(&blueprintID, &ownerID, &title, &description, &format, &status, &reviewStatus, &normalizedKey, &coverKey, &coverSource, &sizeX, &sizeY, &sizeZ, &blockCount, &paletteCount, &entityCount, &dataVersion, &lastError, &createdAt, &updatedAt, &uploaderPublicID, &username, &avatar)
+		Scan(&blueprintID, &ownerID, &title, &description, &format, &status, &reviewStatus, &normalizedKey, &coverKey, &coverSource, &coverPublicID, &sizeX, &sizeY, &sizeZ, &blockCount, &paletteCount, &entityCount, &dataVersion, &lastError, &createdAt, &updatedAt, &uploaderPublicID, &username, &avatar)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "蓝图不存在")
 		return
@@ -565,7 +577,7 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 		"createdAt": createdAt, "updatedAt": updatedAt, "canEdit": claims.Subject == ownerID || admin,
 		"uploader": map[string]any{"id": uploaderPublicID, "username": username, "avatarUrl": avatar},
 		"variants": variants, "materials": materials, "requiredMods": requiredModsByID[blueprintID], "assetRevisions": assetRevisions, "renderAvailable": normalizedKey != "",
-		"coverUrl": blueprintCoverPath(publicID, updatedAt), "coverGenerated": isGeneratedBlueprintCover(coverSource, coverKey),
+		"coverUrl": blueprintCoverPath(publicID, coverPublicID), "coverFileId": coverPublicID, "coverGenerated": isGeneratedBlueprintCover(coverSource, coverKey),
 	})
 }
 
@@ -579,19 +591,13 @@ func isGeneratedBlueprintCover(source, key string) bool {
 func (s *Server) blueprintAssetRevisions(ctx context.Context, blueprintID int64) ([]map[string]any, error) {
 	rows, err := s.db.Query(ctx, `with namespaces as (
 		select distinct split_part(block_id,':',1) namespace from blueprint_materials where blueprint_id=$1
-	), paths as (
-		select revision.id revision_id,asset.asset_path from catalog_import_revisions revision join namespaces on namespaces.namespace=revision.source_namespace
-		join catalog_import_text_assets asset on asset.revision_id=revision.id where revision.is_active
-		union select revision.id,asset.asset_path from catalog_import_revisions revision join namespaces on namespaces.namespace=revision.source_namespace
-		join catalog_import_binary_assets asset on asset.revision_id=revision.id where revision.is_active
-		union select revision.id,asset.asset_path from catalog_import_revisions revision join namespaces on namespaces.namespace=revision.source_namespace
-		join catalog_import_media asset on asset.revision_id=revision.id where revision.is_active
 	)
-	select paths.revision_id,mods.slug,array_agg(paths.asset_path order by paths.asset_path)
-	from paths join catalog_import_revisions revision on revision.id=paths.revision_id
-	join mods on mods.id=revision.mod_id and mods.review_status='approved'
-	where revision.status in ('ready','partial')
-	group by paths.revision_id,mods.slug order by paths.revision_id`, blueprintID)
+ select distinct on (r.source_namespace) r.id::text,m.slug,r.source_namespace
+ from namespaces n join catalog_import_revisions r on r.source_namespace=n.namespace
+ join mods m on m.id=r.mod_id and m.review_status='approved'
+ join mod_content_versions version on version.id=r.target_version_id and version.mod_id=m.id and version.status='active'
+ where r.is_active and r.status in ('ready','partial')
+ order by r.source_namespace,coalesce(r.activated_at,r.created_at) desc,r.id desc`, blueprintID)
 	if err != nil {
 		return nil, fmt.Errorf("query blueprint asset revisions: %w", err)
 	}
@@ -599,11 +605,11 @@ func (s *Server) blueprintAssetRevisions(ctx context.Context, blueprintID int64)
 	result := make([]map[string]any, 0)
 	for rows.Next() {
 		var revisionID, siteID string
-		var paths []string
-		if err = rows.Scan(&revisionID, &siteID, &paths); err != nil {
+		var namespace string
+		if err = rows.Scan(&revisionID, &siteID, &namespace); err != nil {
 			return nil, fmt.Errorf("scan blueprint asset revision: %w", err)
 		}
-		result = append(result, map[string]any{"id": revisionID, "siteId": siteID, "paths": paths})
+		result = append(result, map[string]any{"id": revisionID, "siteId": siteID, "namespace": namespace, "manifestVersion": revisionID, "paths": []string{}})
 	}
 	if err = rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate blueprint asset revisions: %w", err)
@@ -612,7 +618,13 @@ func (s *Server) blueprintAssetRevisions(ctx context.Context, blueprintID int64)
 }
 
 func (s *Server) blueprintVariants(ctx context.Context, blueprintID int64) ([]map[string]any, error) {
-	rows, err := s.db.Query(ctx, `select public_id,format,original,recommended,status,original_name,content_type,size_bytes,sha256,created_at from blueprint_variants where blueprint_id=$1 order by original desc,recommended desc,created_at`, blueprintID)
+	rows, err := s.db.Query(ctx, `select v.public_id,v.format,v.original,v.recommended,v.status,v.original_name,v.content_type,v.size_bytes,v.sha256,v.created_at
+from blueprint_variants v join blueprints b on b.id=v.blueprint_id
+where v.blueprint_id=$1 and (v.status<>'ready' or (
+ exists(select from oss_files original where `+liveBlueprintOriginalSQL+`)
+ and exists(select from oss_files file where file.id=v.file_id and file.object_key=v.object_key
+ and file.stored_sha256=v.sha256 and file.size_bytes=v.size_bytes and `+trustedBlueprintFileSQL+`)))
+order by v.original desc,v.recommended desc,v.created_at`, blueprintID)
 	if err != nil {
 		return nil, err
 	}
@@ -626,7 +638,11 @@ func (s *Server) blueprintVariants(ctx context.Context, blueprintID int64) ([]ma
 		if err = rows.Scan(&id, &format, &original, &recommended, &status, &name, &contentType, &size, &sha, &createdAt); err != nil {
 			return nil, err
 		}
-		result = append(result, map[string]any{"id": id, "format": format, "original": original, "recommended": recommended, "status": status, "originalName": name, "contentType": contentType, "sizeBytes": size, "sha256": sha, "createdAt": createdAt})
+		billing := "system"
+		if original {
+			billing = "owner"
+		}
+		result = append(result, map[string]any{"id": id, "format": format, "chargedTo": billing, "original": original, "recommended": recommended, "status": status, "originalName": name, "contentType": contentType, "sizeBytes": size, "sha256": sha, "createdAt": createdAt})
 	}
 	return result, rows.Err()
 }
@@ -721,90 +737,56 @@ func (s *Server) blueprintMaterialRows(ctx context.Context, blueprintID int64, l
 	return result, nil
 }
 
-func blueprintCoverPath(publicID string, updatedAt time.Time) string {
-	return "/api/v1/blueprints/" + publicID + "/cover?v=" + strconv.FormatInt(updatedAt.Unix(), 10)
+func blueprintCoverPath(publicID, version string) string {
+	url := "/api/v1/blueprints/" + publicID + "/cover"
+	if version != "" {
+		url += "?v=" + version
+	}
+	return url
 }
 
 func (s *Server) blueprintCover(w http.ResponseWriter, r *http.Request) {
-	publicID := strings.ToLower(strings.TrimSpace(r.PathValue("publicId")))
-	claims := currentClaims(r)
-	var objectKey, contentType, reviewStatus string
-	err := s.db.QueryRow(r.Context(), `select file.object_key,coalesce(file.content_type,''),blueprint.review_status
-		from blueprints blueprint join oss_files file on file.id=blueprint.cover_file_id
-		where blueprint.public_id=$1 and blueprint.status<>'deleted'
-		and file.status='active' and file.scan_status in ('clean','trusted_generated')
-		and lower(split_part(file.content_type,';',1)) in ('image/png','image/jpeg','image/jpg','image/gif','image/webp')
-		and (blueprint.review_status in ('not_required','approved') or blueprint.owner_id=$2 or $3)`, publicID, claims.Subject, claimsAllow(claims, "admin.*")).Scan(&objectKey, &contentType, &reviewStatus)
-	if errors.Is(err, pgx.ErrNoRows) {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if err != nil {
-		logBlueprintReadFailure(publicID, "cover", err)
-		writeError(w, http.StatusInternalServerError, "读取蓝图封面信息失败")
-		return
-	}
-	if objectKey == "" {
-		err = errors.New("blueprint cover object key is empty")
-		logBlueprintReadFailure(publicID, "cover", err)
-		writeError(w, http.StatusInternalServerError, "读取蓝图封面信息失败")
-		return
-	}
-	client, cfg, err := s.ossClient(r.Context())
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
-	result, err := client.GetObject(r.Context(), &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "读取蓝图封面失败")
-		return
-	}
-	defer result.Body.Close()
-	if contentType == "" && result.ContentType != nil {
-		contentType = *result.ContentType
-	}
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", contentType)
-	setBlueprintPreviewCacheControl(w, reviewStatus, "public, max-age=3600, stale-while-revalidate=86400")
-	_, _ = io.Copy(w, result.Body)
+	s.blueprintPreview(w, r, true)
+}
+func (s *Server) blueprintRenderData(w http.ResponseWriter, r *http.Request) {
+	s.blueprintPreview(w, r, false)
 }
 
-func (s *Server) blueprintRenderData(w http.ResponseWriter, r *http.Request) {
+func (s *Server) blueprintPreview(w http.ResponseWriter, r *http.Request, cover bool) {
 	publicID := strings.ToLower(strings.TrimSpace(r.PathValue("publicId")))
 	claims := currentClaims(r)
-	var objectKey, reviewStatus string
-	err := s.db.QueryRow(r.Context(), `select normalized_object_key,review_status from blueprints where public_id=$1 and status in ('ready','partial')
-		and (review_status in ('not_required','approved') or owner_id=$2 or $3)`, publicID, claims.Subject, claimsAllow(claims, "admin.*")).Scan(&objectKey, &reviewStatus)
+	w.Header().Set("Cache-Control", "private, no-store")
+	var asset verifiedPreview
+	var reviewStatus string
+	sql := `select file.object_key,file.content_type,file.size_bytes,file.stored_sha256,file.bucket,` + userFileStorageEndpoint + `,file.region,b.review_status from blueprints b ` + liveBlueprintSourceSQL
+	if cover {
+		sql += ` join oss_files file on file.id=b.cover_file_id and file.object_key=b.cover_object_key
+ where b.status<>'deleted' and ` + trustedRasterFileSQL
+	} else {
+		sql += ` join oss_files file on file.id=b.normalized_file_id and file.object_key=b.normalized_object_key
+ where b.status in ('ready','partial') and file.source='blueprint_normalized' and file.content_type='application/json' `
+	}
+	sql += ` and ` + trustedBlueprintFileSQL + ` and b.public_id=$1 and (b.review_status in ('not_required','approved') or b.owner_id=$2 or $3)`
+	err := s.db.QueryRow(r.Context(), sql, publicID, claims.Subject, claimsAllow(claims, "admin.*")).Scan(&asset.key, &asset.kind, &asset.size, &asset.hash, &asset.bucket, &asset.endpoint, &asset.region, &reviewStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "蓝图渲染数据尚未就绪")
+		if cover {
+			w.WriteHeader(204)
+		} else {
+			writeError(w, 404, "蓝图渲染数据尚未就绪")
+		}
 		return
 	}
 	if err != nil {
-		logBlueprintReadFailure(publicID, "render_data", err)
-		writeError(w, http.StatusInternalServerError, "读取蓝图渲染数据失败")
+		if cover {
+			logBlueprintReadFailure(publicID, "cover", err)
+		} else {
+			logBlueprintReadFailure(publicID, "render_data", err)
+		}
+		writeError(w, 500, "读取蓝图预览失败")
 		return
 	}
-	if objectKey == "" {
-		writeError(w, http.StatusNotFound, "蓝图渲染数据尚未就绪")
-		return
-	}
-	client, cfg, err := s.ossClient(r.Context())
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
-	result, err := client.GetObject(r.Context(), &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "读取蓝图渲染数据失败")
-		return
-	}
-	defer result.Body.Close()
-	w.Header().Set("Content-Type", "application/json")
-	setBlueprintPreviewCacheControl(w, reviewStatus, "public, max-age=300")
-	_, _ = io.Copy(w, result.Body)
+	setBlueprintPreviewCacheControl(w, reviewStatus, "public, no-cache, must-revalidate")
+	s.streamVerifiedPreview(w, r, asset)
 }
 
 func setBlueprintPreviewCacheControl(w http.ResponseWriter, reviewStatus, publicValue string) {
@@ -819,11 +801,13 @@ func setBlueprintPreviewCacheControl(w http.ResponseWriter, reviewStatus, public
 }
 
 type blueprintUpdateRequest struct {
-	Title         string                    `json:"title"`
-	Description   string                    `json:"description"`
-	Reason        string                    `json:"reason,omitempty"`
-	DefaultLocale string                    `json:"defaultLocale"`
-	Localizations []catalogLocalizationEdit `json:"localizations"`
+	CoverFileID     string                    `json:"coverFileId,omitempty"`
+	ExpectedCoverID *string                   `json:"expectedCoverFileId,omitempty"`
+	Title           string                    `json:"title"`
+	Description     string                    `json:"description"`
+	Reason          string                    `json:"reason,omitempty"`
+	DefaultLocale   string                    `json:"defaultLocale"`
+	Localizations   []catalogLocalizationEdit `json:"localizations"`
 }
 
 func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
@@ -831,11 +815,6 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 	var request blueprintUpdateRequest
 	if err := decodeJSON(r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
-		return
-	}
-	request.Title = strings.TrimSpace(request.Title)
-	if request.Title == "" || len([]rune(request.Title)) > 120 {
-		writeError(w, http.StatusBadRequest, "蓝图名称不能为空且不能超过 120 个字符")
 		return
 	}
 	replaceLocalizations := request.Localizations != nil
@@ -854,6 +833,11 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	request.Title = strings.TrimSpace(request.Title)
+	if request.Title == "" || len([]rune(request.Title)) > 120 {
+		writeError(w, http.StatusBadRequest, "蓝图名称不能为空且不能超过 120 个字符")
+		return
+	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "保存蓝图失败")
@@ -865,10 +849,11 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var blueprintID, ownerID int64
-	var coverFileID, coverKey string
+	var coverFileID, coverKey, forcedReason string
 	var baseRevisionID *int64
-	if err = tx.QueryRow(r.Context(), `select id,owner_id,coalesce((select public_id from oss_files where id=blueprints.cover_file_id),''),cover_object_key,published_revision_id from blueprints where public_id=$1 and status<>'deleted' for update`, publicID).
-		Scan(&blueprintID, &ownerID, &coverFileID, &coverKey, &baseRevisionID); errors.Is(err, pgx.ErrNoRows) {
+	var uploading bool
+	if err = tx.QueryRow(r.Context(), `select id,owner_id,coalesce((select public_id from oss_files where id=blueprints.cover_file_id),''),cover_object_key,published_revision_id,forced_review_reason,status='uploading' from blueprints where public_id=$1 and status<>'deleted' for update`, publicID).
+		Scan(&blueprintID, &ownerID, &coverFileID, &coverKey, &baseRevisionID, &forcedReason, &uploading); errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusForbidden, "没有权限编辑该蓝图")
 		return
 	} else if err != nil {
@@ -883,7 +868,27 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "没有权限编辑该蓝图")
 		return
 	}
-	snapshotValue := blueprintContentSnapshot{PublicID: publicID, Title: request.Title, Description: request.Description, CoverFileID: coverFileID, CoverKey: coverKey,
+	if uploading {
+		writeAPIError(w, 409, "BLUEPRINT_UPLOAD_INCOMPLETE", "complete the upload before editing metadata", 0, nil)
+		return
+	}
+	if request.CoverFileID == "" {
+		request.ExpectedCoverID = nil
+	}
+	if request.CoverFileID != "" {
+		if request.ExpectedCoverID == nil || *request.ExpectedCoverID != coverFileID {
+			writeError(w, 409, "blueprint cover changed")
+			return
+		}
+		candidate, coverErr := resolveTrustedRasterOSSFilePublicID(r.Context(), tx, request.CoverFileID, ossRasterBindingScope{UploaderID: ownerID})
+		var purpose string
+		if coverErr != nil || actor.Subject != ownerID || tx.QueryRow(r.Context(), `select source from oss_files where id=$1 for share`, candidate.ID).Scan(&purpose) != nil || purpose != "blueprint_cover:"+publicID {
+			writeError(w, 422, "invalid blueprint cover")
+			return
+		}
+		coverFileID, coverKey = candidate.PublicID, candidate.ObjectKey
+	}
+	snapshotValue := blueprintContentSnapshot{PublicID: publicID, ExpectedCoverID: request.ExpectedCoverID, Title: request.Title, Description: request.Description, CoverFileID: coverFileID, CoverKey: coverKey,
 		DefaultLocale: request.DefaultLocale, Localizations: request.Localizations, ReplaceLocalizations: replaceLocalizations}
 	snapshot, _ := json.Marshal(snapshotValue)
 	var latestRevisionSource string
@@ -912,7 +917,13 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reviewRequired = reviewRequired && !claimsAllow(actor, "admin.*")
-	if antiAbuseModerationRequired(r) {
+	if antiAbuseModerationRequired(r) || (initialSubmission && forcedReason != "") {
+		if initialSubmission && forcedReason == "" {
+			if _, err = tx.Exec(r.Context(), `update blueprints set forced_review_reason='anti_abuse:metadata' where id=$1`, blueprintID); err != nil {
+				writeError(w, 503, "failed to persist review decision")
+				return
+			}
+		}
 		reviewRequired = true
 	}
 	status := "approved"
@@ -954,6 +965,15 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 
 func applyBlueprintContentSnapshotTx(ctx context.Context, tx pgx.Tx, blueprintID, revisionID, actorID int64, snapshot blueprintContentSnapshot) error {
 	var coverFileID *int64
+	if snapshot.ExpectedCoverID != nil {
+		var valid bool
+		if err := tx.QueryRow(ctx, `select coalesce((select public_id from oss_files where id=b.cover_file_id),'')=$2 and b.public_id=$3 and exists(select from oss_files f where f.public_id=$4 and f.source='blueprint_cover:'||b.public_id and f.uploader_id=b.owner_id and f.object_key=$5 and f.status='active' and f.scan_status in ('clean','trusted_generated')) from blueprints b where b.id=$1 and b.status<>'deleted' for update`, blueprintID, *snapshot.ExpectedCoverID, snapshot.PublicID, snapshot.CoverFileID, snapshot.CoverKey).Scan(&valid); err != nil {
+			return err
+		}
+		if !valid {
+			return errReusableBlueprintCoverChanged
+		}
+	}
 	if snapshot.CoverFileID != "" {
 		var existingID int64
 		var existingKey string
@@ -1035,11 +1055,26 @@ func (s *Server) convertBlueprint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "蓝图尚未准备完成")
 		return
 	}
+	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)
+	if configErr != nil || !cfg.Enabled {
+		writeError(w, 503, "storage unavailable")
+		return
+	}
+	if _, e := resolveBlueprintInput(ctx, tx, blueprintID, cfg, false, true); e != nil {
+		if errors.Is(e, errBlueprintJobWithdrawn) {
+			writeAPIError(w, 409, "BLUEPRINT_FILE_UNAVAILABLE", "blueprint source unavailable", 0, nil)
+		} else {
+			writeError(w, 503, "storage unavailable")
+		}
+		return
+	}
 	// A conversion worker publishes its variant under the same blueprint lock.
 	// Read it in a new statement after the lock wait so the committed variant is visible.
 	var existingID string
-	err = tx.QueryRow(ctx, `select public_id from blueprint_variants where blueprint_id=$1 and format=$2
-		and status='ready' order by original desc,created_at,public_id limit 1`, blueprintID, format).Scan(&existingID)
+	err = tx.QueryRow(ctx, `select v.public_id from blueprint_variants v join oss_files file on file.id=v.file_id and file.object_key=v.object_key
+ where v.blueprint_id=$1 and v.format=$2 and v.status='ready' and `+trustedBlueprintFileSQL+`
+ and file.bucket=$3 and file.region=$4 and `+userFileStorageEndpoint+`=$5 and file.stored_sha256=v.sha256 and file.size_bytes=v.size_bytes
+ order by v.original desc,v.created_at,v.public_id limit 1 for share of file`, blueprintID, format, cfg.Bucket, cfg.Region, cfg.Endpoint).Scan(&existingID)
 	if err == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "variantId": existingID, "alreadyExists": true})
 		return
@@ -1140,24 +1175,83 @@ func (s *Server) downloadBlueprintVariant(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "格式文件 ID 不正确")
 		return
 	}
-	var objectKey string
-	var ownerID int64
 	claims := currentClaims(r)
-	err := s.db.QueryRow(r.Context(), `select v.object_key,b.owner_id from blueprint_variants v join blueprints b on b.id=v.blueprint_id
-		where b.public_id=$1 and b.status<>'deleted' and v.public_id=$2 and v.status='ready' and (b.review_status in ('not_required','approved') or b.owner_id=$3 or $4)`,
-		publicID, variantID, claims.Subject, claimsAllow(claims, "admin.*")).Scan(&objectKey, &ownerID)
+	const parents = ` from blueprint_variants v join blueprints b on b.id=v.blueprint_id `
+	const visible = ` where b.public_id=$1 and b.status in ('ready','partial') and v.public_id=$2 and v.status='ready'
+		and (b.review_status in ('not_required','approved') or b.owner_id=$3 or $4) `
+	args := []any{publicID, variantID, claims.Subject, claimsAllow(claims, "admin.*")}
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if err != nil || !cfg.Enabled {
+		// Keep hidden and deleted variants indistinguishable from missing ones
+		// even during an outage. The normal path checks this in the file query.
+		var allowed bool
+		if e := s.db.QueryRow(r.Context(), `select exists(select 1`+parents+visible+`)`, args...).Scan(&allowed); e == nil && !allowed {
+			writeError(w, http.StatusNotFound, "蓝图格式文件不存在")
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+		return
+	}
+	const query = `select file.object_key,b.owner_id,v.original_name,file.id` + parents + liveBlueprintSourceSQL +
+		` join oss_files file on file.id=v.file_id and file.object_key=v.object_key` + visible +
+		` and ` + trustedBlueprintFileSQL + ` and file.bucket=$5 and file.region=$6 and ` + userFileStorageEndpoint + `=$7 and file.stored_sha256=v.sha256 and file.size_bytes=v.size_bytes`
+	args = append(args, cfg.Bucket, cfg.Region, cfg.Endpoint)
+	var key, name string
+	var owner, id int64
+	err = s.db.QueryRow(r.Context(), query, args...).Scan(&key, &owner, &name, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "蓝图格式文件不存在")
+		writeError(w, 404, "蓝图格式文件不存在")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取蓝图格式文件失败")
+		writeError(w, 503, "读取蓝图格式文件失败")
 		return
 	}
-	r = r.WithContext(withOSSDownloadTransactionHook(r.Context(), func(ctx context.Context, tx pgx.Tx) error {
-		return s.recordOwnedContentDownloadTx(ctx, tx, "blueprint", publicID, ownerID, claims.Subject)
-	}))
-	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: objectKey})
+	payload, err := s.prepareOSSFileDownloadWithConfig(r.Context(), cfg, ossPresignRequest{ObjectKey: key}, name)
+	if err != nil {
+		writeError(w, 502, "failed to sign blueprint download")
+		return
+	}
+	ticketKey, ok := requiredRequestKey(w, r, "")
+	if !ok {
+		return
+	}
+	receipt := requestReceipt{claims.Subject, "blueprint.download", ticketKey}
+	ctx := withOSSDownloadTransactionHook(r.Context(), func(ctx context.Context, tx pgx.Tx) error {
+		if e := s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
+			return e
+		}
+		var newKey, newName string
+		var newOwner, newID int64
+		if e := tx.QueryRow(ctx, query+" for share of b,v,file,original", args...).Scan(&newKey, &newOwner, &newName, &newID); e != nil {
+			return e
+		}
+		if newKey != key || newID != id || newOwner != owner || newName != name {
+			return pgx.ErrNoRows
+		}
+		prior, e := receipt.claim(ctx, tx, []any{publicID, variantID, id, owner})
+		if e != nil {
+			return e
+		}
+		if prior != nil {
+			return errTicketReplayed
+		}
+		if e = receipt.complete(ctx, tx, true); e != nil {
+			return e
+		}
+		return s.recordOwnedContentDownloadTx(ctx, tx, "blueprint", publicID, owner, claims.Subject)
+	})
+	if err = s.commitOSSDownloadTicket(r.WithContext(ctx), key); err != nil {
+		if errors.Is(err, errIntentConflict) {
+			writeReceiptFailure(w, err)
+		} else if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, 409, "blueprint file changed")
+		} else {
+			writeError(w, 500, "failed to persist OSS download")
+		}
+		return
+	}
+	writeJSON(w, 200, payload)
 }
 
 func categoryForResourceKind(kind string) string {

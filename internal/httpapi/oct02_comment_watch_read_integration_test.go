@@ -18,8 +18,9 @@ func TestOCT02CommentWatchReadKeepsConcurrentReplyCountConsistentIntegration(t *
  alter table community_posts add column public_id text,add column author_id bigint,add column title text;
  insert into community_posts(id,status,review_status,public_id,author_id,title) values(7,'active','approved','c00000007',42,'fixture');
  insert into public_routes values(7,'c00000007','community_post','/community/c00000007');
- create table comments(id bigint primary key,public_id text,root_id bigint,status text,target_type text,target_id bigint,target_version_id bigint);
- insert into comments values(8,'c00000008',null,'published','community_post',7,null);
+ create table if not exists user_blocks(blocker_id bigint,blocked_id bigint, primary key(blocker_id,blocked_id));
+ create table comments(id bigint primary key,public_id text,root_id bigint,status text,target_type text,target_id bigint,target_version_id bigint,author_id bigint);
+ insert into comments values(8,'c00000008',null,'published','community_post',7,null,42);
  create table comment_watches(id bigint primary key,public_id text,user_id bigint,comment_id bigint,status text,unread_count bigint,last_read_comment_id bigint,updated_at timestamptz);
  insert into comment_watches values(9,'w00000009',42,8,'active',1,null,now());
  create table comment_watch_replies(watch_id bigint,comment_id bigint,read_at timestamptz,created_at timestamptz);

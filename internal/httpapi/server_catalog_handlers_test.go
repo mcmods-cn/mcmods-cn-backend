@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -8,16 +9,13 @@ import (
 )
 
 func TestNormalizeAndValidateServerRequest(t *testing.T) {
-	request := createMinecraftServerRequest{
-		Address:           " play.example.net ",
+	request := createMinecraftServerRequest{Address: " play.example.net ", ProofText: "Control panel screenshot", ProofFileIDs: []string{"abc123def"}, serverProfile: serverProfile{
 		Name:              " Example Server ",
 		ShortDescription:  " A server ",
 		MinecraftVersions: []string{"1.21.1", "1.21.1"},
 		Languages:         []string{"zh-CN", "zh-CN"},
 		PrimaryTag:        "RPG",
-		ProofText:         "Control panel screenshot",
-		ProofFileIDs:      []string{"abc123def"},
-	}
+	}}
 	if err := normalizeAndValidateServerRequest(&request, defaultServerCatalogSettings(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -28,31 +26,25 @@ func TestNormalizeAndValidateServerRequest(t *testing.T) {
 }
 
 func TestNormalizeAndValidateServerRequestRejectsMarkdownSizedSummary(t *testing.T) {
-	request := createMinecraftServerRequest{
-		Address:           "play.example.net",
+	request := createMinecraftServerRequest{Address: "play.example.net", ProofText: "proof", ProofFileIDs: []string{"abc123def"}, serverProfile: serverProfile{
 		Name:              "Example",
 		ShortDescription:  strings.Repeat("界", 241),
 		MinecraftVersions: []string{"1.21.1"},
 		Languages:         []string{"zh-CN"},
 		PrimaryTag:        "survival",
-		ProofText:         "proof",
-		ProofFileIDs:      []string{"abc123def"},
-	}
+	}}
 	if err := normalizeAndValidateServerRequest(&request, defaultServerCatalogSettings(), true); err == nil {
 		t.Fatal("oversized summary was accepted")
 	}
 }
 
 func TestNormalizeAndValidateServerRequestAllowsNoProofWhenReviewDisabled(t *testing.T) {
-	request := createMinecraftServerRequest{
-		Address:           "play.example.net",
+	request := createMinecraftServerRequest{Address: "play.example.net", ProofText: "must be discarded", ProofFileIDs: []string{"abc123def"}, serverProfile: serverProfile{
 		Name:              "Example",
 		MinecraftVersions: []string{"1.21.1"},
 		Languages:         []string{"zh-CN"},
 		PrimaryTag:        "survival",
-		ProofText:         "must be discarded",
-		ProofFileIDs:      []string{"abc123def"},
-	}
+	}}
 	if err := normalizeAndValidateServerRequest(&request, defaultServerCatalogSettings(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -62,13 +54,12 @@ func TestNormalizeAndValidateServerRequestAllowsNoProofWhenReviewDisabled(t *tes
 }
 
 func TestNormalizeAndValidateServerRequestRequiresProofWhenReviewEnabled(t *testing.T) {
-	request := createMinecraftServerRequest{
-		Address:           "play.example.net",
+	request := createMinecraftServerRequest{Address: "play.example.net", serverProfile: serverProfile{
 		Name:              "Example",
 		MinecraftVersions: []string{"1.21.1"},
 		Languages:         []string{"zh-CN"},
 		PrimaryTag:        "survival",
-	}
+	}}
 	if err := normalizeAndValidateServerRequest(&request, defaultServerCatalogSettings(), true); err == nil {
 		t.Fatal("review-enabled server request without proof was accepted")
 	}
@@ -106,7 +97,7 @@ func TestMergeServerModRequestsRetainsDetectedAndDeclaredEvidence(t *testing.T) 
 }
 
 func TestNormalizeAndValidateServerUpdateRequestReusesMetadataRules(t *testing.T) {
-	request := updateMinecraftServerRequest{
+	request := updateMinecraftServerRequest{BaseProfileVersion: 1, serverProfile: serverProfile{
 		Name:              " Updated Server ",
 		ShortDescription:  " Updated summary ",
 		MinecraftVersions: []string{"1.21.1", "1.21.1"},
@@ -115,7 +106,7 @@ func TestNormalizeAndValidateServerUpdateRequestReusesMetadataRules(t *testing.T
 		Mods: []createServerModRequest{
 			{ID: "example_mod"},
 		},
-	}
+	}}
 	if err := normalizeAndValidateServerUpdateRequest(&request, defaultServerCatalogSettings()); err != nil {
 		t.Fatal(err)
 	}
@@ -130,4 +121,31 @@ func TestCatalogModFiltersNormalizesAndDeduplicates(t *testing.T) {
 	if len(filters) != 2 || filters[0] != "example_mod" || filters[1] != "second.mod" {
 		t.Fatalf("unexpected filters: %#v", filters)
 	}
+}
+
+func TestW13ServerEvidenceAndProfileLimits(t *testing.T) {
+	strong := trustedServerModEvidence{ID: "same", Source: "agent", Confidence: "exact"}
+	weak := trustedServerModEvidence{ID: "same", Source: "agent", Confidence: "inferred", Version: "weak"}
+	for _, pair := range [][]trustedServerModEvidence{{strong, weak}, {weak, strong}} {
+		if got := mergeTrustedServerModEvidence(pair, nil); len(got) != 1 || got[0] != strong {
+			t.Fatal(got)
+		}
+	}
+	var versions []string
+	for i := range 32 {
+		versions = append(versions, "1."+strconv.Itoa(i))
+	}
+	langs := strings.Fields("en fr de ja ko it ru pt es nl tr pl ar th vi sv")
+	check := func(versions, langs []string, want bool) {
+		t.Helper()
+		p := serverProfile{Name: "limits", PrimaryTag: "survival", MinecraftVersions: versions, Languages: langs}
+		if err := normalizeServerProfile(&p, defaultServerCatalogSettings()); (err == nil) != want {
+			t.Fatal(p, err)
+		}
+	}
+	check(append(versions, "1.1"), append(langs, "en"), true)
+	check(append(versions, "2.0"), langs, false)
+	check(versions, append(langs, "fi"), false)
+	check(versions, []string{"en-x-private"}, false)
+	check(versions, []string{"de-u-co-phonebk"}, false)
 }

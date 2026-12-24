@@ -54,6 +54,10 @@ func TestOCT02CommentListPreviewBoundsAndKeepsReplyExpansionIntegration(t *testi
 			t.Fatal(err)
 		}
 	}
+	if _, err = tx.Exec(ctx, `insert into comment_closure(ancestor_id,descendant_id,depth)
+ select $1,id,1 from comments where parent_id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = tx.Exec(ctx, `update comments set child_count=200,descendant_count=200 where id=$1`, root.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +72,13 @@ func TestOCT02CommentListPreviewBoundsAndKeepsReplyExpansionIntegration(t *testi
 		if len(items) != 65 {
 			t.Fatalf("viewer %d list preview returned %d nodes; want one root plus 64 replies", viewer, len(items))
 		}
+		want := 200
+		if viewer != 0 {
+			want = 100
+		}
+		if items[0].ChildCount != want || items[0].DescendantCount != want {
+			t.Fatalf("viewer=%d counts=%d/%d", viewer, items[0].ChildCount, items[0].DescendantCount)
+		}
 		if items[0].ID != root.PublicID || !items[0].HasMoreReplies {
 			t.Fatal("bounded preview must retain root and expose reply expansion")
 		}
@@ -76,5 +87,25 @@ func TestOCT02CommentListPreviewBoundsAndKeepsReplyExpansionIntegration(t *testi
 				t.Fatal("blocked author returned in preview")
 			}
 		}
+	}
+
+	targetInfo := commentTargetInfo{Type: "modpack", InternalID: -authors[0]}
+	second, err := insertCommentTree(ctx, tx, targetInfo, authors[0], createCommentRequest{Body: "second", Status: "published", IdempotencyKey: key + "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := insertCommentTree(ctx, tx, targetInfo, authors[0], createCommentRequest{Body: "new reply", Status: "published", ParentID: second.PublicID, IdempotencyKey: key + "3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := queryCommentItemsWithQueryer(ctx, tx, []int64{second.ID, root.ID}, true, 3, authors[2])
+	if err != nil || len(page) != 66 || page[0].ID != second.PublicID || page[1].ID != root.PublicID || page[2].ID != child.PublicID || page[0].HasMoreReplies {
+		t.Fatalf("lost rank/fair preview, count=%d err=%v", len(page), err)
+	}
+	if _, err = tx.Exec(ctx, `update comments set depth=$2 where id=$1`, child.ID, maxCommentDepth); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = insertCommentTree(ctx, tx, targetInfo, authors[0], createCommentRequest{Body: "over-depth", Status: "published", ParentID: child.PublicID, IdempotencyKey: key + "4"}); err != errCommentDepth {
+		t.Fatalf("depth limit returned %v", err)
 	}
 }

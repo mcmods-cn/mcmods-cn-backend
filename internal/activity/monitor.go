@@ -80,6 +80,8 @@ func ActionID(code string) int16 { return activitycatalog.ActionID(code) }
 func ObjectTypeID(code string) int16 { return activitycatalog.ObjectTypeID(code) }
 
 type Event struct {
+	// Populated only on the transaction-local copy, for post-commit cache invalidation.
+	RoleChanged   bool `json:"-"`
 	UserID        int64
 	ActionID      int16
 	ObjectTypeID  int16
@@ -286,11 +288,14 @@ func (m *Monitor) Close(ctx context.Context) error {
 
 func (m *Monitor) run() {
 	defer close(m.stopped)
+	done := make(chan struct{})
+	go func() { defer close(done); m.runDurable() }()
+	defer func() { <-done }()
 	ticker := time.NewTicker(m.options.FlushInterval)
 	defer ticker.Stop()
 	pending := make([]Event, 0, m.options.BatchSize)
-	var bestRetryAt, durableRetryAt time.Time
-	var bestRetryDelay, durableRetryDelay time.Duration
+	var bestRetryAt time.Time
+	var bestRetryDelay time.Duration
 	for {
 		incoming := (<-chan Event)(m.incoming)
 		if len(pending) >= m.options.BatchSize {
@@ -303,17 +308,10 @@ func (m *Monitor) run() {
 			if len(pending) >= m.options.BatchSize && !time.Now().Before(bestRetryAt) {
 				pending, bestRetryAt, bestRetryDelay = m.flushBestEffort(pending, bestRetryDelay)
 			}
-		case <-m.wake:
-			if !time.Now().Before(durableRetryAt) {
-				durableRetryAt, durableRetryDelay = m.drainDurable(durableRetryDelay)
-			}
 		case <-ticker.C:
 			now := time.Now()
 			if len(pending) > 0 && !now.Before(bestRetryAt) {
 				pending, bestRetryAt, bestRetryDelay = m.flushBestEffort(pending, bestRetryDelay)
-			}
-			if !now.Before(durableRetryAt) {
-				durableRetryAt, durableRetryDelay = m.drainDurable(durableRetryDelay)
 			}
 		case <-m.close:
 			for {
@@ -327,6 +325,25 @@ func (m *Monitor) run() {
 					return
 				}
 			}
+		}
+	}
+}
+
+// One goroutine per stream. The activity pool bounds simultaneous writes.
+func (m *Monitor) runDurable() {
+	ticker := time.NewTicker(m.options.FlushInterval)
+	defer ticker.Stop()
+	var retryAt time.Time
+	var delay time.Duration
+	for {
+		select {
+		case <-m.close:
+			return
+		case <-m.wake:
+		case <-ticker.C:
+		}
+		if !time.Now().Before(retryAt) {
+			retryAt, delay = m.drainDurable(delay)
 		}
 	}
 }
@@ -348,6 +365,10 @@ func (m *Monitor) flushBestEffort(pending []Event, previousDelay time.Duration) 
 	m.metrics.lastFlushUnix.Store(time.Now().UTC().Unix())
 	m.metrics.pendingMemory.Store(int64(len(pending) - count))
 	m.metrics.lastError.Store("")
+	clear(pending[:count])
+	if count == len(pending) {
+		return pending[:0], time.Time{}, 0
+	}
 	return pending[count:], time.Time{}, 0
 }
 

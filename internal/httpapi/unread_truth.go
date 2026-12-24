@@ -36,7 +36,8 @@ const unreadTruthAnyInternalUsersSQL = `with selected_users as materialized (
 // outer ID/time checks must not turn it back into a scan of the entire ID prefix.
 const unreadTruthSQLTail = `,
 targets as materialized (
-	select selected.id user_id,selected.public_id,watermark.max_notification_id,watermark.read_at,watermark.visibility_snapshot,
+	select selected.id user_id,selected.public_id,watermark.max_notification_id,watermark.read_at,watermark.visibility_snapshot,watermark.broadcast_count,
+        dense_rank() over(order by watermark.max_notification_id,watermark.read_at,watermark.visibility_snapshot::text) coverage_id,
         case when watermark.visibility_snapshot is not null then pg_snapshot_xmax(watermark.visibility_snapshot) end visibility_xmax,
         (select coalesce(array_agg(active.xid),'{}'::xid8[]) from pg_snapshot_xip(watermark.visibility_snapshot) active(xid)) visibility_inflight
 	from selected_users selected
@@ -56,13 +57,27 @@ message_counts as (
 	where message.read_at is null and message.recipient_id=any($1::bigint[])
 	group by message.recipient_id
 ),
+-- The live broadcast count at read-all estimates the cheaper range even
+-- if almost all intervening IDs were directed messages. Deletes and late
+-- commits can affect cost only. Both branches compute an exact baseline.
+ranges as materialized (
+    select max_notification_id, max(broadcast_count) broadcast_count
+    from targets where max_notification_id is not null group by max_notification_id
+),
+range_counts as materialized (
+    select target.max_notification_id,case when target.broadcast_count<=state.live_count/2 then
+        state.live_count-(select count(*) from notifications prefix
+            where prefix.recipient_id is null and prefix.id<=target.max_notification_id)
+        else (select count(*) from notifications suffix
+            where suffix.recipient_id is null and suffix.id>target.max_notification_id) end unread
+    from ranges target cross join notification_broadcast_state state where state.singleton
+),
+coverages as materialized (
+    select distinct on(coverage_id) * from targets order by coverage_id
+),
 broadcast_baselines as materialized (
-	select target.user_id,case when target.max_notification_id is null then state.live_count else
-		(case when target.max_notification_id<=state.max_notification_id/2 then
-			state.live_count-(select count(*) from notifications prefix
-				where prefix.recipient_id is null and prefix.id<=target.max_notification_id)
-		else (select count(*) from notifications suffix
-			where suffix.recipient_id is null and suffix.id>target.max_notification_id) end)
+    select target.coverage_id,case when target.max_notification_id is null then state.live_count else
+        ranges.unread
         +(select count(*) from (
             select changed_time.id from notifications changed_time
             where changed_time.recipient_id is null and changed_time.updated_at>target.read_at
@@ -89,7 +104,7 @@ broadcast_baselines as materialized (
                 and active_xids.updated_at<=target.read_at
                 and not pg_visible_in_snapshot(active_xids.revision_xid,target.visibility_snapshot))
 	end::bigint baseline
-	from targets target cross join notification_broadcast_state state
+	from coverages target left join range_counts ranges using(max_notification_id) cross join notification_broadcast_state state
 	where state.singleton
 ),
 broadcast_receipt_corrections as (
@@ -111,7 +126,7 @@ select target.user_id,target.public_id,
 	coalesce(message.unread,0)::bigint messages
 from targets target
 left join direct_notification_counts direct on direct.user_id=target.user_id
-left join broadcast_baselines broadcast on broadcast.user_id=target.user_id
+left join broadcast_baselines broadcast on broadcast.coverage_id=target.coverage_id
 left join broadcast_receipt_corrections correction on correction.user_id=target.user_id
 left join message_counts message on message.user_id=target.user_id
 order by target.user_id`

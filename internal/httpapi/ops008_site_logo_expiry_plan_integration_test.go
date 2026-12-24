@@ -4,16 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"mcmods-cn-backend/internal/database"
+	"os"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestOPS008SiteLogoExpiryUsesPartialIndexInLargeOSSHistoryIntegration(t *testing.T) {
+	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
+		t.Skip("PostgreSQL scale plan runs in the database CI job")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	pool := newTEST018IsolatedDatabase(t, ctx)
-	// The full generation168 schema and its public-ID trigger remain enabled.
+	t.Logf("schema generation %d with public-ID triggers", database.SchemaGeneration())
 	if _, err := pool.Exec(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,status,scan_status,created_at)
 		select 'owned-plan','https://owned.invalid','cn-test','ops008/history/'||n,'site','project-icon','history.png','image/png',1,'active','trusted_generated',now()-interval '2 days'
 		from generate_series(1,100000) n`); err != nil {

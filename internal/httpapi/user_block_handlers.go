@@ -84,7 +84,9 @@ func (s *Server) userBlock(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "解除拉黑失败")
 			return
 		}
-		if err = enqueueRequestActivityTx(r, tx); err != nil {
+		if tag.RowsAffected() == 0 {
+			skipRequestActivity(r)
+		} else if err = enqueueRequestActivityTx(r, tx); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to persist user activity")
 			return
 		}
@@ -117,12 +119,15 @@ func (s *Server) userBlock(w http.ResponseWriter, r *http.Request) {
 	}
 	// A block immediately severs existing follows in both directions. A later
 	// follow is also rejected while either directional block remains active.
-	if _, err = tx.Exec(r.Context(), `delete from user_follows
-		where (follower_id=$1 and followed_id=$2) or (follower_id=$2 and followed_id=$1)`, claims.Subject, identity.InternalID); err != nil {
+	removed, err := tx.Exec(r.Context(), `delete from user_follows
+		where (follower_id=$1 and followed_id=$2) or (follower_id=$2 and followed_id=$1)`, claims.Subject, identity.InternalID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "拉黑用户失败")
 		return
 	}
-	if err = enqueueRequestActivityTx(r, tx); err != nil {
+	if tag.RowsAffected()+removed.RowsAffected() == 0 {
+		skipRequestActivity(r)
+	} else if err = enqueueRequestActivityTx(r, tx); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to persist user activity")
 		return
 	}

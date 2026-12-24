@@ -7,19 +7,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 
 	"mcmods-cn-backend/internal/config"
 )
 
 var (
+	errPublishUnconfirmed  = errors.New("JetStream publication unconfirmed")
 	errDeliveryModeChanged = fmt.Errorf("%w: delivery mode changed", ErrUnavailable)
 	ErrUnavailable         = errors.New("nats queue is unavailable")
 	ErrTaskDisabled        = errors.New("nats task is disabled")
@@ -79,9 +80,10 @@ func (replay *broadcastReplay) failedOn(conn *nats.Conn) bool {
 }
 
 type activationGate struct {
-	push     []*nats.Subscription
-	ready    chan struct{}
-	canceled chan struct{}
+	filesBlocked bool
+	push         []*nats.Subscription
+	ready        chan struct{}
+	canceled     chan struct{}
 }
 
 func newActivationGate() *activationGate {
@@ -447,26 +449,68 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 	}
 
 	cfg = NormalizeConfig(cfg)
-	var nextConn *nats.Conn
-	var nextReplay *broadcastReplay
-	var connectErr error
-	if cfg.Enabled {
-		nextConn, nextReplay, connectErr = c.connect(cfg)
+	next := &candidate{cfg: cfg, gate: newActivationGate()}
+	if err := c.prepare(next); err != nil {
+		next.discard()
+		return err
 	}
-	var nextJetStream nats.JetStreamContext
-	if connectErr == nil && nextConn != nil && cfg.JetStream.Enabled && !c.options.BroadcastOnly {
-		nextJetStream, connectErr = initializeJetStream(nextConn, cfg)
+	if err := c.ctx.Err(); err != nil {
+		next.discard()
+		return err
 	}
-	if connectErr == nil && nextConn != nil && cfg.JetStream.Enabled && c.options.BroadcastOnly {
-		_, connectErr = preflightJetStream(nextConn, cfg, false)
-	}
-	if connectErr != nil {
-		if nextConn != nil {
-			nextConn.Close()
+	if persist != nil {
+		if err := persist(cfg); err != nil {
+			next.discard()
+			return err
 		}
-		return connectErr
 	}
+	c.activate(next)
+	return nil
+}
 
+type candidate struct {
+	cfg               config.NATSConfig
+	gate              *activationGate
+	conn              *nats.Conn
+	replay            *broadcastReplay
+	js                nats.JetStreamContext
+	generation        uint64
+	paused            bool
+	tasks, broadcasts map[string]struct{}
+}
+
+func (next *candidate) discard() {
+	close(next.gate.canceled)
+	if next.conn != nil {
+		next.conn.Close()
+	}
+}
+
+func (c *Client) prepare(next *candidate) error {
+	cfg := next.cfg
+	next.gate.filesBlocked = c.taskBlocked("mod_export_import")
+	if cfg.Enabled {
+		var err error
+		next.conn, next.replay, err = c.connect(cfg)
+		if err != nil {
+			return err
+		}
+		if cfg.JetStream.Enabled {
+			if c.options.BroadcastOnly {
+				_, err = preflightJetStream(next.conn, cfg, false)
+			} else {
+				next.js, err = initializeJetStream(next.conn, cfg)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return c.prepareSubscriptions(next)
+}
+
+func (c *Client) prepareSubscriptions(next *candidate) error {
+	cfg, nextConn, nextJetStream := next.cfg, next.conn, next.js
 	c.mu.RLock()
 	definitions := make([]subscriptionDefinition, 0, len(c.subscriptions))
 	for _, definition := range c.subscriptions {
@@ -477,23 +521,18 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 		broadcastDefinitions = append(broadcastDefinitions, definition)
 	}
 	nextGeneration := c.generation + 1
+	next.generation = nextGeneration
 	paused := nextJetStream != nil && !c.canClaimLocked()
+	next.paused = paused
 	c.mu.RUnlock()
 
-	gate := newActivationGate()
-	discard := func(cause error) error {
-		close(gate.canceled)
-		if nextConn != nil {
-			nextConn.Close()
-		}
-		return cause
-	}
-	liveTasks := make(map[string]struct{}, len(definitions))
-	liveBroadcasts := make(map[string]struct{}, len(broadcastDefinitions))
+	gate := next.gate
+	next.tasks = make(map[string]struct{}, len(definitions))
+	next.broadcasts = make(map[string]struct{}, len(broadcastDefinitions))
 	if nextConn != nil {
 		if nextJetStream != nil && !paused {
 			if err := c.subscribeDeadLettersOn(nextConn, nextJetStream, cfg, nextGeneration, gate); err != nil {
-				return discard(err)
+				return err
 			}
 		}
 		for _, definition := range definitions {
@@ -502,64 +541,59 @@ func (c *Client) reconfigureLocked(cfg config.NATSConfig, persist func(config.NA
 			}
 			err := c.subscribeTaskOn(nextConn, nextJetStream, cfg, definition, nextGeneration, gate)
 			if err != nil && !errors.Is(err, ErrTaskDisabled) {
-				return discard(err)
+				return err
 			}
 			if err == nil {
-				liveTasks[definition.taskCode] = struct{}{}
+				next.tasks[definition.taskCode] = struct{}{}
 			}
 		}
 		for _, definition := range broadcastDefinitions {
 			err := c.subscribeBroadcastOn(nextConn, cfg, definition, nextGeneration, gate)
 			if err != nil && !errors.Is(err, ErrTaskDisabled) {
-				return discard(err)
+				return err
 			}
 			if err == nil {
-				liveBroadcasts[definition.subject] = struct{}{}
+				next.broadcasts[definition.subject] = struct{}{}
 			}
 		}
 	}
 	if nextConn != nil {
 		if err := nextConn.FlushTimeout(subscriptionFlushTimeout); err != nil {
-			return discard(err)
+			return err
 		}
 		if err := nextConn.LastError(); err != nil {
-			return discard(err)
-		}
-	}
-	if err := c.ctx.Err(); err != nil {
-		return discard(err)
-	}
-	if persist != nil {
-		if err := persist(cfg); err != nil {
-			return discard(err)
+			return err
 		}
 	}
 
+	return nil
+}
+
+func (c *Client) activate(next *candidate) {
 	c.mu.Lock()
-	previousConn := c.conn
-	previousPush := c.push
-	c.push = gate.push
-	previousDeliveries := c.deliveries
+	previousConn, previousPush, previousDeliveries := c.conn, c.push, c.deliveries
+	c.push = next.gate.push
 	c.deliveries = &sync.WaitGroup{}
-	c.filesBlocked = c.taskBlocked("mod_export_import")
-	c.cfg = cfg
+	c.filesBlocked = next.gate.filesBlocked
+	c.cfg = next.cfg
 	c.notifyCapacityLocked()
-	c.conn = nextConn
-	c.replay = nextReplay
-	c.jetStream = nextJetStream
-	c.generation = nextGeneration
+	c.conn, c.replay, c.jetStream = next.conn, next.replay, next.js
+	c.generation = next.generation
 	c.lastError = ""
-	c.subscriptionsPending = paused
-	c.liveTasks = liveTasks
-	c.liveBroadcasts = liveBroadcasts
+	// Persistence may itself have changed admission. Retain the actual bound
+	// snapshot and immediately rebuild if either gate moved during preparation.
+	changed := c.filesBlocked != c.taskBlocked("mod_export_import") || next.js != nil && next.paused == c.canClaimLocked()
+	c.subscriptionsPending = next.paused || changed
+	c.liveTasks, c.liveBroadcasts = next.tasks, next.broadcasts
 	c.mu.Unlock()
-	close(gate.ready)
-
+	close(next.gate.ready)
+	if changed {
+		c.RecheckClaims()
+	}
 	if previousConn != nil {
 		stopPush(previousPush)
 		c.retire(previousConn, previousDeliveries)
 	}
-	return nil
 }
 
 func (c *Client) connect(cfg config.NATSConfig) (*nats.Conn, *broadcastReplay, error) {
@@ -717,6 +751,14 @@ func (c *Client) PublishEvent(ctx context.Context, taskCode, eventID string, raw
 	publishCtx, cancel := context.WithTimeout(ctx, cfg.JetStream.PublishTimeout)
 	defer cancel()
 	_, err := js.PublishMsg(message, nats.Context(publishCtx))
+	// A transport failure after handing the request to nats.go is ambiguous.
+	// Preserve the original cause and the delivery identity for reconciliation.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, nats.ErrTimeout) || errors.Is(err, nats.ErrDisconnected) ||
+		errors.Is(err, nats.ErrConnectionClosed) || errors.Is(err, nats.ErrNoStreamResponse) ||
+		errors.Is(err, nats.ErrInvalidJSAck) || errors.Is(err, nats.ErrNoResponders) {
+		err = fmt.Errorf("%w: %w", errPublishUnconfirmed, err)
+	}
 	c.setLastError(err)
 	return err
 }
@@ -829,7 +871,10 @@ func (c *Client) subscribeBroadcastOn(conn *nats.Conn, cfg config.NATSConfig, de
 		if !gate.wait() || !c.isGenerationActive(generation) {
 			return
 		}
-		definition.handler(c.ctx, message.Subject, message.Data)
+		c.mu.RLock()
+		handler := c.broadcastSubscriptions[definition.subject].handler
+		c.mu.RUnlock()
+		handler(c.ctx, message.Subject, message.Data)
 	})
 	if err == nil {
 		err = conn.FlushTimeout(subscriptionFlushTimeout)

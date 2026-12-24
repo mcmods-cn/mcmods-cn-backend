@@ -10,6 +10,9 @@ import (
 )
 
 func createBackup(path string) (*os.File, error) {
+	return createPrivate(path)
+}
+func createPrivate(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
@@ -24,7 +27,7 @@ func publishBackup(_, path string) error {
 	return directory.Close()
 }
 
-func checkPermissions(_ string, info os.FileInfo) error {
+func checkPermissions(_ *os.File, info os.FileInfo) error {
 	if info.Mode().Perm() != 0o600 {
 		return errors.New("backup must have mode 0600")
 	}

@@ -24,13 +24,13 @@ func storedOSSObjectKey(cfg ossConfigPayload, storedURL string) (string, bool) {
 
 func storedRasterOSSFileAuthorized(ctx context.Context, query revisionQuery, cfg ossConfigPayload, objectKey string, actorID int64, lock bool) (bool, error) {
 	statement := `select id,coalesce(uploader_id,0),content_type,endpoint from oss_files
-		where bucket=$1 and object_key=$2 and status='active' and scan_status in ('clean','trusted_generated')`
+		where bucket=$1 and object_key=$2 and (api_endpoint=$3 or (api_endpoint='' and endpoint=$3)) and status='active' and scan_status in ('clean','trusted_generated')`
 	if lock {
 		statement += ` for share`
 	}
 	var fileID, uploaderID int64
 	var contentType, endpoint string
-	err := query.QueryRow(ctx, statement, cfg.Bucket, objectKey).Scan(&fileID, &uploaderID, &contentType, &endpoint)
+	err := query.QueryRow(ctx, statement, cfg.Bucket, objectKey, cfg.Endpoint).Scan(&fileID, &uploaderID, &contentType, &endpoint)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -106,7 +106,7 @@ func (s *Server) resolveStoredOSSImageURLsForViewer(ctx context.Context, cfg oss
 		"$3", `array[rtrim($3::text,'/')||'/'||file.object_key,rtrim($4::text,'/')||'/'||file.object_key,rtrim(file.endpoint,'/')||'/'||file.object_key]`,
 	).Replace(storedRasterPublicBindingSQL)
 	rows, err := s.db.Query(ctx, `select file.object_key from oss_files file
-		where file.bucket=$1 and file.object_key=any($2::text[]) and file.status='active'
+		where file.bucket=$1 and (file.api_endpoint=$4 or (file.api_endpoint='' and file.endpoint=$4)) and file.object_key=any($2::text[]) and file.status='active'
 		  and file.scan_status in ('clean','trusted_generated') and lower(btrim(split_part(file.content_type,';',1)))=any($6::text[])
 		  and ((file.uploader_id=$5 and $5>0) or (`+publicBinding+`))`,
 		cfg.Bucket, keys, cfg.PublicEndpoint, cfg.Endpoint, viewerID, safeRasterContentTypes)
@@ -126,15 +126,11 @@ func (s *Server) resolveStoredOSSImageURLsForViewer(ctx context.Context, cfg oss
 		return nil, err
 	}
 	rows.Close()
+	sign := s.pageImageSigner(ctx, cfg)
 	for i, key := range byIndex {
-		if !allowed[key] {
-			continue
+		if allowed[key] {
+			resolved[i] = sign(key)
 		}
-		access, err := s.resolveOSSObjectAccessWithConfig(ctx, cfg, key, ossObjectAccessOptions{})
-		if err != nil {
-			return nil, err
-		}
-		resolved[i] = access.URL
 	}
 	return resolved, nil
 }
@@ -191,6 +187,7 @@ func (s *Server) resolveStoredProjectRevisionIconURLs(ctx context.Context, cfg o
 		join content_revisions revision on revision.entity_type=input.entity_type and revision.entity_id=input.entity_id and revision.public_id=input.revision_id
 		join public_routes route on route.entity_type=revision.entity_type and route.internal_id=revision.entity_id
 		join oss_files file on file.uploader_id=revision.created_by and file.bucket=$6 and file.object_key=input.object_key
+		  and (file.api_endpoint=$8 or (file.api_endpoint='' and file.endpoint=$8))
 		  and file.status='active' and file.scan_status in ('clean','trusted_generated')
 		  and lower(btrim(split_part(file.content_type,';',1)))=any($9::text[])
 		where revision.created_by>0 and revision.entity_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon')
@@ -212,7 +209,7 @@ func (s *Server) resolveStoredProjectRevisionIconURLs(ctx context.Context, cfg o
 		if err = rows.Scan(&index, &projectPublicID, &uploaderID); err != nil {
 			return nil, err
 		}
-		if canReviewProjectSubmission(claims, projectPublicID, uploaderID) || claimsAllow(claims, "project.edit") || claimsAllow(claims, "project.edit."+projectPublicID) {
+		if canReviewProjectSubmission(claims, projectPublicID, uploaderID) || projectPermission(claims, "project.edit", projectPublicID) {
 			allowed = append(allowed, index)
 		}
 	}
@@ -220,13 +217,10 @@ func (s *Server) resolveStoredProjectRevisionIconURLs(ctx context.Context, cfg o
 		return nil, err
 	}
 	rows.Close()
+	sign := s.pageImageSigner(ctx, cfg)
 	for _, index := range allowed {
 		key, _ := storedOSSObjectKey(cfg, icons[index].URL)
-		access, err := s.resolveOSSObjectAccessWithConfig(ctx, cfg, key, ossObjectAccessOptions{})
-		if err != nil {
-			return nil, err
-		}
-		resolved[index] = access.URL
+		resolved[index] = sign(key)
 	}
 	return resolved, nil
 }

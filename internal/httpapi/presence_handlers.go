@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -59,10 +60,25 @@ func (s *Server) touchSitePresence(w http.ResponseWriter, r *http.Request) {
 		if snapshotInterval <= 0 {
 			snapshotInterval = defaultPresenceSnapshotInterval
 		}
-		if s.cache.ClaimThrottle(r.Context(), "presence-snapshot:"+strconv.FormatInt(claims.Subject, 10)+":"+sessionHash, snapshotInterval) {
-			_, _ = s.db.Exec(r.Context(), `insert into user_presence_sessions(session_hash,user_id,last_active_at,updated_at)
+		key := "presence-snapshot:" + strconv.FormatInt(claims.Subject, 10) + ":" + sessionHash
+		if s.cache.ClaimThrottle(r.Context(), "attempt:"+key, min(snapshotInterval, 10*time.Second)) {
+			lease, claimed, claimErr := s.cache.ClaimThrottleLease(r.Context(), key, snapshotInterval)
+			if claimErr != nil {
+				presenceSnapshotFailures.Add(1)
+			}
+			if claimed {
+				_, err := s.db.Exec(r.Context(), `insert into user_presence_sessions(session_hash,user_id,last_active_at,updated_at)
 				values($1,$2,now(),now()) on conflict(session_hash) do update set
 				last_active_at=now(),updated_at=now()`, security.SessionFingerprint(claims.SessionID), claims.Subject)
+				if err != nil {
+					presenceSnapshotFailures.Add(1)
+					release, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
+					if lease.Release(release) != nil {
+						presenceSnapshotFailures.Add(1)
+					}
+					cancel()
+				}
+			}
 		}
 	}
 	digest := sha256.Sum256([]byte(visitorID))
@@ -77,13 +93,13 @@ func (s *Server) touchSitePresence(w http.ResponseWriter, r *http.Request) {
 func (s *Server) presenceIdentity(userID int64, ip, userAgent string) (token, visitor string, source querycache.QuotaKey) {
 	if userID > 0 {
 		visitor = "user:" + strconv.FormatInt(userID, 10)
-		return "", visitor, querycache.QuotaKey{Current: visitor}
+		return "", visitor, querycache.QuotaKey{Current: visitor}.WithBucket(visitor)
 	}
 	token, visitor, source.Current = anonymousPresenceIdentity(s.cfg.AntiAbuse.HMACSecret, ip, userAgent, "")
 	if previous := s.cfg.AntiAbuse.HMACSecretPrevious; previous != "" {
 		_, _, source.Previous = anonymousPresenceIdentity(previous, ip, userAgent, "")
 	}
-	return token, visitor, source
+	return token, visitor, source.WithBucket(strings.TrimSpace(ip))
 }
 
 func anonymousPresenceIdentity(secret, clientIP, userAgent, _ string) (token, fingerprint, source string) {

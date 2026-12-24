@@ -86,7 +86,12 @@ func TestCreatorProfileAndAuditedTeamMemberUpdatesAreIsolatedIntegration(t *test
 	}
 
 	server := &Server{db: pool, cache: querycache.New(config.RedisConfig{})}
-	response := invokeCreatorMemberUpdate(t, ctx, server, claims, `{"members":[{"creatorId":"author002","roleId":"role00001","title":"Lead"}]}`)
+	before, err := creatorTeamMemberAuditSnapshotTx(ctx, pool, 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := creatorMembersVersion(before)
+	response := invokeCreatorMemberUpdate(t, ctx, server, claims, `{"membersVersion":"`+version+`","members":[{"creatorId":"author002","roleId":"role00001","title":"Lead"}]}`)
 	if response.Code != http.StatusOK {
 		t.Fatalf("member update returned %d: %s", response.Code, response.Body.String())
 	}
@@ -113,7 +118,11 @@ func TestCreatorProfileAndAuditedTeamMemberUpdatesAreIsolatedIntegration(t *test
 		check(action <> 'creator.team_members.replace') not valid`); err != nil {
 		t.Fatal(err)
 	}
-	response = invokeCreatorMemberUpdate(t, ctx, server, claims, `{"members":[{"creatorId":"author001","roleId":"role00001","title":"Should Roll Back"}]}`)
+	stale := invokeCreatorMemberUpdate(t, ctx, server, claims, `{"membersVersion":"`+version+`","members":[]}`)
+	if stale.Code != 409 {
+		t.Fatalf("stale roster overwrote update: %d", stale.Code)
+	}
+	response = invokeCreatorMemberUpdate(t, ctx, server, claims, `{"membersVersion":"`+creatorMembersVersion(audit.After)+`","members":[{"creatorId":"author001","roleId":"role00001","title":"Should Roll Back"}]}`)
 	if response.Code != http.StatusInternalServerError {
 		t.Fatalf("forced audit failure returned %d: %s", response.Code, response.Body.String())
 	}
@@ -150,4 +159,37 @@ func creatorTeamMemberAuditStatus(facts []creatorTeamMemberAuditFact, creatorID 
 		}
 	}
 	return ""
+}
+
+func TestW12ConcurrentCreatorMembersIntegration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	db := newOCT02IsolatedDatabase(t, ctx)
+	claims := newCurrentWriteTestActor(t, ctx, db, "member-race", "team.members.manage")
+	server := &Server{db: db, cache: querycache.New(config.RedisConfig{})}
+	if _, err := db.Exec(ctx, `insert into creators(public_id,kind,name,normalized_name,review_status) values
+	('team00001','team','Team','team','approved'),('author001','author','A','a','approved'),('author002','author','B','b','approved');
+	insert into creator_role_definitions(public_id,code,name) values('role00001','race_role','Race role')`); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	done := make(chan *httptest.ResponseRecorder, 2)
+	for _, id := range []string{"author001", "author002"} {
+		go func() {
+			<-start
+			done <- invokeCreatorMemberUpdate(t, ctx, server, claims, `{"membersVersion":"`+creatorMembersVersion([]creatorTeamMemberAuditFact{})+`","members":[{"creatorId":"`+id+`","roleId":"role00001"}]}`)
+		}()
+	}
+	close(start)
+	a, b := <-done, <-done
+	if b.Code == 200 {
+		a, b = b, a
+	}
+	if a.Code != 200 || b.Code != 409 || !strings.Contains(b.Body.String(), "TEAM_MEMBERS_CHANGED") || !strings.Contains(b.Body.String(), "differences") || !strings.Contains(b.Body.String(), "author001") || !strings.Contains(b.Body.String(), "author002") {
+		t.Fatalf("competing edits: %d %s and %d %s", a.Code, a.Body, b.Code, b.Body)
+	}
+	var members, audits int
+	if err := db.QueryRow(ctx, `select count(*),(select count(*) from permission_audit_logs where action='creator.team_members.replace') from creator_team_members where status='approved'`).Scan(&members, &audits); err != nil || members != 1 || audits != 1 {
+		t.Fatalf("rows=%d audits=%d err=%v", members, audits, err)
+	}
 }

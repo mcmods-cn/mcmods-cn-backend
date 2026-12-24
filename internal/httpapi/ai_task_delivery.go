@@ -19,7 +19,7 @@ const aiTaskDeliveryFailureProjectionSQL = `(select case when event.status='dead
 	and event.published_at is null and dead.id is not null and dead.replayed_at is null
 	and not exists(select 1 from ai_task_logs log where
 	 (log.task_id=t.id and log.event='task_started') or
-	 (log.event='provider_request_usage' and log.payload->>'taskId'=t.id::text))) else null end
+	 (log.request_task_id=t.id))) else null end
 	from nats_outbox event left join dead_letter_events dead on dead.event_id=event.event_id
 	 and dead.failure_stage='publish'
 	where event.aggregate_type='ai_task' and event.aggregate_id=t.task_uid
@@ -46,7 +46,7 @@ func retryAITaskDeliveryTx(ctx context.Context, tx pgx.Tx, taskUID string, claim
 	}
 	if err := tx.QueryRow(ctx, `select not exists(select 1 from ai_task_logs where
 	 (task_id=$1 and event='task_started') or
-	 (event=$2 and payload->>'taskId'=$1::bigint::text))`, taskID, aiRequestBudgetEvent).Scan(&eligible); err != nil {
+	 (request_task_id=$1))`, taskID).Scan(&eligible); err != nil {
 		return "", err
 	}
 	if !eligible {

@@ -15,7 +15,7 @@ import (
 	"mcmods-cn-backend/internal/security"
 )
 
-const communityPostPageCursorVersion = 1
+const communityPostPageCursorVersion = 2
 
 type communityPostPageRequest struct {
 	Kind, Query, Category, VersionMode, ModID, ResourceID string
@@ -24,7 +24,7 @@ type communityPostPageRequest struct {
 	Direction                                             catalogSortDirection
 	Limit                                                 int
 	ViewerID                                              int64
-	Moderator                                             bool
+	Moderator, ProjectReviewer                            bool
 	Scope                                                 string
 	Cursor                                                *communityPostPageCursor
 }
@@ -43,18 +43,13 @@ type communityPostPageCursor struct {
 }
 
 type communityPostPageRow struct {
-	ID                int64
-	Item              communityPostResponse
-	AuthorInternalID  int64
-	CoverKey          string
-	PublishedAt       time.Time
-	UpdatedAt         time.Time
-	SortName          string
-	Heat, Downloads   string
-	Favorites, Rating string
-	Views, Comments   string
-	Relevance         string
-	RatingCount       int64
+	ID               int64
+	Item             communityPostResponse
+	AuthorInternalID int64
+	CoverKey         string
+	PublishedAt      time.Time
+	UpdatedAt        time.Time
+	SortValue        string
 }
 
 func parseCommunityPostPageRequest(values url.Values, claims security.Claims) (communityPostPageRequest, error) {
@@ -98,7 +93,7 @@ func parseCommunityPostPageRequest(values url.Values, claims security.Claims) (c
 	}
 	sortField, validSort := parseCatalogSort(rawSort)
 	direction, validDirection := parseCatalogSortDirection(values.Get("order"), sortField)
-	if !validSort || !validDirection {
+	if !validSort || !validDirection || sortField == catalogSortRating || sortField == catalogSortFavorites || sortField == catalogSortDownloads {
 		return communityPostPageRequest{}, errors.New("invalid community post sort")
 	}
 	limit, validLimit := parsePageLimit(values.Get("limit"), 24, 100)
@@ -108,10 +103,10 @@ func parseCommunityPostPageRequest(values url.Values, claims security.Claims) (c
 	request := communityPostPageRequest{
 		Kind: kind, Query: query, Category: category, Versions: versions, VersionMode: versionMode,
 		ProjectFilters: projectFilters, Sort: sortField, Direction: direction, Limit: limit,
-		ModID:      strings.ToLower(strings.TrimSpace(values.Get("modId"))),
-		ResourceID: strings.ToLower(strings.TrimSpace(values.Get("resourceId"))),
-		ViewerID:   claims.Subject,
-		Moderator:  claimsAllow(claims, "content.review") || claimsAllow(claims, "admin.*"),
+		ModID:           strings.ToLower(strings.TrimSpace(values.Get("modId"))),
+		ResourceID:      strings.ToLower(strings.TrimSpace(values.Get("resourceId"))),
+		ViewerID:        claims.Subject,
+		ProjectReviewer: claimsAllow(claims, "project.review") || claimsAllow(claims, "admin.*"), Moderator: claimsAllow(claims, "content.review") || claimsAllow(claims, "admin.*"),
 	}
 	request.Scope = communityPostPageScope(request)
 	cursor, err := decodeCommunityPostPageCursor(values.Get("cursor"), request)
@@ -131,10 +126,10 @@ func communityPostPageScope(request communityPostPageRequest) string {
 		Direction                                             catalogSortDirection
 		Limit                                                 int
 		ViewerID                                              int64
-		Moderator                                             bool
+		Moderator, ProjectReviewer                            bool
 	}{communityPostPageCursorVersion, request.Kind, request.Query, request.Category, request.VersionMode,
 		request.ModID, request.ResourceID, request.Versions, request.ProjectFilters, request.Sort,
-		request.Direction, request.Limit, request.ViewerID, request.Moderator})
+		request.Direction, request.Limit, request.ViewerID, request.Moderator, request.ProjectReviewer})
 	digest := sha256.Sum256(payload)
 	return hex.EncodeToString(digest[:16])
 }
@@ -183,7 +178,7 @@ func validCommunityPostPageCursor(cursor communityPostPageCursor) bool {
 }
 
 func communityPostPageSQL(request communityPostPageRequest) (string, []any) {
-	arguments := []any{request.Kind, request.ViewerID, request.Moderator, request.Query, request.ModID,
+	arguments := []any{request.Kind, request.ViewerID, request.ProjectReviewer, request.Query, request.ModID,
 		request.ResourceID, request.Category, request.Versions, request.VersionMode, request.ProjectFilters}
 	predicate, cursorArguments := communityPostCursorPredicateSQL(request.Cursor, 11)
 	arguments = append(arguments, cursorArguments...)
@@ -192,12 +187,10 @@ func communityPostPageSQL(request communityPostPageRequest) (string, []any) {
 		post.minecraft_versions,post.mod_version_min,post.mod_version_max,post.severity,post.has_fix,post.issue_url,
 		coalesce(file.public_id,''),coalesce(file.object_key,''),author.public_id,author.username,post.review_status,
 		post.created_at,post.updated_at,post.author_id,post.resolution_status,coalesce(accepted.public_id,''),post.resolved_at,
-		post.published_at,lower(post.title),post.heat_score::text,post.download_count::text,post.favorite_count::text,
-		post.bayesian_rating::text,post.rating_count,post.view_count::text,post.comment_count::text,
-		` + communityPostRelevanceExpression() + `::text
+		post.published_at,` + communitySortValue(request.Sort) + `
 		from community_post_catalog post join users author on author.id=post.author_id
 		left join oss_files file on file.id=post.cover_file_id and ` + trustedRasterFileSQL + `
-		left join comments accepted on accepted.id=post.accepted_comment_id
+		left join comments accepted on accepted.id=post.accepted_comment_id and accepted.deleted_at is null and accepted.status='published'
 		where post.kind=$1 and ` + communityPostVisibilityPredicateSQL(request) + `
 		and ($4='' or post.search_document @@ websearch_to_tsquery('simple',$4))
 		and ($5='' or exists(select 1 from community_post_project_refs ref join public_routes route
@@ -262,7 +255,9 @@ func communityPostOrderSQL(request communityPostPageRequest) string {
 		return "lower(post.title) " + direction + ",post.id " + direction
 	case catalogSortPublished:
 		return "post.published_at " + direction + "," + stable
-	case catalogSortUpdated, catalogSortCollected:
+	case catalogSortCollected:
+		return "post.created_at " + direction + ",post.id " + direction
+	case catalogSortUpdated:
 		return stable
 	case catalogSortRating:
 		return "post.bayesian_rating " + direction + ",post.rating_count " + direction + "," + stable
@@ -284,7 +279,9 @@ func communityPostCursorPredicateSQL(cursor *communityPostPageCursor, start int)
 		return fmt.Sprintf("and (lower(post.title),post.id) %s ($%d,$%d)", operator, start, start+1), []any{cursor.Name, cursor.ID}
 	case catalogSortPublished:
 		return fmt.Sprintf("and (post.published_at,post.updated_at,post.id) %s ($%d,$%d,$%d)", operator, start, start+1, start+2), []any{cursor.PublishedAt, cursor.UpdatedAt, cursor.ID}
-	case catalogSortUpdated, catalogSortCollected:
+	case catalogSortCollected:
+		return fmt.Sprintf("and (post.created_at,post.id) %s ($%d,$%d)", operator, start, start+1), []any{cursor.UpdatedAt, cursor.ID}
+	case catalogSortUpdated:
 		return fmt.Sprintf("and (post.updated_at,post.id) %s ($%d,$%d)", operator, start, start+1), []any{cursor.UpdatedAt, cursor.ID}
 	case catalogSortRating:
 		return fmt.Sprintf("and (post.bayesian_rating,post.rating_count,post.updated_at,post.id) %s ($%d::numeric,$%d,$%d,$%d)", operator, start, start+1, start+2, start+3), []any{cursor.Metric, cursor.RatingCount, cursor.UpdatedAt, cursor.ID}
@@ -295,25 +292,29 @@ func communityPostCursorPredicateSQL(cursor *communityPostPageCursor, start int)
 
 func communityPostNextCursor(request communityPostPageRequest, row communityPostPageRow) string {
 	cursor := communityPostPageCursor{Version: communityPostPageCursorVersion, Scope: request.Scope,
-		Sort: request.Sort, Direction: request.Direction, ID: row.ID, Name: row.SortName,
-		PublishedAt: row.PublishedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC(), RatingCount: row.RatingCount}
+		Sort: request.Sort, Direction: request.Direction, ID: row.ID, UpdatedAt: row.UpdatedAt.UTC()}
 	switch request.Sort {
-	case catalogSortDownloads:
-		cursor.Metric = row.Downloads
-	case catalogSortFavorites:
-		cursor.Metric = row.Favorites
-	case catalogSortRating:
-		cursor.Metric = row.Rating
-	case catalogSortViews:
-		cursor.Metric = row.Views
-	case catalogSortComments:
-		cursor.Metric = row.Comments
-	case catalogSortRelevance:
-		cursor.Metric = row.Relevance
-	case catalogSortName, catalogSortPublished, catalogSortUpdated, catalogSortCollected:
+	case catalogSortName:
+		cursor.Name = row.SortValue
+	case catalogSortPublished:
+		cursor.PublishedAt = row.PublishedAt.UTC()
+	case catalogSortCollected:
+		cursor.UpdatedAt = row.Item.CreatedAt.UTC()
+	case catalogSortUpdated:
 	default:
-		cursor.Metric = row.Heat
+		cursor.Metric = row.SortValue
 	}
 	payload, _ := json.Marshal(cursor)
 	return base64.RawURLEncoding.EncodeToString(payload)
+}
+
+func communitySortValue(sort catalogSort) string {
+	switch sort {
+	case catalogSortName:
+		return "lower(post.title)"
+	case catalogSortCollected, catalogSortUpdated, catalogSortPublished:
+		return "''::text"
+	default:
+		return "(" + communityPostSortExpression(sort) + ")::text"
+	}
 }

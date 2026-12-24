@@ -16,8 +16,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-
-	"mcmods-cn-backend/internal/security"
 )
 
 const reportReasonVersion = 1
@@ -233,347 +231,6 @@ func validReportReason(target, reason string) bool {
 	return false
 }
 
-type reportSnapshotQueryer interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}
-
-type reportTargetVisibility struct {
-	RouteType  string
-	InternalID int64
-	Path       string
-}
-
-func (s *Server) validateReportTargetVisibility(
-	ctx context.Context,
-	queryer reportSnapshotQueryer,
-	targetType, publicID string,
-	claims security.Claims,
-) (reportTargetVisibility, error) {
-	if targetType == "comment" {
-		var commentTargetType string
-		var commentTargetID int64
-		var targetVersionID *int64
-		err := queryer.QueryRow(ctx, `select target_type,target_id,target_version_id from comments
-			where public_id=$1 and status in ('published','deleted')`, publicID).
-			Scan(&commentTargetType, &commentTargetID, &targetVersionID)
-		if err != nil {
-			return reportTargetVisibility{}, err
-		}
-		if _, err = resolveCommentTargetByInternalWithQueryer(
-			ctx, queryer, commentTargetType, commentTargetID, targetVersionID, claims,
-		); err != nil {
-			return reportTargetVisibility{}, err
-		}
-		return reportTargetVisibility{}, nil
-	}
-	if targetType == "user" {
-		var exists bool
-		if err := queryer.QueryRow(ctx, `select exists(
-			select 1 from users where public_id=$1 and status<>'deleted'
-		)`, publicID).Scan(&exists); err != nil {
-			return reportTargetVisibility{}, err
-		}
-		if !exists {
-			return reportTargetVisibility{}, pgx.ErrNoRows
-		}
-		return reportTargetVisibility{}, nil
-	}
-	target, err := resolveFollowProjectTargetWithQueryer(ctx, queryer, publicID, claims)
-	if err != nil {
-		return reportTargetVisibility{}, err
-	}
-	actualTargetType := normalizeReportRouteType(target.Type)
-	if target.Type == "community_post" {
-		var kind string
-		if err = queryer.QueryRow(ctx, `select kind from community_posts where id=$1 and status='active'`, target.InternalID).Scan(&kind); err != nil {
-			return reportTargetVisibility{}, err
-		}
-		actualTargetType = normalizeReportRouteType("community_" + kind)
-	}
-	if actualTargetType != targetType {
-		return reportTargetVisibility{}, pgx.ErrNoRows
-	}
-	return reportTargetVisibility{RouteType: target.Type, InternalID: target.InternalID, Path: target.URL}, nil
-}
-
-// Each direction reads at most four index entries (plus the excluded anchor).
-// ID ascending breaks timestamp ties on both sides before merging by distance.
-func queryReportCommentNeighbors(ctx context.Context, queryer reportSnapshotQueryer, commentID int64, targetType string, targetID int64, versionID *int64, created time.Time) (pgx.Rows, error) {
-	return queryer.Query(ctx, `with visible as not materialized (
-		select id,created_at from comments where id<>$1 and target_type=$2 and target_id=$3
-		and status in ('published','deleted') and coalesce(target_version_id,0)=coalesce($5::bigint,0)
-		and target_version_id is not distinct from $5
-	), candidates as (
-		(select id,created_at from visible where created_at<$4 order by created_at desc,id limit 4)
-		union all
-		(select id,created_at from visible where created_at>=$4 order by created_at,id limit 4)
-	), nearest as (
-		select id,abs(extract(epoch from (created_at-$4))) distance from candidates order by distance,id limit 4
-	)
-	select nearby.public_id,nearby.body,nearby.status,nearby.floor_number,nearby.created_at,author.public_id,author.username
-	from nearest join comments nearby on nearby.id=nearest.id join users author on author.id=nearby.author_id
-	order by nearest.distance,nearest.id`, commentID, targetType, targetID, created, versionID)
-}
-
-func (s *Server) reportTargetSnapshot(
-	ctx context.Context,
-	queryer reportSnapshotQueryer,
-	targetType, publicID string,
-	claims security.Claims,
-) (map[string]any, reportTargetActor, error) {
-	visibility, err := s.validateReportTargetVisibility(ctx, queryer, targetType, publicID, claims)
-	if err != nil {
-		return nil, reportTargetActor{}, err
-	}
-	if targetType == "comment" {
-		var body, status, authorPublicID, authorName, commentTargetType string
-		var commentID, authorID, commentTargetID int64
-		var targetVersionID, floorNumber *int64
-		var parentPublicID *string
-		var created, updated time.Time
-		err := queryer.QueryRow(ctx, `select comment.id,comment.body,comment.status,author.id,author.public_id,author.username,
-			comment.target_type,comment.target_id,comment.target_version_id,parent.public_id,comment.floor_number,comment.created_at,comment.updated_at
-			from comments comment join users author on author.id=comment.author_id
-			left join comments parent on parent.id=comment.parent_id
-			where comment.public_id=$1 and comment.status in ('published','deleted')`, publicID).
-			Scan(&commentID, &body, &status, &authorID, &authorPublicID, &authorName, &commentTargetType, &commentTargetID,
-				&targetVersionID, &parentPublicID, &floorNumber, &created, &updated)
-		if err != nil {
-			return nil, reportTargetActor{}, err
-		}
-		contextItems := make([]map[string]any, 0, 4)
-		rows, queryErr := queryReportCommentNeighbors(ctx, queryer, commentID, commentTargetType, commentTargetID, targetVersionID, created)
-		if queryErr != nil {
-			return nil, reportTargetActor{}, queryErr
-		}
-		for rows.Next() {
-			var itemID, itemBody, itemStatus, itemAuthorID, itemAuthorName string
-			var itemFloor *int64
-			var itemCreated time.Time
-			if queryErr = rows.Scan(&itemID, &itemBody, &itemStatus, &itemFloor, &itemCreated, &itemAuthorID, &itemAuthorName); queryErr != nil {
-				rows.Close()
-				return nil, reportTargetActor{}, queryErr
-			}
-			contextItems = append(contextItems, map[string]any{"id": itemID, "body": itemBody, "status": itemStatus, "floorNumber": itemFloor,
-				"createdAt": itemCreated, "authorId": itemAuthorID, "authorName": itemAuthorName})
-		}
-		if queryErr = rows.Err(); queryErr != nil {
-			rows.Close()
-			return nil, reportTargetActor{}, queryErr
-		}
-		rows.Close()
-		attachments, queryErr := reportCommentAttachmentSnapshots(ctx, queryer, commentID)
-		if queryErr != nil {
-			return nil, reportTargetActor{}, queryErr
-		}
-		return map[string]any{"targetType": "comment", "id": publicID, "body": body, "status": status, "authorId": authorPublicID,
-			"authorName": authorName, "commentTargetType": commentTargetType, "commentTargetId": commentTargetID,
-			"targetVersionId": targetVersionID, "parentCommentId": parentPublicID, "floorNumber": floorNumber, "createdAt": created,
-			"updatedAt": updated, "context": contextItems, "attachments": attachments}, identifiedReportTargetActor(authorID, reportTargetActorAuthor), nil
-	}
-	if targetType == "user" {
-		var id int64
-		var username, avatar, signature, status string
-		var created, updated time.Time
-		err := queryer.QueryRow(ctx, `select id,username,avatar_url,signature,status,created_at,updated_at from users where public_id=$1 and status<>'deleted'`, publicID).
-			Scan(&id, &username, &avatar, &signature, &status, &created, &updated)
-		return map[string]any{"targetType": "user", "id": publicID, "username": username, "avatarUrl": avatar, "signature": signature, "status": status, "createdAt": created, "updatedAt": updated}, identifiedReportTargetActor(id, reportTargetActorSubject), err
-	}
-	return s.reportPublicContentSnapshot(
-		ctx, queryer, targetType, publicID, visibility.RouteType, visibility.InternalID, visibility.Path,
-	)
-}
-
-func reportCommentAttachmentSnapshots(ctx context.Context, queryer reportSnapshotQueryer, commentID int64) ([]map[string]any, error) {
-	rows, err := queryer.Query(ctx, `select file.public_id,coalesce(nullif(file.source_original_name,''),file.original_name),file.content_type,file.size_bytes,file.sha256,
-		binding.kind,binding.processing_status,file.status,file.scan_status,share.public_code,share.status
-		from comment_attachments binding join oss_files file on file.id=binding.attachment_file_id
-		left join comment_log_bindings log_binding on log_binding.comment_id=binding.comment_id and log_binding.attachment_file_id=binding.attachment_file_id
-		left join log_shares share on share.id=log_binding.log_share_id
-		where binding.comment_id=$1 order by binding.created_at,binding.attachment_file_id`, commentID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]map[string]any, 0)
-	for rows.Next() {
-		var publicID, originalName, contentType, sha256 string
-		var sizeBytes int64
-		var kind, processingStatus, fileStatus, scanStatus string
-		var logShareCode, logShareStatus *string
-		if err = rows.Scan(&publicID, &originalName, &contentType, &sizeBytes, &sha256, &kind, &processingStatus, &fileStatus, &scanStatus, &logShareCode, &logShareStatus); err != nil {
-			return nil, err
-		}
-		items = append(items, map[string]any{
-			"public_id": publicID, "original_name": originalName, "content_type": contentType,
-			"size_bytes": sizeBytes, "sha256": sha256,
-			"kind": kind, "processing_status": processingStatus, "file_status": fileStatus, "scan_status": scanStatus,
-			"log_share_code": logShareCode, "log_share_status": logShareStatus,
-		})
-	}
-	return items, rows.Err()
-}
-
-// reportPublicContentSnapshot captures the mutable public fields reviewers need
-// to assess the report later. It deliberately omits private drafts, credentials,
-// raw security evidence, and other fields that are not part of the public page.
-func (s *Server) reportPublicContentSnapshot(ctx context.Context, queryer reportSnapshotQueryer, targetType, publicID, routeType string, internalID int64, path string) (map[string]any, reportTargetActor, error) {
-	var raw []byte
-	var actorID *int64
-	var actorRole string
-	var err error
-	switch routeType {
-	case "mod":
-		actorRole = reportTargetActorSubmitter
-		err = queryer.QueryRow(ctx, `select jsonb_build_object(
-			'title',mod.primary_name,'secondaryTitle',mod.secondary_name,'summary',mod.summary,'body',mod.body_markdown,
-			'category',mod.primary_category,'license',mod.license,'environment',mod.environment,'status',mod.official_status,
-			'reviewStatus',mod.review_status,'externalLinks',jsonb_build_object('curseforge',mod.curseforge_project_id,'modrinth',mod.modrinth_project_id,'github',mod.github_project_path),
-			'iconUrl',mod.icon_url,'createdAt',mod.created_at,'updatedAt',mod.updated_at,'publishedAt',mod.published_at,
-			'submitter',case when submitter.id is null then null else jsonb_build_object('id',submitter.public_id,'name',submitter.username) end),mod.submitted_by
-			from mods mod left join users submitter on submitter.id=mod.submitted_by where mod.id=$1`, internalID).Scan(&raw, &actorID)
-	case "modpack":
-		actorRole = reportTargetActorSubmitter
-		err = queryer.QueryRow(ctx, `select jsonb_build_object(
-			'title',pack.primary_name,'secondaryTitle',pack.secondary_name,'summary',pack.summary,'body',pack.body_markdown,
-			'category',pack.primary_category,'packType',pack.pack_type,'packagingMethod',pack.packaging_method,
-			'license',pack.license,'environment',pack.environment,'status',pack.official_status,'sourceStatus',pack.source_status,
-			'reviewStatus',pack.review_status,'externalLinks',jsonb_build_object('curseforge',pack.curseforge_project_id,'modrinth',pack.modrinth_project_id),
-			'iconUrl',pack.icon_url,'createdAt',pack.created_at,'updatedAt',pack.updated_at,'publishedAt',pack.published_at,
-			'submitter',case when submitter.id is null then null else jsonb_build_object('id',submitter.public_id,'name',submitter.username) end),pack.submitted_by
-			from modpacks pack left join users submitter on submitter.id=pack.submitted_by where pack.id=$1`, internalID).Scan(&raw, &actorID)
-	case "plugin", "map", "resource_pack", "shader_pack", "datapack", "addon":
-		actorRole = reportTargetActorSubmitter
-		err = queryer.QueryRow(ctx, `select jsonb_build_object(
-			'title',project.primary_name,'summary',project.summary,'body',project.body_markdown,'minecraftVersions',project.minecraft_versions,
-			'loaders',project.loaders,'categories',project.categories,'features',project.features,'license',project.license,
-			'status',project.official_status,'reviewStatus',project.review_status,'iconUrl',project.icon_url,
-			'externalLinks',jsonb_build_object('curseforge',project.curseforge_project_id,'modrinth',project.modrinth_project_id),
-			'createdAt',project.created_at,'updatedAt',project.updated_at,'publishedAt',project.published_at,
-			'submitter',case when submitter.id is null then null else jsonb_build_object('id',submitter.public_id,'name',submitter.username) end),project.submitted_by
-			from simple_projects project left join users submitter on submitter.id=project.submitted_by where project.id=$1 and project.project_type=$2`, internalID, routeType).Scan(&raw, &actorID)
-	case "community_post":
-		actorRole = reportTargetActorAuthor
-		err = queryer.QueryRow(ctx, `select jsonb_build_object(
-			'title',post.title,'body',post.body_markdown,'kind',post.kind,'category',post.category,'sourceLocale',post.source_locale,
-			'minecraftVersions',post.minecraft_versions,'severity',post.severity,'issueUrl',post.issue_url,
-			'status',post.status,'reviewStatus',post.review_status,'createdAt',post.created_at,'updatedAt',post.updated_at,'publishedAt',post.published_at,
-			'author',jsonb_build_object('id',author.public_id,'name',author.username)),post.author_id
-			from community_posts post join users author on author.id=post.author_id where post.id=$1 and post.status='active'`, internalID).Scan(&raw, &actorID)
-	case "minecraft_server":
-		actorRole = reportTargetActorSubmitter
-		err = queryer.QueryRow(ctx, `select jsonb_build_object(
-			'title',server.name,'summary',server.short_description,'body',server.body_markdown,'address',server.address,
-			'minecraftVersions',server.minecraft_versions,'languages',server.languages,'category',server.primary_tag,
-			'dedicatedClient',server.dedicated_client,'whitelist',server.has_whitelist,'onlineMode',server.online_mode,
-			'modded',server.modded,'loader',server.loader,'reviewStatus',server.review_status,
-			'onlineSnapshot',jsonb_build_object('online',server.last_online,'playersOnline',server.last_players_online,'playersMax',server.last_players_max,'motd',server.last_motd,'minecraftVersion',server.last_minecraft_version,'checkedAt',server.last_checked_at),
-			'createdAt',server.created_at,'updatedAt',server.updated_at,'publishedAt',server.published_at,
-			'submitter',jsonb_build_object('id',submitter.public_id,'name',submitter.username)),server.submitted_by
-			from minecraft_servers server join users submitter on submitter.id=server.submitted_by where server.id=$1`, internalID).Scan(&raw, &actorID)
-	case "skin":
-		actorRole = reportTargetActorOwner
-		err = queryer.QueryRow(ctx, `select jsonb_build_object(
-			'title',asset.display_name,'description',asset.description,'kind',asset.kind,'model',asset.model,'tags',asset.tags,
-			'visibility',asset.visibility,'reviewStatus',asset.review_status,'status',asset.status,'createdAt',asset.created_at,'updatedAt',asset.updated_at,
-			'author',jsonb_build_object('id',author.public_id,'name',author.username)),asset.owner_id
-			from skin_assets asset join users author on author.id=asset.owner_id where asset.id=$1 and asset.status='active'`, internalID).Scan(&raw, &actorID)
-	case "blueprint":
-		actorRole = reportTargetActorOwner
-		err = queryer.QueryRow(ctx, `select jsonb_build_object(
-			'title',blueprint.title,'body',blueprint.description_markdown,'sourceFormat',blueprint.source_format,
-			'dimensions',jsonb_build_array(blueprint.size_x,blueprint.size_y,blueprint.size_z),'blockCount',blueprint.block_count,
-			'status',blueprint.status,'reviewStatus',blueprint.review_status,'createdAt',blueprint.created_at,'updatedAt',blueprint.updated_at,
-			'author',jsonb_build_object('id',author.public_id,'name',author.username)),blueprint.owner_id
-			from blueprints blueprint join users author on author.id=blueprint.owner_id where blueprint.id=$1 and blueprint.status<>'deleted'`, internalID).Scan(&raw, &actorID)
-	default:
-		return nil, reportTargetActor{}, pgx.ErrNoRows
-	}
-	if err != nil {
-		return nil, reportTargetActor{}, err
-	}
-	payload := map[string]any{}
-	if err = json.Unmarshal(raw, &payload); err != nil {
-		return nil, reportTargetActor{}, err
-	}
-	payload["targetType"] = targetType
-	payload["id"] = publicID
-	payload["routeEntityType"] = routeType
-	payload["canonicalPath"] = path
-	payload["capturedAt"] = time.Now().UTC()
-	return payload, reportTargetActor{ID: actorID, Role: actorRole}, nil
-}
-
-func normalizeReportRouteType(value string) string {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "shader_pack":
-		return "shader"
-	case "minecraft_server":
-		return "server"
-	case "community_discussion":
-		return "discussion"
-	case "community_bug", "community_issue":
-		return "bug"
-	case "community_news":
-		return "news"
-	case "community_tutorial":
-		return "tutorial"
-	default:
-		return strings.ToLower(strings.TrimSpace(value))
-	}
-}
-
-func reportProjectAccessType(targetType string) (string, bool) {
-	switch targetType {
-	case "mod", "modpack", "plugin", "map", "resource_pack", "datapack", "addon":
-		return targetType, true
-	case "shader":
-		return "shader_pack", true
-	case "server":
-		return "minecraft_server", true
-	default:
-		return "", false
-	}
-}
-
-func reportModerationRecipientIDs(
-	ctx context.Context,
-	queryer reportSnapshotQueryer,
-	targetType, targetPublicID string,
-	actor reportTargetActor,
-) ([]int64, error) {
-	switch actor.Role {
-	case reportTargetActorAuthor, reportTargetActorOwner, reportTargetActorSubject:
-		if actor.ID == nil {
-			return nil, nil
-		}
-		return []int64{*actor.ID}, nil
-	case reportTargetActorSubmitter:
-		projectType, ok := reportProjectAccessType(targetType)
-		if !ok {
-			return nil, errors.New("report submitter role is only valid for catalog projects")
-		}
-		rows, err := queryer.Query(ctx, `select distinct user_id from effective_project_access
-			where project_type=$1 and project_public_id=$2 and access_level='developer' order by user_id`, projectType, targetPublicID)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		recipients := make([]int64, 0)
-		for rows.Next() {
-			var userID int64
-			if err = rows.Scan(&userID); err != nil {
-				return nil, err
-			}
-			recipients = append(recipients, userID)
-		}
-		return recipients, rows.Err()
-	default:
-		return nil, errors.New("report target actor role is invalid")
-	}
-}
-
 func (s *Server) ownReports(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	request, err := parseOwnReportPageRequest(r.URL.Query(), claims.Subject)
@@ -591,7 +248,7 @@ func (s *Server) ownReports(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminReports(w http.ResponseWriter, r *http.Request) {
-	request, err := parseAdminReportPageRequest(r.URL.Query())
+	request, err := parseAdminReportPageRequest(r.URL.Query(), currentClaims(r).Subject)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -614,15 +271,23 @@ func (s *Server) adminReportDetail(w http.ResponseWriter, r *http.Request) {
 	var targetActorRole string
 	var claimedByCurrentUser bool
 	var version int
+	var lockVersion int64
 	var created time.Time
-	err := s.db.QueryRow(r.Context(), `select report.target_type,report.target_public_id,report.reason_code,report.reason_version,report.custom_reason,report.detail,report.status,
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		writeError(w, 500, "读取举报失败")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	snapshotAllowed := claimsAllow(currentClaims(r), "report.snapshot.view")
+	err = tx.QueryRow(r.Context(), `select report.target_type,report.target_public_id,report.reason_code,report.reason_version,report.custom_reason,report.detail,report.status,
 		reporter.public_id,reporter.username,target_actor.public_id,target_actor.username,report.target_actor_role,
-		claimant.public_id,claimant.username,coalesce(report.claimed_by=$2,false),report.created_at,snapshot.payload
+		claimant.public_id,claimant.username,coalesce(report.claimed_by=$2,false),report.created_at,case when $3 then snapshot.payload end,report.lock_version
 		from reports report join users reporter on reporter.id=report.reporter_id left join users target_actor on target_actor.id=report.target_actor_id
 		left join users claimant on claimant.id=report.claimed_by
-		join report_snapshots snapshot on snapshot.report_id=report.id where report.public_id=$1`, id, currentClaims(r).Subject).
+		left join report_snapshots snapshot on $3 and snapshot.report_id=report.id where report.public_id=$1`, id, currentClaims(r).Subject, snapshotAllowed).
 		Scan(&tt, &tid, &reason, &version, &custom, &detail, &status, &reporterID, &reporterName, &targetActorID, &targetActorName, &targetActorRole,
-			&claimedByID, &claimedByName, &claimedByCurrentUser, &created, &raw)
+			&claimedByID, &claimedByName, &claimedByCurrentUser, &created, &raw, &lockVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 404, "举报不存在")
 		return
@@ -640,39 +305,18 @@ func (s *Server) adminReportDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	evidence := []map[string]any{}
-	if claimsAllow(currentClaims(r), "report.evidence.view") {
-		evidence, err = s.querySimpleRows(r, `select evidence.public_id,evidence.original_name,evidence.content_type,evidence.byte_size,evidence.sha256,
-			evidence.scan_status,evidence.status,evidence.created_at,evidence.deleted_at
-			from report_evidence evidence join reports report on report.id=evidence.report_id where report.public_id=$1 order by evidence.id`, id)
-		if err != nil {
-			logGovernanceReadFailure("admin_report_evidence", id, err)
-			writeError(w, http.StatusInternalServerError, "读取举报证据失败")
-			return
-		}
-	}
-	reviews, err := s.querySimpleRows(r, `select review.conclusion,review.note,review.created_at,reviewer.public_id as reviewer_id,reviewer.username as reviewer_name
-		from report_reviews review join reports report on report.id=review.report_id join users reviewer on reviewer.id=review.reviewer_id
-		where report.public_id=$1 order by review.created_at,review.id`, id)
-	if err != nil {
-		logGovernanceReadFailure("admin_report_reviews", id, err)
-		writeError(w, http.StatusInternalServerError, "读取举报审核记录失败")
+	history, err := readReportHistory(r, tx, id)
+	if errors.Is(err, errHistoryCursor) {
+		writeError(w, 400, "invalid history cursor")
 		return
 	}
-	actions, err := s.querySimpleRows(r, `select action.public_id,action.action_type,action.target_type,action.target_public_id,action.reason,action.created_at,
-		actor.public_id as actor_id,actor.username as actor_name from moderation_actions action join reports report on report.id=action.report_id
-		join users actor on actor.id=action.actor_id where report.public_id=$1 order by action.created_at,action.id`, id)
 	if err != nil {
-		logGovernanceReadFailure("admin_report_actions", id, err)
-		writeError(w, http.StatusInternalServerError, "读取举报处置记录失败")
+		logGovernanceReadFailure("admin_report_history", id, err)
+		writeError(w, 500, "读取举报历史失败")
 		return
 	}
-	related, err := s.querySimpleRows(r, `select related.public_id,related.reason_code,related.status,related.created_at,reporter.username as reporter_name
-		from reports current join reports related on related.target_type=current.target_type and related.target_public_id=current.target_public_id and related.id<>current.id
-		join users reporter on reporter.id=related.reporter_id where current.public_id=$1 order by related.created_at desc,related.id desc limit 20`, id)
-	if err != nil {
-		logGovernanceReadFailure("admin_report_related", id, err)
-		writeError(w, http.StatusInternalServerError, "读取关联举报失败")
+	if err = tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "读取举报失败")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"id": id, "targetType": tt, "targetId": tid, "reasonCode": reason, "reasonVersion": version,
@@ -680,7 +324,7 @@ func (s *Server) adminReportDetail(w http.ResponseWriter, r *http.Request) {
 		"targetActorId": targetActorID, "targetActorName": targetActorName, "targetActorRole": targetActorRole, "createdAt": created, "snapshot": result,
 		"claimedById": claimedByID, "claimedByName": claimedByName, "claimedByCurrentUser": claimedByCurrentUser,
 		"canTakeover": claimsAllow(currentClaims(r), "report.action.takeover"),
-		"evidence":    evidence, "reviews": reviews, "actions": actions, "relatedReports": related})
+		"lockVersion": lockVersion, "evidence": history.evidence, "reviews": history.reviews, "actions": history.actions, "relatedReports": history.related, "history": history.timeline, "historyNextCursor": history.next})
 }
 
 func decodeReportSnapshot(raw []byte) (map[string]any, error) {
@@ -701,7 +345,35 @@ func requireGovernancePermissions(w http.ResponseWriter, r *http.Request, tx pgx
 	return true
 }
 
+func writeReportConflict(w http.ResponseWriter, r *http.Request, tx pgx.Tx, intent any, key string) {
+	var status string
+	var name, id *string
+	var version int64
+	var matched bool
+	err := tx.QueryRow(r.Context(), `select r.status,r.lock_version,u.public_id,u.username,
+ exists(select from report_reviews v where v.report_id=r.id and v.reviewer_id=$2 and v.idempotency_key=$3 and v.intent_digest=$4)
+ from reports r left join users u on u.id=r.claimed_by where r.public_id=$1`, r.PathValue("id"), currentClaims(r).Subject, key, reportIntentDigest(intent)).Scan(&status, &version, &id, &name, &matched)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "举报不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, 500, "读取举报版本失败")
+		return
+	}
+	writeAPIError(w, 409, "REPORT_CHANGED", "举报状态或责任人已改变", 0, map[string]any{"status": status, "lockVersion": version, "claimedById": id, "claimedByName": name, "alreadyProcessed": matched})
+}
+
+func reportIntentDigest(v any) string { raw, _ := json.Marshal(v); return proofDigest(string(raw)) }
+
 func (s *Server) claimReport(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		ExpectedVersion int64 `json:"expectedVersion"`
+	}
+	if decodeJSON(r, &request) != nil || request.ExpectedVersion < 1 {
+		writeError(w, 400, "expectedVersion required")
+		return
+	}
 	claims := currentClaims(r)
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -711,9 +383,9 @@ func (s *Server) claimReport(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	var reportID int64
 	err = tx.QueryRow(r.Context(), `update reports set status='in_review',claimed_by=$2,claimed_at=now(),updated_at=now(),lock_version=lock_version+1
-		where public_id=$1 and status='pending' returning id`, r.PathValue("id"), claims.Subject).Scan(&reportID)
+		where public_id=$1 and status='pending' and lock_version=$3 returning id`, r.PathValue("id"), claims.Subject, request.ExpectedVersion).Scan(&reportID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, 409, "举报已被领取或处理")
+		writeReportConflict(w, r, tx, nil, "")
 		return
 	}
 	if err != nil {
@@ -736,15 +408,16 @@ func (s *Server) claimReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "提交举报领取失败")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"status": "in_review"})
+	writeJSON(w, 200, map[string]any{"status": "in_review", "lockVersion": request.ExpectedVersion + 1})
 }
 
 func (s *Server) takeoverReport(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	var request struct {
-		Reason string `json:"reason"`
+		ExpectedVersion int64  `json:"expectedVersion"`
+		Reason          string `json:"reason"`
 	}
-	if decodeJSON(r, &request) != nil {
+	if decodeJSON(r, &request) != nil || request.ExpectedVersion < 1 {
 		writeError(w, http.StatusBadRequest, "接管请求格式不正确")
 		return
 	}
@@ -761,10 +434,10 @@ func (s *Server) takeoverReport(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	var reportID int64
 	var previousAssigneeID *int64
-	err = tx.QueryRow(r.Context(), `select id,claimed_by from reports where public_id=$1 and status='in_review' for update`, r.PathValue("id")).
+	err = tx.QueryRow(r.Context(), `select id,claimed_by from reports where public_id=$1 and status='in_review' and lock_version=$2 for update`, r.PathValue("id"), request.ExpectedVersion).
 		Scan(&reportID, &previousAssigneeID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusConflict, "举报未被领取或已经处理")
+		writeReportConflict(w, r, tx, nil, "")
 		return
 	}
 	if err != nil {
@@ -797,10 +470,11 @@ func (s *Server) takeoverReport(w http.ResponseWriter, r *http.Request) {
 	}
 	s.writeAppLog(context.Background(), "admin_operation", "warn", "report.takeover", r.PathValue("id"), claims.Subject, r, http.StatusOK, 0,
 		map[string]any{"previousAssigneeId": previousAssigneeID, "reason": request.Reason})
-	writeJSON(w, http.StatusOK, map[string]any{"status": "in_review"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "in_review", "lockVersion": request.ExpectedVersion + 1})
 }
 
 type resolveUnifiedReportRequest struct {
+	ExpectedVersion      int64      `json:"expectedVersion"`
 	Conclusion           string     `json:"conclusion"`
 	Note                 string     `json:"note"`
 	DeleteTarget         bool       `json:"deleteTarget"`
@@ -826,12 +500,12 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.Conclusion = strings.TrimSpace(request.Conclusion)
-	if _, err := requestKey(r, request.IdempotencyKey); err != nil {
-		writeError(w, 400, "invalid report idempotency key")
+	key, validKey := requiredRequestKey(w, r, request.IdempotencyKey)
+	if !validKey {
 		return
 	}
-	request.IdempotencyKey = strings.TrimSpace(request.IdempotencyKey)
-	if (request.Conclusion != "valid" && request.Conclusion != "invalid") || request.IdempotencyKey == "" {
+	request.IdempotencyKey = key
+	if request.Conclusion != "valid" && request.Conclusion != "invalid" {
 		writeError(w, 400, "处理结论不正确")
 		return
 	}
@@ -845,6 +519,10 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if request.ExpectedVersion < 1 {
+		writeError(w, 400, "expectedVersion required")
+		return
+	}
 	claims := currentClaims(r)
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -856,7 +534,7 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 	var targetType, targetID string
 	var targetActor reportTargetActor
 	err = tx.QueryRow(r.Context(), `select id,target_type,target_public_id,reporter_id,target_actor_id,target_actor_role from reports
-		where public_id=$1 and status='in_review' and claimed_by=$2 for update`, r.PathValue("id"), claims.Subject).
+		where public_id=$1 and status='in_review' and claimed_by=$2 and lock_version=$3 for update`, r.PathValue("id"), claims.Subject, request.ExpectedVersion).
 		Scan(&reportID, &targetType, &targetID, &reporterID, &targetActor.ID, &targetActor.Role)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 500, "读取举报失败")
@@ -871,7 +549,7 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		if requireGovernancePermissions(w, r, tx, required...) {
-			writeError(w, http.StatusConflict, "举报未由你领取、责任已转交或已经处理")
+			writeReportConflict(w, r, tx, request, key)
 		}
 		return
 	}
@@ -891,38 +569,9 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 		writeGovernanceActionError(w, targetErr)
 		return
 	}
-	var moderationRecipients []int64
-	if request.Conclusion == "valid" && request.DeleteTarget {
-		moderationRecipients, err = reportModerationRecipientIDs(r.Context(), tx, targetType, targetID, targetActor)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "读取内容治理联系人失败")
-			return
-		}
-	}
-	reviewTag, err := tx.Exec(r.Context(), `insert into report_reviews(report_id,reviewer_id,conclusion,note,idempotency_key) values($1,$2,$3,$4,$5) on conflict(report_id,idempotency_key) do nothing`, reportID, claims.Subject, request.Conclusion, strings.TrimSpace(request.Note), request.IdempotencyKey)
-	if err != nil {
-		writeError(w, 500, "保存审核结论失败")
+	moderationRecipients, ok := s.applyReportDecision(w, r, tx, request, reportID, targetType, targetID, targetActor, required)
+	if !ok {
 		return
-	}
-	if reviewTag.RowsAffected() != 1 {
-		writeError(w, http.StatusConflict, "该幂等键已用于此前的审核操作")
-		return
-	}
-	if request.DeleteTarget {
-		if err = s.moderationHideTarget(r.Context(), tx, targetType, targetID); err != nil {
-			writeGovernanceActionError(w, err)
-			return
-		}
-		if !requireGovernancePermissions(w, r, tx, required...) {
-			return
-		}
-		_, err = tx.Exec(r.Context(), `insert into moderation_actions(report_id,action_type,target_type,target_public_id,actor_id,before_summary,after_summary,reason,idempotency_key)
-			select $1,'delete',$2,$3,$4,snapshot.payload,jsonb_build_object('visibility','hidden_by_moderation'),$5,$6
-			from report_snapshots snapshot where snapshot.report_id=$1 on conflict do nothing`, reportID, targetType, targetID, claims.Subject, request.Note, request.IdempotencyKey)
-		if err != nil {
-			writeError(w, 500, "记录删除动作失败")
-			return
-		}
 	}
 	var bannedUserID int64
 	if request.BanUserID != "" {
@@ -937,36 +586,9 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	state := "resolved_invalid"
-	if request.Conclusion == "valid" {
-		state = "resolved_valid"
-	}
-	if _, err = tx.Exec(r.Context(), `update reports set status=$2,resolved_at=now(),updated_at=now(),lock_version=lock_version+1 where id=$1`, reportID, state); err != nil {
-		writeError(w, 500, "保存举报状态失败")
+	state, ok := finishReportDecision(w, r, tx, request, reportID, reporterID, targetType, targetID, moderationRecipients)
+	if !ok {
 		return
-	}
-	if _, err = tx.Exec(r.Context(), `update report_evidence set status='pending_delete',cleanup_after=now()+interval '14 days' where report_id=$1 and status='bound'`, reportID); err != nil {
-		writeError(w, 500, "安排举报附件清理失败")
-		return
-	}
-	reportTemplate := "report_resolved_invalid"
-	if request.Conclusion == "valid" {
-		reportTemplate = "report_resolved_valid"
-	}
-	if err = enqueueTemplatedNotificationTx(r.Context(), tx, "report.resolved", reporterID, 0, reportTemplate, nil,
-		map[string]any{"reportId": r.PathValue("id")}, r.Header.Get("X-Request-ID")); err != nil {
-		writeError(w, http.StatusInternalServerError, "创建举报结果通知失败")
-		return
-	}
-	for _, recipientID := range moderationRecipients {
-		if recipientID == reporterID {
-			continue
-		}
-		if err = enqueueTemplatedNotificationTx(r.Context(), tx, "report.target_action", recipientID, 0, "moderation_action", nil,
-			map[string]any{"targetType": targetType, "targetId": targetID}, r.Header.Get("X-Request-ID")); err != nil {
-			writeError(w, http.StatusInternalServerError, "创建内容处置通知失败")
-			return
-		}
 	}
 	if err = enqueueRequestActivityTx(r, tx); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to persist report activity")
@@ -984,20 +606,26 @@ func (s *Server) resolveUnifiedReport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, 200, map[string]any{"status": state})
+	writeJSON(w, 200, map[string]any{"status": state, "lockVersion": request.ExpectedVersion + 1})
 }
 
 func (s *Server) reopenUnifiedReport(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Reason         string `json:"reason"`
-		IdempotencyKey string `json:"idempotencyKey"`
+		ExpectedVersion int64  `json:"expectedVersion"`
+		Reason          string `json:"reason"`
+		IdempotencyKey  string `json:"idempotencyKey"`
 	}
-	if decodeJSON(r, &request) != nil || strings.TrimSpace(request.Reason) == "" || strings.TrimSpace(request.IdempotencyKey) == "" {
-		writeError(w, http.StatusBadRequest, "重新打开原因和幂等键不能为空")
+	if decodeJSON(r, &request) != nil || strings.TrimSpace(request.Reason) == "" {
+		writeError(w, http.StatusBadRequest, "重新打开原因不能为空")
 		return
 	}
-	if _, err := requestKey(r, request.IdempotencyKey); err != nil {
-		writeError(w, 400, "invalid report idempotency key")
+	key, validKey := requiredRequestKey(w, r, request.IdempotencyKey)
+	if !validKey {
+		return
+	}
+	request.IdempotencyKey = key
+	if request.ExpectedVersion < 1 {
+		writeError(w, 400, "expectedVersion required")
 		return
 	}
 	tx, err := s.db.Begin(r.Context())
@@ -1008,9 +636,9 @@ func (s *Server) reopenUnifiedReport(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	var reportID int64
 	err = tx.QueryRow(r.Context(), `update reports set status='pending',claimed_by=null,claimed_at=null,resolved_at=null,updated_at=now(),lock_version=lock_version+1
-		where public_id=$1 and status in ('resolved_valid','resolved_invalid','cancelled') returning id`, r.PathValue("id")).Scan(&reportID)
+		where public_id=$1 and status in ('resolved_valid','resolved_invalid','cancelled') and lock_version=$2 returning id`, r.PathValue("id"), request.ExpectedVersion).Scan(&reportID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusConflict, "举报尚未完成或已重新打开")
+		writeReportConflict(w, r, tx, request, key)
 		return
 	}
 	var conflict *pgconn.PgError
@@ -1025,8 +653,8 @@ func (s *Server) reopenUnifiedReport(w http.ResponseWriter, r *http.Request) {
 	if !requireGovernancePermissions(w, r, tx, "report.action.reopen") {
 		return
 	}
-	reviewTag, err := tx.Exec(r.Context(), `insert into report_reviews(report_id,reviewer_id,conclusion,note,idempotency_key)
-		values($1,$2,'reopened',$3,$4) on conflict(report_id,idempotency_key) do nothing`, reportID, currentClaims(r).Subject, strings.TrimSpace(request.Reason), strings.TrimSpace(request.IdempotencyKey))
+	reviewTag, err := tx.Exec(r.Context(), `insert into report_reviews(report_id,reviewer_id,conclusion,note,idempotency_key,intent_digest)
+		values($1,$2,'reopened',$3,$4,$5) on conflict(report_id,idempotency_key) do nothing`, reportID, currentClaims(r).Subject, strings.TrimSpace(request.Reason), strings.TrimSpace(request.IdempotencyKey), reportIntentDigest(request))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "记录重新打开操作失败")
 		return
@@ -1038,7 +666,7 @@ func (s *Server) reopenUnifiedReport(w http.ResponseWriter, r *http.Request) {
 	// Only cancel deletion that has not yet been claimed. Evidence already
 	// deleted from OSS remains metadata-only and cannot be reconstructed.
 	if _, err = tx.Exec(r.Context(), `update report_evidence set status='bound',cleanup_after='infinity'
-		where report_id=$1 and status='pending_delete'`, reportID); err != nil {
+		where report_id=$1 and status='pending_delete' and not scan_retired`, reportID); err != nil {
 		writeError(w, http.StatusInternalServerError, "取消附件清理失败")
 		return
 	}
@@ -1051,8 +679,11 @@ func (s *Server) reopenUnifiedReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeAppLog(context.Background(), "admin_operation", "warn", "report.reopen", r.PathValue("id"), currentClaims(r).Subject, r, http.StatusOK, 0, map[string]string{"reason": strings.TrimSpace(request.Reason)})
-	writeJSON(w, http.StatusOK, map[string]string{"status": "pending"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "pending", "lockVersion": request.ExpectedVersion + 1})
 }
+
+var errTargetAlreadyHidden = errors.New("举报目标不存在、已经隐藏或状态已变化")
+var errBanReasonInactive = errors.New("封禁理由已停用或不存在")
 
 const errBanSubjectMissing governanceActionInputError = "封禁用户不存在"
 
@@ -1061,6 +692,14 @@ type governanceActionInputError string
 func (e governanceActionInputError) Error() string { return string(e) }
 
 func writeGovernanceActionError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errTargetAlreadyHidden) {
+		writeAPIError(w, 409, "MODERATION_TARGET_CHANGED", err.Error(), 0, nil)
+		return
+	}
+	if errors.Is(err, errBanReasonInactive) {
+		writeAPIError(w, 409, "BAN_REASON_INACTIVE", err.Error(), 0, nil)
+		return
+	}
 	var invalid governanceActionInputError
 	if errors.As(err, &invalid) {
 		writeError(w, http.StatusBadRequest, invalid.Error())
@@ -1078,7 +717,7 @@ func writeGovernanceActionError(w http.ResponseWriter, err error) {
 func (s *Server) moderationHideTarget(ctx context.Context, tx pgx.Tx, targetType, publicID string) error {
 	switch targetType {
 	case "comment":
-		return expectModerationUpdate(tx.Exec(ctx, `update comments set status='hidden',updated_at=now() where public_id=$1 and status not in ('deleted','spam')`, publicID))
+		return expectModerationUpdate(tx.Exec(ctx, `update comments set status='hidden',updated_at=now() where public_id=$1 and status not in ('deleted','spam','hidden')`, publicID))
 	case "user":
 		return governanceActionInputError("用户主页不能作为内容删除；请使用封禁动作")
 	case "mod":
@@ -1102,7 +741,7 @@ func (s *Server) moderationHideTarget(ctx context.Context, tx pgx.Tx, targetType
 		var postID int64
 		err := tx.QueryRow(ctx, `update community_posts set status='deleted',updated_at=now() where public_id=$1 and kind=$2 and status='active' returning id`, publicID, kind).Scan(&postID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return governanceActionInputError("举报目标不存在、已经隐藏或状态已变化")
+			return errTargetAlreadyHidden
 		}
 		if err != nil {
 			return err
@@ -1115,7 +754,7 @@ func (s *Server) moderationHideTarget(ctx context.Context, tx pgx.Tx, targetType
 		if err := tx.QueryRow(ctx, `select id,blob_hash from skin_assets
 			where public_id=$1 and status='active' for update`, publicID).Scan(&assetID, &blobHash); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return governanceActionInputError("举报目标不存在、已经隐藏或状态已变化")
+				return errTargetAlreadyHidden
 			}
 			return err
 		}
@@ -1133,73 +772,9 @@ func expectModerationUpdate(tag pgconn.CommandTag, err error) error {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return governanceActionInputError("举报目标不存在、已经隐藏或状态已变化")
+		return errTargetAlreadyHidden
 	}
 	return nil
-}
-
-func validateTemporaryBanEnd(endsAt *time.Time, now time.Time) error {
-	if endsAt != nil && endsAt.Before(now.Add(minimumTemporaryBanDuration)) {
-		return governanceActionInputError("临时封禁结束时间必须至少晚于当前时间 1 分钟")
-	}
-	return nil
-}
-
-type banSubject struct {
-	id               int64
-	username, avatar string
-}
-
-func lockBanSubjectTx(ctx context.Context, tx pgx.Tx, publicID string, actorID int64) (banSubject, error) {
-	// Release and expiration lock the active sanction before changing account
-	// roles. A concurrent replacement must wait in the same order.
-	var target banSubject
-	if _, err := tx.Exec(ctx, `select ban.id from ban_records ban join users subject on subject.id=ban.user_id
-		where subject.public_id=$1 and ban.status='active' for update of ban`, publicID); err != nil {
-		return target, err
-	}
-	// Two moderators can act on one another. Lock both accounts in ID order.
-	err := tx.QueryRow(ctx, `with locked as materialized (
-		select id,public_id,username,avatar_url,status from users
-		where public_id=$1 or id=$2 order by id for no key update
-	) select id,username,avatar_url from locked where public_id=$1 and status<>'deleted'`, publicID, actorID).
-		Scan(&target.id, &target.username, &target.avatar)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return target, errBanSubjectMissing
-	}
-	return target, err
-}
-
-func createBanTx(ctx context.Context, tx pgx.Tx, target banSubject, moderatorID, reportID int64, reasonCode, customReason, publicMarkdown, internalNote string, endsAt *time.Time) (int64, string, error) {
-	if err := validateTemporaryBanEnd(endsAt, time.Now()); err != nil {
-		return 0, "", err
-	}
-	reasonCode = strings.TrimSpace(reasonCode)
-	customReason = strings.TrimSpace(customReason)
-	if reasonCode == "" || (reasonCode == "other" && customReason == "") {
-		return 0, "", governanceActionInputError("封禁理由不能为空")
-	}
-	var banID int64
-	var banPublicID string
-	err := tx.QueryRow(ctx, `insert into ban_records(user_id,moderator_id,report_id,reason_code,custom_reason,public_record_markdown,internal_note,username_snapshot,avatar_snapshot,ends_at) values($1,$2,nullif($3,0),$4,$5,$6,$7,$8,$9,$10) returning id,public_id`, target.id, moderatorID, reportID, reasonCode, customReason, publicMarkdown, internalNote, target.username, target.avatar, endsAt).Scan(&banID, &banPublicID)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && ((pgErr.Code == "23505" && pgErr.ConstraintName == "uq_ban_records_active_user") ||
-			(pgErr.Code == "23503" && pgErr.ConstraintName == "ban_records_reason_code_fkey")) {
-			return 0, "", governanceActionInputError("用户已有生效封禁或理由无效")
-		}
-		return 0, "", err
-	}
-	tag, err := tx.Exec(ctx, `insert into user_role_bindings(user_id,role_id,source,source_key,expires_at)
-		select $1,id,$2,$3,$4 from roles where code='banned'`,
-		target.id, authorizationSourceGovernanceBan, strconv.FormatInt(banID, 10), endsAt)
-	if err == nil && tag.RowsAffected() != 1 {
-		err = errors.New("封禁权限组不存在")
-	}
-	if err == nil {
-		_, err = tx.Exec(ctx, `update users set auth_version=auth_version+1,updated_at=now() where id=$1`, target.id)
-	}
-	return target.id, banPublicID, err
 }
 
 type createBanRequest struct {
@@ -1291,7 +866,12 @@ func (s *Server) adminBans(w http.ResponseWriter, r *http.Request) {
 			s.refreshPermissionVersion(r.Context(), bannedUserID)) {
 			return
 		}
-		writeJSON(w, 201, map[string]bool{"created": true})
+		// createBanTx already validated the duration against the database clock.
+		status := "permanent"
+		if req.EndsAt != nil {
+			status = "temporary"
+		}
+		writeJSON(w, 201, map[string]any{"created": true, "publicId": banPublicID, "status": status, "endsAt": req.EndsAt, "url": "/site-affairs/blackroom/" + banPublicID})
 		return
 	}
 	request, err := parseAdminBlackroomPageRequest(r.URL.Query())
@@ -1299,7 +879,7 @@ func (s *Server) adminBans(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	page, err := s.queryAdminBlackroomPage(r.Context(), request, time.Now())
+	page, err := s.queryAdminBlackroomPage(r.Context(), request)
 	if err != nil {
 		logGovernanceReadFailure("blackroom", request.Scope, err)
 		writeError(w, http.StatusInternalServerError, "读取小黑屋失败")
@@ -1314,7 +894,7 @@ func (s *Server) publicBlackroom(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	page, err := s.queryPublicBlackroomPage(r.Context(), request, time.Now())
+	page, err := s.queryPublicBlackroomPage(r.Context(), request)
 	if err != nil {
 		logGovernanceReadFailure("blackroom", request.Scope, err)
 		writeError(w, http.StatusInternalServerError, "读取小黑屋失败")
@@ -1325,9 +905,9 @@ func (s *Server) publicBlackroom(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) blackroomDetail(w http.ResponseWriter, r *http.Request) {
 	var uid, name, avatar, reason, custom, status, record string
-	var starts time.Time
+	var starts, asOf time.Time
 	var ends, revoked *time.Time
-	e := s.db.QueryRow(r.Context(), `select u.public_id,ban.username_snapshot,ban.avatar_snapshot,ban.reason_code,ban.custom_reason,ban.status,ban.public_record_markdown,ban.starts_at,ban.ends_at,ban.revoked_at from ban_records ban join users u on u.id=ban.user_id where ban.public_id=$1`, r.PathValue("id")).Scan(&uid, &name, &avatar, &reason, &custom, &status, &record, &starts, &ends, &revoked)
+	e := s.db.QueryRow(r.Context(), `select u.public_id,ban.username_snapshot,ban.avatar_snapshot,ban.reason_code,ban.custom_reason,ban.status,ban.public_record_markdown,ban.starts_at,ban.ends_at,ban.revoked_at,statement_timestamp() from ban_records ban join users u on u.id=ban.user_id where ban.public_id=$1`, r.PathValue("id")).Scan(&uid, &name, &avatar, &reason, &custom, &status, &record, &starts, &ends, &revoked, &asOf)
 	if errors.Is(e, pgx.ErrNoRows) {
 		writeError(w, 404, "封禁记录不存在")
 		return
@@ -1342,7 +922,7 @@ func (s *Server) blackroomDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	writeJSON(w, 200, map[string]any{"id": r.PathValue("id"), "userId": uid, "username": name, "avatarUrl": avatar, "reasonCode": reason, "customReason": custom, "status": publicBanStatus(status, ends, revoked, time.Now()), "publicRecordMarkdown": record, "startsAt": starts, "endsAt": ends, "revokedAt": revoked})
+	writeJSON(w, 200, map[string]any{"id": r.PathValue("id"), "userId": uid, "username": name, "avatarUrl": avatar, "reasonCode": reason, "customReason": custom, "status": publicBanStatus(status, ends, revoked, asOf), "publicRecordMarkdown": record, "startsAt": starts, "endsAt": ends, "revokedAt": revoked})
 }
 
 func publicBanStatus(status string, endsAt, revokedAt *time.Time, now time.Time) string {
@@ -1369,9 +949,7 @@ func (s *Server) revokeBan(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	var banID, userID int64
-	e = tx.QueryRow(r.Context(), `update ban_records set status='revoked',revoked_at=now(),revoked_by=$2,revoke_reason=$3
-		where public_id=$1 and status='active' returning id,user_id`,
-		r.PathValue("id"), currentClaims(r).Subject, req.Reason).Scan(&banID, &userID)
+	e = tx.QueryRow(r.Context(), `select id,user_id from ban_records where public_id=$1 and status='active' for update`, r.PathValue("id")).Scan(&banID, &userID)
 	if errors.Is(e, pgx.ErrNoRows) {
 		writeError(w, 409, "封禁已结束")
 		return
@@ -1381,6 +959,25 @@ func (s *Server) revokeBan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !requireGovernancePermissions(w, r, tx, "ban.revoke") {
+		return
+	}
+	tag, e := tx.Exec(r.Context(), expireAccountBansSQL, userID)
+	if e != nil {
+		writeError(w, 500, "结转封禁失败")
+		return
+	}
+	if tag.RowsAffected() > 0 {
+		if e = tx.Commit(r.Context()); e != nil {
+			writeError(w, 500, "结转封禁失败")
+			return
+		}
+		if s.requireSecurityVersionRefresh(w, r, "expire_ban", userID, s.refreshPermissionVersion(r.Context(), userID)) {
+			writeAPIError(w, 409, "BAN_EXPIRED", "封禁已到期", 0, nil)
+		}
+		return
+	}
+	if _, e = tx.Exec(r.Context(), `update ban_records set status='revoked',revoked_at=clock_timestamp(),revoked_by=$2,revoke_reason=$3 where id=$1`, banID, currentClaims(r).Subject, req.Reason); e != nil {
+		writeError(w, 500, "解除封禁失败")
 		return
 	}
 	_, e = tx.Exec(r.Context(), `delete from user_role_bindings
@@ -1403,4 +1000,79 @@ func (s *Server) revokeBan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]string{"status": "released"})
+}
+
+func (s *Server) applyReportDecision(w http.ResponseWriter, r *http.Request, tx pgx.Tx, request resolveUnifiedReportRequest, reportID int64, targetType, targetID string, targetActor reportTargetActor, required []string) ([]int64, bool) {
+	var moderationRecipients []int64
+	var err error
+	claims := currentClaims(r)
+	if request.Conclusion == "valid" && request.DeleteTarget {
+		moderationRecipients, err = reportModerationRecipientIDs(r.Context(), tx, targetType, targetID, targetActor)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "读取内容治理联系人失败")
+			return nil, false
+		}
+	}
+	reviewTag, err := tx.Exec(r.Context(), `insert into report_reviews(report_id,reviewer_id,conclusion,note,idempotency_key,intent_digest) values($1,$2,$3,$4,$5,$6) on conflict(report_id,idempotency_key) do nothing`, reportID, claims.Subject, request.Conclusion, strings.TrimSpace(request.Note), request.IdempotencyKey, reportIntentDigest(request))
+	if err != nil {
+		writeError(w, 500, "保存审核结论失败")
+		return nil, false
+	}
+	if reviewTag.RowsAffected() != 1 {
+		writeError(w, http.StatusConflict, "该幂等键已用于此前的审核操作")
+		return nil, false
+	}
+	if request.DeleteTarget {
+		if err = s.moderationHideTarget(r.Context(), tx, targetType, targetID); err != nil {
+			writeGovernanceActionError(w, err)
+			return nil, false
+		}
+		if !requireGovernancePermissions(w, r, tx, required...) {
+			return nil, false
+		}
+		actionTag, err := tx.Exec(r.Context(), `insert into moderation_actions(report_id,action_type,target_type,target_public_id,actor_id,before_summary,after_summary,reason,idempotency_key)
+			select $1,'delete',$2,$3,$4,snapshot.payload,jsonb_build_object('visibility','hidden_by_moderation'),$5,$6
+			from report_snapshots snapshot where snapshot.report_id=$1 on conflict(report_id,action_type,idempotency_key) do nothing`, reportID, targetType, targetID, claims.Subject, request.Note, request.IdempotencyKey)
+		if err != nil || actionTag.RowsAffected() != 1 {
+			writeError(w, 500, "记录删除动作失败")
+			return nil, false
+		}
+	}
+	return moderationRecipients, true
+}
+
+func finishReportDecision(w http.ResponseWriter, r *http.Request, tx pgx.Tx, request resolveUnifiedReportRequest, reportID, reporterID int64, targetType, targetID string, moderationRecipients []int64) (string, bool) {
+	var err error
+	state := "resolved_invalid"
+	if request.Conclusion == "valid" {
+		state = "resolved_valid"
+	}
+	if _, err = tx.Exec(r.Context(), `update reports set status=$2,resolved_at=now(),updated_at=now(),lock_version=lock_version+1 where id=$1`, reportID, state); err != nil {
+		writeError(w, 500, "保存举报状态失败")
+		return "", false
+	}
+	if _, err = tx.Exec(r.Context(), `update report_evidence set status='pending_delete',cleanup_after=now()+interval '14 days' where report_id=$1 and status='bound'`, reportID); err != nil {
+		writeError(w, 500, "安排举报附件清理失败")
+		return "", false
+	}
+	reportTemplate := "report_resolved_invalid"
+	if request.Conclusion == "valid" {
+		reportTemplate = "report_resolved_valid"
+	}
+	if err = enqueueTemplatedNotificationTx(r.Context(), tx, "report.resolved", reporterID, 0, reportTemplate, nil,
+		map[string]any{"reportId": r.PathValue("id")}, r.Header.Get("X-Request-ID")); err != nil {
+		writeError(w, http.StatusInternalServerError, "创建举报结果通知失败")
+		return "", false
+	}
+	for _, recipientID := range moderationRecipients {
+		if recipientID == reporterID {
+			continue
+		}
+		if err = enqueueTemplatedNotificationTx(r.Context(), tx, "report.target_action", recipientID, 0, "moderation_action", nil,
+			map[string]any{"targetType": targetType, "targetId": targetID}, r.Header.Get("X-Request-ID")); err != nil {
+			writeError(w, http.StatusInternalServerError, "创建内容处置通知失败")
+			return "", false
+		}
+	}
+	return state, true
 }

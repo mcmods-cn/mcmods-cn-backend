@@ -2,7 +2,13 @@ package httpapi
 
 import (
 	"context"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"log"
+	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/querycache"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"mcmods-cn-backend/internal/lifecycle"
@@ -61,12 +67,15 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 	// next category's time. All deadlines still inherit shutdown cancellation.
 	for _, prune := range []func(context.Context){
 		worker.expireBans,
+		worker.publishExpiredBanVersions,
 		worker.pruneBlueprintUploads,
 		worker.pruneReportEvidence,
 		worker.pruneStickerUploads,
 		worker.pruneSiteLogoUploads,
 		worker.pruneSkinTextureBlobs,
 		worker.pruneCatalogImportArtifacts,
+		worker.upgradeLogShares,
+		worker.reconcileSeedBudget,
 	} {
 		if !lifecycle.CanClaim(ctx) {
 			return
@@ -78,13 +87,27 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 	// Claim only unlocked rows. A renewal or deletion may already be in progress
 	// while the preceding row version still looks expired.
 	for _, statement := range []string{
-		`update log_shares set status='expired' where id in (
+		`delete from ai_task_logs where id in (select id from ai_task_logs where request_state='settled' and created_at<now()-interval '90 days'
+ order by created_at,id for update skip locked limit $1)`,
+		`delete from ai_quota_periods where ctid in (select ctid from ai_quota_periods where starts_at<now()-interval '120 days'
+ order by starts_at for update skip locked limit $1)`,
+		`delete from nats_instances where instance_id in (
+         select instance_id from nats_instances where heartbeat_at<now()-interval '1 day'
+         order by heartbeat_at,instance_id for update skip locked limit $1
+        )`,
+		`update log_shares set title='',original_name='',redaction_counts='{}',skipped_entries='[]' where id in (
+ select id from log_shares where status in ('expired','deleted','source_deleted','failed')
+ and (title<>'' or original_name<>'' or redaction_counts<>'{}' or skipped_entries<>'[]') order by coalesce(deleted_at,expires_at),id for update skip locked limit $1)`,
+		`delete from log_shares where id in (select s.id from log_shares s where status in ('expired','deleted','source_deleted','failed') and coalesce(deleted_at,expires_at)<now()-interval '30 days'
+ and not exists(select from comment_log_bindings b where b.log_share_id=s.id) and not exists(select from log_share_entries e where e.log_share_id=s.id)
+ order by coalesce(deleted_at,expires_at),s.id for update skip locked limit $1)`,
+		`update log_shares set status='expired',title='',original_name=''  where id in (
 			select id from log_shares where expires_at<=now() and status in ('processing','ready')
 			order by expires_at,id for update skip locked limit $1
 		)`,
 		`delete from log_share_entries where id in (
 			select entry.id from log_share_entries entry join log_shares share on share.id=entry.log_share_id
-			where share.status in ('expired','deleted','source_deleted') order by entry.id for update of entry skip locked limit $1
+			where share.status in ('expired','deleted','source_deleted','failed') order by entry.id for update of entry skip locked limit $1
 		)`,
 		`delete from user_drafts where id in (
 			select id from user_drafts where expires_at<=now() order by expires_at,id for update skip locked limit $1
@@ -130,53 +153,56 @@ func (worker *MaintenanceWorker) pruneCatalogImportArtifacts(ctx context.Context
 // pruneSkinTextureBlobs calibrates missed request-time cleanup without scanning
 // the skin history. idx_skin_texture_blobs_unreferenced keeps each batch on the
 // transactionally maintained active_reference_count=0 projection.
+var textureCleaned, textureCleanupFailures, banPublishFailures atomic.Uint64
+
 func (worker *MaintenanceWorker) pruneSkinTextureBlobs(ctx context.Context) {
-	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
-		tx, err := worker.server.db.Begin(ctx)
-		if err != nil {
-			log.Printf("begin unreferenced skin texture cleanup: %v", err)
-			return
-		}
-		rows, err := tx.Query(ctx, `select blob.hash
-			from skin_texture_blobs blob
-			join oss_files file on file.id=blob.oss_file_id and file.status='active'
-			where blob.active_reference_count=0
-			order by blob.created_at,blob.hash limit $1`, maintenanceBatchSize)
-		if err != nil {
-			tx.Rollback(ctx)
-			log.Printf("claim unreferenced skin texture cleanup: %v", err)
-			return
-		}
-		hashes := make([]string, 0, maintenanceBatchSize)
-		for rows.Next() {
-			var hash string
-			if err = rows.Scan(&hash); err != nil {
-				break
-			}
-			hashes = append(hashes, hash)
-		}
-		rows.Close()
-		if err == nil {
-			err = rows.Err()
-		}
-		for _, hash := range hashes {
+	// Serialize only the scanner, never asset writes. Each hash gets a fresh
+	// transaction with the normal lifecycle lock before the blob row lock.
+	err := database.WithAdvisoryLock(ctx, worker.server.db, "skin-texture-gc", false, func(conn *pgxpool.Conn) error {
+		const size = 32
+		for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
+			rows, err := conn.Query(ctx, `select blob.hash from skin_texture_blobs blob join oss_files file on file.id=blob.oss_file_id and file.status='active'
+ where blob.active_reference_count=0 and blob.cleanup_after<=now()
+ order by blob.cleanup_after,blob.created_at,blob.hash limit $1`, size)
 			if err != nil {
+				return err
+			}
+			hashes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return err
+			}
+			for _, hash := range hashes {
+				if !lifecycle.CanClaim(ctx) {
+					return ctx.Err()
+				}
+				err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+					if _, e := tx.Exec(ctx, `set local lock_timeout='250ms';set local statement_timeout='2s'`); e != nil {
+						return e
+					}
+					return worker.server.tombstoneUnreferencedMinecraftTextureBlobTx(ctx, tx, hash, "unreferenced_minecraft_texture_blob")
+				})
+				if err == nil {
+					textureCleaned.Add(1)
+					continue
+				}
+				textureCleanupFailures.Add(1)
+				log.Printf("texture cleanup %s: %v", hash, err)
+				// Never block the scanner connection on a row being reused.
+				_, e := conn.Exec(ctx, `update skin_texture_blobs set cleanup_attempts=cleanup_attempts+1,
+ cleanup_after=now()+make_interval(mins=>1<<least(cleanup_attempts,10))
+ where hash in (select hash from skin_texture_blobs where hash=$1 and active_reference_count=0 for update skip locked)`, hash)
+				if e != nil {
+					log.Printf("defer texture cleanup %s: %v", hash, e)
+				}
+			}
+			if len(hashes) < size {
 				break
 			}
-			err = worker.server.tombstoneUnreferencedMinecraftTextureBlobTx(ctx, tx, hash, "unreferenced_minecraft_texture_blob")
 		}
-		if err != nil {
-			tx.Rollback(ctx)
-			log.Printf("queue unreferenced skin texture cleanup: %v", err)
-			return
-		}
-		if err = tx.Commit(ctx); err != nil {
-			log.Printf("commit unreferenced skin texture cleanup: %v", err)
-			return
-		}
-		if len(hashes) < maintenanceBatchSize {
-			return
-		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("skin cleanup: %v", err)
 	}
 }
 
@@ -189,6 +215,7 @@ func (worker *MaintenanceWorker) pruneBlueprintUploads(ctx context.Context) {
 		}
 		rows, err := tx.Query(ctx, `select id from blueprints
 			where status='uploading' and upload_expires_at is not null and upload_expires_at<=now()
+            and not exists(select from oss_multipart_sessions m where m.object_key=blueprints.original_object_key and (m.status='completing' or m.merge_uncertain))
 			order by upload_expires_at,id for update skip locked limit $1`, maintenanceBatchSize)
 		if err != nil {
 			tx.Rollback(ctx)
@@ -279,42 +306,66 @@ func (worker *MaintenanceWorker) pruneStickerUploads(ctx context.Context) {
 
 func (worker *MaintenanceWorker) expireBans(ctx context.Context) {
 	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
-		rows, err := worker.server.db.Query(ctx, `with candidates as (
-			select id from ban_records where status='active' and ends_at is not null and ends_at<=now()
-			order by ends_at,id for update skip locked limit $1
-		), expired as (
-			update ban_records ban set status='expired'
-			from candidates where ban.id=candidates.id returning ban.id,ban.user_id
-		) delete from user_role_bindings binding using expired
-			where binding.user_id=expired.user_id and binding.source='governance_ban'
-			  and binding.source_key=expired.id::text
-			returning expired.user_id`, maintenanceBatchSize)
+		tag, err := worker.server.db.Exec(ctx, `with candidates as (
+ select id from ban_records where status='active' and ends_at is not null and ends_at<=now()
+ order by ends_at,id for update skip locked limit $1`+expireBanRowsSQL, maintenanceBatchSize)
 		if err != nil {
-			log.Printf("background ban expiration cleanup failed: %v", err)
+			log.Printf("expire bans: %v", err)
 			return
 		}
-		userIDs := make([]int64, 0, maintenanceBatchSize)
-		for rows.Next() {
-			var userID int64
-			if err = rows.Scan(&userID); err != nil {
-				break
-			}
-			userIDs = append(userIDs, userID)
-		}
-		rows.Close()
-		if err == nil {
-			err = rows.Err()
-		}
-		if err != nil {
-			log.Printf("read expired ban users: %v", err)
+		if tag.RowsAffected() < maintenanceBatchSize {
 			return
 		}
-		for _, userID := range userIDs {
-			if err := worker.server.refreshPermissionVersion(ctx, userID); err != nil {
-				log.Printf("publish expired ban permission version user_id=%d: %v", userID, err)
-			}
+	}
+}
+func (worker *MaintenanceWorker) publishExpiredBanVersions(ctx context.Context) {
+	type publication struct{ ID, Version, Generation int64 }
+	for batch := 0; batch < maintenanceMaxBatches && lifecycle.CanClaim(ctx); batch++ {
+		rows, err := worker.server.db.Query(ctx, `with due as (
+ select user_id from expired_ban_publications where available_at<=now() order by available_at,user_id for update skip locked limit $1
+ ) update expired_ban_publications p set attempts=attempts+1,available_at=now()+make_interval(secs=>30*(1<<least(attempts,7)))
+ from due join users u on u.id=due.user_id where p.user_id=due.user_id returning p.user_id,u.permission_version,p.generation`, maintenanceBatchSize)
+		if err != nil {
+			log.Printf("load expired ban versions: %v", err)
+			return
 		}
-		if len(userIDs) < maintenanceBatchSize {
+		work, err := pgx.CollectRows(rows, pgx.RowToStructByPos[publication])
+		if err != nil {
+			log.Printf("decode expired bans: %v", err)
+			return
+		}
+		if len(work) == 0 {
+			return
+		}
+		results := make(chan publication, len(work))
+		var wg sync.WaitGroup
+		for slot := range min(8, len(work)) {
+			wg.Go(func() {
+				for i := slot; i < len(work) && ctx.Err() == nil; i += 8 {
+					v := work[i]
+					if err := worker.server.refreshSharedVersionPointer(ctx, querycache.UserPermissionVersionKey(v.ID), func() (int64, error) { return v.Version, nil }); err != nil {
+						banPublishFailures.Add(1)
+						worker.server.securityVersionRefreshFailures.Add(1)
+						log.Printf("publish expired ban permission version user=%d: %v", v.ID, err)
+						continue
+					}
+					results <- v
+				}
+			})
+		}
+		wg.Wait()
+		close(results)
+		var ids, generations []int64
+		for v := range results {
+			ids = append(ids, v.ID)
+			generations = append(generations, v.Generation)
+		}
+		if _, err = worker.server.db.Exec(ctx, `delete from expired_ban_publications p using unnest($1::bigint[],$2::bigint[]) sent(id,generation)
+ where p.user_id=sent.id and p.generation=sent.generation`, ids, generations); err != nil {
+			log.Printf("finish expired ban publications: %v", err)
+			return
+		}
+		if len(work) < maintenanceBatchSize {
 			return
 		}
 	}

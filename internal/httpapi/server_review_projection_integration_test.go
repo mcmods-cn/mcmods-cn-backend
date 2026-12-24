@@ -42,7 +42,7 @@ func TestServerReviewSummaryUsesOneQueryAndLoadsLargeDetailOnDemandIntegration(t
 			short_description text not null,body_markdown text not null,minecraft_versions text[] not null,
 			dedicated_client boolean not null,languages text[] not null,primary_tag text not null,
 			has_whitelist boolean not null,online_mode boolean not null,modded boolean not null,
-			loader text not null,proof_text text not null,review_status text not null,review_note text not null,
+			profile_version bigint not null default 1,loader text not null,proof_text text not null,review_status text not null,review_note text not null,
 			submitted_by bigint not null,created_at timestamptz not null,reviewed_at timestamptz
 		);
 		create index idx_minecraft_servers_review_page on minecraft_servers(review_status,created_at,id);

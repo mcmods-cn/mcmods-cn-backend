@@ -39,6 +39,7 @@ type blueprintPageCursor struct {
 }
 
 type blueprintPageRow struct {
+	CoverVersion                                 string
 	InternalID                                   int64
 	PublicID, Title, Description, Format, Status string
 	UploaderPublicID, Username, Avatar, SortName string

@@ -10,7 +10,8 @@ func validActivityTestConfig() Config {
 	return Config{
 		Env: "development", ReplicaCount: 1, FrontendOrigin: "http://localhost:3000",
 		JWTSecret: "development", SettingsEncryptionKey: "01234567890123456789012345678901", JWTTTL: time.Hour,
-		DB: DBConfig{MinConns: 1, MaxConns: 12},
+		AntiAbuse: AntiAbuseConfig{ChallengeTTL: time.Minute, DNSLookupTimeout: time.Second, DNSCacheTTL: time.Hour},
+		DB:        DBConfig{MinConns: 1, MaxConns: 12},
 		Activity: ActivityConfig{
 			BatchSize: 256, QueueCapacity: 4096, FlushInterval: time.Second,
 			RetryMinDelay: 250 * time.Millisecond, RetryMaxDelay: 30 * time.Second,
@@ -63,5 +64,18 @@ func TestProductionRejectsDevelopmentAntiAbuseSecrets(t *testing.T) {
 	err := cfg.Validate()
 	if err == nil || !strings.Contains(err.Error(), "ANTI_ABUSE_HMAC_SECRET must be changed") || !strings.Contains(err.Error(), "ANTI_ABUSE_IP_HASH_SECRET must be changed") {
 		t.Fatalf("expected production secret validation errors, got %v", err)
+	}
+}
+
+func TestAntiAbuseDurationBounds(t *testing.T) {
+	for _, key := range []string{"ANTI_ABUSE_CHALLENGE_TTL_MINUTES", "ANTI_ABUSE_DNS_TIMEOUT_MS", "ANTI_ABUSE_DNS_CACHE_HOURS"} {
+		for _, bad := range []string{"0", "-1", "abc", "999999999999999999", ""} {
+			t.Run(key+bad, func(t *testing.T) {
+				t.Setenv(key, bad)
+				if err := Load().Validate(); err == nil || !strings.Contains(err.Error(), key) {
+					t.Fatalf("%s=%q accepted: %v", key, bad, err)
+				}
+			})
+		}
 	}
 }

@@ -1,8 +1,13 @@
 package activity
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"errors"
+	"log/slog"
+	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -52,7 +57,26 @@ func enqueueDurable(ctx context.Context, query interface {
 	return err
 }
 
+func retryDeadlock(ctx context.Context, op func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := op()
+		var pg *pgconn.PgError
+		if attempt >= 2 || !errors.As(err, &pg) || pg.Code != "40P01" {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(5+rand.IntN(20)<<attempt) * time.Millisecond):
+		}
+	}
+}
+
 func (store *postgresStore) WriteBestEffort(ctx context.Context, events []Event) error {
+	return retryDeadlock(ctx, func() error { return store.writeOnce(ctx, slices.Clone(events)) })
+}
+
+func (store *postgresStore) writeOnce(ctx context.Context, events []Event) error {
 	if len(events) == 0 {
 		return nil
 	}
@@ -61,10 +85,7 @@ func (store *postgresStore) WriteBestEffort(ctx context.Context, events []Event)
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err = writeSiteActivityBatch(ctx, tx, events); err != nil {
-		return err
-	}
-	if err = store.processDurableProjections(ctx, tx, events); err != nil {
+	if err = store.projectBatch(ctx, tx, events); err != nil {
 		return err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -77,6 +98,16 @@ func (store *postgresStore) WriteBestEffort(ctx context.Context, events []Event)
 }
 
 func (store *postgresStore) DrainDurable(ctx context.Context, limit int) (int, error) {
+	var n int
+	err := retryDeadlock(ctx, func() error {
+		var err error
+		n, err = store.drainOnce(ctx, limit)
+		return err
+	})
+	return n, err
+}
+
+func (store *postgresStore) drainOnce(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		return 0, nil
 	}
@@ -126,38 +157,87 @@ func (store *postgresStore) DrainDurable(ctx context.Context, limit int) (int, e
 		}
 		return 0, nil
 	}
-	err = writeSiteActivityBatch(ctx, tx, events)
-	if err == nil {
-		err = store.processDurableProjections(ctx, tx, events)
+	var committed []Event
+	var failures []error
+	var isolated []int64
+	// Keep the claim locks through rollback of each failed projection. Only
+	// item-level errors split. Infrastructure and task configuration retry as a unit.
+	var project func([]int64, []Event) error
+	project = func(keys []int64, batch []Event) error {
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		batch = slices.Clone(batch)
+		err = store.projectBatch(ctx, sp, batch)
+		if err == nil {
+			_, err = sp.Exec(ctx, `delete from activity_event_outbox where id=any($1::bigint[])`, keys)
+		}
+		if err == nil {
+			if err = sp.Commit(ctx); err != nil {
+				return err
+			}
+			committed = append(committed, batch...)
+			return nil
+		}
+		if rollbackErr := sp.Rollback(ctx); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
+		var pg *pgconn.PgError
+		dataFailure := errors.Is(err, ErrInvalidEvent)
+		detail := diagnostic.Text(diagnostic.Safe(err.Error()), 1000)
+		if errors.As(err, &pg) {
+			if pg.Code == "40P01" || pg.Code == "40001" {
+				return err
+			}
+			dataFailure = pg.Code == "23514" || pg.Code == "23503" || pg.Code == "22003" || pg.Code == "22001"
+			detail = "projection sqlstate=" + pg.Code
+		}
+		if dataFailure && len(keys) > 1 {
+			mid := len(keys) / 2
+			if err := project(keys[:mid], batch[:mid]); err != nil {
+				return err
+			}
+			return project(keys[mid:], batch[mid:])
+		}
+		failures = append(failures, err)
+		// Reject a malformed source row immediately. A downstream check (for
+		// example, a reward constraint) can recover after a deployment or
+		// restart. Retry just that item before requiring audited recovery.
+		const mark = `update activity_event_outbox set attempts=attempts+1,last_error=$2,
+			available_at=case when $3 or ($4 and attempts>=4 and last_error=$2)
+				then 'infinity'::timestamptz
+				else clock_timestamp()+make_interval(secs=>power(2.0,least(attempts,8)::double precision)) end
+			where id=any($1::bigint[])`
+		var markErr error
+		if dataFailure {
+			permanent := errors.Is(err, ErrInvalidEvent) || pg != nil && pg.TableName == "user_activity_events"
+			var quarantined bool
+			markErr = tx.QueryRow(ctx, mark+` returning available_at='infinity'`, keys, detail, permanent, true).Scan(&quarantined)
+			if quarantined {
+				isolated = append(isolated, keys[0])
+			}
+		} else {
+			_, markErr = tx.Exec(ctx, mark, keys, detail, false, false)
+		}
+		if markErr != nil {
+			return errors.Join(err, markErr)
+		}
+		return nil
 	}
-	if err == nil {
-		_, err = tx.Exec(ctx, `delete from activity_event_outbox where id=any($1::bigint[])`, ids)
-	}
-	if err == nil {
-		err = tx.Commit(ctx)
-	}
-	if err != nil {
-		_ = tx.Rollback(context.Background())
-		store.markDurableFailure(ids, err)
+	if err = project(ids, events); err != nil {
 		return 0, err
 	}
-	if store.processor != nil {
-		store.processor.ActivityBatchCommitted(ctx, events)
+	if err = tx.Commit(ctx); err != nil {
+		return 0, err
 	}
-	return len(events), nil
-}
-
-func (store *postgresStore) markDurableFailure(ids []int64, cause error) {
-	if len(ids) == 0 || cause == nil {
-		return
+	if store.processor != nil && len(committed) > 0 {
+		store.processor.ActivityBatchCommitted(ctx, committed)
 	}
-	message := diagnostic.Text(cause.Error(), 1000)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = store.db.Exec(ctx, `update activity_event_outbox
-		set attempts=attempts+1,last_error=$2,
-			available_at=now()+make_interval(secs=>least(300.0,power(2.0,least(attempts,8)::double precision)))
-		where id=any($1::bigint[])`, ids, message)
+	for _, id := range isolated {
+		slog.Error("activity intent quarantined", "intent_id", id)
+	}
+	return len(committed), errors.Join(failures...)
 }
 
 func (store *postgresStore) DurableBacklog(ctx context.Context) (int64, *time.Time, error) {
@@ -184,10 +264,16 @@ func (store *postgresStore) PoolSnapshot() PoolSnapshot {
 }
 
 func writeSiteActivityBatch(ctx context.Context, tx pgx.Tx, events []Event) error {
+	return (&postgresStore{}).projectBatch(ctx, tx, events)
+}
+func (store *postgresStore) projectBatch(ctx context.Context, tx pgx.Tx, events []Event) error {
 	if err := resolveObjectRouteIDs(ctx, tx, events); err != nil {
 		return err
 	}
 	if err := copyActivityEvents(ctx, tx, events); err != nil {
+		return err
+	}
+	if err := store.processDurableProjections(ctx, tx, events); err != nil {
 		return err
 	}
 	eventTimes := make([]time.Time, 0, len(events))
@@ -222,6 +308,10 @@ type activityCopier interface {
 }
 
 func copyActivityEvents(ctx context.Context, target activityCopier, events []Event) error {
+	events = slices.Clone(events)
+	slices.SortStableFunc(events, func(a, b Event) int {
+		return cmp.Or(cmp.Compare(a.UserID, b.UserID), a.OccurredAt.UTC().Truncate(24*time.Hour).Compare(b.OccurredAt.UTC().Truncate(24*time.Hour)))
+	})
 	rows := make([][]any, 0, len(events))
 	for _, event := range events {
 		rows = append(rows, []any{

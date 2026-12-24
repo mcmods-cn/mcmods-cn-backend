@@ -77,19 +77,20 @@ func (s *Server) adminGlobalResourceBindings(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to count global resource bindings")
 		return
 	}
+	primary, secondary := s.requestContentLocales(r)
 	rows, err := s.db.Query(r.Context(), `select mod.project_code,mod.slug,mod.primary_name,
 		version.public_id,version.label,version.minecraft_versions,detail.status,
-		detail.created_at,detail.updated_at,coalesce(detail_localization.name,'')
+		detail.created_at,detail.updated_at,coalesce(detail_localization.name,''),coalesce(detail_localization.locale,'')
 		from mod_resource_version_details detail
 		join mod_content_versions version on version.id=detail.version_id
 		join mods mod on mod.id=version.mod_id
-		left join lateral (select localization.name from mod_resource_version_detail_localizations localization
+		left join lateral (select localization.name,localization.locale from mod_resource_version_detail_localizations localization
 			where localization.resource_id=detail.resource_id and localization.version_id=detail.version_id
-			order by case localization.locale when 'zh-CN' then 0 when 'en-US' then 1 else 2 end limit 1) detail_localization on true
+			and btrim(localization.name)<>'' order by case localization.locale when $6 then 0 when $7 then 1 when detail.default_locale then 2 when 'en-US' then 3 else 4 end,localization.locale limit 1) detail_localization on true
 		where detail.resource_id=$1 and ($2='' or detail.status=$2)
 		  and ($3='' or mod.primary_name ilike '%'||$3||'%' or mod.project_code ilike '%'||$3||'%'
 		    or version.label ilike '%'||$3||'%')
-		order by detail.updated_at desc,version.id desc limit $4 offset $5`, resourceID, status, query, limit, offset)
+		order by detail.updated_at desc,version.id desc limit $4 offset $5`, resourceID, status, query, limit, offset, primary, secondary)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read global resource bindings")
 		return
@@ -97,16 +98,16 @@ func (s *Server) adminGlobalResourceBindings(w http.ResponseWriter, r *http.Requ
 	defer rows.Close()
 	items := make([]map[string]any, 0, limit)
 	for rows.Next() {
-		var projectID, projectSlug, projectName, versionID, versionLabel, bindingStatus, resourceName string
+		var projectID, projectSlug, projectName, versionID, versionLabel, bindingStatus, resourceName, resourceLocale string
 		var versions []string
 		var createdAt, updatedAt any
 		if err = rows.Scan(&projectID, &projectSlug, &projectName, &versionID, &versionLabel, &versions,
-			&bindingStatus, &createdAt, &updatedAt, &resourceName); err != nil {
+			&bindingStatus, &createdAt, &updatedAt, &resourceName, &resourceLocale); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to decode global resource binding")
 			return
 		}
 		items = append(items, map[string]any{
-			"resourceName": resourceName, "projectId": projectID, "projectSiteId": projectSlug,
+			"resourceName": resourceName, "resourceNameLocale": resourceLocale, "projectId": projectID, "projectSiteId": projectSlug,
 			"projectName": projectName, "projectType": "mod", "versionId": versionID,
 			"versionLabel": versionLabel, "minecraftVersions": versions, "status": bindingStatus,
 			"createdAt": createdAt, "updatedAt": updatedAt,

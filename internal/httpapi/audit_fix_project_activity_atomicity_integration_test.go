@@ -56,7 +56,7 @@ func TestAuditFixCMP003FourCommunityKindsCreateEditActivityIsAtomic(t *testing.T
 	for _, kind := range []string{"tutorial", "issue", "news", "discussion"} {
 		t.Run(kind, func(t *testing.T) {
 			snapshot := f.snapshot(kind, "Atomic "+kind)
-			request := communityPostMutationRequest{communityPostSnapshot: snapshot}
+			request := communityPostMutationRequest{IdempotencyKey: newExportID(), communityPostSnapshot: snapshot}
 			auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 			before := f.facts(t)
 			raw := f.require(t, f.editor, http.MethodPost, "/api/v1/community/posts", request, 500)

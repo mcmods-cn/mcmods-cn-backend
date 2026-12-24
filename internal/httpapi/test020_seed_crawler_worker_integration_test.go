@@ -152,7 +152,11 @@ func TestTEST020SeedCrawlerWorkerRetriesDegradesHonorsConcurrencyAndOwnsLeasesIn
 		Scan(&candidates, &draftsPersisted, &importsPersisted, &projectsPersisted); err != nil {
 		t.Fatal(err)
 	}
-	if candidates != 2 || draftsPersisted != 0 || importsPersisted != 0 || projectsPersisted != 0 {
+	var previewCount int
+	if err = pool.QueryRow(ctx, `select jsonb_array_length(preview) from seed_crawler_runs where dry_run and status='completed'`).Scan(&previewCount); err != nil || previewCount != 2 {
+		t.Fatalf("preview %d: %v", previewCount, err)
+	}
+	if candidates != 0 || draftsPersisted != 0 || importsPersisted != 0 || projectsPersisted != 0 {
 		t.Fatalf("dry-run facts candidates=%d drafts=%d imports=%d projects=%d", candidates, draftsPersisted, importsPersisted, projectsPersisted)
 	}
 
@@ -171,7 +175,7 @@ func TestTEST020SeedCrawlerWorkerRetriesDegradesHonorsConcurrencyAndOwnsLeasesIn
 		Scan(&status, &providerSucceeded, &providerFailed, &attempts, &lastError); err != nil {
 		t.Fatal(err)
 	}
-	if status != "completed" || providerSucceeded != 1 || providerFailed != 1 || attempts != 1 || lastError != "" {
+	if status != "completed" || providerSucceeded != 1 || providerFailed != 1 || attempts != 1 || !strings.Contains(lastError, "partial") {
 		t.Fatalf("partial state=%q provider=%d/%d failed=%d error=%q", status, providerSucceeded, providerFailed, attempts, lastError)
 	}
 

@@ -14,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"mcmods-cn-backend/internal/security"
 )
@@ -74,6 +73,7 @@ type communityPostSnapshot struct {
 }
 
 type communityPostMutationRequest struct {
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
 	communityPostSnapshot
 	BaseRevisionID *string `json:"baseRevisionId,omitempty"`
 }
@@ -102,35 +102,36 @@ type communityPostBounty struct {
 }
 
 type communityPostResponse struct {
-	ID                  string                   `json:"id"`
-	Kind                string                   `json:"kind"`
-	Category            string                   `json:"category"`
-	Title               string                   `json:"title"`
-	SourceLocale        string                   `json:"sourceLocale"`
-	BodyMarkdown        string                   `json:"bodyMarkdown,omitempty"`
-	Summary             string                   `json:"summary,omitempty"`
-	MinecraftVersions   []string                 `json:"minecraftVersions"`
-	ModVersionMin       string                   `json:"modVersionMin,omitempty"`
-	ModVersionMax       string                   `json:"modVersionMax,omitempty"`
-	Severity            string                   `json:"severity,omitempty"`
-	HasFix              bool                     `json:"hasFix,omitempty"`
-	IssueURL            string                   `json:"issueUrl,omitempty"`
-	CoverURL            string                   `json:"coverUrl,omitempty"`
-	CoverFileID         string                   `json:"coverFileId,omitempty"`
-	ResolutionStatus    string                   `json:"resolutionStatus,omitempty"`
-	AcceptedCommentID   string                   `json:"acceptedCommentId,omitempty"`
-	ResolvedAt          *time.Time               `json:"resolvedAt,omitempty"`
-	Bounty              *communityPostBounty     `json:"bounty,omitempty"`
-	AuthorID            string                   `json:"authorId"`
-	AuthorName          string                   `json:"authorName"`
-	ReviewStatus        string                   `json:"reviewStatus"`
-	PublishedRevisionID string                   `json:"publishedRevisionId,omitempty"`
-	Projects            []communityPostReference `json:"projects"`
-	Resources           []communityPostReference `json:"resources"`
-	CreatedAt           time.Time                `json:"createdAt"`
-	UpdatedAt           time.Time                `json:"updatedAt"`
-	CanEdit             bool                     `json:"canEdit"`
-	CanResolve          bool                     `json:"canResolve"`
+	ID                        string                   `json:"id"`
+	Kind                      string                   `json:"kind"`
+	Category                  string                   `json:"category"`
+	Title                     string                   `json:"title"`
+	SourceLocale              string                   `json:"sourceLocale"`
+	BodyMarkdown              string                   `json:"bodyMarkdown,omitempty"`
+	Summary                   string                   `json:"summary,omitempty"`
+	MinecraftVersions         []string                 `json:"minecraftVersions"`
+	ModVersionMin             string                   `json:"modVersionMin,omitempty"`
+	ModVersionMax             string                   `json:"modVersionMax,omitempty"`
+	Severity                  string                   `json:"severity,omitempty"`
+	HasFix                    bool                     `json:"hasFix,omitempty"`
+	IssueURL                  string                   `json:"issueUrl,omitempty"`
+	CoverURL                  string                   `json:"coverUrl,omitempty"`
+	CoverFileID               string                   `json:"coverFileId,omitempty"`
+	ResolutionStatus          string                   `json:"resolutionStatus,omitempty"`
+	AcceptedAnswerUnavailable bool                     `json:"acceptedAnswerUnavailable,omitempty"`
+	AcceptedCommentID         string                   `json:"acceptedCommentId,omitempty"`
+	ResolvedAt                *time.Time               `json:"resolvedAt,omitempty"`
+	Bounty                    *communityPostBounty     `json:"bounty,omitempty"`
+	AuthorID                  string                   `json:"authorId"`
+	AuthorName                string                   `json:"authorName"`
+	ReviewStatus              string                   `json:"reviewStatus"`
+	PublishedRevisionID       string                   `json:"publishedRevisionId,omitempty"`
+	Projects                  []communityPostReference `json:"projects"`
+	Resources                 []communityPostReference `json:"resources"`
+	CreatedAt                 time.Time                `json:"createdAt"`
+	UpdatedAt                 time.Time                `json:"updatedAt"`
+	CanEdit                   bool                     `json:"canEdit"`
+	CanResolve                bool                     `json:"canResolve"`
 }
 
 type communityPostPageResponse struct {
@@ -153,7 +154,13 @@ func (s *Server) communityPosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query, arguments := communityPostPageSQL(page)
-	rows, err := s.db.Query(r.Context(), query, arguments...)
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		writeError(w, 500, "failed to load community posts")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	rows, err := tx.Query(r.Context(), query, arguments...)
 	if err != nil {
 		logCommunityPostDataFailure("directory_query", page.Kind, err)
 		writeError(w, http.StatusInternalServerError, "failed to load community posts")
@@ -169,12 +176,12 @@ func (s *Server) communityPosts(w http.ResponseWriter, r *http.Request) {
 			&row.Item.CoverFileID, &row.CoverKey, &row.Item.AuthorID, &row.Item.AuthorName,
 			&row.Item.ReviewStatus, &row.Item.CreatedAt, &row.Item.UpdatedAt, &row.AuthorInternalID,
 			&row.Item.ResolutionStatus, &row.Item.AcceptedCommentID, &row.Item.ResolvedAt,
-			&row.PublishedAt, &row.SortName, &row.Heat, &row.Downloads, &row.Favorites, &row.Rating,
-			&row.RatingCount, &row.Views, &row.Comments, &row.Relevance); err != nil {
+			&row.PublishedAt, &row.SortValue); err != nil {
 			logCommunityPostDataFailure("directory_scan", page.Kind, err)
 			writeError(w, http.StatusInternalServerError, "failed to decode community post")
 			return
 		}
+		row.Item.AcceptedAnswerUnavailable = row.Item.ResolutionStatus == "answered" && row.Item.AcceptedCommentID == ""
 		row.UpdatedAt = row.Item.UpdatedAt
 		pageRows = append(pageRows, row)
 	}
@@ -190,36 +197,34 @@ func (s *Server) communityPosts(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]communityPostResponse, 0, len(pageRows))
 	internalIDs := make([]int64, 0, len(pageRows))
-	ossCfg := s.ossConfigFromSettings(r.Context())
 	for index := range pageRows {
 		row := &pageRows[index]
-		if row.CoverKey != "" {
-			access, accessErr := s.resolveOSSObjectAccessWithConfig(r.Context(), ossCfg, row.CoverKey, ossObjectAccessOptions{})
-			if accessErr != nil {
-				writeError(w, http.StatusBadGateway, "failed to generate community post cover URL")
-				return
-			}
-			row.Item.CoverURL = access.URL
-		}
+
 		row.Item.CanEdit = canEditCommunityPost(claims, row.AuthorInternalID)
 		row.Item.CanResolve = row.Item.Kind == "discussion" && row.Item.ResolutionStatus == "open" &&
 			row.Item.ReviewStatus == "approved" && page.ViewerID == row.AuthorInternalID
 		items = append(items, row.Item)
 		internalIDs = append(internalIDs, row.ID)
 	}
-	bounties, err := s.loadCommunityPostBounties(r.Context(), internalIDs)
+	bounties, err := readPostBounties(r.Context(), tx, internalIDs)
 	if err != nil {
 		logCommunityPostDataFailure("directory_bounties", page.Kind, err)
 		writeError(w, http.StatusInternalServerError, "failed to load community post bounties")
 		return
 	}
-	projects, resources, err := s.communityPostReferencesBatch(r.Context(), internalIDs, claims)
+	projects, resources, err := readPostReferences(r.Context(), tx, internalIDs, claims)
 	if err != nil {
 		logCommunityPostDataFailure("directory_references", page.Kind, err)
 		writeError(w, http.StatusInternalServerError, "failed to load community post references")
 		return
 	}
+	if err = tx.Commit(r.Context()); err != nil {
+		writeError(w, 500, "failed to load community posts")
+		return
+	}
+	signCover := s.pageImageSigner(r.Context(), s.ossConfigFromSettings(r.Context()))
 	for index, internalID := range internalIDs {
+		items[index].CoverURL = signCover(pageRows[index].CoverKey)
 		items[index].Bounty = bounties[internalID]
 		items[index].Projects = projects[internalID]
 		items[index].Resources = resources[internalID]
@@ -269,28 +274,22 @@ func (s *Server) createCommunityPost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "community post permission is required")
 		return
 	}
-	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to start community post creation")
+	key, ok := requiredRequestKey(w, r, request.IdempotencyKey)
+	if !ok {
 		return
 	}
+	op := requestReceipt{claims.Subject, "community.create", key}
+	tx := s.beginReceipt(w, r, op, snapshot, http.StatusCreated, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if tx == nil {
+		return
+	}
+	var err error
 	defer tx.Rollback(r.Context())
 	if err = s.resolveCommunityPostSnapshot(r.Context(), tx, claims, 0, &snapshot); err != nil {
 		writeCommunityPostSnapshotError(w, err)
 		return
 	}
-	reviewConfig := loadReviewConfig(r.Context(), tx)
-	reviewRequired := communityPostReviewRequired(reviewConfig, snapshot.Kind, false)
-	if claimsAllow(claims, "community.no-review") || claimsAllow(claims, "admin.*") {
-		reviewRequired = false
-	}
-	if antiAbuseModerationRequired(r) {
-		reviewRequired = true
-	}
-	status := "approved"
-	if reviewRequired {
-		status = "pending"
-	}
+	status := communitySubmissionStatus(r, tx, claims, snapshot.Kind, false)
 	var internalID int64
 	var publicID string
 	err = tx.QueryRow(r.Context(), `insert into community_posts(kind,category,author_id,title,source_locale,body_markdown,minecraft_versions,
@@ -344,11 +343,16 @@ func (s *Server) createCommunityPost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to persist project activity")
 		return
 	}
+	reply := map[string]any{"id": publicID, "reviewStatus": status, "revisionId": created.RevisionPublicID, "changeRequestId": created.ChangeRequestPublicID}
+	if err = op.complete(r.Context(), tx, reply); err != nil {
+		writeReceiptFailure(w, err)
+		return
+	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to commit community post")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": publicID, "reviewStatus": status, "revisionId": created.RevisionPublicID, "changeRequestId": created.ChangeRequestPublicID})
+	writeJSON(w, http.StatusCreated, reply)
 }
 
 func canEditCommunityPost(claims security.Claims, authorID int64) bool {
@@ -421,43 +425,13 @@ func (s *Server) updateCommunityPost(w http.ResponseWriter, r *http.Request, pub
 		return
 	}
 	defer tx.Rollback(r.Context())
-	baseRevision, err := lockCommunityPostRevisionBaseTx(r.Context(), tx, postID, publicID, request.BaseRevisionID)
-	var conflict *communityPostEditConflictError
-	if errors.As(err, &conflict) {
-		writeAPIError(w, http.StatusConflict, "COMMUNITY_POST_EDIT_CONFLICT", conflict.Error(), 0, conflict.Current)
-		return
-	}
-	if err != nil {
-		var serialization *pgconn.PgError
-		if errors.As(err, &serialization) && serialization.Code == "40001" {
-			// The repeatable-read snapshot may predate a waiter ahead of us.
-			// Release the aborted transaction before reading its new baseline;
-			// do not retry a mutation or consume an additional pooled connection.
-			if rollbackErr := tx.Rollback(r.Context()); rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-				logCommunityPostDataFailure("update_conflict_rollback", publicID, rollbackErr)
-				writeError(w, http.StatusInternalServerError, "failed to release community post conflict")
-				return
-			}
-			var currentPublicID string
-			if readErr := s.db.QueryRow(r.Context(), `select coalesce(revision.public_id,'') from community_posts post
-				left join content_revisions revision on revision.id=post.published_revision_id
-				where post.id=$1 and post.public_id=$2 and post.status='active'`, postID, publicID).Scan(&currentPublicID); readErr != nil {
-				logCommunityPostDataFailure("update_conflict_baseline", publicID, readErr)
-				writeError(w, http.StatusInternalServerError, "failed to load community post conflict")
-				return
-			}
-			current := communityPostEditConflict{CurrentRevisionID: currentPublicID}
-			writeAPIError(w, http.StatusConflict, "COMMUNITY_POST_EDIT_CONFLICT", "community post changed after the editor baseline", 0, current)
-			return
-		}
-		logCommunityPostDataFailure("update_base", publicID, err)
-		writeError(w, http.StatusInternalServerError, "failed to validate community post revision")
+	baseRevision, ok := s.communityEditBaseline(w, r, tx, postID, publicID, request.BaseRevisionID)
+	if !ok {
 		return
 	}
 	claims, err = resolveCommunityPostEditorTx(r.Context(), tx, claims)
 	if err != nil {
-		var serialization *pgconn.PgError
-		if errors.As(err, &serialization) && serialization.Code == "40001" {
+		if serializationFailure(err) {
 			writeAPIError(w, http.StatusConflict, "COMMUNITY_POST_AUTHORITY_CHANGED", "permissions or review settings changed; retry the edit", 0, nil)
 		} else {
 			writeCurrentWriteActorFailure(w, err)
@@ -483,20 +457,11 @@ func (s *Server) updateCommunityPost(w http.ResponseWriter, r *http.Request, pub
 		}
 		return
 	}
-	reviewConfig := loadReviewConfig(r.Context(), tx)
-	// Until a first revision is published, a resubmission still belongs to the
-	// create policy; an exempt edit policy must not bypass a rejected creation.
-	reviewRequired := communityPostReviewRequired(reviewConfig, kind, baseRevision != nil)
-	if claimsAllow(claims, "community.no-review") || claimsAllow(claims, "admin.*") {
-		reviewRequired = false
-	}
-	if antiAbuseModerationRequired(r) {
-		reviewRequired = true
-	}
-	status := "approved"
-	if reviewRequired {
-		status = "pending"
-	}
+	status := communitySubmissionStatus(r, tx, claims, kind, baseRevision != nil)
+	s.submitCommunityEdit(w, r, tx, claims, snapshot, postID, publicID, baseRevision, status)
+}
+func (s *Server) submitCommunityEdit(w http.ResponseWriter, r *http.Request, tx pgx.Tx, claims security.Claims, snapshot communityPostSnapshot, postID int64, publicID string, baseRevision *int64, status string) {
+	kind := snapshot.Kind
 	raw, _ := json.Marshal(snapshot)
 	created, err := createContentRevisionTx(r.Context(), tx, createContentRevisionParams{EntityType: "community_post", EntityID: postID,
 		AggregateType: communityPostAggregate, AggregateKey: publicID, BaseRevision: baseRevision, Snapshot: raw,
@@ -518,7 +483,7 @@ func (s *Server) updateCommunityPost(w http.ResponseWriter, r *http.Request, pub
 	} else {
 		_, err = tx.Exec(r.Context(), `update community_posts set
 			review_status=case when published_revision_id is null then 'pending' else 'approved' end,
-			updated_at=now() where id=$1`, postID)
+			updated_at=case when published_revision_id is null then now() else updated_at end where id=$1`, postID)
 	}
 	if err != nil {
 		logCommunityPostDataFailure("update_apply", publicID, err)
@@ -657,7 +622,7 @@ func normalizeCommunityPostSnapshot(snapshot *communityPostSnapshot) error {
 	}
 	snapshot.Title = strings.TrimSpace(snapshot.Title)
 	snapshot.BodyMarkdown = strings.TrimSpace(snapshot.BodyMarkdown)
-	if snapshot.Kind == "" || !communityPostCategoryAllowed(snapshot.Kind, snapshot.Category) || snapshot.Title == "" || len([]rune(snapshot.Title)) > 160 || len(snapshot.BodyMarkdown) > 1<<20 {
+	if snapshot.Kind == "" || !communityPostCategoryAllowed(snapshot.Kind, snapshot.Category) || snapshot.Title == "" || snapshot.BodyMarkdown == "" || len([]rune(snapshot.Title)) > 160 || len(snapshot.BodyMarkdown) > 1<<20 {
 		return errors.New("invalid community post")
 	}
 	if sourceLocale := strings.TrimSpace(snapshot.SourceLocale); sourceLocale != "" {
@@ -679,9 +644,9 @@ func normalizeCommunityPostSnapshot(snapshot *communityPostSnapshot) error {
 	if err := normalizeCommunityPostReferences(snapshot); err != nil {
 		return err
 	}
-	if snapshot.IssueURL != "" {
+	if snapshot.Kind == "issue" && snapshot.IssueURL != "" {
 		parsed, err := url.ParseRequestURI(snapshot.IssueURL)
-		if err != nil || parsed.Scheme != "https" && parsed.Scheme != "http" {
+		if err != nil || parsed.Hostname() == "" || !parsed.IsAbs() || parsed.Scheme != "https" && parsed.Scheme != "http" {
 			return errors.New("issue URL is invalid")
 		}
 	}
@@ -731,21 +696,57 @@ func communityPostReviewRequired(config reviewConfig, kind string, edit bool) bo
 }
 
 func detectCommunityPostLocale(value string) string {
-	for _, char := range value {
+	var prose strings.Builder
+	fence := ""
+	for line := range strings.SplitSeq(value, "\n") {
+		line = strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(line, fence) {
+				fence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fence = line[:3]
+			continue
+		}
+		for i, part := range strings.Split(line, "`") {
+			if i%2 == 0 {
+				prose.WriteString(part)
+				prose.WriteByte(' ')
+			}
+		}
+	}
+	value = prose.String()
+	var total, han, kana, ru, traditional int
+	for _, c := range value {
+		if !unicode.IsLetter(c) {
+			continue
+		}
+		total++
 		switch {
-		case unicode.Is(unicode.Hiragana, char) || unicode.Is(unicode.Katakana, char):
-			return "ja-JP"
-		case unicode.Is(unicode.Cyrillic, char):
-			return "ru-RU"
+		case unicode.Is(unicode.Hiragana, c) || unicode.Is(unicode.Katakana, c):
+			kana++
+		case unicode.Is(unicode.Cyrillic, c):
+			ru++
+		case unicode.Is(unicode.Han, c):
+			han++
+			if strings.ContainsRune("體臺灣萬與為這個來時會學國書門後發點麼說讓種還區", c) {
+				traditional++
+			}
 		}
 	}
-	if strings.ContainsAny(value, "體臺灣萬與為這個來時會學國書門後發點麼說讓種還區") {
-		return "zh-TW"
+	if kana >= 3 && kana*5 >= total {
+		return "ja-JP"
 	}
-	for _, char := range value {
-		if unicode.Is(unicode.Han, char) {
-			return "zh-CN"
+	if ru >= 3 && ru*2 > total {
+		return "ru-RU"
+	}
+	if han >= 2 && han*3 >= total {
+		if traditional >= 2 {
+			return "zh-TW"
 		}
+		return "zh-CN"
 	}
 	words := strings.FieldsFunc(strings.ToLower(value), func(char rune) bool {
 		return !unicode.IsLetter(char)
@@ -832,10 +833,11 @@ func normalizeCommunityPostReferences(snapshot *communityPostSnapshot) error {
 			ref.Identifier = ""
 			key += "public:" + ref.PublicID
 		} else {
-			if !validModIdentifier(ref.Identifier) {
+			identity, valid := projectReferenceIdentity(ref.Identifier)
+			if !valid || (!validModIdentifier(ref.Identifier) && !strings.Contains(ref.Identifier, ":")) {
 				return errors.New("project reference identifier is invalid")
 			}
-			key += "raw:" + strings.ToLower(ref.Identifier)
+			key += "raw:" + identity
 		}
 		if _, duplicate := projectKeys[key]; duplicate {
 			return errors.New("duplicate project reference")
@@ -928,6 +930,8 @@ func resolveCommunityPostCover(ctx context.Context, tx pgx.Tx, actorID, postID i
 }
 
 var errCommunityPostCoverUnavailable = errors.New("cover image was not found")
+var errResourceMissing = errors.New("selected resource was not found")
+var errResourceKind = errors.New("resource reference kind is invalid")
 var errCommunityPostCoverRead = errors.New("failed to read community post cover")
 
 func writeCommunityPostSnapshotError(w http.ResponseWriter, err error) {
@@ -936,7 +940,14 @@ func writeCommunityPostSnapshotError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusInternalServerError, errCommunityPostCoverRead.Error())
 		return
 	}
-	writeError(w, http.StatusBadRequest, err.Error())
+	for _, allowed := range []error{errResourceMissing, errResourceKind, errCommunityPostCoverUnavailable, errCommunityPostProjectReferenceNotVisible} {
+		if errors.Is(err, allowed) {
+			writeError(w, 400, allowed.Error())
+			return
+		}
+	}
+	logCommunityPostDataFailure("reference_lookup", "", err)
+	writeError(w, 500, "failed to load community post references")
 }
 
 func (s *Server) resolveCommunityPostSnapshot(ctx context.Context, tx pgx.Tx, claims security.Claims, postID int64, snapshot *communityPostSnapshot) error {
@@ -996,41 +1007,41 @@ func resolveCommunityPostReferences(ctx context.Context, tx pgx.Tx, claims secur
 			where entity.public_id=any($1::text[]) and entity.status='active' and entity.archived_at is null
 			and `+publicCatalogEntitySQL("entity", "resource"), resourcePublicIDs)
 		if queryErr != nil {
-			return errors.New("selected resource was not found")
+			return fmt.Errorf("load community resources: %w", queryErr)
 		}
 		for rows.Next() {
 			var publicID string
 			var resource resolvedResource
 			if queryErr = rows.Scan(&publicID, &resource.ID, &resource.Kind); queryErr != nil {
 				rows.Close()
-				return errors.New("selected resource was not found")
+				return fmt.Errorf("load community resources: %w", queryErr)
 			}
 			resourcesByPublicID[publicID] = resource
 		}
 		queryErr = rows.Err()
 		rows.Close()
 		if queryErr != nil {
-			return errors.New("selected resource was not found")
+			return fmt.Errorf("load community resources: %w", queryErr)
 		}
 	}
 	validKinds := make(map[string]struct{}, len(unresolvedKinds))
 	if len(unresolvedKinds) > 0 {
 		rows, queryErr := tx.Query(ctx, `select code from resource_kinds where code=any($1::text[])`, unresolvedKinds)
 		if queryErr != nil {
-			return errors.New("resource reference kind is invalid")
+			return fmt.Errorf("load community resources: %w", queryErr)
 		}
 		for rows.Next() {
 			var code string
 			if queryErr = rows.Scan(&code); queryErr != nil {
 				rows.Close()
-				return errors.New("resource reference kind is invalid")
+				return fmt.Errorf("load community resources: %w", queryErr)
 			}
 			validKinds[code] = struct{}{}
 		}
 		queryErr = rows.Err()
 		rows.Close()
 		if queryErr != nil {
-			return errors.New("resource reference kind is invalid")
+			return fmt.Errorf("load community resources: %w", queryErr)
 		}
 	}
 	for index := range snapshot.Resources {
@@ -1038,12 +1049,12 @@ func resolveCommunityPostReferences(ctx context.Context, tx pgx.Tx, claims secur
 		if ref.PublicID != "" {
 			resource, exists := resourcesByPublicID[ref.PublicID]
 			if !exists {
-				return errors.New("selected resource was not found")
+				return errResourceMissing
 			}
 			ref.InternalID = resource.ID
 			ref.Kind = resource.Kind
 		} else if _, exists := validKinds[ref.Kind]; !exists {
-			return errors.New("resource reference kind is invalid")
+			return errResourceKind
 		}
 	}
 	return nil
@@ -1070,16 +1081,10 @@ func replaceCommunityPostReferencesTx(ctx context.Context, tx pgx.Tx, postID int
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, `delete from community_post_project_refs where post_id=$1`, postID); err != nil {
+	if err := syncPostReferences(ctx, tx, postID, snapshot.Projects, true); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `delete from community_post_resource_refs where post_id=$1`, postID); err != nil {
-		return err
-	}
-	if err := insertCommunityPostProjectReferencesTx(ctx, tx, postID, snapshot.Projects); err != nil {
-		return err
-	}
-	return insertCommunityPostResourceReferencesTx(ctx, tx, postID, snapshot.Resources)
+	return syncPostReferences(ctx, tx, postID, snapshot.Resources, false)
 }
 
 func communityPostReferencesNeedResolution(snapshot communityPostSnapshot) bool {
@@ -1096,116 +1101,73 @@ func communityPostReferencesNeedResolution(snapshot communityPostSnapshot) bool 
 	return false
 }
 
-func insertCommunityPostProjectReferencesTx(ctx context.Context, tx pgx.Tx, postID int64, references []communityPostReference) error {
-	if len(references) == 0 {
+// Both child tables use (post, kind, target, raw) as their identity.
+// A reorder changes only display_order. Never reset an existing resolution.
+func syncPostReferences(ctx context.Context, tx pgx.Tx, postID int64, refs []communityPostReference, projects bool) error {
+	table, kind, target, raw, source, field := "community_post_resource_refs", "kind_code", "resource_id", "raw_resource_id", "community_post_resource", "resources"
+	if projects {
+		table, kind, target, raw, source, field = "community_post_project_refs", "target_type", "target_id", "raw_identifier", "community_post_project", "projects"
+	}
+	kinds := make([]string, len(refs))
+	ids := make([]int64, len(refs))
+	values := make([]string, len(refs))
+	for i, ref := range refs {
+		kinds[i] = ref.Kind
+		if projects {
+			kinds[i] = ref.Type
+		}
+		ids[i] = ref.InternalID
+		values[i] = ref.Identifier
+	}
+	// Identifiers above are fixed schema constants. All data is bound.
+	incoming := `with input as materialized (select k,nullif(t,0) t,v,(ord-1)::integer pos from
+ unnest($2::text[],$3::bigint[],$4::text[]) with ordinality a(k,t,v,ord)) `
+	match := fmt.Sprintf("r.post_id=$1 and r.%s=i.k and r.%s is not distinct from i.t and r.%s=i.v", kind, target, raw)
+	args := []any{postID, kinds, ids, values}
+	if _, err := tx.Exec(ctx, incoming+`delete from `+table+` r where r.post_id=$1 and not exists(select from input i where `+match+`)`, args...); err != nil {
+		return err
+	}
+	if len(refs) == 0 {
 		return nil
 	}
-	types := make([]string, len(references))
-	targetIDs := make([]int64, len(references))
-	rawIdentifiers := make([]string, len(references))
-	displayOrders := make([]int32, len(references))
-	for index, ref := range references {
-		types[index] = ref.Type
-		targetIDs[index] = ref.InternalID
-		rawIdentifiers[index] = ref.Identifier
-		displayOrders[index] = int32(index)
-	}
-	rows, err := tx.Query(ctx, `insert into community_post_project_refs(
-		post_id,target_type,target_id,raw_identifier,display_order)
-		select $1,value.target_type,nullif(value.target_id,0),value.raw_identifier,value.display_order
-		from unnest($2::text[],$3::bigint[],$4::text[],$5::integer[])
-			as value(target_type,target_id,raw_identifier,display_order)
-		returning id,display_order`, postID, types, targetIDs, rawIdentifiers, displayOrders)
+	rows, err := tx.Query(ctx, incoming+`, retained as materialized (select r.id,r.display_order,i.pos from `+table+` r join input i on `+match+`),
+ moved as (update `+table+` r set display_order=k.pos from retained k where r.id=k.id and k.display_order<>k.pos),
+ added as (insert into `+table+`(post_id,`+kind+","+target+","+raw+`,display_order)
+ select $1,k,t,v,pos from input i where not exists(select from retained r where r.pos=i.pos) returning id,display_order)
+ select id,pos,false from retained union all select id,display_order,true from added`, args...)
 	if err != nil {
 		return err
 	}
-	referenceIDs := make(map[int]int64, len(references))
+	seen := make([]bool, len(refs))
+	count := 0
+	var newIDs []int64
+	var newKinds, newRaw []string
+	defer rows.Close()
 	for rows.Next() {
-		var referenceID int64
-		var displayOrder int
-		if err = rows.Scan(&referenceID, &displayOrder); err != nil {
-			rows.Close()
+		var id int64
+		var order int
+		var added bool
+		if err = rows.Scan(&id, &order, &added); err != nil {
 			return err
 		}
-		referenceIDs[displayOrder] = referenceID
+		if order < 0 || order >= len(refs) || seen[order] {
+			return errors.New("invalid reference order")
+		}
+		seen[order] = true
+		count++
+		if added && ids[order] == 0 {
+			newIDs = append(newIDs, id)
+			newKinds = append(newKinds, kinds[order])
+			newRaw = append(newRaw, values[order])
+		}
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
+	if err = rows.Err(); err != nil {
 		return err
 	}
-	if len(referenceIDs) != len(references) {
-		return errors.New("project reference batch insert was incomplete")
+	if count != len(refs) {
+		return errors.New("incomplete post references")
 	}
-	unresolvedIDs := make([]int64, 0, len(references))
-	unresolvedTypes := make([]string, 0, len(references))
-	unresolvedRaw := make([]string, 0, len(references))
-	for index, ref := range references {
-		if ref.InternalID > 0 {
-			continue
-		}
-		unresolvedIDs = append(unresolvedIDs, referenceIDs[index])
-		unresolvedTypes = append(unresolvedTypes, ref.Type)
-		unresolvedRaw = append(unresolvedRaw, ref.Identifier)
-	}
-	return upsertCommunityPostUnresolvedReferencesTx(ctx, tx, "community_post_project", "projects",
-		postID, unresolvedIDs, unresolvedTypes, unresolvedRaw)
-}
-
-func insertCommunityPostResourceReferencesTx(ctx context.Context, tx pgx.Tx, postID int64, references []communityPostReference) error {
-	if len(references) == 0 {
-		return nil
-	}
-	resourceIDs := make([]int64, len(references))
-	kinds := make([]string, len(references))
-	rawIdentifiers := make([]string, len(references))
-	displayOrders := make([]int32, len(references))
-	for index, ref := range references {
-		resourceIDs[index] = ref.InternalID
-		kinds[index] = ref.Kind
-		rawIdentifiers[index] = ref.Identifier
-		displayOrders[index] = int32(index)
-	}
-	rows, err := tx.Query(ctx, `insert into community_post_resource_refs(
-		post_id,resource_id,kind_code,raw_resource_id,display_order)
-		select $1,nullif(value.resource_id,0),value.kind_code,value.raw_identifier,value.display_order
-		from unnest($2::bigint[],$3::text[],$4::text[],$5::integer[])
-			as value(resource_id,kind_code,raw_identifier,display_order)
-		returning id,display_order`, postID, resourceIDs, kinds, rawIdentifiers, displayOrders)
-	if err != nil {
-		return err
-	}
-	referenceIDs := make(map[int]int64, len(references))
-	for rows.Next() {
-		var referenceID int64
-		var displayOrder int
-		if err = rows.Scan(&referenceID, &displayOrder); err != nil {
-			rows.Close()
-			return err
-		}
-		referenceIDs[displayOrder] = referenceID
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	if len(referenceIDs) != len(references) {
-		return errors.New("resource reference batch insert was incomplete")
-	}
-	unresolvedIDs := make([]int64, 0, len(references))
-	unresolvedKinds := make([]string, 0, len(references))
-	unresolvedRaw := make([]string, 0, len(references))
-	for index, ref := range references {
-		if ref.InternalID > 0 {
-			continue
-		}
-		unresolvedIDs = append(unresolvedIDs, referenceIDs[index])
-		unresolvedKinds = append(unresolvedKinds, ref.Kind)
-		unresolvedRaw = append(unresolvedRaw, ref.Identifier)
-	}
-	return upsertCommunityPostUnresolvedReferencesTx(ctx, tx, "community_post_resource", "resources",
-		postID, unresolvedIDs, unresolvedKinds, unresolvedRaw)
+	return upsertCommunityPostUnresolvedReferencesTx(ctx, tx, source, field, postID, newIDs, newKinds, newRaw)
 }
 
 func upsertCommunityPostUnresolvedReferencesTx(ctx context.Context, tx pgx.Tx, sourceType, fieldPath string,
@@ -1231,7 +1193,12 @@ func (s *Server) loadCommunityPost(ctx context.Context, publicID string, claims 
 	var internalID, authorInternalID int64
 	var coverKey string
 	moderator := claimsAllow(claims, "content.review") || claimsAllow(claims, "admin.*")
-	err := s.db.QueryRow(ctx, `select post.id,post.public_id,post.kind,post.category,post.title,post.source_locale,post.body_markdown,
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return item, err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `select post.id,post.public_id,post.kind,post.category,post.title,post.source_locale,post.body_markdown,
 		post.minecraft_versions,post.mod_version_min,post.mod_version_max,post.severity,post.has_fix,post.issue_url,
 		coalesce(file.public_id,''),coalesce(file.object_key,''),author.public_id,author.username,post.review_status,
 		coalesce(revision.public_id,''),post.created_at,post.updated_at,post.author_id,
@@ -1239,7 +1206,7 @@ func (s *Server) loadCommunityPost(ctx context.Context, publicID string, claims 
 		from community_posts post join users author on author.id=post.author_id
 		left join oss_files file on file.id=post.cover_file_id and `+trustedRasterFileSQL+`
 		left join content_revisions revision on revision.id=post.published_revision_id
-		left join comments accepted on accepted.id=post.accepted_comment_id
+		left join comments accepted on accepted.id=post.accepted_comment_id and accepted.deleted_at is null and accepted.status='published'
 		where post.public_id=$1 and post.status='active' and (post.review_status='approved' or post.author_id=$2 or $3)`,
 		publicID, claims.Subject, moderator).Scan(&internalID, &item.ID, &item.Kind, &item.Category, &item.Title, &item.SourceLocale,
 		&item.BodyMarkdown, &item.MinecraftVersions, &item.ModVersionMin, &item.ModVersionMax, &item.Severity, &item.HasFix,
@@ -1247,6 +1214,20 @@ func (s *Server) loadCommunityPost(ctx context.Context, publicID string, claims 
 		&item.CreatedAt, &item.UpdatedAt, &authorInternalID,
 		&item.ResolutionStatus, &item.AcceptedCommentID, &item.ResolvedAt)
 	if err != nil {
+		return item, err
+	}
+	item.AcceptedAnswerUnavailable = item.ResolutionStatus == "answered" && item.AcceptedCommentID == ""
+	ids := []int64{internalID}
+	bounties, err := readPostBounties(ctx, tx, ids)
+	if err != nil {
+		return item, err
+	}
+	projects, resources, err := readPostReferences(ctx, tx, ids, claims)
+	if err != nil {
+		return item, err
+	}
+	item.Bounty, item.Projects, item.Resources = bounties[internalID], projects[internalID], resources[internalID]
+	if err = tx.Commit(ctx); err != nil {
 		return item, err
 	}
 	if coverKey != "" {
@@ -1258,11 +1239,6 @@ func (s *Server) loadCommunityPost(ctx context.Context, publicID string, claims 
 	}
 	item.CanEdit = canEditCommunityPost(claims, authorInternalID)
 	item.CanResolve = item.Kind == "discussion" && item.ResolutionStatus == "open" && item.ReviewStatus == "approved" && claims.Subject == authorInternalID
-	item.Bounty, err = s.loadCommunityPostBounty(ctx, internalID)
-	if err != nil {
-		return item, err
-	}
-	item.Projects, item.Resources, err = s.communityPostReferences(ctx, internalID, claims)
 	return item, err
 }
 
@@ -1337,11 +1313,14 @@ func loadCommunityPostProjectReferencesWithQueryer(ctx context.Context, queryer 
 }
 
 func (s *Server) communityPostReferencesBatch(ctx context.Context, postIDs []int64, claims security.Claims) (map[int64][]communityPostReference, map[int64][]communityPostReference, error) {
-	projects, err := loadCommunityPostProjectReferencesWithQueryer(ctx, s.db, postIDs, claims)
+	return readPostReferences(ctx, s.db, postIDs, claims)
+}
+func readPostReferences(ctx context.Context, q followProjectBatchQueryer, postIDs []int64, claims security.Claims) (map[int64][]communityPostReference, map[int64][]communityPostReference, error) {
+	projects, err := loadCommunityPostProjectReferencesWithQueryer(ctx, q, postIDs, claims)
 	if err != nil {
 		return nil, nil, err
 	}
-	resources, err := loadCommunityPostResourceReferencesWithQueryer(ctx, s.db, postIDs)
+	resources, err := loadCommunityPostResourceReferencesWithQueryer(ctx, q, postIDs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1406,4 +1385,49 @@ func loadCommunityPostResourceReferencesWithQueryer(ctx context.Context, queryer
 		return nil, err
 	}
 	return resources, nil
+}
+
+func (s *Server) communityEditBaseline(w http.ResponseWriter, r *http.Request, tx pgx.Tx, postID int64, publicID string, expected *string) (*int64, bool) {
+	baseRevision, err := lockCommunityPostRevisionBaseTx(r.Context(), tx, postID, publicID, expected)
+	var conflict *communityPostEditConflictError
+	if errors.As(err, &conflict) {
+		writeAPIError(w, http.StatusConflict, "COMMUNITY_POST_EDIT_CONFLICT", conflict.Error(), 0, conflict.Current)
+		return nil, false
+	}
+	if err != nil {
+		if serializationFailure(err) {
+			// The repeatable-read snapshot may predate a waiter ahead of us.
+			// Release the aborted transaction before reading its new baseline;
+			// do not retry a mutation or consume an additional pooled connection.
+			if rollbackErr := tx.Rollback(r.Context()); rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
+				logCommunityPostDataFailure("update_conflict_rollback", publicID, rollbackErr)
+				writeError(w, http.StatusInternalServerError, "failed to release community post conflict")
+				return nil, false
+			}
+			var currentPublicID string
+			if readErr := s.db.QueryRow(r.Context(), `select coalesce(revision.public_id,'') from community_posts post
+				left join content_revisions revision on revision.id=post.published_revision_id
+				where post.id=$1 and post.public_id=$2 and post.status='active'`, postID, publicID).Scan(&currentPublicID); readErr != nil {
+				logCommunityPostDataFailure("update_conflict_baseline", publicID, readErr)
+				writeError(w, http.StatusInternalServerError, "failed to load community post conflict")
+				return nil, false
+			}
+			current := communityPostEditConflict{CurrentRevisionID: currentPublicID}
+			writeAPIError(w, http.StatusConflict, "COMMUNITY_POST_EDIT_CONFLICT", "community post changed after the editor baseline", 0, current)
+			return nil, false
+		}
+		logCommunityPostDataFailure("update_base", publicID, err)
+		writeError(w, http.StatusInternalServerError, "failed to validate community post revision")
+		return nil, false
+	}
+	return baseRevision, true
+}
+
+func communitySubmissionStatus(r *http.Request, tx pgx.Tx, claims security.Claims, kind string, published bool) string {
+	// A rejected first revision is still subject to creation policy.
+	required := communityPostReviewRequired(loadReviewConfig(r.Context(), tx), kind, published)
+	if antiAbuseModerationRequired(r) || (required && !claimsAllow(claims, "community.no-review") && !claimsAllow(claims, "admin.*")) {
+		return "pending"
+	}
+	return "approved"
 }

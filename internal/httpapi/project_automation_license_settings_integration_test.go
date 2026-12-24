@@ -28,6 +28,19 @@ func TestProjectScheduleChangesPreserveApprovedRedistributionDecisionIntegration
 	}
 	body := map[string]any{"items": schedule}
 	f.require(t, admin, http.MethodPut, path, body, http.StatusOK)
+	if response := f.require(t, editor, http.MethodGet, path, nil, 200); bytes.Contains(response, []byte("licenseOverrideReason")) || bytes.Contains(response, []byte("Publication agreement")) {
+		t.Fatal("view exposed redistribution evidence")
+	}
+	if response := f.require(t, admin, http.MethodGet, path, nil, 200); !bytes.Contains(response, []byte("Written authorization")) {
+		t.Fatal("authorized reviewer cannot read decision")
+	}
+	ordinary := []map[string]any{schedule[0], schedule[1], {"kind": "site_downloads", "sourceType": "curseforge", "interval": "month", "enabled": true}}
+	if response := f.require(t, editor, http.MethodPut, path, map[string]any{"items": ordinary}, 200); bytes.Contains(response, []byte("Written authorization")) {
+		t.Fatal("schedule update exposed evidence")
+	}
+	if response := f.require(t, admin, http.MethodGet, path, nil, 200); !bytes.Contains(response, []byte("Written authorization")) {
+		t.Fatal("schedule update erased evidence")
+	}
 	var nextRun time.Time
 	var author int64
 	readSchedule := func() (time.Time, int64) {
@@ -40,11 +53,14 @@ func TestProjectScheduleChangesPreserveApprovedRedistributionDecisionIntegration
 		return next, by
 	}
 	nextRun, author = readSchedule()
+	schedule[1]["revision"] = automationRevision(t, f.require(t, editor, "GET", path, nil, 200), "changelog")
 	schedule[1]["interval"] = "quarter"
 	f.require(t, editor, http.MethodPut, path, body, http.StatusOK)
 	if next, by := readSchedule(); !next.Equal(nextRun) || by != author || by != f.userIDs[admin] {
 		t.Error("an unrelated schedule edit changed the original mirror schedule or its recorded operator")
 	}
+	delete(schedule[1], "revision")
+	schedule[2]["revision"] = automationRevision(t, f.require(t, editor, "GET", path, nil, 200), "site_downloads")
 	schedule[2]["interval"] = "week"
 	f.require(t, editor, http.MethodPut, path, body, http.StatusOK)
 	var auditActor int64
@@ -89,6 +105,7 @@ func TestProjectScheduleChangesPreserveApprovedRedistributionDecisionIntegration
 	f.require(t, editor, http.MethodPost, path+"/sources", replacement, http.StatusConflict)
 	schedule[2]["licenseOverride"], schedule[2]["licenseOverrideReason"], schedule[2]["licenseOverrideSource"] = false, "", ""
 	schedule[2]["interval"], schedule[2]["enabled"] = "never", false
+	schedule[2]["revision"] = automationRevision(t, f.require(t, admin, "GET", path, nil, 200), "site_downloads")
 	f.require(t, admin, http.MethodPut, path, body, http.StatusOK)
 	if err := f.db.QueryRow(f.ctx, `select count(*) from audit_events where aggregate_type='project_automation_license' and aggregate_key=$1`, f.modCode).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("approved and revoked decisions=%d err=%v", count, err)

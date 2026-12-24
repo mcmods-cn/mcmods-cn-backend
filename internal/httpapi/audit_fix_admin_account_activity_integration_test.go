@@ -57,7 +57,7 @@ func TestAuditFixCMP003AdminAccountActivitySharesIdentityPermissionAndStatusTran
 		t.Fatalf("registered role bindings=%d err=%v", defaults, err)
 	}
 	path := "/api/v1/admin/users/" + publicID
-	recover(http.MethodPut, path+"/permissions", updateUserPermissionsRequest{Permissions: []userPermissionEntry{{Code: "audit.atomic_permission", Allow: true}}}, 200, activity.ActionEdit)
+	recover(http.MethodPut, path+"/permissions", updateUserPermissionsRequest{Version: testGrantVersion(t, f.ctx, f.db, publicID), ConfirmClear: true, Permissions: []userPermissionEntry{{Code: "audit.atomic_permission", Allow: true}}}, 200, activity.ActionEdit)
 	var explicit int
 	if err := f.db.QueryRow(f.ctx, `select count(*) from user_permissions grant_row join permissions p on p.id=grant_row.permission_id where grant_row.user_id=$1 and p.code='audit.atomic_permission' and grant_row.allow`, id).Scan(&explicit); err != nil || explicit != 1 {
 		t.Fatalf("explicit permission rows=%d err=%v", explicit, err)

@@ -29,9 +29,13 @@ func (s *Server) issueOSSUploadTicket(w http.ResponseWriter, r *http.Request, cl
 	}
 	req.Category, req.Source, req.ContentType = category, source, contentType
 	response := map[string]any{"bucket": cfg.Bucket, "objectKey": objectKey, "category": category, "source": source, "originalName": req.OriginalName, "contentType": contentType, "sizeBytes": req.SizeBytes, "sha256": req.SHA256, "uploadRequired": true, "expiresAt": expiresAt, "storageUrl": ossStoredObjectURL(cfg, objectKey)}
+	if requiresSynchronousCatalogImageValidation(source) {
+		response["maxInputBytes"] = synchronousRasterLimit(source)
+		response["maxOutputBytes"] = synchronousRasterLimit(source)
+	}
 	if blueprintPublicID != "" {
 		response["blueprintId"] = blueprintPublicID
-		response["blueprint"] = map[string]any{"id": blueprintPublicID, "status": "uploading"}
+		response["blueprint"] = blueprintReceipt(blueprintPublicID, "uploading", "new")
 	}
 	uploadID := ""
 	if shouldUseOSSMultipart(req.SizeBytes) {
@@ -45,23 +49,27 @@ func (s *Server) issueOSSUploadTicket(w http.ResponseWriter, r *http.Request, cl
 			return
 		}
 		uploadID = multipart.UploadID
-		expiresAt = multipart.ExpiresAt
+		expiresAt = multipart.LatestExpiry
+		response["expiresAt"] = multipart.ExpiresAt
 		response["method"], response["multipart"] = "MULTIPART", multipart
 	} else {
-		result, err := client.Presign(r.Context(), &aliyunoss.PutObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey), ContentType: aliyunoss.Ptr(contentType), ForbidOverwrite: aliyunoss.Ptr("true"), Metadata: map[string]string{"sha256": req.SHA256}}, aliyunoss.PresignExpires(expires))
+		result, err := client.Presign(r.Context(), &aliyunoss.PutObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey), ContentType: aliyunoss.Ptr(contentType), ContentLength: aliyunoss.Ptr(req.SizeBytes), ForbidOverwrite: aliyunoss.Ptr("true"), Metadata: map[string]string{"sha256": req.SHA256}}, aliyunoss.PresignExpires(expires))
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "生成 OSS 上传链接失败")
 			return
 		}
 		response["method"], response["url"], response["headers"] = result.Method, result.URL, result.SignedHeaders
 		expiresAt = result.Expiration
+		response["expiresAt"] = expiresAt
 	}
-	response["expiresAt"] = expiresAt
 	if err := s.persistOSSUploadTicket(r, cfg, req, scope, objectKey, uploadID, blueprintPublicID, expiresAt, limits, deferStored); err != nil {
 		// The capability has not been disclosed. Abort only the multipart upload
 		// created above, and persist retryable cleanup if its provider is unavailable.
 		if uploadID != "" {
 			s.cleanupUnissuedOSSMultipart(r, cfg, req, objectKey, uploadID, expiresAt, client)
+		}
+		if writeOSSLocationChange(w, err) {
+			return
 		}
 		if errors.Is(err, errOSSUploadTicketActivity) {
 			writeError(w, http.StatusInternalServerError, "failed to persist OSS upload ticket activity")
@@ -85,6 +93,9 @@ func (s *Server) persistOSSUploadTicket(r *http.Request, cfg ossConfigPayload, r
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+		return err
+	}
 	kind := "put"
 	if uploadID != "" {
 		kind = "multipart"
@@ -92,12 +103,17 @@ func (s *Server) persistOSSUploadTicket(r *http.Request, cfg ossConfigPayload, r
 	if err := recordOSSUploadCapabilityTx(ctx, tx, cfg, objectKey, currentClaims(r).Subject, ossUploadCapability{Kind: kind, UploadID: uploadID, ExpiresAt: expiresAt}); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(ctx, `insert into oss_upload_intents(object_key,owner_id,bucket,endpoint,region,use_cname,upload_id,scope,category,source,original_name,content_type,sha256,size_bytes,cleanup_after)
+        values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::timestamptz+interval '24 hours')`,
+		objectKey, currentClaims(r).Subject, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), uploadID, scope, req.Category, req.Source, req.OriginalName, req.ContentType, req.SHA256, req.SizeBytes, expiresAt); err != nil {
+		return err
+	}
 	if blueprintPublicID != "" {
 		id, _, createErr := createPendingBlueprintTx(ctx, tx, currentClaims(r).Subject, req.OriginalName, expiresAt, blueprintPublicID)
 		if createErr != nil {
 			return createErr
 		}
-		if _, err = tx.Exec(ctx, `update blueprints set original_object_key=$2 where id=$1`, id, objectKey); err != nil {
+		if _, err = tx.Exec(ctx, `update blueprints set original_object_key=$2,forced_review_reason=case when $3 then 'anti_abuse:upload.presign' else '' end where id=$1`, id, objectKey, antiAbuseModerationRequired(r)); err != nil {
 			return err
 		}
 	}
@@ -151,13 +167,29 @@ func (s *Server) cleanupUnissuedOSSMultipart(r *http.Request, cfg ossConfigPaylo
 
 var errOSSReuseCoverBinding = errors.New("bind reused OSS cover")
 
-func (s *Server) commitOSSReuseTicket(r *http.Request, fileID, coverID int64, filePublicID, objectKey string, blueprint bool) (map[string]any, error) {
+func (s *Server) commitOSSReuseTicket(r *http.Request, cfg ossConfigPayload, fileID, coverID int64, filePublicID, objectKey, scanStatus string, blueprint bool) (map[string]any, error) {
 	ctx := r.Context()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err = s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+		return nil, err
+	}
+	if filePublicID != "" {
+		// Never release the precomputed signature if a scan, replacement or
+		// storage switch changed its authorization during the lookup.
+		tag, checkErr := tx.Exec(ctx, `select 1 from oss_files file where file.public_id=$1 and file.object_key=$2
+		 and file.bucket=$3 and file.region=$4 and `+userFileStorageEndpoint+`=$5 and file.scan_status=$6
+		 and file.status='active' and file.source_hash_verified and `+ossCommittedSourceHashProofSQL+` for share of file`, filePublicID, objectKey, cfg.Bucket, cfg.Region, cfg.Endpoint, scanStatus)
+		if checkErr != nil {
+			return nil, checkErr
+		}
+		if tag.RowsAffected() != 1 {
+			return nil, errOSSCompletedIdentityConflict
+		}
+	}
 	if coverID > 0 {
 		if err = bindReusableBlueprintCoverTx(ctx, tx, coverID, currentClaims(r).Subject, filePublicID, objectKey); err != nil {
 			return nil, fmt.Errorf("%w: %w", errOSSReuseCoverBinding, err)
@@ -166,6 +198,9 @@ func (s *Server) commitOSSReuseTicket(r *http.Request, fileID, coverID int64, fi
 	var result map[string]any
 	if blueprint {
 		result, err = s.blueprintForExistingFileTx(ctx, tx, fileID, currentClaims(r).Subject)
+		if err == nil && result != nil && result["disposition"] == "new" && antiAbuseModerationRequired(r) {
+			_, err = tx.Exec(ctx, `update blueprints set forced_review_reason='anti_abuse:upload.reuse' where public_id=$1`, result["id"])
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -174,4 +209,12 @@ func (s *Server) commitOSSReuseTicket(r *http.Request, fileID, coverID int64, fi
 		return nil, fmt.Errorf("%w: %w", errOSSUploadTicketActivity, err)
 	}
 	return result, tx.Commit(ctx)
+}
+
+func writeOSSLocationChange(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, errOSSDeletionCredentialsUnavailable) {
+		return false
+	}
+	writeAPIError(w, 503, "FILE_LOCATION_UNAVAILABLE", "存储配置已更改，请重试", 15, nil)
+	return true
 }

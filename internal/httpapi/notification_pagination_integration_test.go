@@ -59,9 +59,9 @@ func TestNotificationPagesAndReadWatermarkStayBoundedAtOneMillionRowsIntegration
 		);
 		create temporary table notification_read_watermarks(
 			user_id bigint primary key,max_notification_id bigint not null,read_at timestamptz not null,updated_at timestamptz not null,
-            visibility_snapshot pg_snapshot
+            visibility_snapshot pg_snapshot,broadcast_count bigint
 		);
-		create temporary table notification_actors(notification_id bigint not null,actor_id bigint not null,primary key(notification_id,actor_id));
+		create temporary table notification_actors(notification_id bigint not null,actor_id bigint not null,created_at timestamptz default now(),primary key(notification_id,actor_id));
 		create temporary table direct_messages(id bigint primary key,recipient_id bigint not null,read_at timestamptz);
 		create index idx_direct_messages_recipient_read on direct_messages(recipient_id,read_at);
 		insert into users

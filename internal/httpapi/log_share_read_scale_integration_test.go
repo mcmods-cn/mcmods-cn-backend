@@ -36,6 +36,11 @@ func TestPublicLogShareResponsesStayBoundedForSingleAndZipScaleIntegration(t *te
 		from generate_series(1,$2) value`, 512<<10, maxLogArchiveFiles); err != nil {
 		t.Fatal(err)
 	}
+	// Supply the same indexed projection that production publication writes.
+	if _, err := pool.Exec(ctx, `insert into log_share_chunks(log_share_id,entry_index,part,body)
+ select log_share_id,entry_index,p,repeat('<',$1) from log_share_entries cross join lateral generate_series(0,byte_size/$1::int-1) p`, maxLogShareChunkRunes); err != nil {
+		t.Fatal(err)
+	}
 	fixtureElapsed := time.Since(started)
 	server := &Server{db: pool, logShareBodyReads: make(chan struct{}, 8)}
 

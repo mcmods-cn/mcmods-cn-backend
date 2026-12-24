@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const maxModExportCursorLength = 1024
+const maxModExportCursorLength = 16384
 
 type modExportPageCursor struct {
 	RevisionID string `json:"r"`
@@ -104,6 +104,7 @@ func loadModExportTagPage(
 }
 
 type modExportTagMemberRow struct {
+	RevisionID     string
 	ID             string
 	PublicID       string
 	Registry       string
@@ -122,7 +123,7 @@ func loadModExportTagMemberPage(
 ) ([]modExportTagMemberRow, bool, error) {
 	rows, err := db.Query(ctx, `select member.raw_member_id,coalesce(entity.public_id,''),
 		coalesce(snapshot.registry,''),coalesce(snapshot.translation_key,''),
-		coalesce(snapshot.names,'{}'::jsonb),coalesce(snapshot.icon_path,'')
+		coalesce(snapshot.names,'{}'::jsonb),coalesce(snapshot.icon_path,''),coalesce(snapshot.revision_id,'')
 		from tag_import_members member
 		join tag_import_snapshots tag_snapshot on tag_snapshot.id=member.tag_snapshot_id
 		left join game_resources resource on resource.entity_id=member.resource_id
@@ -142,7 +143,7 @@ func loadModExportTagMemberPage(
 	for rows.Next() {
 		var item modExportTagMemberRow
 		var names []byte
-		if err = rows.Scan(&item.ID, &item.PublicID, &item.Registry, &item.TranslationKey, &names, &item.IconPath); err != nil {
+		if err = rows.Scan(&item.ID, &item.PublicID, &item.Registry, &item.TranslationKey, &names, &item.IconPath, &item.RevisionID); err != nil {
 			return nil, false, err
 		}
 		if err = decodeModExportJSON(names, &item.Names, "tag member names"); err != nil {
@@ -185,7 +186,8 @@ func loadModExportAssetPage(
 	var arguments []any
 	if pathsOnly {
 		rowsQuery = `with paths as (
-			select asset_path from catalog_import_text_assets where revision_id=$1
+			select asset_path from catalog_import_text_assets where revision_id=$1 union select asset_path from (select 'compatibility/capabilities.json' asset_path,'json' asset_kind,'application/json' content_type,encode(sha256(convert_to(p.capability_document,'UTF8')),'hex') sha256,octet_length(p.capability_document)::bigint byte_length
+ from catalog_import_revisions r join catalog_import_packages p on p.id=r.package_id where r.id=$1 and p.capability_document is not null) shared
 			union select asset_path from catalog_import_binary_assets where revision_id=$1
 			union select asset_path from catalog_import_media where revision_id=$1
 		) select asset_path,'','','',0::bigint,false,0 from paths
@@ -194,8 +196,9 @@ func loadModExportAssetPage(
 	} else {
 		rowsQuery = `with assets as (
 			select asset_path,asset_kind kind,content_type,sha256,byte_length,false media,0 source_order
-			from catalog_import_text_assets where revision_id=$1
-			union all select asset_path,asset_kind,content_type,sha256,byte_length,false,1
+			from catalog_import_text_assets where revision_id=$1 union all select shared.*,false,0 from (select 'compatibility/capabilities.json' asset_path,'json' asset_kind,'application/json' content_type,encode(sha256(convert_to(p.capability_document,'UTF8')),'hex') sha256,octet_length(p.capability_document)::bigint byte_length
+ from catalog_import_revisions r join catalog_import_packages p on p.id=r.package_id where r.id=$1 and p.capability_document is not null) shared
+ union all select asset_path,asset_kind,content_type,sha256,byte_length,false,1
 			from catalog_import_binary_assets where revision_id=$1
 			union all select asset_path,media_kind,content_type,sha256,byte_length,true,2
 			from catalog_import_media where revision_id=$1

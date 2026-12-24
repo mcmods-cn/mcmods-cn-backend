@@ -26,7 +26,7 @@ func TestModContentCapabilitiesFollowWriteAuthority(t *testing.T) {
 }
 
 func TestModContentResponsesExposeTheSharedCapabilitySet(t *testing.T) {
-	raw, err := os.ReadFile("mod_content_handlers.go")
+	raw, err := os.ReadFile("mod_content_section_queries.go")
 	if err != nil {
 		t.Fatal(err)
 	}

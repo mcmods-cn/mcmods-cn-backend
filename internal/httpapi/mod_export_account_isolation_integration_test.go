@@ -33,9 +33,12 @@ func TestModExportUploadRecoverySourcesCarryAuthenticatedOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(goFunctionBody(t, string(ossSource), "completeOSSDirectUploadWithScope"), "normalizeUploadCompletion(") {
+		t.Fatal("completion bypassed authenticated normalization")
+	}
 	for _, entry := range []struct{ name, source string }{
 		{"createOSSDirectUploadWithScope", string(ossSource)},
-		{"completeOSSDirectUploadWithScope", string(ossSource)},
+		{"normalizeUploadCompletion", string(ossSource)},
 		{"resumeModExportUpload", string(handlerSource)},
 	} {
 		if !strings.Contains(goFunctionBody(t, entry.source, entry.name), "ossModExportUploadCategories") {
@@ -150,7 +153,11 @@ func TestModExportRecoveryUsesUploadSourceAcrossManifestProfiles(t *testing.T) {
 		raw := f.require(t, f.editor, "GET", path, nil, 200)
 		return decodeTEST022Data[struct{ Job *modExportJobResponse }](t, raw).Job
 	}
-	auditImportEmbeddedJob(t, f)
+	icon := auditImportEmbeddedJob(t, f)
+	page := decodeTEST022Data[struct{ Jobs []modExportJobResponse }](t, f.require(t, f.editor, "GET", path, nil, 200))
+	if len(page.Jobs) != 1 || page.Jobs[0].Source != "iconrenderer" || page.Jobs[0].ID != icon.ID {
+		t.Fatal("missing icon job in recovery list")
+	}
 	if got := activeJob(); got != nil {
 		t.Fatal("icon renderer job appeared as a ZIP import")
 	}
@@ -170,5 +177,24 @@ func TestModExportRecoveryUsesUploadSourceAcrossManifestProfiles(t *testing.T) {
 	}
 	if got := activeJob(); got == nil || got.ID != job.ID {
 		t.Fatal("reopening the catalog page lost the active data-profile ZIP import")
+	}
+	type jobsPage struct {
+		Jobs       []modExportJobResponse
+		NextCursor string
+		HasMore    bool
+	}
+	first := decodeTEST022Data[jobsPage](t, f.require(t, f.editor, "GET", path+"&limit=1", nil, 200))
+	if len(first.Jobs) != 1 || first.Jobs[0].ID != job.ID || !first.HasMore || first.NextCursor == "" {
+		t.Fatalf("recovery first page: %+v", first)
+	}
+	f.require(t, f.editor, "GET", path+"&source=irr&cursor="+first.NextCursor, nil, 400)
+	f.require(t, f.editor, "POST", "/api/v1/mods/audit-gr-"+f.modCode+"/export-imports/"+job.ID+"/cancel", nil, 200)
+	next := decodeTEST022Data[jobsPage](t, f.require(t, f.editor, "GET", path+"&limit=1&cursor="+first.NextCursor, nil, 200))
+	if len(next.Jobs) != 1 || next.Jobs[0].ID != icon.ID || next.HasMore {
+		t.Fatalf("lost recovery page after cancellation: %+v", next)
+	}
+	filtered := decodeTEST022Data[jobsPage](t, f.require(t, f.editor, "GET", path+"&source=icon-renderer", nil, 200))
+	if len(filtered.Jobs) != 1 || filtered.Jobs[0].ID != icon.ID {
+		t.Fatal("source filter did not use the canonical importer")
 	}
 }

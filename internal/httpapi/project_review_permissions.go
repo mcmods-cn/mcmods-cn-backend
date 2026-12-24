@@ -12,22 +12,41 @@ func projectMutationBypassesReview(claims security.Claims) bool {
 	return claimsAllow(claims, "admin.*") || claimsAllow(claims, "project.no-review") || claimsAllow(claims, "content.no-review")
 }
 
-func canEditProjectRevision(claims security.Claims, projectType, publicID string) bool {
-	if projectType == "mod" {
-		return claimsAllow(claims, "project.edit") || claimsAllow(claims, "project.edit."+publicID)
+// Preserve a scoped denial even when a global or admin grant is present.
+func projectPermission(claims security.Claims, permission, publicID string) bool {
+	if publicID != "" {
+		if rule := selectedPermissionRule(claims.PermissionRules, permission+"."+publicID); rule != nil {
+			return rule.Allow
+		}
 	}
-	return claims.Subject > 0 && (claimsAllow(claims, "project.edit."+publicID) || claimsAllow(claims, "admin.*"))
+	if rule := selectedPermissionRule(claims.PermissionRules, permission); rule != nil {
+		return rule.Allow
+	}
+	return claimsAllow(claims, "admin.*")
+}
+
+func canEditProjectRevision(claims security.Claims, projectType, publicID string) bool {
+	return projectType != "" && publicID != "" && projectPermission(claims, "project.edit", publicID)
+}
+
+func bypassProjectReview(claims security.Claims, publicID string) bool {
+	if rule := selectedPermissionRule(claims.PermissionRules, "project.no-review."+publicID); rule != nil && !rule.Allow {
+		return false
+	}
+	return projectPermission(claims, "project.no-review", publicID) || claimsAllow(claims, "content.no-review")
 }
 
 func projectEditReviewRequired(config reviewConfig, claims security.Claims, projectType, publicID string) bool {
+	var enabled bool
 	switch projectType {
 	case "mod":
-		return config.ModEdit && !canSkipProjectReview(claims, modIdentityRecord{UniqueID: publicID})
+		enabled = config.ModEdit
 	case "modpack":
-		return config.ModpackEdit && !claimsAllow(claims, "content.no-review") && !claimsAllow(claims, "admin.*")
+		enabled = config.ModpackEdit
 	default:
-		return simpleProjectReviewRequired(config, projectType, "edit") && !projectMutationBypassesReview(claims)
+		enabled = simpleProjectReviewRequired(config, projectType, "edit")
 	}
+	return enabled && !bypassProjectReview(claims, publicID)
 }
 
 type manualProjectEdit struct {

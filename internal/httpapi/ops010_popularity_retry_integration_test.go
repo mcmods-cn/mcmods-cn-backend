@@ -197,6 +197,12 @@ func TestOPS010PopularityQueuesTerminateRecoverAndClaimOnceIntegration(t *testin
 		if processErr := processCommentHeatTask(ctx, pool, claimed[0]); processErr == nil || !strings.Contains(processErr.Error(), "TEST029 comment refresh failure") {
 			t.Fatalf("comment process %d error=%v", attempt, processErr)
 		}
+		if _, err = pool.Exec(ctx, `update comments set heat_due_at=now()-interval '1 minute' where id=$1`, commentID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = pool.Exec(ctx, commentHeatDueSQL); err != nil {
+			t.Fatal(err)
+		}
 		assertOPS010QueueState(t, ctx, pool, "comment_heat_refresh_queue", "comment_id", commentID, attempt)
 		if attempt < popularityRefreshMaxAttempts {
 			if _, err = pool.Exec(ctx, `update comment_heat_refresh_queue set available_at=now() where comment_id=$1`, commentID); err != nil {
@@ -221,6 +227,27 @@ func TestOPS010PopularityQueuesTerminateRecoverAndClaimOnceIntegration(t *testin
 	if err = processCommentHeatTask(ctx, pool, claimedComments[0]); err != nil {
 		t.Fatal(err)
 	}
+	assertOPS010QueueDeleted(t, ctx, pool, "comment_heat_refresh_queue", "comment_id", commentID)
+	var due bool
+	if err = pool.QueryRow(ctx, `select heat_due_at>now() from comments where id=$1`, commentID).Scan(&due); err != nil || !due {
+		t.Fatal("missing next decay time", err)
+	}
+	if _, err = pool.Exec(ctx, `update comments set heat_due_at=now() where id=$1`, commentID); err != nil {
+		t.Fatal(err)
+	}
+	var replicas sync.WaitGroup
+	for range 2 {
+		replicas.Go(func() { enqueueTimeDependentStats(ctx, pool) })
+	}
+	replicas.Wait()
+	var scheduled int
+	if err = pool.QueryRow(ctx, `select count(*) from comment_heat_refresh_queue where comment_id=$1 and status='pending' and attempts=0`, commentID).Scan(&scheduled); err != nil || scheduled != 1 {
+		t.Fatal("replicas did not enqueue one due job", scheduled, err)
+	}
+	if _, err = pool.Exec(ctx, `truncate content_stats_refresh_queue,comment_heat_refresh_queue`); err != nil {
+		t.Fatal(err)
+	}
+	enqueueTimeDependentStats(ctx, pool)
 	assertOPS010QueueDeleted(t, ctx, pool, "comment_heat_refresh_queue", "comment_id", commentID)
 
 	if _, err = pool.Exec(ctx, `update test029_worker_failures set failing=true where kind='content'`); err != nil {
@@ -279,8 +306,46 @@ func TestPopularityQueuesIgnoreRecreatedLeaseIntegration(t *testing.T) {
 		if err != nil || len(comments) != 1 || comments[0].attempt != attempt {
 			t.Fatalf("comment claim at attempt %d: %v, %v", attempt, comments, err)
 		}
+		if _, err := pool.Exec(ctx, `update comments set heat_due_at=now() where id=12345`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, commentHeatDueSQL); err != nil {
+			t.Fatal(err)
+		}
+		var retained bool
+		if err := pool.QueryRow(ctx, `select xmin=$1 and status='processing' from comment_heat_refresh_queue where comment_id=12345`, comments[0].xid).Scan(&retained); err != nil || !retained {
+			t.Fatalf("scanner invalidated live lease: %v", err)
+		}
 		return routes[0], comments[0]
 	}
+	t.Run("short lease yields without spending an attempt", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `truncate content_stats_refresh_queue,comment_heat_refresh_queue`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `select enqueue_content_stats_refresh($1,true,false),enqueue_comment_heat_refresh(12345)`, routeID); err != nil {
+			t.Fatal(err)
+		}
+		route, comment := claim(t, 1)
+		before := statsNotStarted.Load()
+		if err := pool.QueryRow(ctx, `update content_stats_refresh_queue set locked_at=clock_timestamp()-interval '4 minutes 54 seconds'
+            where object_route_id=$1 returning locked_at,xmin`, routeID).Scan(&route.lockedAt, &route.xid); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `update comment_heat_refresh_queue set locked_at=clock_timestamp()-interval '4 minutes 54 seconds'
+            where comment_id=12345 returning locked_at,xmin`).Scan(&comment.lockedAt, &comment.xid); err != nil {
+			t.Fatal(err)
+		}
+		if err := processContentStatsTask(ctx, pool, route); err != nil {
+			t.Fatal(err)
+		}
+		if err := processCommentHeatTask(ctx, pool, comment); err != nil {
+			t.Fatal(err)
+		}
+		if statsNotStarted.Load() < before+2 {
+			t.Fatal("short leases were not accounted for")
+		}
+		claim(t, 1)
+	})
 	for _, outcome := range []string{"late completion", "late failure"} {
 		t.Run(outcome, func(t *testing.T) {
 			if _, err := pool.Exec(ctx, `truncate content_stats_refresh_queue,comment_heat_refresh_queue`); err != nil {

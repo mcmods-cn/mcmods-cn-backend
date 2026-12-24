@@ -60,7 +60,9 @@ func persistExportTextAssets(ctx context.Context, tx pgx.Tx, rows []exportTextAs
 	}
 	if _, err := execImportStatement(ctx, tx, `insert into catalog_import_text_assets(
 		revision_id,asset_path,asset_kind,content_type,sha256,byte_length,text_content,json_content)
-		select revision_id,asset_path,asset_kind,content_type,sha256,byte_length,text_content,
+		select revision_id,asset_path,asset_kind,content_type,
+ encode(sha256(convert_to(coalesce(text_content,json_content::jsonb::text),'UTF8')),'hex'),
+ octet_length(coalesce(text_content,json_content::jsonb::text)),text_content,
 			case when json_content is null then null else json_content::jsonb end
 		from catalog_import_text_asset_stage
 		order by ordinal

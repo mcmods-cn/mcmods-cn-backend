@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -128,7 +129,7 @@ func validateExportZIP(files []*zip.File) (map[string]*zip.File, error) {
 }
 
 func normalizeExportPath(value string) (string, error) {
-	if strings.ContainsRune(value, 0) || strings.Contains(value, "\\") || strings.HasPrefix(value, "/") || filepath.IsAbs(value) || strings.Contains(value, ":") {
+	if len(value) > 1024 || !utf8.ValidString(value) || strings.ContainsRune(value, 0) || strings.Contains(value, "\\") || strings.HasPrefix(value, "/") || filepath.IsAbs(value) || strings.Contains(value, ":") {
 		return "", fmt.Errorf("unsafe ZIP path: %q", value)
 	}
 	cleaned := path.Clean(strings.TrimPrefix(value, "./"))
@@ -157,19 +158,32 @@ func readExportZIPFile(file *zip.File, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func exportAssetFileNames(fileNames []string, files map[string]*zip.File) []string {
-	result := make([]string, 0, len(fileNames))
+func consumeExportAsset(name string, p exportAssetPurpose) bool {
+	k, _ := exportCatalogShape(name)
+	return k != "" || isExportTranslationFile(name) || name == "tags/tags.json" || p == exportAssetImage || exportPurposeRetainsText(p)
+}
+func exportMemberLimit(name string) int64 {
+	if strings.HasSuffix(name, ".png") || strings.HasSuffix(name, ".mesh.json") {
+		return 16 << 20
+	}
+	if exportPurposeRetainsText(registeredExportAssetPurpose(name)) {
+		return 32 << 20
+	}
+	return maxExportReadBatchBytes
+}
+func exportAssetFileNames(fileNames []string, files map[string]*zip.File, plans ...exportAssetPlan) []string {
+	var result []string
 	for _, name := range fileNames {
-		file := files[name]
-		if file == nil || file.FileInfo().IsDir() || name == "recipes/jei/categories.json" ||
-			strings.HasPrefix(name, "recipes/jei/templates/") || strings.HasPrefix(name, "recipes/jei/recipes/") {
-			continue
+		p := registeredExportAssetPurpose(name)
+		if len(plans) > 0 {
+			p = plans[0][name]
 		}
-		result = append(result, name)
+		if f := files[name]; f != nil && !f.FileInfo().IsDir() && consumeExportAsset(name, p) {
+			result = append(result, name)
+		}
 	}
 	return result
 }
-
 func exportReadBatchEnd(names []string, files map[string]*zip.File, start int) int {
 	end := start
 	var byteCount uint64
@@ -196,8 +210,8 @@ func readExportZIPFiles(ctx context.Context, files map[string]*zip.File, names [
 	jobs := make(chan readJob)
 	results := make([]modExportArchiveFile, len(names))
 	var waitGroup sync.WaitGroup
-	var firstErr error
-	var errorMutex sync.Mutex
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	for range workerCount {
 		waitGroup.Add(1)
 		go func() {
@@ -206,13 +220,9 @@ func readExportZIPFiles(ctx context.Context, files map[string]*zip.File, names [
 				if context.Cause(ctx) != nil {
 					continue
 				}
-				data, err := readExportZIPFile(files[job.name], maxExportSingleFileSize)
+				data, err := readExportZIPFile(files[job.name], exportMemberLimit(job.name))
 				if err != nil {
-					errorMutex.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("read %s: %w", job.name, err)
-					}
-					errorMutex.Unlock()
+					cancel(fmt.Errorf("read %s: %w", job.name, err))
 					continue
 				}
 				results[job.index] = modExportArchiveFile{Name: job.name, Data: data}
@@ -229,9 +239,6 @@ func readExportZIPFiles(ctx context.Context, files map[string]*zip.File, names [
 	waitGroup.Wait()
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
-	}
-	if firstErr != nil {
-		return nil, firstErr
 	}
 	return results, nil
 }
@@ -309,6 +316,7 @@ func decodeExportTranslationValues(raw []byte) (map[string]string, []string, int
 
 func prepareExportRegistryResources(resolver catalogResourceIdentityResolver, revisions map[string]string, name string, raw []byte) ([]catalogResourceImportRow, error) {
 	var document struct {
+		Count    *int              `json:"count"`
 		Registry string            `json:"registry"`
 		Entries  []json.RawMessage `json:"entries"`
 	}
@@ -318,6 +326,12 @@ func prepareExportRegistryResources(resolver catalogResourceIdentityResolver, re
 	if document.Registry == "" {
 		document.Registry = strings.TrimSuffix(path.Base(name), path.Ext(name))
 	}
+	if document.Entries == nil || document.Count != nil && *document.Count != len(document.Entries) {
+		return nil, errors.New("registry count mismatch")
+	}
+	if document.Registry == "mods" {
+		return nil, nil
+	}
 	rowsByKey := make(map[string]catalogResourceImportRow, len(document.Entries))
 	for _, entryRaw := range document.Entries {
 		var entry map[string]any
@@ -325,12 +339,12 @@ func prepareExportRegistryResources(resolver catalogResourceIdentityResolver, re
 			return nil, err
 		}
 		objectID, _ := entry["id"].(string)
+		if err := validateCatalogIdentity(document.Registry, objectID, exportString(entry["namespace"])); err != nil {
+			return nil, err
+		}
 		namespace, resourcePath, valid := exportSourceResourceParts(document.Registry, objectID, exportString(entry["namespace"]))
 		if !valid {
-			if document.Registry == "key_mappings" {
-				return nil, fmt.Errorf("registry %s entry %q has invalid key-mapping namespace", document.Registry, objectID)
-			}
-			continue
+			return nil, errors.New("invalid registry resource identity")
 		}
 		revisionID, revisionErr := exportRevisionForNamespace(revisions, namespace)
 		if revisionErr != nil {
@@ -349,7 +363,11 @@ func prepareExportRegistryResources(resolver catalogResourceIdentityResolver, re
 			names = []byte("{}")
 		}
 		iconPath, previewPath := exportRegistryMediaPaths(document.Registry, namespace, resourcePath)
-		rowsByKey[revisionID+"\x00"+kindCode+"\x00"+objectID] = catalogResourceImportRow{
+		key := revisionID + "\x00" + kindCode + "\x00" + objectID
+		if _, ok := rowsByKey[key]; ok {
+			return nil, errors.New("duplicate registry entry")
+		}
+		rowsByKey[key] = catalogResourceImportRow{
 			EntityID: identity.ID, PublicID: identity.PublicID, KindCode: kindCode, CanonicalID: identity.CanonicalID, RawID: identity.RawID,
 			Namespace: identity.Namespace, ResourcePath: identity.ResourcePath, RevisionID: revisionID,
 			SnapshotID: catalogSnapshotID("resource", revisionID, identity.ID, ""), Registry: document.Registry,
@@ -418,9 +436,8 @@ func persistExportTags(ctx context.Context, tx pgx.Tx, resolver catalogResourceI
 		return fmt.Errorf("copy tags: copied %d of %d rows", copied, len(rows))
 	}
 	if _, err = tx.Exec(ctx, `insert into catalog_entities(identity_key,public_id,entity_type,status)
-		select distinct entity_id,public_id,'tag','active' from import_tag_stage
-		on conflict(identity_key) do update set status='active',archived_at=null,updated_at=now()
-		where catalog_entities.status='placeholder'`); err != nil {
+		select distinct on(entity_id) entity_id,public_id,'tag','placeholder' from import_tag_stage order by entity_id,public_id
+ on conflict(identity_key) do nothing`); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `insert into catalog_tags(entity_id,registry,canonical_id)
@@ -488,12 +505,6 @@ func persistExportTags(ctx context.Context, tx pgx.Tx, resolver catalogResourceI
 		 left join catalog_entities entity on entity.identity_key=stage.resource_id
 		 where existing.entity_id is not null or entity.id is not null
 		 on conflict(kind_code,canonical_id) do nothing`,
-		`insert into game_resource_aliases(kind_code,alias_id,resource_id,source)
-		 select distinct stage.kind_code,stage.raw_member_id,resource.entity_id,'mod_id'
-		 from import_tag_member_stage stage
-		 join game_resources resource
-		  on resource.kind_code=stage.kind_code and resource.canonical_id=stage.canonical_id
-		 on conflict(kind_code,alias_id) do update set resource_id=excluded.resource_id,source=excluded.source,updated_at=now()`,
 		`insert into tag_import_members(tag_snapshot_id,resource_id,raw_member_id,ordinal)
 		 select stage.tag_snapshot_id,resource.entity_id,stage.raw_member_id,stage.ordinal
 		 from import_tag_member_stage stage
@@ -566,6 +577,12 @@ func decodeExportTags(revisions map[string]string, raw []byte) ([]exportTagRow, 
 		}
 		return rows[i].TagID < rows[j].TagID
 	})
+	for i := 1; i < len(rows); i++ {
+		a, b := rows[i-1], rows[i]
+		if a.RevisionID == b.RevisionID && a.Registry == b.Registry && a.TagID == b.TagID {
+			return nil, 0, errors.New("duplicate tag declaration")
+		}
+	}
 	return rows, memberCount, nil
 }
 
@@ -668,11 +685,11 @@ func (batch *modExportWriteBatch) flush(ctx context.Context, tx pgx.Tx) error {
 		batch.bindingDuration += time.Since(started)
 	}
 	batch.batch = &pgx.Batch{}
-	batch.catalogRows = batch.catalogRows[:0]
-	batch.textAssets = batch.textAssets[:0]
-	batch.recipes = batch.recipes[:0]
-	batch.recipeBindings = batch.recipeBindings[:0]
-	batch.recipeCandidates = batch.recipeCandidates[:0]
+	batch.catalogRows = resetImportSlice(batch.catalogRows)
+	batch.textAssets = resetImportSlice(batch.textAssets)
+	batch.recipes = resetImportSlice(batch.recipes)
+	batch.recipeBindings = resetImportSlice(batch.recipeBindings)
+	batch.recipeCandidates = resetImportSlice(batch.recipeCandidates)
 	batch.rows = 0
 	batch.byteCount = 0
 	return nil
@@ -694,7 +711,7 @@ func queueExportTextAsset(batch *modExportWriteBatch, revisionID, name string, d
 		canonical, _ := json.Marshal(value)
 		batch.textAssets = append(batch.textAssets, exportTextAssetWrite{
 			RevisionID: revisionID, AssetPath: name, AssetKind: assetKind,
-			ContentType: "application/json", Digest: digest, ByteLength: int64(len(data)),
+			ContentType: "application/json", Digest: sha256Hex(canonical), ByteLength: int64(len(canonical)),
 			Content: string(canonical), JSON: true,
 		})
 		batch.byteCount += int64(len(canonical))
@@ -712,19 +729,15 @@ func queueExportTextAsset(batch *modExportWriteBatch, revisionID, name string, d
 	return nil
 }
 
-func queueExportBinary(batch *modExportWriteBatch, revisionID, name string, data []byte) error {
-	assetID := newExportID()
-	extension := strings.TrimPrefix(strings.ToLower(path.Ext(name)), ".")
-	batch.queue(`insert into catalog_import_binary_assets(id,revision_id,asset_path,asset_kind,sha256,byte_length,data) values($1,$2,$3,$4,$5,$6,$7)`, int64(len(data)), assetID, revisionID, name, extension, sha256Hex(data), len(data), data)
-	if strings.Contains(strings.ToLower(name), "/structures/") || extension == "schem" || extension == "schematic" || extension == "litematic" {
-		structureID := strings.TrimSuffix(strings.TrimPrefix(name, "data/"), path.Ext(name))
-		batch.queue(`insert into catalog_import_structures(id,revision_id,structure_id,asset_path,source_format,template_blob_id) values($1,$2,$3,$4,$5,$6) on conflict(revision_id,structure_id) do nothing`, 0, newExportID(), revisionID, structureID, name, extension, assetID)
+// Historical binary structure assets remain read-only.
+func resetImportSlice[T any](s []T) []T {
+	if cap(s) > 4096 {
+		return nil
 	}
-	return nil
+	clear(s)
+	return s[:0]
 }
 
-// Decode one import image at a time across workers: a legal image can reach
-// the existing 100-million-pixel budget. Upload concurrency is independent.
 var exportPNGDecodeSlots = make(chan struct{}, 1)
 
 func inspectExportPNG(ctx context.Context, cfg ossConfigPayload, revisionID, uniqueID, name string, data []byte, resolver catalogResourceIdentityResolver) (modExportPNGMedia, error) {
@@ -751,7 +764,7 @@ func inspectExportPNG(ctx context.Context, cfg ossConfigPayload, revisionID, uni
 		return modExportPNGMedia{}, err
 	}
 	digest := sha256Hex(data)
-	return modExportPNGMedia{RevisionID: revisionID, AssetPath: name, ObjectKey: modExportResolvedMediaObjectKey(cfg.Prefix, uniqueID, revisionID, name, resolver), Digest: digest, ByteLength: int64(len(data)), Width: imageConfig.Width, Height: imageConfig.Height, Original: path.Base(name)}, nil
+	return modExportPNGMedia{RevisionID: revisionID, AssetPath: name, ObjectKey: path.Join(path.Dir(modExportResolvedMediaObjectKey(cfg.Prefix, uniqueID, revisionID, name, resolver)), digest+".png"), HasAlpha: pngHasAlpha(data), Digest: digest, ByteLength: int64(len(data)), Width: imageConfig.Width, Height: imageConfig.Height, Original: path.Base(name)}, nil
 }
 
 func modExportMediaObjectKey(prefix, projectUniqueID, revisionID, assetPath string) string {
@@ -775,7 +788,8 @@ func modExportResolvedMediaObjectKey(prefix, projectUniqueID, revisionID, assetP
 }
 
 func newModExportPNGUploadPool(ctx context.Context, client *aliyunoss.Client, bucket string) *modExportPNGUploadPool {
-	return &modExportPNGUploadPool{ctx: ctx, client: client, bucket: bucket, semaphore: make(chan struct{}, maxExportPNGConcurrency)}
+	ctx, cancel := context.WithCancelCause(ctx)
+	return &modExportPNGUploadPool{ctx: ctx, cancel: cancel, client: client, bucket: bucket, semaphore: make(chan struct{}, maxExportPNGConcurrency)}
 }
 
 func (pool *modExportPNGUploadPool) submit(objectKey, name, digest string, data []byte) {
@@ -787,6 +801,10 @@ func (pool *modExportPNGUploadPool) submitAsset(objectKey, name, digest, content
 	case pool.semaphore <- struct{}{}:
 	case <-pool.ctx.Done():
 		pool.setError(pool.ctx.Err())
+		return
+	}
+	if pool.ctx.Err() != nil {
+		<-pool.semaphore
 		return
 	}
 	pool.waitGroup.Add(1)
@@ -814,6 +832,9 @@ func (pool *modExportPNGUploadPool) setError(err error) {
 	defer pool.mu.Unlock()
 	if pool.firstErr == nil {
 		pool.firstErr = err
+		if pool.cancel != nil {
+			pool.cancel(err)
+		}
 	}
 }
 
@@ -841,7 +862,7 @@ func persistExportPNGMedia(ctx context.Context, tx pgx.Tx, media []modExportPNGM
 	}
 	copied, err := tx.CopyFrom(ctx, pgx.Identifier{"catalog_import_media"}, []string{"revision_id", "asset_path", "media_kind", "oss_file_id", "sha256", "content_type", "byte_length", "width", "height", "has_alpha"}, pgx.CopyFromSlice(len(media), func(index int) ([]any, error) {
 		item := media[index]
-		return []any{item.RevisionID, item.AssetPath, "png", item.FileID, item.Digest, "image/png", item.ByteLength, item.Width, item.Height, true}, nil
+		return []any{item.RevisionID, item.AssetPath, "png", item.FileID, item.Digest, "image/png", item.ByteLength, item.Width, item.Height, item.HasAlpha}, nil
 	}))
 	if err != nil {
 		return err
@@ -854,14 +875,30 @@ func persistExportPNGMedia(ctx context.Context, tx pgx.Tx, media []modExportPNGM
 
 func exportRevisionForPath(revisions map[string]string, name string) string {
 	parts := strings.Split(strings.ToLower(name), "/")
-	for _, part := range parts {
-		if revisionID := revisions[part]; revisionID != "" {
-			return revisionID
+	i := -1
+	switch parts[0] {
+	case "icons", "ingredients":
+		i = 3
+	case "assets", "data":
+		i = 1
+	case "recipes":
+		i = 3
+	case "entities", "block_entities":
+		i = 2
+		if len(parts) > 1 && parts[1] == "renders" {
+			i = 3
 		}
 	}
+	if i >= 0 && len(parts) > i+1 && revisions[parts[i]] != "" {
+		return revisions[parts[i]]
+	}
+	if parts[0] == "icons" || parts[0] == "ingredients" {
+		return ""
+	}
+	// External model and category dependencies have no implicit multiple owners.
 	if len(revisions) == 1 {
-		for _, revisionID := range revisions {
-			return revisionID
+		for _, id := range revisions {
+			return id
 		}
 	}
 	return ""
@@ -937,4 +974,29 @@ func nullableUserID(value int64) any {
 		return nil
 	}
 	return value
+}
+
+// has_alpha describes the PNG representation (including tRNS), independent
+// of whether a particular frame actually contains non-opaque pixels.
+func pngHasAlpha(b []byte) bool {
+	if len(b) < 33 {
+		return false
+	}
+	if b[25] == 4 || b[25] == 6 {
+		return true
+	}
+	for i := 8; i+12 <= len(b); {
+		switch string(b[i+4 : i+8]) {
+		case "tRNS":
+			return true
+		case "IDAT":
+			return false
+		}
+		n := int(binary.BigEndian.Uint32(b[i:]))
+		if n < 0 || n > len(b)-i-12 {
+			return false
+		}
+		i += 12 + n
+	}
+	return false
 }

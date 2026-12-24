@@ -15,12 +15,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"mcmods-cn-backend/internal/catalogpolicy"
+	"mcmods-cn-backend/internal/diagnostic"
 )
 
 const (
 	maxConfigurationPacketBytes          = 2 << 20
+	maxSessionWireBytes                  = 16 << 20
+	maxSessionDecodedBytes               = 32 << 20
+	maxSessionStringBytes                = 8 << 20
+	maxSessionEvidenceBytes              = 256 << 10
 	maxFabricRegistrySyncBytes           = 8 << 20
 	maxConfigurationPacketCount          = 512
 	maximumConfigurationIdentifiers      = 16_384
@@ -36,8 +42,9 @@ var configurationProbeSlots = make(chan struct{}, maximumConcurrentConfiguration
 var errConfigurationProbeCapacity = errors.New("configuration probe capacity is full")
 
 type configurationParseBudget struct {
-	remaining         int64
-	remainingNBTNodes int
+	remaining                                 int64
+	remainingNBTNodes                         int
+	wire, decoded, stringBytes, evidenceBytes int
 }
 
 func newConfigurationParseBudget() *configurationParseBudget {
@@ -68,6 +75,25 @@ func acquireConfigurationProbeSlot(ctx context.Context) (func(), error) {
 	}
 }
 
+func (b *configurationParseBudget) readString(r *bytes.Reader, maximum int32) (string, error) {
+	n, err := readVarInt(r)
+	if err != nil {
+		return "", err
+	}
+	if n < 0 || n > maximum || int(n) > r.Len() || int(n) > maxSessionStringBytes-b.stringBytes {
+		return "", errors.New("invalid configuration string length or session budget exceeded")
+	}
+	b.stringBytes += int(n)
+	raw := make([]byte, n)
+	if _, err = io.ReadFull(r, raw); err != nil {
+		return "", err
+	}
+	if !utf8.Valid(raw) {
+		return "", errors.New("invalid configuration UTF-8")
+	}
+	return string(raw), nil
+}
+
 type configurationDiscovery struct {
 	Loader     string
 	Namespaces []string
@@ -79,6 +105,7 @@ type configurationPacketConn struct {
 	conn                 net.Conn
 	reader               *bufio.Reader
 	compressionThreshold int
+	budget               *configurationParseBudget
 }
 
 // configurationProtocolForStatus keeps the public status protocol intact, but
@@ -104,8 +131,9 @@ func minecraftVersionForConfigurationProtocol(protocol int) string {
 	return ""
 }
 
-func probeConfigurationNamespaces(ctx context.Context, target Target, protocol int, dial probeDialContextFunc) configurationDiscovery {
-	result := configurationDiscovery{Confidence: map[string]string{}}
+func probeConfigurationNamespaces(ctx context.Context, target Target, protocol int, dial probeDialContextFunc) (result configurationDiscovery) {
+	defer func() { result.Diagnostic = diagnostic.Text(result.Diagnostic, maxDiagnosticBytes) }()
+	result.Confidence = map[string]string{}
 	probeCtx, cancel := context.WithTimeout(ctx, configurationProbeTimeout)
 	defer cancel()
 	conn, err := dial(
@@ -120,218 +148,222 @@ func probeConfigurationNamespaces(ctx context.Context, target Target, protocol i
 	if contextDeadline, ok := probeCtx.Deadline(); ok && contextDeadline.Before(deadline) {
 		deadline = contextDeadline
 	}
-	_ = conn.SetDeadline(deadline)
+	if err = conn.SetDeadline(deadline); err != nil {
+		result.Diagnostic = "login deadline: " + err.Error()
+		return result
+	}
 	stopCancellation := context.AfterFunc(probeCtx, func() { _ = conn.SetDeadline(time.Now()) })
 	defer stopCancellation()
 	packetConn := &configurationPacketConn{
-		conn: conn, reader: bufio.NewReader(conn), compressionThreshold: -1,
+		conn: conn, reader: bufio.NewReader(conn), compressionThreshold: -1, budget: newConfigurationParseBudget(),
 	}
 	if err = sendConfigurationHandshake(packetConn, protocol, target.HandshakeHost, uint16(target.HandshakePort)); err != nil {
-		result.Diagnostic = err.Error()
+		result.Diagnostic = "login handshake: " + err.Error()
 		return result
 	}
 	if err = sendConfigurationLoginStart(packetConn); err != nil {
-		result.Diagnostic = err.Error()
+		result.Diagnostic = "login start: " + err.Error()
 		return result
 	}
 
-	channelEvidence := map[string]int{}
-	registryEvidence := map[string]int{}
-	parseBudget := newConfigurationParseBudget()
-	var fabricRegistryData []byte
-	phase := "login"
-	for packetNumber := 0; packetNumber < maxConfigurationPacketCount; packetNumber++ {
-		packetID, payload, readErr := packetConn.readPacket()
-		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) {
-				result.Diagnostic = "高版本模组探测已停止：" + readErr.Error()
-			}
-			break
-		}
-		if phase == "login" {
-			switch packetID {
-			case 0:
-				result.Diagnostic = "服务器在登录阶段拒绝了只读探测"
-				packetNumber = maxConfigurationPacketCount
-			case 1:
-				result.Diagnostic = "服务器要求在线验证，无法进入 Configuration 阶段"
-				packetNumber = maxConfigurationPacketCount
-			case 2:
-				if err = packetConn.writePacket(3, nil); err != nil {
-					result.Diagnostic = err.Error()
-					packetNumber = maxConfigurationPacketCount
-					continue
-				}
-				phase = "configuration"
-				_ = sendConfigurationCustomPayload(
-					packetConn,
-					"minecraft:register",
-					encodeNulSeparatedChannels([]string{fabricDirectRegistryChannel}),
-				)
-			case 3:
-				threshold, thresholdErr := readVarInt(bytes.NewReader(payload))
-				if thresholdErr != nil {
-					result.Diagnostic = thresholdErr.Error()
-					packetNumber = maxConfigurationPacketCount
-				} else {
-					packetConn.compressionThreshold = int(threshold)
-				}
-			case 4:
-				reader := bytes.NewReader(payload)
-				transactionID, queryErr := readVarInt(reader)
-				if queryErr != nil {
-					result.Diagnostic = queryErr.Error()
-					packetNumber = maxConfigurationPacketCount
-					continue
-				}
-				response := new(bytes.Buffer)
-				writeVarInt(response, transactionID)
-				_ = response.WriteByte(0)
-				_ = packetConn.writePacket(2, response.Bytes())
-			case 5:
-				reader := bytes.NewReader(payload)
-				key, cookieErr := readProtocolString(reader, 32767)
-				if cookieErr != nil {
-					result.Diagnostic = cookieErr.Error()
-					packetNumber = maxConfigurationPacketCount
-					continue
-				}
-				response := new(bytes.Buffer)
-				_ = writeProtocolString(response, key)
-				_ = response.WriteByte(0)
-				_ = packetConn.writePacket(4, response.Bytes())
-			}
-			continue
-		}
+	session := configurationSession{conn: packetConn, phase: "login", channels: map[string]int{}, registries: map[string]int{}}
+	if err = session.run(); err != nil {
+		result.Diagnostic = err.Error()
+	}
+	result.Loader = session.loader
+	session.merge(&result)
+	return result
+}
 
-		switch packetID {
-		case 0:
-			reader := bytes.NewReader(payload)
-			key, cookieErr := readProtocolString(reader, 32767)
-			if cookieErr == nil {
-				response := new(bytes.Buffer)
-				_ = writeProtocolString(response, key)
-				_ = response.WriteByte(0)
-				_ = packetConn.writePacket(1, response.Bytes())
-			}
-		case 1:
-			reader := bytes.NewReader(payload)
-			payloadID, payloadErr := readProtocolString(reader, 32767)
-			if payloadErr != nil {
-				result.Diagnostic = payloadErr.Error()
-				continue
-			}
-			body := make([]byte, reader.Len())
-			_, _ = io.ReadFull(reader, body)
-			switch payloadID {
-			case "minecraft:register", "minecraft:unregister":
-				if recordErr := recordConfigurationIDs(channelEvidence, parseNulSeparatedChannels(body)); recordErr != nil {
-					result.Diagnostic = recordErr.Error()
-				}
-			case "neoforge:register":
-				result.Loader = "neoforge"
-				queryReader := bytes.NewReader(body)
-				if count, queryErr := readVarInt(queryReader); queryErr == nil && count == 0 {
-					response := new(bytes.Buffer)
-					_ = writeProtocolString(response, "neoforge:register")
-					writeNeoForgeConfigurationQuery(response)
-					_ = packetConn.writePacket(2, response.Bytes())
-				}
-			case "neoforge:network":
-				result.Loader = "neoforge"
-				if ids, networkErr := parseConfigurationNetworkChannels(body); networkErr == nil {
-					if recordErr := recordConfigurationIDs(channelEvidence, ids); recordErr != nil {
-						result.Diagnostic = recordErr.Error()
-					}
-				} else {
-					result.Diagnostic = "NeoForge 网络能力解析失败：" + networkErr.Error()
-				}
-			case "neoforge:frozen_registry_sync_start":
-				result.Loader = "neoforge"
-				if _, registryErr := parseConfigurationResourceLocationList(body); registryErr != nil {
-					result.Diagnostic = "NeoForge 注册表清单解析失败：" + registryErr.Error()
-				}
-			case "neoforge:frozen_registry":
-				result.Loader = "neoforge"
-				if registryName, entries, registryErr := parseConfigurationFrozenRegistryWithBudget(body, parseBudget); registryErr == nil {
-					if recordErr := recordConfigurationIDs(registryEvidence, append(entries, registryName)); recordErr != nil {
-						result.Diagnostic = recordErr.Error()
-					}
-				} else {
-					result.Diagnostic = "NeoForge 注册表解析失败：" + registryErr.Error()
-				}
-			case "neoforge:frozen_registry_sync_completed":
-				result.Loader = "neoforge"
-				response := new(bytes.Buffer)
-				_ = writeProtocolString(response, payloadID)
-				_ = packetConn.writePacket(2, response.Bytes())
-			case "neoforge:modded_network_setup_failed":
-				result.Loader = "neoforge"
-				result.Diagnostic = "已从 NeoForge 协商失败信息提取可见命名空间"
-			case fabricDirectRegistryChannel:
-				result.Loader = "fabric"
-				if len(body) != 0 {
-					if len(fabricRegistryData)+len(body) > maxFabricRegistrySyncBytes {
-						result.Diagnostic = "Fabric 注册表同步数据超过安全限制"
-						packetNumber = maxConfigurationPacketCount
-						continue
-					}
-					fabricRegistryData = append(fabricRegistryData, body...)
-					continue
-				}
-				registryNames, entries, registryErr := parseFabricRegistrySyncWithBudget(fabricRegistryData, parseBudget)
-				if registryErr != nil {
-					result.Diagnostic = "Fabric 注册表解析失败：" + registryErr.Error()
-					continue
-				}
-				if recordErr := recordFabricRegistryNamespaces(registryEvidence, registryNames); recordErr != nil {
-					result.Diagnostic = recordErr.Error()
-					continue
-				}
-				if recordErr := recordFabricRegistryNamespaces(registryEvidence, entries); recordErr != nil {
-					result.Diagnostic = recordErr.Error()
-					continue
-				}
-				if err = sendConfigurationCustomPayload(packetConn, "fabric:registry/sync/complete", nil); err != nil {
-					result.Diagnostic = "发送 Fabric 注册表完成回执失败：" + err.Error()
-				}
-			}
-		case 2:
-			if result.Diagnostic == "" {
-				result.Diagnostic = "服务器在 Configuration 阶段结束了只读探测"
-			}
-			packetNumber = maxConfigurationPacketCount
-		case 3:
-			if len(channelEvidence) == 0 && len(registryEvidence) == 0 && result.Diagnostic == "" {
-				result.Diagnostic = "服务器在 Configuration 阶段结束了只读探测"
-			}
-			packetNumber = maxConfigurationPacketCount
-		case 4:
-			if len(payload) == 8 {
-				_ = packetConn.writePacket(4, payload)
-			}
-		case 5:
-			if len(payload) == 4 {
-				_ = packetConn.writePacket(5, payload)
-			}
-		case 7:
-			registryName, entries, registryErr := parseConfigurationDynamicRegistryWithBudget(payload, parseBudget)
-			if registryErr != nil {
-				result.Diagnostic = "动态注册表解析失败：" + registryErr.Error()
-			} else {
-				if recordErr := recordConfigurationIDs(registryEvidence, append(entries, registryName)); recordErr != nil {
-					result.Diagnostic = recordErr.Error()
-				}
-			}
-		case 13:
-			packetNumber = maxConfigurationPacketCount
-		case 14:
-			response := new(bytes.Buffer)
-			writeVarInt(response, 0)
-			_ = packetConn.writePacket(7, response.Bytes())
+type configurationSession struct {
+	conn                 *configurationPacketConn
+	phase, loader        string
+	channels, registries map[string]int
+	fabric               []byte
+}
+
+func (s *configurationSession) run() error {
+	for range maxConfigurationPacketCount {
+		id, payload, err := s.conn.readPacket()
+		if err != nil {
+			return fmt.Errorf("%s read: %w", s.phase, err)
+		}
+		phase := s.phase
+		var done bool
+		if phase == "login" {
+			done, err = s.login(id, payload)
+		} else {
+			done, err = s.configure(id, payload)
+		}
+		if err != nil {
+			return fmt.Errorf("%s packet %d: %w", phase, id, err)
+		}
+		if done {
+			return nil
 		}
 	}
+	return fmt.Errorf("%s packet count exceeded", s.phase)
+}
 
+func (s *configurationSession) cookie(payload []byte, reply int32) error {
+	key, err := s.conn.budget.readString(bytes.NewReader(payload), 32767)
+	if err != nil {
+		return err
+	}
+	var response bytes.Buffer
+	if err = writeProtocolString(&response, key); err != nil {
+		return err
+	}
+	response.WriteByte(0)
+	return s.conn.writePacket(reply, response.Bytes())
+}
+
+func (s *configurationSession) login(id int32, payload []byte) (bool, error) {
+	switch id {
+	case 0:
+		return true, errors.New("服务器在登录阶段拒绝了只读探测")
+	case 1:
+		return true, errors.New("服务器要求在线验证，无法进入 Configuration 阶段")
+	case 2:
+		if err := s.conn.writePacket(3, nil); err != nil {
+			return false, fmt.Errorf("login acknowledgement: %w", err)
+		}
+		s.phase = "configuration"
+		if err := sendConfigurationCustomPayload(s.conn, "minecraft:register", encodeNulSeparatedChannels([]string{fabricDirectRegistryChannel})); err != nil {
+			return false, fmt.Errorf("configuration register: %w", err)
+		}
+	case 3:
+		threshold, err := readVarInt(bytes.NewReader(payload))
+		if err != nil || threshold < 0 {
+			return false, errors.New("invalid compression threshold")
+		}
+		s.conn.compressionThreshold = int(threshold)
+	case 4:
+		tx, err := readVarInt(bytes.NewReader(payload))
+		if err != nil {
+			return false, err
+		}
+		var response bytes.Buffer
+		writeVarInt(&response, tx)
+		response.WriteByte(0)
+		return false, s.conn.writePacket(2, response.Bytes())
+	case 5:
+		return false, s.cookie(payload, 4)
+	}
+	return false, nil
+}
+
+func (s *configurationSession) configure(id int32, payload []byte) (bool, error) {
+	switch id {
+	case 0:
+		return false, s.cookie(payload, 1)
+	case 1:
+		reader := bytes.NewReader(payload)
+		channel, err := s.conn.budget.readString(reader, 32767)
+		if err != nil {
+			return false, err
+		}
+		return false, s.custom(channel, payload[len(payload)-reader.Len():])
+	case 2:
+		return true, errors.New("服务器在 Configuration 阶段结束了只读探测")
+	case 3, 13:
+		if len(s.fabric) != 0 {
+			return true, errors.New("Fabric registry incomplete")
+		}
+		if len(s.channels) == 0 && len(s.registries) == 0 {
+			return true, errors.New("服务器在 Configuration 阶段结束了只读探测")
+		}
+		return true, nil
+	case 4, 5:
+		if id == 4 && len(payload) != 8 || id == 5 && len(payload) != 4 {
+			return false, errors.New("invalid keepalive or ping")
+		}
+		return false, s.conn.writePacket(id, payload)
+	case 7:
+		return false, s.registry(parseConfigurationDynamicRegistryWithBudget(payload, s.conn.budget))
+	case 14:
+		return false, s.conn.writePacket(7, []byte{0})
+	}
+	return false, nil
+}
+
+func (s *configurationSession) registry(name string, ids []string, err error) error {
+	if err != nil {
+		return fmt.Errorf("registry: %w", err)
+	}
+	return s.conn.budget.recordIDs(s.registries, append(ids, name))
+}
+
+func (s *configurationSession) custom(id string, body []byte) error {
+	b := s.conn.budget
+	switch id {
+	case "minecraft:register", "minecraft:unregister":
+		ids, err := b.channelList(body)
+		if err != nil {
+			return err
+		}
+		return b.recordIDs(s.channels, ids)
+	case fabricDirectRegistryChannel:
+		s.loader = "fabric"
+		return s.fabricSync(body)
+	case "neoforge:register":
+		s.loader = "neoforge"
+		count, err := readVarInt(bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			var response bytes.Buffer
+			writeNeoForgeConfigurationQuery(&response)
+			return sendConfigurationCustomPayload(s.conn, id, response.Bytes())
+		}
+	case "neoforge:network":
+		s.loader = "neoforge"
+		ids, err := b.networkChannels(body)
+		if err != nil {
+			return fmt.Errorf("NeoForge network: %w", err)
+		}
+		return b.recordIDs(s.channels, ids)
+	case "neoforge:frozen_registry_sync_start":
+		s.loader = "neoforge"
+		_, err := b.resourceLocations(body)
+		return err
+	case "neoforge:frozen_registry":
+		s.loader = "neoforge"
+		return s.registry(parseConfigurationFrozenRegistryWithBudget(body, b))
+	case "neoforge:frozen_registry_sync_completed":
+		s.loader = "neoforge"
+		return sendConfigurationCustomPayload(s.conn, id, nil)
+	case "neoforge:modded_network_setup_failed":
+		s.loader = "neoforge"
+		return errors.New("NeoForge 协商失败，仅保留已取得的命名空间")
+	}
+	return nil
+}
+
+func (s *configurationSession) fabricSync(body []byte) error {
+	if len(body) > 0 {
+		if len(body) > maxFabricRegistrySyncBytes-len(s.fabric) {
+			return errors.New("Fabric 注册表同步数据超过安全限制")
+		}
+		s.fabric = append(s.fabric, body...)
+		return nil
+	}
+	names, entries, err := parseFabricRegistrySyncWithBudget(s.fabric, s.conn.budget)
+	s.fabric = nil
+	if err != nil {
+		return fmt.Errorf("Fabric registry: %w", err)
+	}
+	for _, groups := range [][]fabricRegistryGroup{names, entries} {
+		if err = s.conn.budget.recordFabric(s.registries, groups); err != nil {
+			return err
+		}
+	}
+	return sendConfigurationCustomPayload(s.conn, "fabric:registry/sync/complete", nil)
+}
+
+func (s *configurationSession) merge(result *configurationDiscovery) {
+	channelEvidence, registryEvidence := s.channels, s.registries
 	allNamespaces := make(map[string]struct{}, len(channelEvidence)+len(registryEvidence))
 	for namespace := range channelEvidence {
 		allNamespaces[namespace] = struct{}{}
@@ -356,7 +388,6 @@ func probeConfigurationNamespaces(ctx context.Context, target Target, protocol i
 	if len(result.Namespaces) > 0 && result.Diagnostic == "" {
 		result.Diagnostic = "高版本服务器仅能远程推断公开命名空间，结果不代表完整 JAR 列表"
 	}
-	return result
 }
 
 func sendConfigurationHandshake(conn *configurationPacketConn, protocol int, host string, port uint16) error {
@@ -403,11 +434,25 @@ func (conn *configurationPacketConn) readPacket() (int32, []byte, error) {
 	if length <= 0 || length > maxConfigurationPacketBytes {
 		return 0, nil, fmt.Errorf("invalid Configuration packet length %d", length)
 	}
+	if conn.budget == nil {
+		conn.budget = newConfigurationParseBudget()
+	}
+	b := conn.budget
+	if int(length) > maxSessionWireBytes-b.wire {
+		return 0, nil, errors.New("configuration wire budget exceeded")
+	}
+	b.wire += int(length)
 	frame := make([]byte, length)
 	if _, err = io.ReadFull(conn.reader, frame); err != nil {
 		return 0, nil, err
 	}
 	packetData := frame
+	if conn.compressionThreshold < 0 {
+		if len(frame) > maxSessionDecodedBytes-b.decoded {
+			return 0, nil, errors.New("configuration decoded budget exceeded")
+		}
+		b.decoded += len(frame)
+	}
 	if conn.compressionThreshold >= 0 {
 		frameReader := bytes.NewReader(frame)
 		uncompressedLength, readErr := readVarInt(frameReader)
@@ -417,15 +462,22 @@ func (conn *configurationPacketConn) readPacket() (int32, []byte, error) {
 		if uncompressedLength < 0 || uncompressedLength > maxConfigurationPacketBytes {
 			return 0, nil, errors.New("configuration packet expands beyond limit")
 		}
+		expanded := int(uncompressedLength)
+		if expanded == 0 {
+			expanded = frameReader.Len()
+		}
+		if expanded > maxSessionDecodedBytes-b.decoded {
+			return 0, nil, errors.New("configuration decoded budget exceeded")
+		}
+		b.decoded += expanded
 		if uncompressedLength == 0 {
-			packetData = make([]byte, frameReader.Len())
-			_, _ = io.ReadFull(frameReader, packetData)
+			packetData = frame[len(frame)-expanded:]
 		} else {
 			zlibReader, zlibErr := zlib.NewReader(frameReader)
 			if zlibErr != nil {
 				return 0, nil, zlibErr
 			}
-			packetData, zlibErr = io.ReadAll(io.LimitReader(zlibReader, maxConfigurationPacketBytes+1))
+			packetData, zlibErr = io.ReadAll(io.LimitReader(zlibReader, int64(expanded)+1))
 			closeErr := zlibReader.Close()
 			if zlibErr != nil {
 				return 0, nil, zlibErr
@@ -436,6 +488,9 @@ func (conn *configurationPacketConn) readPacket() (int32, []byte, error) {
 			if len(packetData) != int(uncompressedLength) {
 				return 0, nil, errors.New("configuration decompressed length mismatch")
 			}
+			if frameReader.Len() != 0 {
+				return 0, nil, errors.New("configuration compressed frame contains trailing data")
+			}
 		}
 	}
 	reader := bytes.NewReader(packetData)
@@ -443,9 +498,7 @@ func (conn *configurationPacketConn) readPacket() (int32, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	payload := make([]byte, reader.Len())
-	_, _ = io.ReadFull(reader, payload)
-	return packetID, payload, nil
+	return packetID, packetData[len(packetData)-reader.Len():], nil
 }
 
 func (conn *configurationPacketConn) writePacket(packetID int32, payload []byte) error {
@@ -473,11 +526,16 @@ func (conn *configurationPacketConn) writePacket(packetID int32, payload []byte)
 	}
 	header := new(bytes.Buffer)
 	writeVarInt(header, int32(frame.Len()))
-	if _, err := conn.conn.Write(header.Bytes()); err != nil {
-		return err
+	for _, part := range [][]byte{header.Bytes(), frame.Bytes()} {
+		n, err := conn.conn.Write(part)
+		if err != nil {
+			return err
+		}
+		if n != len(part) {
+			return io.ErrShortWrite
+		}
 	}
-	_, err := conn.conn.Write(frame.Bytes())
-	return err
+	return nil
 }
 
 func writeNeoForgeConfigurationQuery(writer io.Writer) {
@@ -508,6 +566,10 @@ func writeNeoForgeConfigurationQuery(writer io.Writer) {
 }
 
 func parseConfigurationNetworkChannels(data []byte) ([]string, error) {
+	return newConfigurationParseBudget().networkChannels(data)
+}
+
+func (budget *configurationParseBudget) networkChannels(data []byte) ([]string, error) {
 	reader := bytes.NewReader(data)
 	protocolCount, err := readVarInt(reader)
 	if err != nil || protocolCount < 0 || protocolCount > 5 {
@@ -520,19 +582,19 @@ func parseConfigurationNetworkChannels(data []byte) ([]string, error) {
 		}
 		channelCount, countErr := readVarInt(reader)
 		if countErr != nil || channelCount < 0 || channelCount > 4096 ||
-			len(ids)+int(channelCount) > maximumConfigurationIdentifiers || int64(channelCount)*3 > int64(reader.Len()) {
+			budget.claim("network channel", channelCount, reader.Len(), 3) != nil {
 			return nil, errors.New("invalid channel count")
 		}
 		for channelIndex := int32(0); channelIndex < channelCount; channelIndex++ {
-			mapKey, keyErr := readProtocolString(reader, 32767)
+			mapKey, keyErr := budget.readString(reader, 32767)
 			if keyErr != nil {
 				return nil, keyErr
 			}
-			channelID, idErr := readProtocolString(reader, 32767)
+			channelID, idErr := budget.readString(reader, 32767)
 			if idErr != nil {
 				return nil, idErr
 			}
-			if _, err = readProtocolString(reader, 32767); err != nil {
+			if _, err = budget.readString(reader, 32767); err != nil {
 				return nil, err
 			}
 			if mapKey != channelID {
@@ -553,7 +615,7 @@ func parseConfigurationFrozenRegistry(data []byte) (string, []string, error) {
 
 func parseConfigurationFrozenRegistryWithBudget(data []byte, budget *configurationParseBudget) (string, []string, error) {
 	reader := bytes.NewReader(data)
-	registryName, err := readProtocolString(reader, 32767)
+	registryName, err := budget.readString(reader, 32767)
 	if err != nil {
 		return "", nil, err
 	}
@@ -569,7 +631,7 @@ func parseConfigurationFrozenRegistryWithBudget(data []byte, budget *configurati
 		if _, err = readVarInt(reader); err != nil {
 			return "", nil, err
 		}
-		id, idErr := readProtocolString(reader, 32767)
+		id, idErr := budget.readString(reader, 32767)
 		if idErr != nil {
 			return "", nil, idErr
 		}
@@ -581,11 +643,11 @@ func parseConfigurationFrozenRegistryWithBudget(data []byte, budget *configurati
 		return "", nil, errors.New("invalid frozen registry alias count")
 	}
 	for index := int32(0); index < aliasCount; index++ {
-		from, fromErr := readProtocolString(reader, 32767)
+		from, fromErr := budget.readString(reader, 32767)
 		if fromErr != nil {
 			return "", nil, fromErr
 		}
-		to, toErr := readProtocolString(reader, 32767)
+		to, toErr := budget.readString(reader, 32767)
 		if toErr != nil {
 			return "", nil, toErr
 		}
@@ -597,13 +659,23 @@ func parseConfigurationFrozenRegistryWithBudget(data []byte, budget *configurati
 	return registryName, entries, nil
 }
 
-func parseNulSeparatedChannels(data []byte) []string {
+func (budget *configurationParseBudget) channelList(data []byte) ([]string, error) {
+	if len(data) > maxSessionStringBytes-budget.stringBytes {
+		return nil, errors.New("channel byte budget exceeded")
+	}
+	budget.stringBytes += len(data)
 	seen := map[string]struct{}{}
 	result := make([]string, 0, min(64, maximumConfigurationIdentifiers))
-	for len(data) > 0 && len(result) < maximumConfigurationIdentifiers {
+	for len(data) > 0 {
+		if err := budget.claim("channel", 1, len(data), 1); err != nil {
+			return nil, err
+		}
 		end := bytes.IndexByte(data, 0)
 		if end < 0 {
 			end = len(data)
+		}
+		if end > 32767 || !utf8.Valid(data[:end]) {
+			return nil, errors.New("invalid channel")
 		}
 		value := data[:end]
 		trimmed := strings.TrimSpace(string(value))
@@ -618,22 +690,23 @@ func parseNulSeparatedChannels(data []byte) []string {
 		}
 		data = data[end+1:]
 	}
-	return result
+	return result, nil
 }
 
 func encodeNulSeparatedChannels(channels []string) []byte {
-	return []byte(strings.Join(parseNulSeparatedChannels([]byte(strings.Join(channels, "\x00"))), "\x00"))
+	ids, _ := newConfigurationParseBudget().channelList([]byte(strings.Join(channels, "\x00")))
+	return []byte(strings.Join(ids, "\x00"))
 }
 
-func parseConfigurationResourceLocationList(data []byte) ([]string, error) {
+func (budget *configurationParseBudget) resourceLocations(data []byte) ([]string, error) {
 	reader := bytes.NewReader(data)
 	count, err := readVarInt(reader)
-	if err != nil || count < 0 || count > 4096 || int64(count) > int64(reader.Len()) {
+	if err != nil || count < 0 || count > 4096 || budget.claim("resource location", count, reader.Len(), 1) != nil {
 		return nil, errors.New("invalid resource location count")
 	}
 	values := make([]string, 0, min(int(count), 256))
 	for index := int32(0); index < count; index++ {
-		value, readErr := readProtocolString(reader, 32767)
+		value, readErr := budget.readString(reader, 32767)
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -645,10 +718,10 @@ func parseConfigurationResourceLocationList(data []byte) ([]string, error) {
 	return values, nil
 }
 
-func recordConfigurationIDs(target map[string]int, ids []string) error {
+func (budget *configurationParseBudget) recordIDs(target map[string]int, ids []string) error {
 	for _, id := range ids {
-		if namespace, _, ok := strings.Cut(strings.ToLower(id), ":"); ok {
-			if err := recordConfigurationNamespace(target, namespace, 1); err != nil {
+		if namespace, _, ok := strings.Cut(id, ":"); ok {
+			if err := budget.recordNamespace(target, namespace, 1); err != nil {
 				return err
 			}
 		}
@@ -656,9 +729,17 @@ func recordConfigurationIDs(target map[string]int, ids []string) error {
 	return nil
 }
 
-func recordConfigurationNamespace(target map[string]int, namespace string, count int) error {
-	if _, exists := target[namespace]; !exists && len(target) >= maximumConfigurationNamespaces {
-		return errors.New("configuration namespace evidence exceeds safety limit")
+func (b *configurationParseBudget) recordNamespace(target map[string]int, namespace string, count int) error {
+	if len(namespace) > 128 {
+		return errors.New("configuration namespace too long")
+	}
+	namespace = strings.ToLower(namespace)
+	if _, exists := target[namespace]; !exists {
+		if len(target) >= maximumConfigurationNamespaces || len(namespace) > maxSessionEvidenceBytes-b.evidenceBytes {
+			return errors.New("configuration namespace evidence exceeds safety limit")
+		}
+		b.evidenceBytes += len(namespace)
+		namespace = strings.Clone(namespace)
 	}
 	target[namespace] += count
 	return nil

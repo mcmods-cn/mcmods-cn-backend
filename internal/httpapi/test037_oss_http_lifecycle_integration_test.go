@@ -35,16 +35,20 @@ type test037Multipart struct {
 }
 
 type test037Store struct {
-	mu                   sync.Mutex
-	objects              map[string]test036Object
-	uploads              map[string]*test037Multipart
-	aborts               map[string]int
-	sequence             int
-	failCopy, failAbort  atomic.Bool
-	waitForAbortDeadline atomic.Bool
-	failAfterPut         atomic.Bool
-	headSizeOverride     atomic.Int64
-	objectReads          atomic.Int64
+	mu                                       sync.Mutex
+	rawFailureKey, rawShortKey               string
+	objects                                  map[string]test036Object
+	uploads                                  map[string]*test037Multipart
+	aborts                                   map[string]int
+	sequence                                 int
+	failCopy, failAbort                      atomic.Bool
+	waitForAbortDeadline                     atomic.Bool
+	failAfterPut                             atomic.Bool
+	headSizeOverride                         atomic.Int64
+	objectReads                              atomic.Int64
+	shortReads, versioned, omitSourceVersion atomic.Bool
+	lifecycleBarrier                         atomic.Pointer[func()]
+	putBarrier                               atomic.Pointer[func()]
 }
 
 type test037Fixture struct {
@@ -81,6 +85,11 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 			w.WriteHeader(status)
 			_, _ = fmt.Fprintf(w, "<Error><Code>%s</Code><Message>owned TEST037 provider result</Message></Error>", code)
 		}
+		if q.Has("lifecycle") {
+			if cb := f.store.lifecycleBarrier.Load(); cb != nil {
+				(*cb)()
+			}
+		}
 		if r.Method == http.MethodGet && r.Header.Get("Authorization") == "" {
 			if !validTEST037PresignedRequest(r, key, f.cfg, time.Now()) {
 				providerError(403, "SignatureDoesNotMatch")
@@ -95,6 +104,11 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 			r.Method == http.MethodDelete && q.Get("uploadId") != "" && f.store.failAbort.Load() {
 			providerError(503, "ServiceUnavailable")
 			return
+		}
+		if r.Method == http.MethodPut {
+			if barrier := f.store.putBarrier.Swap(nil); barrier != nil {
+				(*barrier)()
+			}
 		}
 		f.store.mu.Lock()
 		defer f.store.mu.Unlock()
@@ -162,6 +176,20 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 				return
 			}
 			switch r.Method {
+			case http.MethodGet:
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = fmt.Fprint(w, "<ListPartsResult><IsTruncated>false</IsTruncated>")
+				nums := make([]int, 0, len(upload.parts))
+				for number := range upload.parts {
+					nums = append(nums, number)
+				}
+				sort.Ints(nums)
+				for _, number := range nums {
+					raw := upload.parts[number]
+					_, _ = fmt.Fprintf(w, "<Part><PartNumber>%d</PartNumber><Size>%d</Size><ETag>%s</ETag></Part>", number, len(raw), sha256Hex(raw))
+				}
+				_, _ = fmt.Fprint(w, "</ListPartsResult>")
+				return
 			case http.MethodDelete:
 				delete(f.store.uploads, id)
 				f.store.aborts[id]++
@@ -177,6 +205,22 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 				upload.parts[number] = bytes.Clone(raw)
 				return
 			case http.MethodPost:
+				var manifest struct {
+					Parts []struct {
+						Number int    `xml:"PartNumber"`
+						ETag   string `xml:"ETag"`
+					} `xml:"Part"`
+				}
+				if xml.NewDecoder(r.Body).Decode(&manifest) != nil || len(manifest.Parts) != len(upload.parts) {
+					providerError(400, "InvalidPart")
+					return
+				}
+				for i, p := range manifest.Parts {
+					if p.Number != i+1 || strings.Trim(p.ETag, "\"") != sha256Hex(upload.parts[p.Number]) {
+						providerError(400, "InvalidPart")
+						return
+					}
+				}
 				for number := 1; number <= len(upload.parts); number++ {
 					part, ok := upload.parts[number]
 					if !ok {
@@ -204,6 +248,16 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 			if source := r.Header.Get("x-oss-copy-source"); source != "" {
 				source, _ = url.PathUnescape(source)
 				source = strings.TrimPrefix(source, "/test037-owned/")
+				if f.store.versioned.Load() {
+					if !strings.HasSuffix(source, "?versionId=stable") {
+						providerError(400, "InvalidVersion")
+						return
+					}
+					source = strings.TrimSuffix(source, "?versionId=stable")
+					if !f.store.omitSourceVersion.Load() {
+						w.Header().Set("x-oss-copy-source-version-id", "stable")
+					}
+				}
 				object, ok := f.store.objects[source]
 				if !ok {
 					providerError(404, "NoSuchKey")
@@ -230,12 +284,19 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 				return
 			}
 		case http.MethodGet, http.MethodHead:
+			if r.Method == http.MethodGet && key != "" && key == f.store.rawFailureKey {
+				providerError(503, "ServiceUnavailable")
+				return
+			}
 			object, ok := f.store.objects[key]
 			if !ok {
 				providerError(404, "NoSuchKey")
 				return
 			}
 			w.Header().Set("Content-Type", object.contentType)
+			if f.store.versioned.Load() {
+				w.Header().Set("x-oss-version-id", "stable")
+			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(object.data)))
 			if size := f.store.headSizeOverride.Load(); size > 0 && r.Method == http.MethodHead {
 				w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
@@ -246,6 +307,10 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 			w.Header().Set("x-oss-meta-sha256", object.hash)
 			w.Header().Set("Last-Modified", time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat))
 			if r.Method == http.MethodGet {
+				if (f.store.shortReads.Load() || key == f.store.rawShortKey) && len(object.data) > 0 {
+					_, _ = w.Write(object.data[:len(object.data)-1])
+					return
+				}
 				_, _ = w.Write(object.data)
 			}
 		default:

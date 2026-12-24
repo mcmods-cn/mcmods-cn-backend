@@ -49,12 +49,19 @@ func auditRecipeScopeHTTPWorkerAndReview(t *testing.T, name, expectedSHA256 stri
 	if n := f.number(t, `select count(*) from recipe_import_snapshots snapshot join recipes recipe on recipe.entity_id=snapshot.recipe_id
  join recipe_types kind on kind.entity_id=recipe.recipe_type_id join catalog_import_revisions revision on revision.id=snapshot.revision_id
  where snapshot.revision_id=$1 and revision.mod_id=$2 and revision.source_namespace='auditfixture'
- and snapshot.source_mod_id='auditfixture' and kind.canonical_id='minecraft:crafting' and recipe.owner_mod_id=$2`, revision, f.modID); n != 2 {
-		t.Fatalf("recipe owner/category projection count=%d", n)
+ and snapshot.source_mod_id='auditfixture' and kind.canonical_id='minecraft:crafting' and recipe.owner_mod_id is null`, revision, f.modID); n != 2 {
+		t.Fatalf("unpublished recipe identity/category projection count=%d", n)
 	}
 	f.require(t, "", "GET", "/api/v1/export-revisions/"+revision, nil, 403)
 	f.require(t, f.editor, "PATCH", "/api/v1/admin/export-revisions/"+revision+"/activate", map[string]any{"status": "approved"}, 403)
 	f.reviewGR(t, revision, "approved")
+	if n := f.number(t, `select count(*) from recipe_import_snapshots snapshot join recipes recipe on recipe.entity_id=snapshot.recipe_id
+ join recipe_types kind on kind.entity_id=recipe.recipe_type_id join catalog_import_revisions revision on revision.id=snapshot.revision_id
+ where snapshot.revision_id=$1 and revision.mod_id=$2 and revision.source_namespace='auditfixture'
+ and snapshot.source_mod_id='auditfixture' and kind.canonical_id='minecraft:crafting' and recipe.owner_mod_id=$2`, revision, f.modID); n != 2 {
+		t.Fatalf("recipe owner/category projection count=%d", n)
+	}
+
 	f.require(t, "", "GET", "/api/v1/export-revisions/"+revision, nil, 200)
 	f.require(t, "", "GET", "/api/v1/export-revisions/"+revision+"/assets", nil, 200)
 	if n := f.number(t, `select count(*) from recipe_import_binding_candidates candidate

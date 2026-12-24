@@ -9,25 +9,56 @@ import (
 )
 
 type ossWriteFailureMetrics struct {
-	UploadLogFailures       uint64 `json:"uploadLogFailures"`
-	ScanLogFailures         uint64 `json:"scanLogFailures"`
-	DownloadStatFailures    uint64 `json:"downloadStatFailures"`
-	DeletionEnqueueFailures uint64 `json:"deletionEnqueueFailures"`
+	ReadBytes               [3]uint64 `json:"completionReadBytes"`
+	ReadFailures            [3]uint64 `json:"completionReadFailures"`
+	ByteCleanupFailures     uint64    `json:"byteBindingCleanupFailures"`
+	UnissuedCleanupFailures uint64    `json:"unissuedMultipartCleanupFailures"`
+	UploadLogFailures       uint64    `json:"uploadLogFailures"`
+	ScanLogFailures         uint64    `json:"scanLogFailures"`
+	DownloadStatFailures    uint64    `json:"downloadStatFailures"`
+	DeletionEnqueueFailures uint64    `json:"deletionEnqueueFailures"`
 }
 
 type ossWriteFailureCounters struct {
-	uploadLog       atomic.Uint64
-	scanLog         atomic.Uint64
-	downloadStat    atomic.Uint64
-	deletionEnqueue atomic.Uint64
+	readBytes, readFailures      [3]atomic.Uint64
+	byteCleanup, unissuedCleanup atomic.Uint64
+	uploadLog                    atomic.Uint64
+	scanLog                      atomic.Uint64
+	downloadStat                 atomic.Uint64
+	deletionEnqueue              atomic.Uint64
 }
 
 func (c *ossWriteFailureCounters) snapshot() ossWriteFailureMetrics {
-	return ossWriteFailureMetrics{
+	m := ossWriteFailureMetrics{ByteCleanupFailures: c.byteCleanup.Load(), UnissuedCleanupFailures: c.unissuedCleanup.Load(),
 		UploadLogFailures:       c.uploadLog.Load(),
 		ScanLogFailures:         c.scanLog.Load(),
 		DownloadStatFailures:    c.downloadStat.Load(),
 		DeletionEnqueueFailures: c.deletionEnqueue.Load(),
+	}
+	for i := range m.ReadBytes {
+		m.ReadBytes[i] = c.readBytes[i].Load()
+		m.ReadFailures[i] = c.readFailures[i].Load()
+	}
+	return m
+}
+
+type ossReadMetricsKey struct{}
+
+func recordOSSRead(ctx context.Context, size, n int64, failed bool) {
+	c, ok := ctx.Value(ossReadMetricsKey{}).(*ossWriteFailureCounters)
+	if !ok {
+		return
+	}
+	bucket := 0
+	if size > 16<<20 {
+		bucket++
+	}
+	if size >= 512<<20 {
+		bucket++
+	}
+	c.readBytes[bucket].Add(uint64(max(n, 0)))
+	if failed {
+		c.readFailures[bucket].Add(1)
 	}
 }
 
@@ -36,6 +67,10 @@ func (s *Server) observeOSSWriteFailure(kind, objectKey string, err error) {
 		return
 	}
 	switch kind {
+	case "byte_binding_cleanup":
+		s.ossWrites.byteCleanup.Add(1)
+	case "unissued_multipart_cleanup":
+		s.ossWrites.unissuedCleanup.Add(1)
 	case "upload_log":
 		s.ossWrites.uploadLog.Add(1)
 	case "scan_log":

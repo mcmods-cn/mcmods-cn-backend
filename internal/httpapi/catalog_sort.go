@@ -83,11 +83,14 @@ func parseCatalogList(value string, maximum int) ([]string, bool) {
 		if part == "" {
 			continue
 		}
-		if len(part) > 80 || len(result) >= maximum {
+		if len(part) > 80 {
 			return nil, false
 		}
 		if _, exists := seen[part]; exists {
 			continue
+		}
+		if len(result) >= maximum {
+			return nil, false
 		}
 		seen[part] = struct{}{}
 		result = append(result, part)
@@ -229,4 +232,12 @@ func catalogOrderSQL(sort catalogSort, direction catalogSortDirection, indexed b
 	default:
 		return withStable("coalesce(popularity.heat_score,0)")
 	}
+}
+
+func catalogRelevanceOrder(alias, idColumn, queryParameter string) string {
+	return strings.NewReplacer("@root", alias, "@code", idColumn, "@q", queryParameter).Replace(`case
+ when lower(@root.@code)=lower(@q) then 0
+ when lower(@root.primary_name)=lower(@q) or lower(@root.slug)=lower(@q) then 1
+ when starts_with(lower(@root.primary_name),lower(@q)) then 2
+ when strpos(lower(@root.primary_name),lower(@q))>0 then 3 else 4 end,@root.updated_at desc,@root.id desc`)
 }

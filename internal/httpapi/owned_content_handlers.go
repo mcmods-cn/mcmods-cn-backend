@@ -40,11 +40,7 @@ func (s *Server) ownedSkinContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), ownedLocalizationRouteKey{}, "skin"))
-	if r.Method == http.MethodGet {
-		s.catalogEntityContent(w, r)
-		return
-	}
-	s.updateCatalogEntityContent(w, r)
+	s.serveOwnedContent(w, r)
 }
 
 func (s *Server) ownedBlueprintContent(w http.ResponseWriter, r *http.Request) {
@@ -65,9 +61,17 @@ func (s *Server) ownedBlueprintContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), ownedLocalizationRouteKey{}, "blueprint"))
-	if r.Method == http.MethodGet {
+	s.serveOwnedContent(w, r)
+}
+
+func (s *Server) serveOwnedContent(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
 		s.catalogEntityContent(w, r)
-		return
+	case http.MethodPut:
+		s.updateCatalogEntityContent(w, r)
+	default:
+		w.Header().Set("Allow", "GET, HEAD, PUT")
+		writeError(w, 405, "method not allowed")
 	}
-	s.updateCatalogEntityContent(w, r)
 }

@@ -340,9 +340,14 @@ func TestModContentSectionCursorSearchAndGraphIntegration(t *testing.T) {
 			where section_id=$1 and version_id=$2 and ordinal=99949`, scaleRootID, versionID).Scan(&deepResourceID); err != nil {
 			t.Fatal(err)
 		}
+		var rootMeta contentSectionMeta
+		if err = pool.QueryRow(ctx, `select layout_generation from mod_content_sections where id=$1`, scaleRootID).Scan(&rootMeta.Generation); err != nil {
+			t.Fatal(err)
+		}
+
 		deepCursor := encodeModContentSectionCursor(modContentSectionPageCursor{
 			Version:  modContentSectionCursorVersion,
-			Scope:    modContentSectionCursorScope(modID, scaleRootID, versionID, "", "", 50, "cards"),
+			Scope:    modContentSectionCursorScope(modID, scaleRootID, versionID, rootMeta.cursorRevision(), "", 50, "cards"),
 			SortPath: []int64{2, scaleRootID}, Ordinal: 99949, ResourceID: deepResourceID, Total: 100000,
 		})
 		deepPage, deepStatus, deepElapsed := loadScaleCards("limit=50&locale=en-US&cursor=" + url.QueryEscape(deepCursor))
@@ -363,7 +368,7 @@ func TestModContentSectionCursorSearchAndGraphIntegration(t *testing.T) {
 		}
 		layoutDeepCursor := encodeModContentSectionCursor(modContentSectionPageCursor{
 			Version:  modContentSectionCursorVersion,
-			Scope:    modContentSectionCursorScope(modID, scaleRootID, versionID, "", "", 500, "layout"),
+			Scope:    modContentSectionCursorScope(modID, scaleRootID, versionID, rootMeta.cursorRevision(), "", 500, "layout"),
 			SortPath: []int64{2, scaleRootID}, Ordinal: 19499, ResourceID: layoutDeepResourceID, Total: 100000,
 		})
 		deepLayout, deepLayoutStatus, deepLayoutBytes, deepLayoutElapsed := loadScaleLayout("limit=500&locale=en-US&cursor=" + url.QueryEscape(layoutDeepCursor))

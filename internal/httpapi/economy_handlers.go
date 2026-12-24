@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"mcmods-cn-backend/internal/activity"
+	"mcmods-cn-backend/internal/progression"
 	"mcmods-cn-backend/internal/security"
 )
 
@@ -21,7 +23,7 @@ const economyConfigLockKey = "mcmods-cn-economy-configuration"
 
 const (
 	maxCurrencyAmount       int64 = 1_000_000_000_000
-	maxCurrencyBalance      int64 = maxCurrencyAmount * 100
+	maxCurrencyBalance      int64 = progression.MaxCurrencyBalance
 	maxShopPurchaseQuantity       = 100
 	maxInventoryQuantity          = 1_000_000
 )
@@ -45,6 +47,7 @@ type economyCheckinConfig struct {
 }
 
 type economyDownloadReward struct {
+	Version            int64  `json:"version,omitempty"`
 	ObjectType         string `json:"objectType"`
 	Currency           string `json:"currency"`
 	DownloadsPerReward int64  `json:"downloadsPerReward"`
@@ -123,58 +126,79 @@ func (s *Server) publicShopItems(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) userEconomyOverview(w http.ResponseWriter, r *http.Request) {
 	userID := currentClaims(r).Subject
-	rows, err := s.db.Query(r.Context(), `select currency.public_id,currency.code,currency.name,currency.icon,
-		coalesce(balance.balance,0)
-		from currencies currency
-		left join user_currency_balances balance on balance.currency_id=currency.id and balance.user_id=$1
-		where currency.status='active'
-		order by currency.display_order,currency.id`, userID)
+	ctx := r.Context()
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load balances")
+		writeError(w, 500, "failed to load wallet")
+		return
+	}
+	defer tx.Rollback(ctx)
+	batch := &pgx.Batch{}
+	batch.Queue(`select currency.public_id,currency.code,currency.name,currency.icon,coalesce(balance.balance,0)
+ from currencies currency left join user_currency_balances balance on balance.currency_id=currency.id and balance.user_id=$1
+ where currency.status='active' order by currency.display_order,currency.id`, userID)
+	batch.Queue(`select u.timezone,coalesce(x.experience,0),coalesce(x.level,0),c.claimed_at,coalesce(c.local_date::text,''),
+ (select value from system_settings where key=$2),
+ (select coalesce(jsonb_object_agg(code,total::text),'{}') from (select code,sum(remaining) total from (
+ select currency_id,remaining from currency_reward_claims where user_id=$1 and remaining>0
+ union all select currency_id,remaining from community_bounty_refund_claims where user_id=$1) claims join currencies on id=currency_id group by code) due),
+ (select coalesce(sum(amount),0)::text from pending_experience_rewards where user_id=$1)
+ from users u left join user_experience x on x.user_id=u.id
+ left join lateral (select claimed_at,local_date from user_checkins where user_id=u.id order by claimed_at desc limit 1)c on true where u.id=$1`, userID, economyConfigSettingKey)
+	batch.Queue(`select item.public_id,item.code,item.item_type,item.name,item.icon,inventory.quantity,item.status,item.use_permission
+ from user_inventory inventory join shop_items item on item.id=inventory.shop_item_id
+ where inventory.user_id=$1 and inventory.quantity>0 order by item.name,item.id`, userID)
+	results := tx.SendBatch(ctx, batch)
+	defer results.Close()
+	rows, err := results.Query()
+	if err != nil {
+		writeError(w, 500, "failed to load balances")
 		return
 	}
 	balances, err := collectEconomyBalances(rows)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load balances")
+		writeError(w, 500, "failed to load balances")
 		return
 	}
-
+	var timezone, localDate, pendingExperience string
 	var experience int64
 	var level int
-	err = s.db.QueryRow(r.Context(), `select experience,level from user_experience where user_id=$1`, userID).
-		Scan(&experience, &level)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusInternalServerError, "failed to load user experience")
+	var last *time.Time
+	var raw []byte
+	var pending map[string]string
+	if err = results.QueryRow().Scan(&timezone, &experience, &level, &last, &localDate, &raw, &pending, &pendingExperience); err != nil {
+		writeError(w, 500, "failed to load wallet")
 		return
 	}
-	var timezone string
-	if err = s.db.QueryRow(r.Context(), `select timezone from users where id=$1`, userID).Scan(&timezone); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load user timezone")
-		return
+	config := defaultEconomyConfig()
+	if raw != nil {
+		config, err = decodeEconomyConfig(raw)
+		if err != nil {
+			writeError(w, 500, "failed to load economy configuration")
+			return
+		}
 	}
-	config, err := s.economyConfigFromSettings(r.Context())
+	now := time.Now()
+	eligibleAt, checkedInToday := checkinEligibility(now, last, localDate, loadLocation(timezone), config.Checkin.MinimumHours)
+	rows, err = results.Query()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load economy configuration")
+		writeError(w, 500, "failed to load inventory")
 		return
 	}
-	eligibleAt, checkedInToday, err := s.nextCheckinState(r.Context(), userID, timezone, config.Checkin.MinimumHours)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load check-in history")
-		return
-	}
-	inventory, err := s.userInventory(r.Context(), userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load inventory")
+	inventory, err := collectInventory(rows, currentClaims(r))
+	if err != nil || results.Close() != nil || tx.Commit(ctx) != nil {
+		writeError(w, 500, "failed to load inventory")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"balances":   balances,
+		"balances": balances, "pendingCurrency": pending, "pendingExperience": pendingExperience,
 		"experience": experience,
 		"level":      level,
 		"timezone":   timezone,
 		"checkin": map[string]any{
 			"enabled": config.Checkin.Enabled, "currency": config.Checkin.Currency,
-			"amount": config.Checkin.Amount, "checkedInToday": checkedInToday, "eligibleAt": eligibleAt,
+			"canCheckin": config.Checkin.Enabled && claimsAllow(currentClaims(r), "economy.checkin") && !checkedInToday && (eligibleAt == nil || !now.Before(*eligibleAt)),
+			"amount":     config.Checkin.Amount, "checkedInToday": checkedInToday, "eligibleAt": eligibleAt,
 		},
 		"inventory": inventory,
 	})
@@ -182,7 +206,10 @@ func (s *Server) userEconomyOverview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) userCurrencyTransactions(w http.ResponseWriter, r *http.Request) {
 	limit := boundedLimit(r.URL.Query().Get("limit"), 30, 100)
-	cursor, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("cursor")), 10, 64)
+	cursor, ok := walletCursor(w, r)
+	if !ok {
+		return
+	}
 	rows, err := s.db.Query(r.Context(), `select entry.id,currency.public_id,currency.code,currency.name,currency.icon,
 		entry.amount_delta,entry.balance_after,entry.transaction_type,
 		coalesce(counterparty.public_id,''),coalesce(counterparty.username,''),
@@ -190,7 +217,7 @@ func (s *Server) userCurrencyTransactions(w http.ResponseWriter, r *http.Request
 		from currency_transactions entry
 		join currencies currency on currency.id=entry.currency_id
 		left join users counterparty on counterparty.id=entry.counterparty_user_id
-		where entry.user_id=$1 and ($2::bigint<=0 or entry.id<$2)
+		where entry.user_id=$1 and entry.id<$2
 		order by entry.id desc limit $3`, currentClaims(r).Subject, cursor, limit+1)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load currency transactions")
@@ -231,10 +258,13 @@ func (s *Server) userCurrencyTransactions(w http.ResponseWriter, r *http.Request
 
 func (s *Server) userExperienceTransactions(w http.ResponseWriter, r *http.Request) {
 	limit := boundedLimit(r.URL.Query().Get("limit"), 30, 100)
-	cursor, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("cursor")), 10, 64)
+	cursor, ok := walletCursor(w, r)
+	if !ok {
+		return
+	}
 	rows, err := s.db.Query(r.Context(), `select id,amount_delta,experience_after,reason,reference_type,reference_key,created_at
 		from experience_transactions
-		where user_id=$1 and ($2::bigint<=0 or id<$2)
+		where user_id=$1 and id<$2
 		order by id desc limit $3`, currentClaims(r).Subject, cursor, limit+1)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load experience transactions")
@@ -304,18 +334,24 @@ func (s *Server) checkIn(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load check-in history")
 		return
 	}
-	if lastLocalDate == localDate {
+	eligible, today := checkinEligibility(now, lastClaim, lastLocalDate, location, config.Checkin.MinimumHours)
+	if today {
 		writeError(w, http.StatusConflict, "already checked in for the current local date")
 		return
 	}
-	minimum := time.Duration(config.Checkin.MinimumHours) * time.Hour
-	if lastClaim != nil && now.Sub(lastClaim.UTC()) < minimum {
+	if eligible != nil && now.Before(*eligible) {
 		writeError(w, http.StatusConflict, "check-in cooldown has not elapsed")
 		return
 	}
-	if _, err = tx.Exec(r.Context(), `insert into user_checkins(user_id,local_date,timezone,claimed_at)
-		values($1,$2::date,$3,$4)`, userID, localDate, timezone, now); err != nil {
-		writeError(w, http.StatusConflict, "check-in could not be recorded")
+	tag, err := tx.Exec(r.Context(), `insert into user_checkins(user_id,local_date,timezone,claimed_at)
+ values($1,$2::date,$3,$4) on conflict(user_id,local_date) do nothing`, userID, localDate, timezone, now)
+	if err != nil {
+		slog.Error("insert checkin", "error", err)
+		writeError(w, 500, "failed to record check-in")
+		return
+	}
+	if tag.RowsAffected() != 1 {
+		writeError(w, 409, "already checked in for the current local date")
 		return
 	}
 	balance, err := changeCurrencyBalanceTx(
@@ -407,8 +443,12 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 	}
 	var currencyID int64
 	var taxBPS int
-	if err = tx.QueryRow(r.Context(), `select id,transfer_tax_bps from currencies where code=$1 and status='active'`,
+	if err = tx.QueryRow(r.Context(), `select id,transfer_tax_bps from currencies where code=$1 and status='active' for share`,
 		request.Currency).Scan(&currencyID, &taxBPS); err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, 500, "failed to read currency")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "currency is unavailable")
 		return
 	}
@@ -460,21 +500,22 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		IdempotencyKey string `json:"idempotencyKey"`
-		ItemCode       string `json:"itemCode"`
-		Quantity       int    `json:"quantity"`
+		IdempotencyKey string          `json:"idempotencyKey"`
+		ItemCode       string          `json:"itemCode"`
+		Quantity       json.RawMessage `json:"quantity"`
 	}
 	if decodeJSON(r, &request) != nil {
 		writeError(w, http.StatusBadRequest, "invalid purchase request")
 		return
 	}
 	request.ItemCode = normalizeCode(request.ItemCode)
-	if request.Quantity <= 0 {
-		request.Quantity = 1
-	}
-	if request.Quantity > maxShopPurchaseQuantity {
-		writeError(w, http.StatusBadRequest, "quantity is too large")
-		return
+	quantity := 1
+	if request.Quantity != nil {
+		quantity = 0
+		if json.Unmarshal(request.Quantity, &quantity) != nil || quantity < 1 || quantity > maxShopPurchaseQuantity {
+			writeError(w, 400, "quantity must be an integer from 1 to 100")
+			return
+		}
 	}
 	key, ok := economyIdempotencyKey(w, r, request.IdempotencyKey)
 	if !ok {
@@ -487,7 +528,7 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	receiptID, ok := claimEconomyReceipt(w, r, tx, userID, key, []any{"purchase", request.ItemCode, request.Quantity})
+	receiptID, ok := claimEconomyReceipt(w, r, tx, userID, key, []any{"purchase", request.ItemCode, quantity})
 	if !ok {
 		return
 	}
@@ -497,7 +538,7 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 		item.purchase_permission,item.item_type
 		from shop_items item
 		join currencies currency on currency.id=item.price_currency_id and currency.status='active'
-		where item.code=$1 and item.status='active' for update of item`, request.ItemCode).
+		where item.code=$1 and item.status='active' for share of item,currency`, request.ItemCode).
 		Scan(&itemID, &publicID, &currencyID, &unitPrice, &permission, &itemType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "shop item was not found")
@@ -511,18 +552,18 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "shop item type is not supported")
 		return
 	}
-	if permission != "" && !claimsAllow(currentClaims(r), permission) {
+	if shopEligibility(userID, "active", "shop.purchase", permission, 0, func(p string) bool { return claimsAllow(currentClaims(r), p) }) != "" {
 		writeError(w, http.StatusForbidden, "missing permission to purchase this item")
 		return
 	}
-	total, totalErr := calculateShopTotal(unitPrice, request.Quantity)
+	total, totalErr := calculateShopTotal(unitPrice, quantity)
 	if totalErr != nil {
 		writeError(w, http.StatusBadRequest, "shop item price is outside the supported range")
 		return
 	}
 	balance, err := changeCurrencyBalanceByIDTx(
 		r.Context(), tx, userID, currencyID, -total, "shop_purchase", nil,
-		"shop_item", publicID, map[string]any{"quantity": request.Quantity, "unitPrice": unitPrice},
+		"shop_item", publicID, map[string]any{"quantity": quantity, "unitPrice": unitPrice},
 	)
 	if errors.Is(err, errInsufficientBalance) {
 		writeError(w, http.StatusConflict, "insufficient balance")
@@ -538,7 +579,7 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 		on conflict(user_id,shop_item_id) do update
 		set quantity=user_inventory.quantity+excluded.quantity,updated_at=now()
 		where user_inventory.quantity <= $4-excluded.quantity
-		returning quantity`, userID, itemID, request.Quantity, maxInventoryQuantity).Scan(&inventoryQuantity); errors.Is(err, pgx.ErrNoRows) {
+		returning quantity`, userID, itemID, quantity, maxInventoryQuantity).Scan(&inventoryQuantity); errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "inventory limit would be exceeded")
 		return
 	} else if err != nil {
@@ -547,7 +588,7 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err = tx.Exec(r.Context(), `insert into shop_purchases(
 		user_id,shop_item_id,currency_id,quantity,unit_price,total_price
-	) values($1,$2,$3,$4,$5,$6)`, userID, itemID, currencyID, request.Quantity, unitPrice, total); err != nil {
+	) values($1,$2,$3,$4,$5,$6)`, userID, itemID, currencyID, quantity, unitPrice, total); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record purchase")
 		return
 	}
@@ -564,18 +605,28 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
+type shopUseRequest struct {
+	IdempotencyKey string `json:"idempotencyKey"`
+	ItemCode       string `json:"itemCode"`
+	FileID         string `json:"fileId"`
+	TargetType     string `json:"targetType"`
+	TargetID       string `json:"targetId"`
+}
+
 func (s *Server) useShopItem(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		ItemCode   string `json:"itemCode"`
-		FileID     string `json:"fileId"`
-		TargetType string `json:"targetType"`
-		TargetID   string `json:"targetId"`
-	}
+	var request shopUseRequest
 	if decodeJSON(r, &request) != nil {
 		writeError(w, http.StatusBadRequest, "invalid item use request")
 		return
 	}
 	request.ItemCode = normalizeCode(request.ItemCode)
+	key, ok := requiredRequestKey(w, r, request.IdempotencyKey)
+	if !ok {
+		return
+	}
+	request.FileID = strings.ToLower(strings.TrimSpace(request.FileID))
+	request.TargetID = strings.ToLower(strings.TrimSpace(request.TargetID))
+	request.TargetType = normalizeCode(request.TargetType)
 	userID := currentClaims(r).Subject
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -583,12 +634,15 @@ func (s *Server) useShopItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	receipt, ok := claimEconomyReceipt(w, r, tx, userID, key, []any{"use", request.ItemCode, request.FileID, request.TargetType, request.TargetID})
+	if !ok {
+		return
+	}
 	var itemID int64
-	var publicID, itemType, permission string
+	var publicID, itemType, permission, status string
 	var rawConfig []byte
-	err = tx.QueryRow(r.Context(), `select id,public_id,item_type,use_permission,config from shop_items
-		where code=$1 and status='active' for update`, request.ItemCode).
-		Scan(&itemID, &publicID, &itemType, &permission, &rawConfig)
+	err = tx.QueryRow(r.Context(), `select id,public_id,item_type,use_permission,config,status from shop_items where code=$1 for share`, request.ItemCode).
+		Scan(&itemID, &publicID, &itemType, &permission, &rawConfig, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "shop item was not found")
 		return
@@ -597,7 +651,11 @@ func (s *Server) useShopItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load shop item")
 		return
 	}
-	if permission != "" && !claimsAllow(currentClaims(r), permission) {
+	if status == "disabled" {
+		writeAPIError(w, 409, "ITEM_DISABLED", "inventory retained until item is enabled", 0, nil)
+		return
+	}
+	if shopEligibility(userID, status, "shop.use", permission, 1, func(p string) bool { return claimsAllow(currentClaims(r), p) }) != "" {
 		writeError(w, http.StatusForbidden, "missing permission to use this item")
 		return
 	}
@@ -616,97 +674,19 @@ func (s *Server) useShopItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "item is not available in inventory")
 		return
 	}
+	effect := map[string]any{"itemType": itemType}
 	switch itemType {
 	case "profile_background":
-		file, resolveErr := resolveTrustedRasterOSSFilePublicID(r.Context(), tx, request.FileID, ossRasterBindingScope{UploaderID: userID})
-		if resolveErr != nil {
-			writeError(w, http.StatusBadRequest, "profile background file is required")
+		if !s.applyBackgroundTx(w, r, tx, request, userID) {
 			return
 		}
-		cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
-		if configErr != nil {
-			w.Header().Set("Retry-After", "15")
-			writeAPIError(w, 503, OSSFailureState(configErr), "file operations temporarily unavailable", 0, nil)
-			return
-		}
-		backgroundURL := ossStoredObjectURL(cfg, file.ObjectKey)
-		if _, err = tx.Exec(r.Context(), `update users set profile_background_file_id=$2,
-			profile_background_url=$3,updated_at=now() where id=$1`, userID, file.ID, backgroundURL); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to update profile background")
-			return
-		}
+		effect["fileId"] = request.FileID
 	case "project_heat_boost", "server_heat_boost":
-		targetType := normalizeRatingTargetType(request.TargetType)
-		if itemType == "server_heat_boost" && targetType != "minecraft_server" {
-			writeError(w, http.StatusBadRequest, "server heat boosts can only target a Minecraft server")
+		if !applyHeatTx(w, r, tx, request, userID, itemID, itemType, rawConfig, effect) {
 			return
 		}
-		if itemType == "project_heat_boost" && (targetType == "" || targetType == "minecraft_server") {
-			writeError(w, http.StatusBadRequest, "project heat boosts cannot target a Minecraft server")
-			return
-		}
-		request.TargetID = strings.ToLower(strings.TrimSpace(request.TargetID))
-		if !validCatalogPublicID(request.TargetID) {
-			writeError(w, http.StatusBadRequest, "a collected project target is required")
-			return
-		}
-		target, resolveErr := resolveRateableTargetWithQueryer(r.Context(), tx, targetType, request.TargetID)
-		if resolveErr != nil {
-			writeError(w, http.StatusNotFound, "heat boost target was not found")
-			return
-		}
-		routeID, internalID := target.RouteID, target.InternalID
-		if !canEditReviewTarget(r.Context(), tx, currentClaims(r), targetType, internalID, request.TargetID) {
-			writeError(w, http.StatusForbidden, "only a project editor can apply a heat boost")
-			return
-		}
-		config := struct {
-			Power         float64 `json:"power"`
-			HalfLifeHours int     `json:"halfLifeHours"`
-			DurationHours int     `json:"durationHours"`
-		}{Power: 1, HalfLifeHours: 72, DurationHours: 432}
-		if len(rawConfig) > 0 {
-			if _, decodeErr := decodeStoredJSONObject(rawConfig, "shop item configuration"); decodeErr != nil {
-				writeError(w, http.StatusInternalServerError, "failed to decode shop item configuration")
-				return
-			}
-			if decodeErr := json.Unmarshal(rawConfig, &config); decodeErr != nil {
-				writeError(w, http.StatusInternalServerError, "failed to decode shop item configuration")
-				return
-			}
-		}
-		if config.Power <= 0 || config.Power > 100 {
-			config.Power = 1
-		}
-		if config.HalfLifeHours < 1 || config.HalfLifeHours > 8760 {
-			config.HalfLifeHours = 72
-		}
-		if config.DurationHours < 1 || config.DurationHours > 87600 {
-			config.DurationHours = 432
-		}
-		sequenceNo, sequenceErr := nextHeatPromotionSequenceTx(r.Context(), tx, routeID)
-		if sequenceErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to reserve heat boost sequence")
-			return
-		}
-		effectivePower := effectivePromotionPower(config.Power, sequenceNo-1)
-		promotionKind := "project"
-		if itemType == "server_heat_boost" {
-			promotionKind = "server"
-		}
-		if _, err = tx.Exec(r.Context(), `insert into content_heat_promotions(
-			object_route_id,shop_item_id,applied_by,promotion_kind,base_power,effective_power,
-			half_life_hours,sequence_no,expires_at
-		) values($1,$2,$3,$4,$5,$6,$7,$8,now()+make_interval(hours=>$9))`,
-			routeID, itemID, userID, promotionKind, config.Power, effectivePower,
-			config.HalfLifeHours, sequenceNo, config.DurationHours); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to apply heat boost")
-			return
-		}
-		if _, err = tx.Exec(r.Context(), `select enqueue_content_stats_refresh($1,true,true)`, routeID); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to refresh project heat")
-			return
-		}
+		effect["targetId"] = request.TargetID
+		effect["targetType"] = request.TargetType
 	default:
 		writeError(w, http.StatusBadRequest, "shop item type is not supported")
 		return
@@ -720,28 +700,13 @@ func (s *Server) useShopItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to persist shop activity")
 		return
 	}
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to commit item use")
+	response := map[string]any{"itemCode": request.ItemCode, "remaining": quantity - 1, "itemPublicId": publicID, "effect": effect}
+	if err = commitEconomyReceipt(r.Context(), tx, receipt, response); err != nil {
+		writeError(w, 500, "failed to commit item use")
 		return
 	}
 	skipRequestActivity(r)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"itemCode": request.ItemCode, "remaining": quantity - 1, "itemPublicId": publicID,
-	})
-}
-
-func nextHeatPromotionSequenceTx(ctx context.Context, tx pgx.Tx, objectRouteID int64) (int64, error) {
-	var sequence int64
-	err := tx.QueryRow(ctx, `insert into content_heat_promotion_counters(object_route_id,last_sequence_no)
-		values($1,1)
-		on conflict(object_route_id) do update
-		set last_sequence_no=content_heat_promotion_counters.last_sequence_no+1
-		returning last_sequence_no`, objectRouteID).Scan(&sequence)
-	return sequence, err
-}
-
-func effectivePromotionPower(basePower float64, previousUseCount int64) float64 {
-	return basePower / (1 + float64(max(0, previousUseCount))*0.2)
+	writeJSON(w, 200, response)
 }
 
 func (s *Server) adminEconomyConfig(w http.ResponseWriter, r *http.Request) {
@@ -750,7 +715,7 @@ func (s *Server) adminEconomyConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load economy configuration")
 		return
 	}
-	writeJSON(w, http.StatusOK, config)
+	writeJSON(w, http.StatusOK, map[string]any{"checkin": config.Checkin, "downloadRewards": config.DownloadRewards, "downloadObjectTypes": []string{"blueprint"}, "retroactiveSteps": 0})
 }
 
 func (s *Server) updateEconomyConfig(w http.ResponseWriter, r *http.Request) {
@@ -780,6 +745,10 @@ func (s *Server) updateEconomyConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to validate economy currencies")
+		return
+	}
+	if err = assignDownloadVersions(r.Context(), tx, &payload); err != nil {
+		writeError(w, 500, "failed to version download rewards")
 		return
 	}
 	raw, err := json.Marshal(payload)
@@ -954,7 +923,7 @@ func (s *Server) saveShopItem(w http.ResponseWriter, r *http.Request, currentPub
 	}
 	if payload.Code == "" || !isSupportedShopItemType(payload.ItemType) || payload.Name == "" || payload.PriceCurrency == "" ||
 		payload.PriceAmount < 0 || payload.PriceAmount > maxCurrencyAmount ||
-		(payload.Status != "active" && payload.Status != "disabled") {
+		(payload.Status != "active" && payload.Status != "disabled" && payload.Status != "delisted") {
 		writeError(w, http.StatusBadRequest, "shop item fields are invalid")
 		return
 	}
@@ -966,6 +935,15 @@ func (s *Server) saveShopItem(w http.ResponseWriter, r *http.Request, currentPub
 	}
 	payload.Config = nonNilJSONObject(payload.Config)
 	config, err := json.Marshal(payload.Config)
+	if err == nil && payload.ItemType != "profile_background" {
+		cfg, e := heatConfiguration(config)
+		if e != nil {
+			err = e
+		} else {
+			config, err = json.Marshal(cfg)
+			payload.Config = map[string]any{"power": cfg.Power, "halfLifeHours": cfg.HalfLifeHours, "durationHours": cfg.DurationHours}
+		}
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "shop item configuration is invalid")
 		return
@@ -990,17 +968,39 @@ func (s *Server) saveShopItem(w http.ResponseWriter, r *http.Request, currentPub
 			code,item_type,name,description,icon,translations,price_currency_id,price_amount,
 			purchase_permission,use_permission,config,status
 		) select $1,$2,$3,$4,$5,$6,currency.id,$7,$8,$9,$10,$11
-		  from currencies currency where currency.code=$12 and ($11='disabled' or currency.status='active')
+		  from currencies currency where currency.code=$12 and ($11<>'active' or currency.status='active')
 		returning public_id`, payload.Code, payload.ItemType, payload.Name, payload.Description, payload.Icon,
 			translations, payload.PriceAmount, payload.PurchasePermission, payload.UsePermission, config,
 			payload.Status, payload.PriceCurrency).Scan(&publicID)
 	} else {
+		var previous string
+		var lockedID int64
+		err = tx.QueryRow(r.Context(), `select id,item_type from shop_items where public_id=$1 for update`, currentPublicID).Scan(&lockedID, &previous)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, 400, "shop item was not found")
+			return
+		}
+		if err != nil {
+			writeError(w, 500, "failed to lock shop item")
+			return
+		}
+		if previous != payload.ItemType {
+			var stock bool
+			if err = tx.QueryRow(r.Context(), `select exists(select from user_inventory where shop_item_id=$1 and quantity>0)`, lockedID).Scan(&stock); err != nil {
+				writeError(w, 500, "failed to inspect inventory")
+				return
+			}
+			if stock {
+				writeAPIError(w, 409, "ITEM_IN_STOCK", "create a separate shop item for this type", 0, nil)
+				return
+			}
+		}
 		err = tx.QueryRow(r.Context(), `update shop_items item set
 			code=$2,item_type=$3,name=$4,description=$5,icon=$6,translations=$7,
 			price_currency_id=currency.id,price_amount=$8,purchase_permission=$9,use_permission=$10,
 			config=$11,status=$12,updated_at=now()
 			from currencies currency where item.public_id=$1 and currency.code=$13
-				and ($12='disabled' or currency.status='active')
+				and ($12<>'active' or currency.status='active')
 			returning item.public_id`, currentPublicID, payload.Code, payload.ItemType, payload.Name,
 			payload.Description, payload.Icon, translations, payload.PriceAmount, payload.PurchasePermission,
 			payload.UsePermission, config, payload.Status, payload.PriceCurrency).Scan(&publicID)
@@ -1072,7 +1072,7 @@ func (s *Server) loadShopItems(ctx context.Context, includeDisabled bool, userID
 	}
 	rows, err := s.db.Query(ctx, `select item.public_id,item.code,item.item_type,item.name,item.description,
 		item.icon,item.translations,currency.code,item.price_amount,item.purchase_permission,item.use_permission,
-		item.config,item.status,coalesce(inventory.quantity,0)
+		item.config,item.status,coalesce(inventory.quantity,0),currency.status
 		from shop_items item
 		join currencies currency on currency.id=item.price_currency_id
 		left join user_inventory inventory on inventory.shop_item_id=item.id and inventory.user_id=$1 `+where+`
@@ -1090,11 +1090,12 @@ func (s *Server) loadShopItems(ctx context.Context, includeDisabled bool, userID
 	items := make([]map[string]any, 0)
 	for rows.Next() {
 		var publicID, code, itemType, name, description, icon, priceCurrency, purchasePermission, usePermission, status string
+		var currencyStatus string
 		var priceAmount int64
 		var quantity int
 		var translationsRaw, configRaw []byte
 		if err = rows.Scan(&publicID, &code, &itemType, &name, &description, &icon, &translationsRaw,
-			&priceCurrency, &priceAmount, &purchasePermission, &usePermission, &configRaw, &status, &quantity); err != nil {
+			&priceCurrency, &priceAmount, &purchasePermission, &usePermission, &configRaw, &status, &quantity, &currencyStatus); err != nil {
 			return nil, err
 		}
 		translations, decodeErr := decodeStoredJSONObject(translationsRaw, "shop item translations")
@@ -1105,35 +1106,58 @@ func (s *Server) loadShopItems(ctx context.Context, includeDisabled bool, userID
 		if decodeErr != nil {
 			return nil, fmt.Errorf("shop item %s: %w", publicID, decodeErr)
 		}
+		purchaseReason := shopEligibility(userID, status, "shop.purchase", purchasePermission, quantity, allows)
+		if currencyStatus != "active" {
+			purchaseReason = "currency_disabled"
+		}
+		useReason := shopEligibility(userID, status, "shop.use", usePermission, quantity, allows)
 		items = append(items, map[string]any{
 			"publicId": publicID, "code": code, "itemType": itemType, "name": name,
 			"description": description, "icon": icon, "translations": translations,
 			"priceCurrency": priceCurrency, "priceAmount": priceAmount,
 			"purchasePermission": purchasePermission, "usePermission": usePermission,
 			"config": config, "status": status, "inventoryQuantity": quantity,
-			"canPurchase": userID > 0 && allows(purchasePermission),
-			"canUse":      userID > 0 && quantity > 0 && allows(usePermission),
+			"canPurchase": purchaseReason == "", "canUse": useReason == "", "purchaseReason": purchaseReason, "useReason": useReason,
+			"purchaseCapacity": max(0, maxInventoryQuantity-quantity),
 		})
 	}
 	return items, rows.Err()
 }
 
-func (s *Server) userInventory(ctx context.Context, userID int64) ([]map[string]any, error) {
-	rows, err := s.db.Query(ctx, `select item.public_id,item.code,item.item_type,item.name,item.icon,inventory.quantity
-		from user_inventory inventory join shop_items item on item.id=inventory.shop_item_id
-		where inventory.user_id=$1 and inventory.quantity>0 order by item.name`, userID)
-	if err != nil {
-		return nil, err
+func shopEligibility(uid int64, status, action, permission string, qty int, allows func(string) bool) string {
+	if uid <= 0 {
+		return "login_required"
 	}
+	if status == "delisted" && action == "shop.purchase" {
+		return "delisted"
+	}
+	if status != "active" && status != "delisted" {
+		return "disabled"
+	}
+	if !allows(action) || (permission != "" && !allows(permission)) {
+		return "permission_required"
+	}
+	if action == "shop.use" && qty <= 0 {
+		return "empty"
+	}
+	if action == "shop.purchase" && qty >= maxInventoryQuantity {
+		return "inventory_full"
+	}
+	return ""
+}
+
+func collectInventory(rows pgx.Rows, claims security.Claims) ([]map[string]any, error) {
+	var err error
 	defer rows.Close()
 	items := make([]map[string]any, 0)
 	for rows.Next() {
-		var publicID, code, itemType, name, icon string
+		var publicID, code, itemType, name, icon, status, permission string
 		var quantity int
-		if err = rows.Scan(&publicID, &code, &itemType, &name, &icon, &quantity); err != nil {
+		if err = rows.Scan(&publicID, &code, &itemType, &name, &icon, &quantity, &status, &permission); err != nil {
 			return nil, err
 		}
-		items = append(items, map[string]any{
+		reason := shopEligibility(claims.Subject, status, "shop.use", permission, quantity, func(p string) bool { return claimsAllow(claims, p) })
+		items = append(items, map[string]any{"status": status, "useReason": reason, "canUse": reason == "", "retained": status != "active",
 			"publicId": publicID, "code": code, "itemType": itemType,
 			"name": name, "icon": icon, "quantity": quantity,
 		})
@@ -1155,6 +1179,11 @@ func loadEconomyConfig(ctx context.Context, reader economyConfigReader) (economy
 	if err != nil {
 		return payload, err
 	}
+	return decodeEconomyConfig(raw)
+}
+func decodeEconomyConfig(raw []byte) (economyConfigPayload, error) {
+	payload := defaultEconomyConfig()
+	var err error
 	if _, err = decodeStoredJSONObject(raw, "economy configuration"); err != nil {
 		return payload, err
 	}
@@ -1191,7 +1220,7 @@ func normalizeEconomyConfig(payload economyConfigPayload) (economyConfigPayload,
 	for _, reward := range payload.DownloadRewards {
 		reward.ObjectType = normalizeCode(reward.ObjectType)
 		reward.Currency = normalizeCode(reward.Currency)
-		if reward.ObjectType == "" || reward.Currency == "" || reward.DownloadsPerReward <= 0 ||
+		if reward.ObjectType != "blueprint" || reward.Currency == "" || reward.DownloadsPerReward <= 0 ||
 			reward.DownloadsPerReward > maxCurrencyBalance || reward.Amount <= 0 || reward.Amount > maxCurrencyAmount {
 			return payload, errors.New("download reward configuration is invalid")
 		}
@@ -1263,14 +1292,21 @@ func economyCurrencyReferenceBlockersTx(ctx context.Context, tx pgx.Tx, code str
 			break
 		}
 	}
-	var activeShopItems, activeRewardTasks bool
+	var activeShopItems, activeRewardTasks, unsettled bool
 	if err = tx.QueryRow(ctx, `select exists(
 		select 1 from shop_items item
 		join currencies currency on currency.id=item.price_currency_id
 		where currency.code=$1 and item.status='active'
 	),
-		exists(select 1 from task_definitions where status='active' and (rewards->'currencies') ? $1)`, code).Scan(&activeShopItems, &activeRewardTasks); err != nil {
+		exists(select 1 from task_definitions where status='active' and (rewards->'currencies') ? $1),
+ exists(select from currencies c where c.code=$1 and (
+ exists(select from community_post_bounties where currency_id=c.id and status='held')
+ or exists(select from community_bounty_refund_claims where currency_id=c.id)
+ or exists(select from currency_reward_claims where currency_id=c.id and remaining>0)))`, code).Scan(&activeShopItems, &activeRewardTasks, &unsettled); err != nil {
 		return nil, err
+	}
+	if unsettled {
+		blockers = append(blockers, "outstanding bounties or rewards")
 	}
 	if activeShopItems {
 		blockers = append(blockers, "active shop items")
@@ -1289,21 +1325,17 @@ func loadLocation(name string) *time.Location {
 	return location
 }
 
-func (s *Server) nextCheckinState(ctx context.Context, userID int64, timezone string, minimumHours int) (*time.Time, bool, error) {
-	var claimedAt time.Time
-	var localDate string
-	err := s.db.QueryRow(ctx, `select claimed_at,local_date::text from user_checkins
-		where user_id=$1 order by claimed_at desc limit 1`, userID).Scan(&claimedAt, &localDate)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, false, nil
+func checkinEligibility(now time.Time, last *time.Time, localDate string, loc *time.Location, hours int) (*time.Time, bool) {
+	if last == nil {
+		return nil, false
 	}
-	if err != nil {
-		return nil, false, err
+	eligible := last.Add(time.Duration(hours) * time.Hour)
+	if date, err := time.ParseInLocation("2006-01-02", localDate, loc); err == nil {
+		if midnight := date.AddDate(0, 0, 1); midnight.After(eligible) {
+			eligible = midnight
+		}
 	}
-	now := time.Now().UTC()
-	checkedInToday := localDate == now.In(loadLocation(timezone)).Format("2006-01-02")
-	eligible := claimedAt.Add(time.Duration(minimumHours) * time.Hour)
-	return &eligible, checkedInToday, nil
+	return &eligible, localDate == now.In(loc).Format("2006-01-02")
 }
 
 var (
@@ -1357,4 +1389,17 @@ func checkedCurrencyBalance(current, delta int64) (int64, error) {
 		return current, errCurrencyOutOfRange
 	}
 	return current + delta, nil
+}
+
+func walletCursor(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	q := r.URL.Query()
+	if !q.Has("cursor") {
+		return 1<<63 - 1, true
+	}
+	cursor, err := strconv.ParseInt(q.Get("cursor"), 10, 64)
+	if err != nil || cursor <= 0 || len(q["cursor"]) != 1 || strconv.FormatInt(cursor, 10) != q.Get("cursor") {
+		writeError(w, 400, "invalid ledger cursor")
+		return 0, false
+	}
+	return cursor, true
 }

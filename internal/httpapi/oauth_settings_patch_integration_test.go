@@ -66,7 +66,7 @@ func TestOAuthStoredProviderNullProtectsReadAndWriteIntegration(t *testing.T) {
 	server := f.origin.Config.Handler.(*Server)
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "admin.config.read", "admin.config.write")
 	const get, save = "/api/v1/admin/config/auth", "/api/v1/admin/config/oauth"
-	update := map[string]any{"providers": map[string]any{"github": map[string]any{"clientId": "changed"}}}
+	update := map[string]any{"providers": map[string]any{"github": map[string]any{"clientId": "changed", "enabled": false, "redirectUri": ""}}}
 	seed := func(doc any) string {
 		t.Helper()
 		sealed, err := server.sealSystemSetting(doc)

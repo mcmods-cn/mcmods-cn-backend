@@ -39,7 +39,7 @@ func TestReportResolutionRequiresClaimOwnerAndAuditedTakeoverIntegration(t *test
 		);
 		create temporary table report_reviews(
 			id bigserial primary key,report_id bigint not null,reviewer_id bigint not null,conclusion text not null,
-			note text not null,idempotency_key text not null,created_at timestamptz not null default now(),unique(report_id,idempotency_key)
+			note text not null,idempotency_key text not null,intent_digest text not null default '',created_at timestamptz not null default now(),unique(report_id,idempotency_key)
 		);
 		create temporary table report_evidence(report_id bigint,status text not null,cleanup_after timestamptz not null);
 		create temporary table nats_outbox(
@@ -64,7 +64,7 @@ func TestReportResolutionRequiresClaimOwnerAndAuditedTakeoverIntegration(t *test
 		t.Fatalf("unclaimed resolution status=%d body=%s", unclaimed.Code, unclaimed.Body.String())
 	}
 
-	claimed := invokeBUG112ReportAction(ctx, server, reviewerOne, "claim", `{}`)
+	claimed := invokeBUG112ReportAction(ctx, server, reviewerOne, "claim", `{"expectedVersion":1}`)
 	if claimed.Code != http.StatusOK {
 		t.Fatalf("claim status=%d body=%s", claimed.Code, claimed.Body.String())
 	}
@@ -75,13 +75,13 @@ func TestReportResolutionRequiresClaimOwnerAndAuditedTakeoverIntegration(t *test
 	}
 	assertBUG112ReportState(t, ctx, pool, "in_review", reviewerOne.Subject, 0, 0, 1)
 
-	forbiddenTakeover := invokeBUG112ReportAction(ctx, server, reviewerTwo, "takeover", `{"reason":"urgent handoff"}`)
+	forbiddenTakeover := invokeBUG112ReportAction(ctx, server, reviewerTwo, "takeover", `{"expectedVersion":2,"reason":"urgent handoff"}`)
 	if forbiddenTakeover.Code != http.StatusForbidden {
 		t.Fatalf("unprivileged takeover status=%d body=%s", forbiddenTakeover.Code, forbiddenTakeover.Body.String())
 	}
 
 	grantTEST044Permissions(t, ctx, pool, reviewerTwo.Subject, "report.action.takeover")
-	takenOver := invokeBUG112ReportAction(ctx, server, reviewerTwo, "takeover", `{"reason":"urgent handoff"}`)
+	takenOver := invokeBUG112ReportAction(ctx, server, reviewerTwo, "takeover", `{"expectedVersion":2,"reason":"urgent handoff"}`)
 	if takenOver.Code != http.StatusOK {
 		t.Fatalf("takeover status=%d body=%s", takenOver.Code, takenOver.Body.String())
 	}
@@ -129,7 +129,7 @@ func invokeBUG112ReportAction(ctx context.Context, server *Server, claims securi
 
 func invokeBUG112ReportResolve(ctx context.Context, server *Server, claims security.Claims, key string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/reports/report112/resolve", bytes.NewBufferString(
-		`{"conclusion":"invalid","note":"not upheld","idempotencyKey":"`+key+`"}`,
+		`{"expectedVersion":3,"conclusion":"invalid","note":"not upheld","idempotencyKey":"`+key+`"}`,
 	))
 	request.SetPathValue("id", "report112")
 	request = request.WithContext(context.WithValue(ctx, claimsContextKey, claims))

@@ -85,7 +85,8 @@ func TestOCT02FavoriteExportTerminalStateAndNotificationCommitTogetherIntegratio
 				t.Fatal(err)
 			}
 			if scenario.name == "expired" {
-				if _, err := pool.Exec(ctx, `update favorite_modpack_export_tasks set result_file_id=$2
+				if _, err := pool.Exec(ctx, `update favorite_modpack_export_tasks set result_file_id=$2,
+                    stage='completed',lease_token='',lease_expires_at=null
 					where public_id=$1`, scenario.taskID, fileID); err != nil {
 					t.Fatal(err)
 				}
@@ -146,6 +147,17 @@ func TestOCT02FavoriteExportTerminalStateAndNotificationCommitTogetherIntegratio
 			assertState(scenario.status, 0, "active")
 			if _, err := pool.Exec(ctx, `alter table nats_outbox drop constraint oct02_db012_reject_notification`); err != nil {
 				t.Fatal(err)
+			}
+			if scenario.name == "expired" {
+				// A failed retirement must remain intact and back off independently.
+				if err := invoke(); err != nil {
+					t.Fatal(err)
+				}
+				assertState("ready", 0, "active")
+				tag, err := pool.Exec(ctx, `update favorite_modpack_export_tasks set lease_expires_at=now()-interval '1 second' where public_id=$1 and lease_expires_at>now()`, scenario.taskID)
+				if err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("missing cleanup backoff %v", err)
+				}
 			}
 			if err := invoke(); err != nil && scenario.name != "terminal failure" {
 				t.Fatalf("retry after releasing notification fault: %v", err)

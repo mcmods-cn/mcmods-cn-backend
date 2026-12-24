@@ -69,13 +69,19 @@ func (s *Server) restoreReportEvidenceForCompletedOSSFile(
 	return evidenceID, scanStatus, nil
 }
 
+func (s *Server) ossReceiptAccess(ctx context.Context, cfg ossConfigPayload, key, status, source string) (ossObjectAccess, error) {
+	if !trustedOSSScanStatus(status) || source == "report_evidence" {
+		return ossObjectAccess{}, nil
+	}
+	return s.resolveOSSObjectAccessWithConfig(ctx, cfg, key, ossObjectAccessOptions{})
+}
 func (s *Server) completedOSSUploadResponse(ctx context.Context, cfg ossConfigPayload, file map[string]any) (map[string]any, error) {
 	objectKey := fmt.Sprint(file["objectKey"])
-	access, err := s.resolveOSSObjectAccessWithConfig(ctx, cfg, objectKey, ossObjectAccessOptions{})
+	access, err := s.ossReceiptAccess(ctx, cfg, objectKey, fmt.Sprint(file["scanStatus"]), fmt.Sprint(file["source"]))
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	result := map[string]any{
 		"id":                 file["id"],
 		"bucket":             file["bucket"],
 		"objectKey":          file["objectKey"],
@@ -94,7 +100,13 @@ func (s *Server) completedOSSUploadResponse(ctx context.Context, cfg ossConfigPa
 		"accessUrl":  access.URL,
 		"storageUrl": ossStoredObjectURL(cfg, objectKey),
 		"idempotent": true,
-	}, nil
+	}
+	if access.URL == "" {
+		delete(result, "url")
+		delete(result, "accessUrl")
+		delete(result, "storageUrl")
+	}
+	return result, nil
 }
 
 func (s *Server) attachCompletedOSSUploadAssociations(ctx context.Context, response map[string]any, fileID, ownerID int64, source string) error {
@@ -107,7 +119,7 @@ func (s *Server) attachCompletedOSSUploadAssociations(ctx context.Context, respo
 			join oss_files file on file.id=blueprint.cover_file_id and file.object_key=blueprint.cover_object_key
 			where blueprint.public_id=$1 and blueprint.owner_id=$3 and blueprint.status<>'deleted'
 			and file.id=$2 and file.uploader_id=$3 and file.status='active' and file.scan_status in ('clean','trusted_generated')
-			and lower(split_part(file.content_type,';',1)) in ('image/png','image/jpeg','image/jpg','image/gif','image/webp'))`,
+			and `+trustedRasterFileSQL+`)`,
 			coverPublicID, fileID, ownerID).Scan(&current)
 		if err != nil {
 			return err
@@ -128,7 +140,7 @@ func (s *Server) attachCompletedOSSUploadAssociations(ctx context.Context, respo
 		return err
 	}
 	response["blueprintId"] = publicID
-	response["blueprint"] = map[string]any{"id": publicID, "status": status}
+	response["blueprint"] = blueprintReceipt(publicID, status, "owned")
 	return nil
 }
 
@@ -151,7 +163,7 @@ func (s *Server) completeBlueprintUploadTx(ctx context.Context, tx pgx.Tx, fileI
 		return nil, errBlueprintSourceTooLarge
 	}
 	if status == "queued" {
-		return map[string]any{"id": publicID, "status": status}, nil
+		return blueprintReceipt(publicID, status, "owned"), nil
 	}
 	lockKey := fmt.Sprintf("blueprint:%d:%d", ownerID, fileID)
 	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1, 0))`, lockKey); err != nil {
@@ -163,7 +175,7 @@ func (s *Server) completeBlueprintUploadTx(ctx context.Context, tx pgx.Tx, fileI
 		return nil, err
 	}
 	if status == "queued" {
-		return map[string]any{"id": publicID, "status": status}, nil
+		return blueprintReceipt(publicID, status, "owned"), nil
 	}
 	if status != "uploading" && status != "failed" {
 		return nil, errBlueprintNotFound
@@ -176,16 +188,16 @@ func (s *Server) completeBlueprintUploadTx(ctx context.Context, tx pgx.Tx, fileI
 		if _, err = tx.Exec(ctx, `delete from blueprints where id=$1`, blueprintID); err != nil {
 			return nil, err
 		}
-		return map[string]any{"id": existingPublicID, "status": existingStatus}, nil
+		return blueprintReceipt(existingPublicID, existingStatus, "owned"), nil
 	}
 	if !errors.Is(existingErr, pgx.ErrNoRows) {
 		return nil, existingErr
 	}
-	if _, err = tx.Exec(ctx, `update blueprints set original_file_id=$2,status='queued',upload_expires_at=null,last_error='',updated_at=now() where id=$1`, blueprintID, fileID); err != nil {
+	if _, err = tx.Exec(ctx, `update blueprints set original_file_id=$2,original_object_key=$3,status='queued',upload_expires_at=null,last_error='',updated_at=now() where id=$1`, blueprintID, fileID, objectKey); err != nil {
 		return nil, err
 	}
 	if _, err = tx.Exec(ctx, `insert into blueprint_variants(blueprint_id,format,file_id,object_key,original,recommended,status,original_name,content_type,size_bytes,sha256,created_by)
-		values($1,$2,$3,$4,true,true,'ready',$5,$6,$7,$8,$9) on conflict(blueprint_id,object_key) do update set file_id=excluded.file_id,status='ready'`,
+		values($1,$2,$3,$4,true,true,'processing',$5,$6,$7,$8,$9) on conflict(blueprint_id,object_key) do update set file_id=excluded.file_id,status='processing'`,
 		blueprintID, format, fileID, objectKey, originalName, contentType, size, sha, ownerID); err != nil {
 		return nil, err
 	}
@@ -193,17 +205,25 @@ func (s *Server) completeBlueprintUploadTx(ctx context.Context, tx pgx.Tx, fileI
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"id": publicID, "status": "queued", "jobId": jobPublicID}, nil
+	result := blueprintReceipt(publicID, "queued", "new")
+	result["jobId"] = jobPublicID
+	return result, nil
 }
 
 func (s *Server) bindOSSBlueprintCoverTx(ctx context.Context, tx pgx.Tx, coverPublicID string, fileID, ownerID int64) error {
+	var draft bool
+	err := tx.QueryRow(ctx, `select published_revision_id is null and cover_file_id is null and status in ('uploading','queued') from blueprints
+ where public_id=$1 and owner_id=$2 and status<>'deleted' for update`, coverPublicID, ownerID).Scan(&draft)
+	if err != nil || !draft {
+		return err
+	}
 	result, err := tx.Exec(ctx, `update blueprints blueprint
  set cover_file_id=$2,cover_object_key=file.object_key,updated_at=now()
  from oss_files file
  where blueprint.public_id=$1 and blueprint.owner_id=$3 and blueprint.status<>'deleted' and file.id=$2
  and file.uploader_id=$3 and file.status='active'
  and file.scan_status in ('clean','trusted_generated')
- and lower(split_part(file.content_type,';',1)) in ('image/png','image/jpeg','image/jpg','image/gif','image/webp')`, coverPublicID, fileID, ownerID)
+ and `+trustedRasterFileSQL+``, coverPublicID, fileID, ownerID)
 	if err != nil {
 		return err
 	}
@@ -238,6 +258,10 @@ func (s *Server) commitOSSDownloadTicket(r *http.Request, objectKey string) erro
 	}
 	defer tx.Rollback(r.Context())
 	if err = runOSSDownloadTransactionHook(r.Context(), tx); err != nil {
+		if err == errTicketReplayed {
+			skipRequestActivity(r)
+			return nil
+		}
 		return err
 	}
 	if err = enqueueRequestActivityTx(r, tx); err != nil {

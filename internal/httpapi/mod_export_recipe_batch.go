@@ -219,10 +219,9 @@ func persistRecipeImports(ctx context.Context, tx pgx.Tx, recipes []recipeImport
 		return fmt.Errorf("stage recipes: %w", err)
 	}
 	if _, err = execImportStatement(ctx, tx, `insert into catalog_entities(identity_key,public_id,entity_type,status)
-		select distinct on (type_identity) type_identity,type_public_id,'recipe_type','active'
+		select distinct on (type_identity) type_identity,type_public_id,'recipe_type','placeholder'
 		from recipe_import_stage order by type_identity,type_public_id
-		on conflict(identity_key) do update set status='active',archived_at=null,updated_at=now()
-		where catalog_entities.status='placeholder'`); err != nil {
+		on conflict(identity_key) do nothing`); err != nil {
 		return fmt.Errorf("upsert imported recipe type entities: %w", err)
 	}
 	if _, err = execImportStatement(ctx, tx, `insert into recipe_types(entity_id,canonical_id)
@@ -234,31 +233,30 @@ func persistRecipeImports(ctx context.Context, tx pgx.Tx, recipes []recipeImport
 		return fmt.Errorf("upsert imported recipe types: %w", err)
 	}
 	if _, err = execImportStatement(ctx, tx, `insert into catalog_entities(identity_key,public_id,entity_type,status)
-		select distinct on (recipe_identity) recipe_identity,recipe_public_id,'recipe','active'
+		select distinct on (recipe_identity) recipe_identity,recipe_public_id,'recipe','placeholder'
 		from recipe_import_stage order by recipe_identity,recipe_public_id
-		on conflict(identity_key) do update set status='active',archived_at=null,updated_at=now()
-		where catalog_entities.status='placeholder'`); err != nil {
+		on conflict(identity_key) do nothing`); err != nil {
 		return fmt.Errorf("upsert imported recipe entities: %w", err)
 	}
 	if _, err = execImportStatement(ctx, tx, `insert into recipes(
 			entity_id,recipe_type_id,canonical_source_id,semantic_fingerprint,owner_mod_id,identity_source)
 		select distinct on (stage.recipe_identity)
 			recipe_entity.id,type_entity.id,
-			nullif(stage.canonical_source_id,''),stage.semantic_fingerprint,revision.mod_id,stage.identity_source
+			nullif(stage.canonical_source_id,''),'',null::bigint,stage.identity_source
 		from recipe_import_stage stage
 		join catalog_import_revisions revision on revision.id=stage.revision_id
 		join catalog_entities recipe_entity on recipe_entity.identity_key=stage.recipe_identity
 		join catalog_entities type_entity on type_entity.identity_key=stage.type_identity
 		order by stage.recipe_identity,stage.snapshot_id
-		on conflict(entity_id) do update set semantic_fingerprint=excluded.semantic_fingerprint`); err != nil {
+		on conflict(entity_id) do nothing`); err != nil {
 		return fmt.Errorf("upsert imported recipes: %w", err)
 	}
 	if _, err = execImportStatement(ctx, tx, `insert into recipe_import_snapshots(
-			id,recipe_id,revision_id,source_recipe_id,source_id_kind,source_recipe_key,recipe_collection_path,
+			id,recipe_id,revision_id,semantic_fingerprint,source_recipe_id,source_id_kind,source_recipe_key,recipe_collection_path,
 			origin_kind,underlying_recipe_type_id,source_mod_id,source_mod_version,source_mod_id_source,
 			render_locale,definition_schema_version,template_id,layout_available,layout_kind,ordered,
 			layout_classification_source,width,height,parameters,binding_count)
-		select stage.snapshot_id,recipe_entity.id,stage.revision_id,stage.source_recipe_id,stage.identity_source,
+		select stage.snapshot_id,recipe_entity.id,stage.revision_id,stage.semantic_fingerprint,stage.source_recipe_id,stage.identity_source,
 			stage.source_recipe_key,stage.collection_path,stage.origin_kind,stage.underlying_recipe_type_id,stage.source_mod_id,
 			stage.source_mod_version,stage.source_mod_id_source,stage.render_locale,1,stage.template_id,true,stage.layout_kind,
 			stage.ordered,stage.layout_classification_source,stage.width,stage.height,stage.parameters,stage.binding_count
@@ -444,20 +442,6 @@ func persistRecipeImportBindings(
 		on conflict(kind_code,canonical_id) do nothing`); err != nil {
 		return fmt.Errorf("upsert candidate resources: %w", err)
 	}
-	if _, err = execImportStatement(ctx, tx, `insert into game_resource_aliases(kind_code,alias_id,resource_id,source)
-		select distinct on (definition.kind_code,stage.resource_raw_id)
-			definition.kind_code,stage.resource_raw_id,resource.entity_id,'mod_id'
-		from recipe_candidate_import_stage stage
-		join recipe_candidate_resource_stage definition
-			on definition.resource_identity=stage.resource_identity
-		join game_resources resource
-			on resource.kind_code=definition.kind_code and resource.canonical_id=definition.resource_canonical_id
-		where stage.resource_raw_id<>''
-		order by definition.kind_code,stage.resource_raw_id,stage.resource_identity
-		on conflict(kind_code,alias_id) do update set
-			resource_id=excluded.resource_id,source=excluded.source,updated_at=now()`); err != nil {
-		return fmt.Errorf("upsert candidate resource aliases: %w", err)
-	}
 	if _, err = execImportStatement(ctx, tx, `insert into recipe_import_binding_candidates(
 			binding_id,alternative_index,resource_id,raw_resource_id,amount,ingredient_kind,ingredient_type,
 			unique_id,nbt_snbt,chance_available,chance,chance_percent,chance_comparator,chance_source,chance_text,
@@ -496,10 +480,13 @@ func persistRecipeImportBindings(
 		join recipe_import_snapshots snapshot on snapshot.id=binding.recipe_snapshot_id
 		join game_resources resource_entity
 			on resource_entity.kind_code=definition.kind_code and resource_entity.canonical_id=definition.resource_canonical_id
-		left join (
-			select distinct resource_id from resource_import_snapshots
-		) known on known.resource_id=resource_entity.entity_id
-		where known.resource_id is null
+		where not exists(select from resource_import_snapshots known join catalog_import_revisions r on r.id=known.revision_id
+        join mod_content_versions v on v.id=r.target_version_id and v.mod_id=r.mod_id join mods m on m.id=r.mod_id
+        where known.resource_id=resource_entity.entity_id and (r.id=snapshot.revision_id or
+          (r.is_active and r.status in ('ready','partial') and v.status='active' and m.review_status='approved')))
+        and not exists(select from mod_resource_version_details d join mod_content_versions v on v.id=d.version_id
+          join mods m on m.id=v.mod_id where d.resource_id=resource_entity.entity_id and d.status='active' and d.projection_source='manual'
+          and v.status='active' and m.review_status='approved')
 		on conflict(source_entity_id,source_revision_id,field_path,kind_code,raw_resource_id) do update set
 			resolved_resource_id=excluded.resolved_resource_id,status='pending',resolved_at=null`); err != nil {
 		return fmt.Errorf("persist unresolved recipe resources: %w", err)

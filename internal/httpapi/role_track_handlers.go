@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+var trackOperationID = regexp.MustCompile(`^[A-Za-z0-9_-]{16,96}$`)
 var roleTrackCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 
 type roleTrackPayload struct {
@@ -223,6 +224,13 @@ func (s *Server) applyUserRoleTrack(w http.ResponseWriter, r *http.Request, dire
 		return
 	}
 	userID := identity.InternalID
+	var op struct {
+		ID string `json:"operationId"`
+	}
+	if decodeJSON(r, &op) != nil || !trackOperationID.MatchString(op.ID) {
+		writeAPIError(w, 400, "TRACK_OPERATION_REQUIRED", "需提供唯一操作标识", 0, nil)
+		return
+	}
 	trackCode := strings.TrimSpace(r.PathValue("code"))
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -231,6 +239,33 @@ func (s *Server) applyUserRoleTrack(w http.ResponseWriter, r *http.Request, dire
 	}
 	defer tx.Rollback(r.Context())
 	if !lockRoleTrackAccounts(w, r, tx, userID) {
+		return
+	}
+	actor, ok := requireCurrentWritePermission(w, r, tx, "permission.write")
+	if !ok {
+		return
+	}
+	var previousTarget int64
+	var previousTrack string
+	var previousDirection int
+	var previousChanged bool
+	var previousRoles []string
+	err = tx.QueryRow(r.Context(), `select target_id,track,direction,changed,roles from role_track_receipts where actor_id=$1 and operation_id=$2`, actor.Subject, op.ID).Scan(&previousTarget, &previousTrack, &previousDirection, &previousChanged, &previousRoles)
+	if err == nil {
+		skipRequestActivity(r)
+		if previousTarget != userID || previousDirection != direction || previousTrack != trackCode {
+			writeAPIError(w, 409, "TRACK_OPERATION_CONFLICT", "操作标识已用于其他调整", 0, nil)
+			return
+		}
+		tx.Rollback(r.Context())
+		if !s.requireSecurityVersionRefresh(w, r, "role_track_replay", userID, s.refreshPermissionVersion(r.Context(), userID)) {
+			return
+		}
+		writeJSON(w, 200, map[string]any{"changed": previousChanged, "roles": previousRoles})
+		return
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 503, "读取操作回执失败")
 		return
 	}
 	var lockedTrackCode string
@@ -272,7 +307,7 @@ func (s *Server) applyUserRoleTrack(w http.ResponseWriter, r *http.Request, dire
 	rows, err := tx.Query(r.Context(), `select role.code,binding.expires_at from user_role_bindings binding
 		join roles role on role.id=binding.role_id
 		where binding.user_id=$1 and binding.source=$2 and binding.source_key=''
-		  and role.code=any($3::text[]) order by role.code`,
+		  and (binding.expires_at is null or binding.expires_at>statement_timestamp()) and role.code=any($3::text[]) order by role.code for update of binding`,
 		userID, authorizationSourceManual, roles)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取用户权限组失败")
@@ -297,11 +332,11 @@ func (s *Server) applyUserRoleTrack(w http.ResponseWriter, r *http.Request, dire
 		return
 	}
 	rows.Close()
-	actor, ok := requireCurrentWritePermission(w, r, tx, "permission.write")
-	if !ok {
+	targets, targetExpiries, changed := shiftRoleTrackRoles(roles, currentExpiries, direction)
+	if _, err = tx.Exec(r.Context(), `insert into role_track_receipts(actor_id,operation_id,target_id,track,direction,changed,roles) values($1,$2,$3,$4,$5,$6,$7)`, actor.Subject, op.ID, userID, trackCode, direction, changed, targets); err != nil {
+		writeError(w, 503, "保存操作回执失败")
 		return
 	}
-	targets, targetExpiries, changed := shiftRoleTrackRoles(roles, currentExpiries, direction)
 	if !changed {
 		skipRequestActivity(r)
 		if err = tx.Commit(r.Context()); err != nil {
@@ -324,15 +359,15 @@ func (s *Server) applyUserRoleTrack(w http.ResponseWriter, r *http.Request, dire
 		return
 	}
 	for _, role := range targets {
-		if _, err := tx.Exec(
+		if tag, err := tx.Exec(
 			r.Context(),
 			`insert into user_role_bindings (user_id,role_id,source,source_key,expires_at)
-			 select $1,id,$3,'',$4 from roles where code=$2 on conflict do nothing`,
+			 select $1,id,$3,'',$4 from roles where code=$2 and status='active' and ($4::timestamptz is null or $4>clock_timestamp())`,
 			userID,
 			role,
 			authorizationSourceManual,
 			targetExpiries[role],
-		); err != nil {
+		); err != nil || tag.RowsAffected() != 1 {
 			writeError(w, http.StatusInternalServerError, "调整用户权限组失败")
 			return
 		}

@@ -234,14 +234,15 @@ func seedPublishedMaintenanceSimpleProjectRevision(t *testing.T, ctx context.Con
 	projectID int64, publicID string, actorID int64, status string) int64 {
 	t.Helper()
 	var projectType, siteID, primaryName string
-	if err := pool.QueryRow(ctx, `select project_type,slug,primary_name from simple_projects where id=$1`, projectID).
-		Scan(&projectType, &siteID, &primaryName); err != nil {
+	var versions, loaders []string
+	if err := pool.QueryRow(ctx, `select project_type,slug,primary_name,minecraft_versions,loaders from simple_projects where id=$1`, projectID).
+		Scan(&projectType, &siteID, &primaryName, &versions, &loaders); err != nil {
 		t.Fatal(err)
 	}
 	snapshot := simpleProjectSnapshot{
 		ProjectType: projectType, SiteID: siteID, DefaultLocale: "zh-CN",
 		Localizations:     []simpleProjectLocalization{{Locale: "zh-CN", Name: primaryName}},
-		MinecraftVersions: []string{}, Loaders: []string{}, Categories: []string{}, Features: []string{}, SearchKeywords: []string{},
+		MinecraftVersions: versions, Loaders: loaders, Categories: []string{}, Features: []string{}, SearchKeywords: []string{},
 		OfficialStatus: status, SourceStatus: "unknown", License: "Custom", SubmissionMethod: "manual",
 	}
 	raw, err := json.Marshal(snapshot)

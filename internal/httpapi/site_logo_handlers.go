@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"image"
 	"image/png"
 	"io"
 	"log/slog"
@@ -44,13 +43,20 @@ func (s *Server) uploadSiteLogo(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnprocessableEntity, "SITE_LOGO_IMAGE_INVALID", "logo must be a complete bounded static raster", 0, nil)
 		return
 	}
-	_, cfg, err := s.ossClient(r.Context())
+	client, cfg, err := s.ossClient(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "SITE_LOGO_STORAGE_UNAVAILABLE", "shared logo storage is unavailable", 0, nil)
 		return
 	}
 	objectKey := buildOSSObjectKeyForFile(cfg.Prefix, "site/logo", "logo.png")
-	fileID, err := s.writeGeneratedOSSObject(r.Context(), objectKey, "site-logo.png", "image/png", data, currentClaims(r).Subject, siteLogoPendingSource)
+	actor := currentClaims(r).Subject
+	receipt, err := s.storeGeneratedObject(r.Context(), client, cfg, objectKey, "site-logo.png", "image/png", data, actor, siteLogoPendingSource, func(tx pgx.Tx, receipt generatedOSSReceipt) error {
+		if e := s.lockOSSSettingsRevision(r.Context(), tx, cfg); e != nil {
+			return e
+		}
+		_, e := tx.Exec(r.Context(), `insert into site_logo_assets(file_id,creator_id) values($1,$2)`, receipt.id, actor)
+		return e
+	})
 	if err != nil {
 		status := http.StatusBadGateway
 		var databaseError *pgconn.PgError
@@ -61,28 +67,22 @@ func (s *Server) uploadSiteLogo(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, status, "SITE_LOGO_UPLOAD_FAILED", "failed to store the shared logo", 0, nil)
 		return
 	}
-	var publicID string
-	if err = s.db.QueryRow(r.Context(), `select public_id from oss_files where id=$1`, fileID).Scan(&publicID); err != nil {
-		// Registered temporary assets retain a bounded TTL even when a client
-		// disappears or the final response lookup fails.
-		writeAPIError(w, http.StatusInternalServerError, "SITE_LOGO_UPLOAD_FAILED", "failed to read the stored logo identity", 0, nil)
-		return
+	writeJSON(w, 201, map[string]string{"url": "/site-assets/site-logo-" + receipt.publicID + ".png", "previewUrl": "/api/v1/admin/config/general/logo/" + receipt.publicID})
+}
+
+func reservedLogoSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case siteLogoPendingSource, "site_logo":
+		return true
 	}
-	writeJSON(w, http.StatusCreated, map[string]string{"url": "/site-assets/site-logo-" + publicID + ".png"})
+	return false
 }
 
 func sanitizeSharedSiteLogo(data []byte, contentType string) ([]byte, error) {
 	if len(data) == 0 || len(data) > siteLogoMaximumInputBytes {
 		return nil, errors.New("invalid logo byte budget")
 	}
-	config, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || config.Width <= 0 || config.Height <= 0 || config.Width > siteLogoMaximumEdge || config.Height > siteLogoMaximumEdge {
-		return nil, errors.New("invalid logo dimensions")
-	}
-	if _, err = validateRasterImageBytes(data, contentType); err != nil {
-		return nil, err
-	}
-	decoded, _, err := image.Decode(bytes.NewReader(data))
+	decoded, err := decodeBoundedStaticRaster(data, contentType, siteLogoMaximumEdge)
 	if err != nil {
 		return nil, err
 	}
@@ -104,28 +104,52 @@ func siteLogoPublicID(value string) string {
 	return match[1]
 }
 
-func (s *Server) publicSiteLogo(w http.ResponseWriter, r *http.Request) {
-	publicID := r.PathValue("id")
-	if !validCatalogPublicID(publicID) {
-		writeError(w, http.StatusNotFound, "site logo not found")
+const verifiedSiteLogoSQL = ` from site_logo_assets logo join oss_files file on file.id=logo.file_id
+ where file.public_id=$1 and file.status='active' and file.scan_status='trusted_generated' and file.content_type='image/png'
+ and file.stored_sha256=file.sha256 and length(file.stored_sha256)=64 `
+const pendingSiteLogoSQL = ` and not logo.published and file.source='site_logo_pending' and logo.creator_id=$2
+ and file.created_at>now()-make_interval(secs=>$3) `
+
+func (s *Server) publicSiteLogo(w http.ResponseWriter, r *http.Request)  { s.serveSiteLogo(w, r, false) }
+func (s *Server) previewSiteLogo(w http.ResponseWriter, r *http.Request) { s.serveSiteLogo(w, r, true) }
+func (s *Server) serveSiteLogo(w http.ResponseWriter, r *http.Request, preview bool) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	id := r.PathValue("id")
+	if !validCatalogPublicID(id) {
+		writeError(w, 404, "site logo not found")
 		return
 	}
-	var objectKey string
-	err := s.db.QueryRow(r.Context(), `select object_key from oss_files where public_id=$1
-		and status='active' and scan_status in ('clean','trusted_generated') and content_type='image/png'
-		and (source='site_logo' or (source='site_logo_pending' and created_at>now()-make_interval(secs=>$2)))`, publicID, int(siteLogoRetention/time.Second)).Scan(&objectKey)
+	var a verifiedPreview
+	sql := `select file.object_key,file.content_type,file.size_bytes,file.stored_sha256,file.bucket,file.api_endpoint,file.region` + verifiedSiteLogoSQL
+	args := []any{id}
+	if preview {
+		sql += pendingSiteLogoSQL
+		args = append(args, currentClaims(r).Subject, int(siteLogoRetention/time.Second))
+	} else {
+		sql += ` and logo.published and file.source='site_logo' and exists(select from system_settings where key='site.general' and value->>'logoUrl'='/site-assets/site-logo-'||file.public_id||'.png')`
+	}
+	err := s.db.QueryRow(r.Context(), sql, args...).Scan(&a.key, &a.kind, &a.size, &a.hash, &a.bucket, &a.endpoint, &a.region)
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "site logo not found")
+		writeError(w, 404, "site logo not found")
 		return
 	}
 	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "SITE_LOGO_UNAVAILABLE", "shared logo is temporarily unavailable", 0, nil)
+		writeAPIError(w, 503, "SITE_LOGO_UNAVAILABLE", "shared logo is temporarily unavailable", 0, nil)
 		return
 	}
-	s.redirectOSSObjectAccess(w, r, objectKey, ossObjectAccessOptions{ContentDisposition: `inline; filename="site-logo.png"`})
+	if !preview {
+		w.Header().Set("Cache-Control", "public, no-cache, must-revalidate")
+	}
+	s.streamVerifiedPreview(w, r, a)
 }
 
-func (s *Server) saveSiteGeneralConfig(ctx context.Context, payload siteGeneralConfig, raw []byte, actorID int64) error {
+type siteGeneralConflict struct{ Current siteGeneralConfig }
+
+func (*siteGeneralConflict) Error() string { return "site settings changed" }
+
+var errSiteRevisionRequired = errors.New("missing site revision")
+
+func (s *Server) saveSiteGeneralConfig(ctx context.Context, payload *siteGeneralConfig, actorID int64) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -144,32 +168,61 @@ func (s *Server) saveSiteGeneralConfig(ctx context.Context, payload siteGeneralC
 	if err != nil {
 		return err
 	}
+	if payload.Revision <= 0 {
+		return errSiteRevisionRequired
+	}
+	if payload.Revision != previous.Revision {
+		return &siteGeneralConflict{Current: previous}
+	}
 	newID, oldID := siteLogoPublicID(payload.LogoURL), siteLogoPublicID(previous.LogoURL)
-	if newID != "" {
+	if newID != "" && newID != oldID {
 		var fileID int64
-		if err = tx.QueryRow(ctx, `select id from oss_files where public_id=$1 and status='active'
-			and scan_status in ('clean','trusted_generated') and content_type='image/png'
-			and (source='site_logo' or (source='site_logo_pending' and created_at>now()-make_interval(secs=>$2))) for update`, newID, int(siteLogoRetention/time.Second)).Scan(&fileID); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return errSiteLogoUnavailable
-			}
+		var bucket, endpoint, region string
+		err = tx.QueryRow(ctx, `select file.id,file.bucket,file.api_endpoint,file.region`+verifiedSiteLogoSQL+pendingSiteLogoSQL+` for update of file,logo`, newID, actorID, int(siteLogoRetention/time.Second)).Scan(&fileID, &bucket, &endpoint, &region)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errSiteLogoUnavailable
+		}
+		if err != nil {
+			return err
+		}
+		cfg, e := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)
+		if e != nil || !fileMatchesConfig(cfg, bucket, endpoint, region) {
+			return errSiteLogoUnavailable
+		}
+		if e = s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
+			return e
+		}
+		if _, err = tx.Exec(ctx, `update site_logo_assets set published=true where file_id=$1`, fileID); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `update oss_files set source='site_logo',updated_at=now() where id=$1`, fileID); err != nil {
 			return err
 		}
 	}
+	payload.Revision++
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `update system_settings set value=$2::jsonb,updated_by=$3,updated_at=now() where key=$1`, siteGeneralSettingKey, raw, actorID); err != nil {
 		return err
 	}
 	if oldID != "" && oldID != newID {
 		var fileID int64
-		err = tx.QueryRow(ctx, `select id from oss_files where public_id=$1 and source='site_logo' for update`, oldID).Scan(&fileID)
+		err = tx.QueryRow(ctx, `select file.id from oss_files file join site_logo_assets logo on logo.file_id=file.id where file.public_id=$1 and file.source='site_logo' and logo.published for update`, oldID).Scan(&fileID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 		if err == nil {
+			if _, err = tx.Exec(ctx, `update site_logo_assets set published=false where file_id=$1`, fileID); err != nil {
+				return err
+			}
 			if err = s.tombstoneOSSFileTx(ctx, tx, fileID, "site_logo_replaced"); err != nil {
+				return err
+			}
+			// New requests lose access immediately. Give in-flight streams time to finish.
+			if _, err = tx.Exec(ctx, `update oss_object_deletion_outbox set next_attempt_at=greatest(next_attempt_at,now()+interval '5 minutes')
+ where oss_file_id=$1 and reason='site_logo_replaced' and status='pending'`, fileID); err != nil {
 				return err
 			}
 		}
@@ -184,8 +237,8 @@ func (worker *MaintenanceWorker) pruneSiteLogoUploads(ctx context.Context) {
 			slog.Warn("begin shared logo cleanup failed", "error", err)
 			return
 		}
-		rows, err := tx.Query(ctx, `select id from oss_files where source='site_logo_pending' and status='active'
-			and created_at<=now()-make_interval(secs=>$2) order by created_at,id for update skip locked limit $1`, maintenanceBatchSize, int(siteLogoRetention/time.Second))
+		rows, err := tx.Query(ctx, `select file.id from oss_files file join site_logo_assets logo on logo.file_id=file.id where not logo.published and file.source='site_logo_pending' and file.status='active'
+			and file.created_at<=now()-make_interval(secs=>$2) order by file.created_at,file.id for update skip locked limit $1`, maintenanceBatchSize, int(siteLogoRetention/time.Second))
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			slog.Warn("claim shared logo cleanup failed", "error", err)

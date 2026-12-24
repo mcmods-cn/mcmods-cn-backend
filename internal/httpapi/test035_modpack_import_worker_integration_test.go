@@ -17,7 +17,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appconfig "mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/database"
 )
 
 func TestTEST035ModpackImportWorkerBoundariesAndFinalStatesIntegration(t *testing.T) {
@@ -26,6 +25,8 @@ func TestTEST035ModpackImportWorkerBoundariesAndFinalStatesIntegration(t *testin
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	// A small valid archive must fit a worker with less than 1 GiB free budget.
+	t.Setenv("TMP_MAX_BYTES", "67108864")
 	pool := newTEST035IsolatedDatabase(t, ctx)
 
 	successArchive := makeTEST035MRPack(t, []map[string]any{
@@ -277,51 +278,5 @@ func assertTEST035NoTemporaryArchives(t *testing.T, root string) {
 
 func newTEST035IsolatedDatabase(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	baseConfig, err := pgxpool.ParseConfig(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminPool, err := pgxpool.NewWithConfig(ctx, baseConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := auditT002DatabaseScope{Prefix: "test035_modpack_"}
-	identity, err := createAuditT002OwnedDatabase(ctx, adminPool, scope)
-	if err != nil {
-		adminPool.Close()
-		t.Fatalf("create isolated database %s: %v; no cleanup without original OID/owner/nonce", identity.Name, err)
-	}
-	databaseName := identity.Name
-	t.Logf("AUDIT_T002_OWNED_DATABASE name=%s oid=%d owner=%s nonce_marker=%s", identity.Name, identity.OID, identity.Owner, identity.Marker)
-	var pool *pgxpool.Pool
-	t.Cleanup(func() {
-		defer adminPool.Close()
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		if dropErr := cleanupAuditT002OwnedDatabase(cleanupCtx, adminPool, scope, identity, func(ctx context.Context) error {
-			if pool != nil {
-				if err := closeAuditT002OwnedPool(ctx, pool); err != nil {
-					return err
-				}
-				pool = nil
-			}
-			return nil
-		}); dropErr != nil {
-			t.Errorf("isolated database %s cleanup was not confirmed; retain scope for diagnosis: %v", identity.Name, dropErr)
-		}
-	})
-	scopedConfig, err := pgxpool.ParseConfig(appconfig.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	scopedConfig.ConnConfig.Database = databaseName
-	scopedConfig.MaxConns, scopedConfig.MinConns = 8, 1
-	pool, err = pgxpool.NewWithConfig(ctx, scopedConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = database.Initialize(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	return pool
+	return newTEST018IsolatedDatabase(t, ctx)
 }

@@ -70,6 +70,7 @@ func (s *Server) setPlayerProfileTexture(w http.ResponseWriter, r *http.Request)
 		if update.Kind == "cape" {
 			model = "default"
 		}
+		update.OwnerID = assetOwnerID
 		update.AssetID = assetID
 		update.Model = model
 		update.Visibility = visibility
@@ -104,7 +105,7 @@ func (s *Server) setPlayerProfileTexture(w http.ResponseWriter, r *http.Request)
 			}
 			continue
 		}
-		if _, err = addSkinToWardrobeTx(r.Context(), tx, claims.Subject, update.AssetID, 0); errors.Is(err, errSkinWardrobeLimit) {
+		if _, err = addSkinToWardrobeTx(r.Context(), tx, claims.Subject, update.AssetID, update.OwnerID); errors.Is(err, errSkinWardrobeLimit) {
 			writeError(w, http.StatusForbidden, errSkinWardrobeLimit.Error())
 			return
 		} else if err != nil {
@@ -222,7 +223,10 @@ func (s *Server) launcherCredential(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut:
-		if !s.yggdrasilUserAllowed(r.Context(), userID) {
+		if allowed, e := s.yggdrasilUserAllowed(r.Context(), userID); e != nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "AUTH_UNAVAILABLE", "暂时无法读取账号权限", 1, nil)
+			return
+		} else if !allowed {
 			writeError(w, http.StatusForbidden, "launcher login permission is required")
 			return
 		}
@@ -234,9 +238,9 @@ func (s *Server) launcherCredential(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "launcher password must be between 12 and 256 bytes")
 			return
 		}
-		hash, acquired, err := hashYggdrasilPassword(r.Context(), request.Password)
+		hash, acquired, err := hashCredential(r.Context(), request.Password)
 		if !acquired {
-			writeError(w, http.StatusTooManyRequests, "launcher password service is busy")
+			writeCredentialBusy(w)
 			return
 		}
 		if err != nil {
@@ -586,13 +590,7 @@ func normalizeSkinAssetCreate(request *skinAssetCreateRequest) error {
 			request.Name = "Skin"
 		}
 	}
-	if len([]rune(request.Name)) > 80 {
-		return fmt.Errorf("name is too long")
-	}
 	request.Description = strings.TrimSpace(request.Description)
-	if len([]rune(request.Description)) > 1000 {
-		return fmt.Errorf("description is too long")
-	}
 	request.DefaultLocale, request.Localizations, err = normalizeCatalogLocalizations(request.DefaultLocale, request.Localizations)
 	if err != nil {
 		return fmt.Errorf("localized skin content is invalid")
@@ -611,12 +609,25 @@ func normalizeSkinAssetCreate(request *skinAssetCreateRequest) error {
 			break
 		}
 	}
+	if err = validateSkinText(request.Name, request.Description); err != nil {
+		return err
+	}
 	request.Tags, err = normalizeSkinTags(request.Tags)
 	if err != nil {
 		return err
 	}
 	request.Visibility, err = normalizeSkinVisibility(request.Visibility, "private")
 	return err
+}
+
+func validateSkinText(name, description string) error {
+	if name == "" || len([]rune(name)) > 80 {
+		return fmt.Errorf("name must contain between 1 and 80 characters")
+	}
+	if len([]rune(description)) > 1000 {
+		return fmt.Errorf("description is too long")
+	}
+	return nil
 }
 
 func applySkinAssetUpdate(record *skinAssetRecord, request skinAssetUpdateRequest) error {
@@ -631,18 +642,15 @@ func applySkinAssetUpdate(record *skinAssetRecord, request skinAssetUpdateReques
 		record.Model = model
 	}
 	if request.Name != nil {
-		value := strings.TrimSpace(*request.Name)
-		if value == "" || len([]rune(value)) > 80 {
-			return fmt.Errorf("name must contain between 1 and 80 characters")
-		}
-		record.Name = value
+		record.Name = strings.TrimSpace(*request.Name)
 	}
 	if request.Description != nil {
-		value := strings.TrimSpace(*request.Description)
-		if len([]rune(value)) > 1000 {
-			return fmt.Errorf("description is too long")
+		record.Description = strings.TrimSpace(*request.Description)
+	}
+	if request.Name != nil || request.Description != nil {
+		if err := validateSkinText(record.Name, record.Description); err != nil {
+			return err
 		}
-		record.Description = value
 	}
 	if request.Tags != nil {
 		value, err := normalizeSkinTags(*request.Tags)

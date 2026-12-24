@@ -3,7 +3,7 @@
 import { writeFile } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 
-import { classifyLoadResponse, LoadLatency, round, summarizeLoadOutcomes } from "./load-test-lib.mjs";
+import { readLoadBody, strictSuccess, loadFailureRate, classifyLoadResponse, LoadLatency, round, summarizeLoadOutcomes } from "./load-test-lib.mjs";
 
 const baseURL = new URL(process.env.MCMODS_LOAD_BASE_URL ?? "http://127.0.0.1:8080");
 const localHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -33,6 +33,9 @@ const minimumRiskRejects = boundedNumber(process.env.MCMODS_LOAD_MIN_RISK_REJECT
 const requiredCodes = splitValues(process.env.MCMODS_LOAD_REQUIRED_CODES ?? "");
 
 const latency = new LoadLatency();
+const strict = process.env.MCMODS_LOAD_STRICT === "1";
+const stageResults = [];
+const bodies = { bytes: 0, oversized: 0, malformed: 0, redirects: 0 };
 let successfulResponses = 0;
 let expectedRejects = 0;
 let unexpectedResponses = 0;
@@ -51,9 +54,17 @@ process.on("SIGINT", () => { stopped = true; });
 
 for (const [stageIndex, stage] of stages.entries()) {
   if (stopped) break;
-  const deadline = performance.now() + stage.seconds * 1_000;
-  const workers = Array.from({ length: stage.concurrency }, (_, index) => worker(index, deadline, stageIndex + 1));
+  const start = performance.now();
+  const deadline = start + stage.seconds * 1_000;
+  const sample = { latency: new LoadLatency(), unexpected: 0, network: 0, rejected: 0, redirects: 0 };
+  const workers = Array.from({ length: stage.concurrency }, (_, index) => worker(index, deadline, stageIndex + 1, sample));
   await Promise.all(workers);
+  const seconds = Math.max(.001, (performance.now() - start) / 1_000);
+  const requests = sample.latency.count;
+  stageResults.push({ ...stage, elapsedSeconds: round(seconds), requests, requestsPerSecond: round(requests / seconds),
+    errorRate: loadFailureRate(sample.unexpected + sample.network, requests), networkErrors: sample.network,
+    unexpectedResponses: sample.unexpected, expectedRejects: sample.rejected, redirects: sample.redirects,
+    latencyMS: sample.latency.summary(), interrupted: stopped });
 }
 
 const elapsedSeconds = Math.max(0.001, (performance.now() - started) / 1_000);
@@ -79,6 +90,9 @@ const report = {
   baseURL: baseURL.origin,
   scenario: scenarioName,
   stages,
+  stageResults,
+  bodies,
+  strict,
   elapsedSeconds: round(elapsedSeconds),
   requests: completed,
   success,
@@ -116,7 +130,7 @@ process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 if (outputPath) await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 if (outcomeSummary.failureReasons.length) process.exitCode = 1;
 
-async function worker(workerID, deadline, stage) {
+async function worker(workerID, deadline, stage, sample) {
   let sequence = workerID;
   while (!stopped && performance.now() < deadline) {
     const request = chooseRequest(sequence++);
@@ -143,25 +157,35 @@ async function worker(workerID, deadline, stage) {
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
-      const responseBody = await response.text();
-      let code = "";
-      try {
-        const parsedCode = JSON.parse(responseBody)?.code;
-        if (typeof parsedCode === "string" && parsedCode) {
-          code = parsedCode;
-          antiAbuseCodes.set(code, (antiAbuseCodes.get(code) ?? 0) + 1);
-        }
-      } catch {}
+      const responseBody = await readLoadBody(response, strict || response.status >= 400 || requiredCodes.length > 0);
+      bodies.bytes += responseBody.bytes;
+      if (responseBody.malformed) bodies.malformed++;
+      if (responseBody.oversized) bodies.oversized++;
+      if (response.status >= 300 && response.status < 400) {
+        sample.redirects++;
+        bodies.redirects++;
+      }
+      const raw = responseBody.payload?.code;
+      const code = typeof raw === "string" && raw.length <= 128 ? raw : "";
+      if (code) antiAbuseCodes.set(code, (antiAbuseCodes.get(code) ?? 0) + 1);
       statusCounts.set(response.status, (statusCounts.get(response.status) ?? 0) + 1);
       const outcome = classifyLoadResponse(request, response.status, code);
-      if (!outcome.expected) unexpectedResponses++;
-      else if (outcome.expectedReject) expectedRejects++;
+      if (!outcome.expected || (strict && !outcome.expectedReject && !strictSuccess(request, response.status, responseBody))) {
+        sample.unexpected++;
+        unexpectedResponses++;
+      } else if (outcome.expectedReject) {
+        sample.rejected++;
+        expectedRejects++;
+      }
       else successfulResponses++;
     } catch {
+      sample.network++;
       networkErrors++;
     } finally {
       clearTimeout(timer);
-      latency.record(performance.now() - requestStarted);
+      const ms = performance.now() - requestStarted;
+      sample.latency.record(ms);
+      latency.record(ms);
       scenarioCounts.set(request.name, (scenarioCounts.get(request.name) ?? 0) + 1);
     }
   }
@@ -241,7 +265,7 @@ function commentRequests() {
       token,
       bodyFactory: (workerID, sequence, stage) => ({
         body: `[mcmods-load-test] stage=${stage} worker=${workerID} sequence=${sequence}`,
-        idempotencyKey: fixedCommentIdempotencyKey || `mcmods-load-${stage}-${workerID}-${sequence}-${startedAt.getTime()}`,
+        idempotencyKey: `mcmods-load-${stage}-${workerID}-${sequence}-${startedAt.getTime()}`,
       }),
     });
   }
@@ -331,7 +355,11 @@ function parseStages(value) {
   const parsed = value.split(",").map((part) => {
     const match = part.trim().match(/^(\d+)x(\d+)$/);
     if (!match) throw new Error(`Invalid load stage ${part}; expected concurrency x seconds, for example 10x30.`);
-    return { concurrency: boundedNumber(match[1], 1, 1, 500), seconds: boundedNumber(match[2], 1, 1, 3600) };
+    const concurrency = Number(match[1]), seconds = Number(match[2]);
+    if (concurrency < 1 || concurrency > 500 || seconds < 1 || seconds > 3600) {
+      throw new Error("Invalid load stage " + part + ". Expected concurrency 1..500 and seconds 1..3600.");
+    }
+    return { concurrency, seconds };
   });
   if (!parsed.length) throw new Error("At least one load stage is required.");
   return parsed;

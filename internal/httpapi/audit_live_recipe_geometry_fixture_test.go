@@ -195,7 +195,13 @@ func TestAuditLiveRecipeGeometryFixture(t *testing.T) {
 	if err := db.QueryRow(f.ctx, `select current_schema()`).Scan(&schema); err != nil {
 		t.Fatal(err)
 	}
-	runtime := map[string]any{"owner": "mcmods-live-recipe-geometry", "pid": os.Getpid(), "state": "READY", "createdAt": time.Now().UTC().Format(time.RFC3339Nano), "apiOrigin": origin.URL, "frontendOrigin": frontendOrigin, "repoRevisions": revisions, "ownedSchema": schema, "gr010": map[string]any{"cases": cases}, "sampleSHA256": hex.EncodeToString(digest[:]), "jobId": job, "revisionId": revision, "creatorInternalId": f.userIDs[f.editor], "reviewerInternalId": f.userIDs[f.reviewer], "layer": "ACTUAL_HTTP_POSTGRESQL_DIRECT_BUSINESS_WORKER_INDEPENDENT_REVIEW_SYNTHETIC_CONTRACT; browser separate; no actual queue/game claim", "stopPath": filepath.Join(directory, "STOP")}
+	var dbName, dbOwner, dbRole string
+	var dbOID uint32
+	if err := db.QueryRow(f.ctx, "select datname,oid,pg_get_userbyid(datdba),current_user from pg_database where datname=current_database()").Scan(&dbName, &dbOID, &dbOwner, &dbRole); err != nil {
+		t.Fatal(err)
+	}
+	binding := map[string]any{"name": dbName, "oid": dbOID, "owner": dbOwner, "role": dbRole, "host": config.ConnConfig.Host, "port": config.ConnConfig.Port}
+	runtime := map[string]any{"databaseBinding": binding, "internalOSSOrigin": f.provider.URL, "owner": "mcmods-live-recipe-geometry", "pid": os.Getpid(), "state": "READY", "createdAt": time.Now().UTC().Format(time.RFC3339Nano), "apiOrigin": origin.URL, "frontendOrigin": frontendOrigin, "repoRevisions": revisions, "ownedSchema": schema, "gr010": map[string]any{"cases": cases}, "sampleSHA256": hex.EncodeToString(digest[:]), "jobId": job, "revisionId": revision, "creatorInternalId": f.userIDs[f.editor], "reviewerInternalId": f.userIDs[f.reviewer], "layer": "ACTUAL_HTTP_POSTGRESQL_DIRECT_BUSINESS_WORKER_INDEPENDENT_REVIEW_SYNTHETIC_CONTRACT; browser separate; no actual queue/game claim", "stopPath": filepath.Join(directory, "STOP")}
 	runtime["assetsIncluded"] = withAssets
 	if withAssets {
 		runtime["renderAssets"] = auditGeometryAssetExpectations()

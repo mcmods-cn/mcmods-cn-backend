@@ -27,25 +27,29 @@ type reviewModRevisionRequest struct {
 }
 
 type modRevisionResponse struct {
-	IconUnavailable       bool             `json:"iconUnavailable,omitempty"`
-	ID                    string           `json:"id"`
-	ModID                 string           `json:"modId"`
-	ModInternalID         int64            `json:"-"`
-	Version               int              `json:"version"`
-	Status                string           `json:"status"`
-	Snapshot              createModRequest `json:"snapshot"`
-	ChangeReason          string           `json:"changeReason"`
-	SubmittedByInternalID int64            `json:"-"`
-	SubmittedBy           *string          `json:"submittedBy,omitempty"`
-	SubmittedByName       string           `json:"submittedByName"`
-	ReviewedBy            *string          `json:"reviewedBy,omitempty"`
-	ReviewNote            string           `json:"reviewNote"`
-	CreatedAt             time.Time        `json:"createdAt"`
-	ReviewedAt            *time.Time       `json:"reviewedAt,omitempty"`
-	BaseRevisionID        *string          `json:"baseRevisionId,omitempty"`
-	ChangeRequestID       string           `json:"changeRequestId"`
-	SchemaVersion         int              `json:"schemaVersion"`
-	SnapshotHash          string           `json:"snapshotHash"`
+	modRevisionSummary
+	Snapshot createModRequest `json:"snapshot"`
+}
+
+type modRevisionSummary struct {
+	IconUnavailable       bool       `json:"iconUnavailable,omitempty"`
+	ID                    string     `json:"id"`
+	ModID                 string     `json:"modId"`
+	ModInternalID         int64      `json:"-"`
+	Version               int        `json:"version"`
+	Status                string     `json:"status"`
+	ChangeReason          string     `json:"changeReason"`
+	SubmittedByInternalID int64      `json:"-"`
+	SubmittedBy           *string    `json:"submittedBy,omitempty"`
+	SubmittedByName       string     `json:"submittedByName"`
+	ReviewedBy            *string    `json:"reviewedBy,omitempty"`
+	ReviewNote            string     `json:"reviewNote"`
+	CreatedAt             time.Time  `json:"createdAt"`
+	ReviewedAt            *time.Time `json:"reviewedAt,omitempty"`
+	BaseRevisionID        *string    `json:"baseRevisionId,omitempty"`
+	ChangeRequestID       string     `json:"changeRequestId"`
+	SchemaVersion         int        `json:"schemaVersion"`
+	SnapshotHash          string     `json:"snapshotHash"`
 }
 
 type modRevisionChangeResponse struct {
@@ -135,7 +139,7 @@ func (s *Server) submitModRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = validateModGalleryFilesTx(r.Context(), tx, identity.ID, claims.Subject, request.Snapshot.GalleryImages); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeGalleryValidationError(w, err)
 		return
 	}
 
@@ -170,6 +174,9 @@ func (s *Server) submitModRevision(w http.ResponseWriter, r *http.Request) {
 			}
 			if errors.Is(err, errModSiteIDTaken) {
 				writeError(w, http.StatusConflict, "mod site ID is already in use")
+				return
+			}
+			if writeProjectBindingConflict(w, err) {
 				return
 			}
 			writeError(w, http.StatusInternalServerError, "failed to publish revision")
@@ -229,9 +236,10 @@ func (s *Server) modRevisionHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
-	items := make([]modRevisionResponse, 0)
+	items := make([]modHistoryCard, 0, request.Limit+1)
 	for rows.Next() {
-		item, scanErr := scanModRevision(rows)
+		var item modHistoryCard
+		scanErr := scanModRevisionFields(rows, &item.modRevisionSummary, &item.Snapshot.IconURL)
 		if scanErr != nil {
 			writeError(w, http.StatusInternalServerError, "failed to decode revision history")
 			return
@@ -253,7 +261,11 @@ func (s *Server) modRevisionHistory(w http.ResponseWriter, r *http.Request) {
 			Version: modRevisionHistoryCursorVersion, Scope: request.Scope, RevisionNo: int64(items[len(items)-1].Version),
 		})
 	}
-	if err = s.resolveModRevisionIconURLs(r.Context(), items); err != nil {
+	icons := make([]storedProjectRevisionIcon, len(items))
+	for i, item := range items {
+		icons[i] = storedProjectRevisionIcon{"mod", item.ModInternalID, item.ID, item.Snapshot.IconURL}
+	}
+	if err = s.presentModRevisionIcons(r.Context(), icons, func(i int, u string) { items[i].Snapshot.IconURL = u }); err != nil {
 		writeError(w, http.StatusBadGateway, "failed to generate revision icon URL")
 		return
 	}
@@ -415,6 +427,9 @@ func (s *Server) reviewModRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
+		if !s.revalidatePublicationImages(w, r, tx, revisionID, "mod", modID, &snapshot.IconURL, snapshot.GalleryImages) {
+			return
+		}
 		if err = applyModSnapshot(r.Context(), tx, modID, revisionID, claims.Subject,
 			canManageAuthors, canManageTeams, snapshot, nil); err != nil {
 			if errors.Is(err, errProjectModerationHidden) {
@@ -429,11 +444,20 @@ func (s *Server) reviewModRevision(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusConflict, "mod site ID is already in use")
 				return
 			}
+			if writeProjectBindingConflict(w, err) {
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "failed to publish revision")
 			return
 		}
 	} else if !allowProjectRevisionRejection(w, r, tx, "mod", modID, changeRequestID, claims.Subject) {
 		return
+	}
+	if request.Status == "rejected" && publishedRevisionID == nil {
+		if err = rejectInitialModTx(r.Context(), tx, modID); err != nil {
+			writeError(w, 500, "failed to release rejected mod")
+			return
+		}
 	}
 	annotateActivity(r, activity.ActionEdit, activity.ObjectReview, revisionPublicID, 0)
 	if err = appendReviewResolutionTx(r.Context(), tx, changeRequestID, request.Status, claims.Subject, request.Note, r); err != nil {
@@ -466,7 +490,7 @@ func (s *Server) reviewModRevision(w http.ResponseWriter, r *http.Request) {
 // or authorize returning the stable storage URL in the transport copy.
 func (s *Server) writeModRevisionOutcome(w http.ResponseWriter, r *http.Request, status int, revision modRevisionResponse) {
 	items := []modRevisionResponse{revision}
-	if err := s.resolveModRevisionIconURLs(r.Context(), items); err != nil {
+	if err := s.resolveModRevisionIconURLs(r.Context(), items); err != nil || (revision.Snapshot.IconURL != "" && items[0].Snapshot.IconURL == "") {
 		items[0].Snapshot.IconURL = ""
 		items[0].IconUnavailable = true
 	}
@@ -477,10 +501,18 @@ func (s *Server) writeModRevisionOutcome(w http.ResponseWriter, r *http.Request,
 // finished, so stored snapshots/hashes and semantic diffs retain stable URLs.
 func (s *Server) resolveModRevisionIconURLs(ctx context.Context, items []modRevisionResponse) error {
 	icons := make([]storedProjectRevisionIcon, len(items))
-	hasIcon := false
 	for i := range items {
 		icons[i] = storedProjectRevisionIcon{"mod", items[i].ModInternalID, items[i].ID, items[i].Snapshot.IconURL}
-		hasIcon = hasIcon || items[i].Snapshot.IconURL != ""
+	}
+	return s.presentModRevisionIcons(ctx, icons, func(i int, u string) { items[i].Snapshot.IconURL = u })
+}
+func (s *Server) presentModRevisionIcons(ctx context.Context, icons []storedProjectRevisionIcon, set func(int, string)) error {
+	hasIcon := false
+	for _, icon := range icons {
+		if icon.URL != "" {
+			hasIcon = true
+			break
+		}
 	}
 	if !hasIcon {
 		return nil
@@ -493,8 +525,8 @@ func (s *Server) resolveModRevisionIconURLs(ctx context.Context, items []modRevi
 	if err != nil {
 		return err
 	}
-	for i := range items {
-		items[i].Snapshot.IconURL = urls[i]
+	for i, u := range urls {
+		set(i, u)
 	}
 	return nil
 }
@@ -519,11 +551,14 @@ func canEditMod(claims security.Claims, identity modIdentityRecord) bool {
 }
 
 func canSkipProjectReview(claims security.Claims, identity modIdentityRecord) bool {
-	return projectMutationBypassesReview(claims) || claimsAllow(claims, "project.no-review."+identity.UniqueID)
+	return bypassProjectReview(claims, identity.UniqueID)
 }
 
-const modRevisionSelect = `select
-	revision.public_id,revision.entity_id,revision.aggregate_key,revision.revision_no,request.status,revision.snapshot,request.reason,
+const modRevisionSelect = modRevisionColumns + `revision.snapshot,` + modRevisionMetadata
+const modRevisionSummarySelect = modRevisionColumns + `coalesce(revision.mod_icon,''),` + modRevisionMetadata
+const modRevisionColumns = `select
+	revision.public_id,revision.entity_id,revision.aggregate_key,revision.revision_no,request.status,`
+const modRevisionMetadata = `request.reason,
 	coalesce(request.submitted_by,0),
 	submitter.public_id,
 	coalesce(nullif(request.submitted_by_snapshot,''),nullif(revision.created_by_snapshot,''),submitter.username,'system'),
@@ -548,16 +583,19 @@ const modRevisionSelect = `select
 func scanModRevision(row scanner) (modRevisionResponse, error) {
 	var result modRevisionResponse
 	var snapshot []byte
-	err := row.Scan(
-		&result.ID, &result.ModInternalID, &result.ModID, &result.Version, &result.Status, &snapshot, &result.ChangeReason,
+	err := scanModRevisionFields(row, &result.modRevisionSummary, &snapshot)
+	if err == nil {
+		err = json.Unmarshal(snapshot, &result.Snapshot)
+	}
+	return result, err
+}
+
+func scanModRevisionFields(row scanner, result *modRevisionSummary, snapshot any) error {
+	return row.Scan(
+		&result.ID, &result.ModInternalID, &result.ModID, &result.Version, &result.Status, snapshot, &result.ChangeReason,
 		&result.SubmittedByInternalID, &result.SubmittedBy, &result.SubmittedByName, &result.ReviewedBy, &result.ReviewNote, &result.CreatedAt, &result.ReviewedAt,
 		&result.BaseRevisionID, &result.ChangeRequestID, &result.SchemaVersion, &result.SnapshotHash,
 	)
-	if err != nil {
-		return result, err
-	}
-	err = json.Unmarshal(snapshot, &result.Snapshot)
-	return result, err
 }
 
 func applyModSnapshot(ctx context.Context, tx pgx.Tx, modID, revisionID, relationshipActorID int64,
@@ -622,18 +660,6 @@ func applyModSnapshot(ctx context.Context, tx pgx.Tx, modID, revisionID, relatio
 	if err = replaceModGalleryImagesTx(ctx, tx, modID, revisionID, actorID, snapshot.GalleryImages); err != nil {
 		return err
 	}
-	for _, statement := range []string{
-		`delete from mod_links where mod_id=$1`,
-		`delete from mod_tags where mod_id=$1`,
-		`delete from mod_loader_compatibilities where mod_id=$1`,
-		`delete from unresolved_references unresolved using mod_relationships relationship
-			where unresolved.source_type='mod_relationship' and unresolved.source_id=relationship.id and relationship.mod_id=$1`,
-		`delete from mod_relationship_groups where mod_id=$1`,
-	} {
-		if _, err = tx.Exec(ctx, statement, modID); err != nil {
-			return err
-		}
-	}
 	if err = insertModAssociationsTx(ctx, tx, modID, snapshot, relationshipActorID, true, canManageAuthors, canManageTeams, r); err != nil {
 		return err
 	}
@@ -644,24 +670,17 @@ func applyModSnapshot(ctx context.Context, tx pgx.Tx, modID, revisionID, relatio
 
 func insertModAssociationsTx(ctx context.Context, tx pgx.Tx, modID int64, snapshot createModRequest,
 	relationshipActorID int64, approved, canManageAuthors, canManageTeams bool, r *http.Request) error {
-	for index, link := range snapshot.Links {
-		if _, err := tx.Exec(ctx, `insert into mod_links(mod_id,link_type,url,note,display_order) values($1,$2,$3,$4,$5)`, modID, link.Type, link.URL, link.Note, index); err != nil {
-			return &modAssociationError{err, http.StatusInternalServerError, "保存相关链接失败"}
-		}
-	}
-	for _, tag := range snapshot.Tags {
-		if _, err := tx.Exec(ctx, `insert into mod_tags(mod_id,tag) values($1,$2)`, modID, tag); err != nil {
-			return &modAssociationError{err, http.StatusInternalServerError, "保存模组标签失败"}
-		}
+	if err := syncProjectMetadata(ctx, tx, "mod", modID, snapshot.Links, snapshot.Tags, snapshot.Compatibilities); err != nil {
+		return &modAssociationError{err, 500, "保存模组关联资料失败"}
 	}
 	if err := syncProjectCreatorBindingsTx(ctx, tx, "mod", modID, snapshot.Authors, relationshipActorID,
 		approved, canManageAuthors, canManageTeams, r); err != nil {
 		return &modAssociationError{err, http.StatusBadRequest, err.Error()}
 	}
-	if err := insertModCompatibilities(ctx, tx, modID, snapshot.Compatibilities); err != nil {
-		return &modAssociationError{err, http.StatusInternalServerError, "保存模组兼容版本失败"}
-	}
 	if err := insertModRelationshipGroups(ctx, tx, modID, snapshot.RelationshipGroups); err != nil {
+		if errors.Is(err, errProjectBindingChanged) {
+			return &modAssociationError{err, 409, err.Error()}
+		}
 		return &modAssociationError{err, http.StatusInternalServerError, "保存模组关系失败"}
 	}
 	return nil
@@ -784,4 +803,22 @@ func topLevelChangedFields(changes []modRevisionChangeResponse) []string {
 	}
 	sort.Strings(fields)
 	return fields
+}
+
+// Keep the authorized icon preview without ever serializing the editable snapshot.
+type modHistoryCard struct {
+	modRevisionSummary
+	Snapshot struct {
+		IconURL string `json:"iconUrl,omitempty"`
+	} `json:"snapshot"`
+}
+
+func rejectInitialModTx(ctx context.Context, tx pgx.Tx, id int64) error {
+	// The immutable snapshot retains the proposed identifiers for a corrected submission.
+	tag, err := tx.Exec(ctx, `update mods set review_status='rejected',updated_at=now() where id=$1 and published_revision_id is null and review_status='pending'`, id)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	_, err = tx.Exec(ctx, `delete from mod_identifiers where mod_id=$1`, id)
+	return err
 }

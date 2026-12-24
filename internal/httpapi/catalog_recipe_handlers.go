@@ -15,15 +15,24 @@ import (
 
 func (s *Server) catalogRecipeSourceVersions(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	limit := boundedLimit(r.URL.Query().Get("limit"), 500, 1000)
+	limit, ok := parsePageLimit(r.URL.Query().Get("limit"), 50, 100)
+	if !ok {
+		writeError(w, 400, "invalid version limit")
+		return
+	}
 	claims := currentClaims(r)
-	rows, err := s.db.Query(r.Context(), `select version.public_id,mod.project_code,mod.slug,mod.primary_name,
+	cursor, err := catalogPageKey(r, "recipe-sources", claims.Subject, query, limit)
+	if err != nil {
+		writeError(w, 400, "invalid version cursor")
+		return
+	}
+	rows, err := s.db.Query(r.Context(), `select mod.id,version.id,version.public_id,mod.project_code,mod.slug,mod.primary_name,
 		version.label,version.minecraft_versions,version.loaders,version.mod_version
 		from mod_content_versions version join mods mod on mod.id=version.mod_id
 		where version.status='active' and (mod.review_status='approved' or mod.submitted_by=$1)
-		and ($2='' or mod.primary_name ilike '%'||$2||'%' or mod.secondary_name ilike '%'||$2||'%'
+		and ($4::bigint=0 or (mod.id,version.id)>($4,$5)) and ($2='' or version.public_id=lower($2) or mod.project_code=lower($2) or mod.primary_name ilike '%'||$2||'%' or mod.secondary_name ilike '%'||$2||'%'
 			or mod.slug ilike '%'||$2||'%' or version.label ilike '%'||$2||'%' or version.mod_version ilike '%'||$2||'%')
-		order by lower(mod.primary_name),mod.id,version.updated_at desc,version.id desc limit $3`, claims.Subject, query, limit)
+		order by mod.id,version.id limit $3`, claims.Subject, query, limit+1, cursor.First, cursor.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read recipe source versions")
 		return
@@ -33,9 +42,14 @@ func (s *Server) catalogRecipeSourceVersions(w http.ResponseWriter, r *http.Requ
 	for rows.Next() {
 		var publicID, modPublicID, modSiteID, modName, label, modVersion string
 		var minecraftVersions, loaders []string
-		if err = rows.Scan(&publicID, &modPublicID, &modSiteID, &modName, &label, &minecraftVersions, &loaders, &modVersion); err != nil {
+		var modID, id int64
+		if err = rows.Scan(&modID, &id, &publicID, &modPublicID, &modSiteID, &modName, &label, &minecraftVersions, &loaders, &modVersion); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to decode recipe source versions")
 			return
+		}
+		if len(items) < limit {
+			cursor.First = modID
+			cursor.ID = id
 		}
 		items = append(items, map[string]any{"publicId": publicID, "modPublicId": modPublicID, "modSiteId": modSiteID,
 			"modName": modName, "label": label, "minecraftVersions": minecraftVersions, "loaders": loaders, "modVersion": modVersion})
@@ -44,7 +58,13 @@ func (s *Server) catalogRecipeSourceVersions(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to read recipe source versions")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	more := len(items) > limit
+	next := ""
+	if more {
+		items = items[:limit]
+		next = encodeTimeCursor(cursor)
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "limit": limit, "hasMore": more, "nextCursor": next})
 }
 
 func (s *Server) requireActiveRecipeType(w http.ResponseWriter, r *http.Request, publicID string) (catalogEditorEntity, bool) {
@@ -119,6 +139,21 @@ func (s *Server) createCatalogRecipe(w http.ResponseWriter, r *http.Request) {
 	writeCatalogMutationResult(w, result, submitErr)
 }
 
+const effectiveRecipeSourceSQL = `left join recipe_definitions definition on definition.recipe_id=recipe.entity_id
+		left join catalog_entities template_entity on template_entity.id=definition.template_id
+		left join lateral (select snapshot.id,snapshot.revision_id,snapshot.template_id,snapshot.binding_count,version.public_id as source_version_public_id from recipe_import_snapshots snapshot
+		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
+		 join mod_content_versions version on version.id=revision.target_version_id
+		 where snapshot.recipe_id=recipe.entity_id and ` + publicImportRevisionSQL + `
+		 order by coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc,snapshot.id desc limit 1) observation on true
+		left join recipe_template_import_snapshots import_template on import_template.id=observation.template_id
+		left join catalog_entities imported_template_entity on imported_template_entity.id=import_template.canonical_template_id
+		left join mod_content_versions canonical_source_version on canonical_source_version.id=definition.source_mod_content_version_id
+		left join mod_content_versions effective_source_version on effective_source_version.status='active' and exists(select 1 from mods public_source where public_source.id=effective_source_version.mod_id and public_source.review_status='approved') and effective_source_version.public_id=
+			case when definition.recipe_id is not null then canonical_source_version.public_id else observation.source_version_public_id end
+		left join mods source_mod on source_mod.id=effective_source_version.mod_id
+		`
+
 func (s *Server) catalogRecipes(w http.ResponseWriter, r *http.Request) {
 	typeEntity, ok := s.requireActiveRecipeType(w, r, r.PathValue("typePublicId"))
 	if !ok {
@@ -134,88 +169,93 @@ func (s *Server) catalogRecipes(w http.ResponseWriter, r *http.Request) {
 	var total int
 	if err := s.db.QueryRow(r.Context(), `select count(*)::int from recipes recipe
 		join catalog_entities entity on entity.id=recipe.entity_id
-		where recipe.recipe_type_id=$1 and entity.status='active' and `+publicCatalogEntitySQL("entity", "recipe")+` and ($2='' or coalesce(recipe.canonical_source_id,'') ilike '%'||$2||'%')`,
+		where recipe.recipe_type_id=$1 and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "recipe")+` and ($2='' or coalesce(recipe.canonical_source_id,'') ilike '%'||$2||'%')`,
 		typeEntity.ID, query).Scan(&total); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to count recipes")
 		return
 	}
-	versionConfig, err := loadMinecraftVersionConfig(r.Context(), s.db)
-	if err != nil {
-		logCatalogEditorReadFailure("recipe list Minecraft versions", err)
-		writeError(w, http.StatusInternalServerError, "failed to read Minecraft versions")
-		return
+	expand := r.URL.Query().Get("expand") == "1"
+	primary, secondary := s.catalogRequestedLocales(r)
+	var versionOrder map[string]int
+	versionsSQL := ""
+	versionsSelect := "null::jsonb,null::jsonb"
+	if expand {
+		versionConfig, err := loadMinecraftVersionConfig(r.Context(), s.db)
+		if err != nil {
+			logCatalogEditorReadFailure("recipe list Minecraft versions", err)
+			writeError(w, 500, "failed to read Minecraft versions")
+			return
+		}
+		versionOrder = minecraftVersionOrder(versionConfig)
+		versionsSQL = recipeVersionProjection
+		versionsSelect = `coalesce(applicable.versions,'[]'::jsonb),coalesce(applicable.history,'[]'::jsonb)`
 	}
-	versionOrder := minecraftVersionOrder(versionConfig)
-
-	rows, err := s.db.Query(r.Context(), `select entity.public_id,coalesce(recipe.canonical_source_id,''),recipe.identity_source,
+	rows, err := s.db.Query(r.Context(), `with page as materialized(select recipe.entity_id from recipes recipe join catalog_entities entity on entity.id=recipe.entity_id
+ where recipe.recipe_type_id=$1 and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "recipe")+` and ($2='' or coalesce(recipe.canonical_source_id,'') ilike '%'||$2||'%')
+ order by coalesce(recipe.canonical_source_id,''),entity.public_id limit $3 offset $4)
+ select entity.default_locale,entity.public_id,coalesce(recipe.canonical_source_id,''),recipe.identity_source,
 		(select revision.public_id from content_revisions revision where revision.id=entity.published_revision_id),
 		coalesce(template_entity.public_id,imported_template_entity.public_id,''),
-		coalesce(definition.definition,'{}'::jsonb),coalesce(observation.id,''),coalesce(observation.revision_id,''),
+		case when $5 then coalesce(definition.definition,'{}'::jsonb) end,coalesce(observation.id,''),coalesce(observation.revision_id,''),
 		case when definition.recipe_id is not null then (select count(*)::int from recipe_bindings binding where binding.recipe_id=recipe.entity_id)
 		 else coalesce(observation.binding_count,0) end,
-		coalesce((select jsonb_object_agg(localization.locale,localization.name) from content_localizations localization
-		 where localization.catalog_entity_id=entity.id and localization.review_status='approved' and localization.name<>''),'{}'::jsonb),definition.recipe_id is not null,
+		coalesce((select jsonb_object_agg(l.locale,l.name) from (
+ select locale,name from content_localizations where catalog_entity_id=entity.id and review_status='approved' and name<>''
+ order by case when locale=$6 then 0 when ($6='zh-CN' and locale='zh-TW') or ($6='zh-TW' and locale='zh-CN') then 1
+ when locale=$7 then 2 when ($7='zh-CN' and locale='zh-TW') or ($7='zh-TW' and locale='zh-CN') then 3
+ when locale=entity.default_locale then 4 when locale='en-US' then 5 else 6 end,locale limit case when $5 then null else 1 end
+ ) l),'{}'::jsonb),definition.recipe_id is not null,
 		coalesce(effective_source_version.public_id,''),coalesce(source_mod.project_code,''),coalesce(source_mod.slug,''),
 		coalesce(source_mod.primary_name,''),coalesce(effective_source_version.label,''),
-		coalesce(effective_source_version.minecraft_versions,'{}'::text[]),coalesce(effective_source_version.loaders,'{}'::text[]),
-		coalesce(effective_source_version.mod_version,''),coalesce(applicable.versions,'[]'::jsonb)
-		from recipes recipe join catalog_entities entity on entity.id=recipe.entity_id
-		left join recipe_definitions definition on definition.recipe_id=recipe.entity_id
-		left join catalog_entities template_entity on template_entity.id=definition.template_id
-		left join lateral (select snapshot.*,version.public_id as source_version_public_id from recipe_import_snapshots snapshot
-		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		 join mod_content_versions version on version.id=revision.target_version_id
-		 where snapshot.recipe_id=recipe.entity_id and `+publicImportRevisionSQL+`
-		 order by coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc limit 1) observation on true
-		left join recipe_template_import_snapshots import_template on import_template.id=observation.template_id
-		left join catalog_entities imported_template_entity on imported_template_entity.id=import_template.canonical_template_id
-		left join mod_content_versions canonical_source_version on canonical_source_version.id=definition.source_mod_content_version_id
-		left join mod_content_versions effective_source_version on effective_source_version.status='active' and exists(select 1 from mods public_source where public_source.id=effective_source_version.mod_id and public_source.review_status='approved') and effective_source_version.public_id=
-			case when definition.recipe_id is not null then canonical_source_version.public_id else observation.source_version_public_id end
-		left join mods source_mod on source_mod.id=effective_source_version.mod_id
-		left join lateral (select jsonb_agg(binding.version_code order by binding.created_at,binding.version_code) versions
-			from recipe_version_bindings binding where binding.recipe_id=recipe.entity_id) applicable on true
-		where recipe.recipe_type_id=$1 and entity.status='active' and `+publicCatalogEntitySQL("entity", "recipe")+` and ($2='' or coalesce(recipe.canonical_source_id,'') ilike '%'||$2||'%')
-		order by coalesce(recipe.canonical_source_id,''),entity.public_id limit $3 offset $4`, typeEntity.ID, query, limit, offset)
+		case when $5 then effective_source_version.minecraft_versions end,case when $5 then effective_source_version.loaders end,
+		coalesce(effective_source_version.mod_version,''),`+versionsSelect+`
+		from page join recipes recipe on recipe.entity_id=page.entity_id join catalog_entities entity on entity.id=recipe.entity_id
+		`+effectiveRecipeSourceSQL+`
+`+versionsSQL+` order by coalesce(recipe.canonical_source_id,''),entity.public_id`, typeEntity.ID, query, limit, offset, expand, primary, secondary)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read recipes")
 		return
 	}
 	defer rows.Close()
-	primary, secondary := s.catalogRequestedLocales(r)
+
 	items := make([]map[string]any, 0, limit)
 	for rows.Next() {
-		var publicID, canonicalID, identitySource, templatePublicID, observationID, importRevisionID string
+		var defaultLocale, publicID, canonicalID, identitySource, templatePublicID, observationID, importRevisionID string
 		var sourceVersionPublicID, sourceModPublicID, sourceModSiteID, sourceModName, sourceVersionLabel, sourceModVersion string
 		var sourceMinecraftVersions, sourceLoaders []string
 		var publishedRevisionID sql.NullString
-		var definition, names, applicableVersions []byte
+		var definition, names, applicableVersions, observedVersions []byte
 		var bindingCount int
 		var canonicalDefinition bool
-		if err = rows.Scan(&publicID, &canonicalID, &identitySource, &publishedRevisionID, &templatePublicID, &definition,
+		if err = rows.Scan(&defaultLocale, &publicID, &canonicalID, &identitySource, &publishedRevisionID, &templatePublicID, &definition,
 			&observationID, &importRevisionID, &bindingCount, &names, &canonicalDefinition,
 			&sourceVersionPublicID, &sourceModPublicID, &sourceModSiteID, &sourceModName, &sourceVersionLabel,
-			&sourceMinecraftVersions, &sourceLoaders, &sourceModVersion, &applicableVersions); err != nil {
+			&sourceMinecraftVersions, &sourceLoaders, &sourceModVersion, &applicableVersions, &observedVersions); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to decode recipes")
 			return
 		}
-		locale, name := catalogResolvedName(names, primary, secondary, "en-US")
+		locale, name := catalogResolvedName(names, primary, secondary, defaultLocale)
 		source := "canonical"
 		if !canonicalDefinition && observationID != "" {
 			source = "import"
 		}
-		var sourceVersion any
-		if sourceVersionPublicID != "" {
-			sourceVersion = map[string]any{"publicId": sourceVersionPublicID, "modPublicId": sourceModPublicID, "modSiteId": sourceModSiteID,
-				"modName": sourceModName, "label": sourceVersionLabel, "minecraftVersions": sourceMinecraftVersions,
-				"loaders": sourceLoaders, "modVersion": sourceModVersion}
+		item := map[string]any{"publicId": publicID, "canonicalSourceId": canonicalID, "identitySource": identitySource,
+			"templatePublicId": templatePublicID, "publishedRevisionId": nullableCatalogString(publishedRevisionID),
+			"bindingCount": bindingCount, "source": source, "sourceVersionPublicId": sourceVersionPublicID,
+			"importRevisionId": importRevisionID, "locale": locale, "name": name, "defaultLocale": defaultLocale}
+		if expand {
+			item["definition"] = json.RawMessage(definition)
+			item["names"] = json.RawMessage(names)
+			item["applicableVersions"] = catalogApplicableVersions(applicableVersions, versionOrder)
+			item["observedVersions"] = catalogApplicableVersions(observedVersions, versionOrder)
+			item["sourceVersion"] = nil
+			if sourceVersionPublicID != "" {
+				item["sourceVersion"] = map[string]any{"publicId": sourceVersionPublicID, "modPublicId": sourceModPublicID,
+					"modSiteId": sourceModSiteID, "modName": sourceModName, "label": sourceVersionLabel, "minecraftVersions": sourceMinecraftVersions,
+					"loaders": sourceLoaders, "modVersion": sourceModVersion}
+			}
 		}
-		items = append(items, map[string]any{"publicId": publicID, "canonicalSourceId": canonicalID,
-			"identitySource": identitySource, "templatePublicId": templatePublicID, "publishedRevisionId": nullableCatalogString(publishedRevisionID),
-			"definition": json.RawMessage(definition), "bindingCount": bindingCount, "source": source,
-			"sourceVersionPublicId": sourceVersionPublicID, "sourceVersion": sourceVersion,
-			"applicableVersions": catalogApplicableVersions(applicableVersions, versionOrder),
-			"importRevisionId":   importRevisionID, "locale": locale, "name": name, "names": json.RawMessage(names)})
+		items = append(items, item)
 	}
 	if err = rows.Err(); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read recipes")
@@ -365,34 +405,21 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 	var sourceVersionPublicID, sourceModPublicID, sourceModSiteID, sourceModName, sourceVersionLabel, sourceModVersion string
 	var sourceMinecraftVersions, sourceLoaders []string
 	var canonicalDefinition bool
-	var definition, applicableVersions []byte
+	var definition, applicableVersions, observedVersions []byte
 	if err = s.db.QueryRow(r.Context(), `select type_entity.public_id,coalesce(template_entity.public_id,imported_template_entity.public_id,''),coalesce(recipe.canonical_source_id,''),
 		coalesce(definition.definition,'{}'::jsonb),coalesce(observation.id,''),coalesce(observation.revision_id,''),
 		coalesce(import_template.source_template_id,''),definition.recipe_id is not null,
 		coalesce(effective_source_version.public_id,''),coalesce(source_mod.project_code,''),coalesce(source_mod.slug,''),
 		coalesce(source_mod.primary_name,''),coalesce(effective_source_version.label,''),
 		coalesce(effective_source_version.minecraft_versions,'{}'::text[]),coalesce(effective_source_version.loaders,'{}'::text[]),
-		coalesce(effective_source_version.mod_version,''),coalesce(applicable.versions,'[]'::jsonb)
+		coalesce(effective_source_version.mod_version,''),coalesce(applicable.versions,'[]'::jsonb),coalesce(applicable.history,'[]'::jsonb)
 		from recipes recipe join catalog_entities type_entity on type_entity.id=recipe.recipe_type_id
-		left join recipe_definitions definition on definition.recipe_id=recipe.entity_id
-		left join catalog_entities template_entity on template_entity.id=definition.template_id
-		left join lateral (select snapshot.*,version.public_id as source_version_public_id from recipe_import_snapshots snapshot
-		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		 join mod_content_versions version on version.id=revision.target_version_id
-			where snapshot.recipe_id=recipe.entity_id and `+publicImportRevisionSQL+`
-			order by coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc limit 1) observation on true
-		left join recipe_template_import_snapshots import_template on import_template.id=observation.template_id
-		left join catalog_entities imported_template_entity on imported_template_entity.id=import_template.canonical_template_id
-		left join mod_content_versions canonical_source_version on canonical_source_version.id=definition.source_mod_content_version_id
-		left join mod_content_versions effective_source_version on effective_source_version.status='active' and exists(select 1 from mods public_source where public_source.id=effective_source_version.mod_id and public_source.review_status='approved') and effective_source_version.public_id=
-			case when definition.recipe_id is not null then canonical_source_version.public_id else observation.source_version_public_id end
-		left join mods source_mod on source_mod.id=effective_source_version.mod_id
-		left join lateral (select jsonb_agg(binding.version_code order by binding.created_at,binding.version_code) versions
-			from recipe_version_bindings binding where binding.recipe_id=recipe.entity_id) applicable on true
+		`+effectiveRecipeSourceSQL+`
+`+recipeVersionProjection+`
 		where recipe.entity_id=$1`, entity.ID).
 		Scan(&typePublicID, &templatePublicID, &canonicalID, &definition, &observationID, &importRevisionID, &importTemplateKey, &canonicalDefinition,
 			&sourceVersionPublicID, &sourceModPublicID, &sourceModSiteID, &sourceModName, &sourceVersionLabel,
-			&sourceMinecraftVersions, &sourceLoaders, &sourceModVersion, &applicableVersions); errors.Is(err, pgx.ErrNoRows) {
+			&sourceMinecraftVersions, &sourceLoaders, &sourceModVersion, &applicableVersions, &observedVersions); errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "recipe not found")
 		return
 	}
@@ -457,8 +484,8 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 		"canonicalSourceId": canonicalID, "definition": json.RawMessage(definition), "bindings": bindings,
 		"defaultLocale": defaultLocale, "localizations": localizations, "publishedRevisionId": publishedRevisionPublicID,
 		"reviewStatus": reviewStatus, "source": source,
-		"applicableVersions": catalogApplicableVersions(applicableVersions, minecraftVersionOrder(versionConfig)),
-		"importRevisionId":   importRevisionID, "importTemplateKey": importTemplateKey})
+		"applicableVersions": catalogApplicableVersions(applicableVersions, minecraftVersionOrder(versionConfig)), "observedVersions": catalogApplicableVersions(observedVersions, minecraftVersionOrder(versionConfig)),
+		"importRevisionId": importRevisionID, "importTemplateKey": importTemplateKey})
 }
 
 func minecraftVersionOrder(config minecraftVersionConfig) map[string]int {
@@ -621,76 +648,19 @@ func (s *Server) catalogPendingReviewStatus(ctx context.Context, entity catalogE
 }
 
 func (s *Server) catalogTagMemberRows(ctx context.Context, tagID int64, primary, secondary string, allowImportFallback bool) ([]map[string]any, error) {
-	rows, err := s.db.Query(ctx, `select entity.id,entity.public_id,resource.kind_code,resource.canonical_id,resource.namespace,coalesce(imported.registry,''),member.ordinal,
-		entity.default_locale,(select public_id from oss_files where id=definition.icon_file_id),coalesce(imported.revision_id,''),coalesce(imported.icon_path,''),coalesce(imported.mod_site_id,''),
-		coalesce((select jsonb_object_agg(localization.locale,localization.name) from content_localizations localization
-		 where localization.catalog_entity_id=entity.id and localization.review_status='approved' and localization.name<>''),imported.names,'{}'::jsonb)
-		from catalog_tag_members member join game_resources resource on resource.entity_id=member.resource_id
-		left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
-		left join lateral (select snapshot.registry,snapshot.names,snapshot.revision_id,snapshot.icon_path,mod.slug mod_site_id
-		 from resource_import_snapshots snapshot join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		 join mods mod on mod.id=revision.mod_id where snapshot.resource_id=resource.entity_id
-		 and `+publicImportRevisionSQL+`
-		 order by (snapshot.icon_path<>'') desc,coalesce(revision.activated_at,revision.created_at) desc limit 1) imported on true
-		join catalog_entities entity on entity.id=resource.entity_id where member.tag_id=$1 and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "resource")+` order by member.ordinal`, tagID)
-	if err != nil {
-		return nil, err
-	}
-	items, err := collectCatalogTagMembers(rows, primary, secondary, false)
-	if err != nil {
-		return nil, err
-	}
-	if len(items) > 0 || !allowImportFallback {
-		if err = s.decorateResourceVersionRows(ctx, items, primary, secondary); err != nil {
-			return nil, err
-		}
-		return items, nil
-	}
-	rows, err = s.db.Query(ctx, `with selected as (
-		select snapshot.id,snapshot.revision_id from tag_import_snapshots snapshot
-		join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		where snapshot.tag_id=$1 and `+publicImportRevisionSQL+`
-	), selected_members as (
-		select distinct on(member.resource_id) selected.revision_id,member.resource_id,member.ordinal
-		from selected join tag_import_members member on member.tag_snapshot_id=selected.id
-		order by member.resource_id,member.ordinal
-	)
-	select entity.id,entity.public_id,resource.kind_code,resource.canonical_id,resource.namespace,coalesce(resource_snapshot.registry,''),member.ordinal,entity.default_locale,
-		(select public_id from oss_files where id=definition.icon_file_id),coalesce(resource_snapshot.revision_id,''),coalesce(resource_snapshot.icon_path,''),coalesce(mod.slug,''),
-		coalesce((select jsonb_object_agg(localization.locale,localization.name)
-		 from content_localizations localization where localization.catalog_entity_id=entity.id and localization.review_status='approved' and localization.name<>''),
-		 resource_snapshot.names,'{}'::jsonb)
-	from selected_members member
-	join game_resources resource on resource.entity_id=member.resource_id
-	join catalog_entities entity on entity.id=resource.entity_id
-	left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
-	left join lateral (select candidate.registry,candidate.names,candidate.revision_id,candidate.icon_path from resource_import_snapshots candidate join catalog_import_revisions revision on revision.id=candidate.revision_id where `+publicImportRevisionSQL+` and candidate.resource_id=resource.entity_id
-	 order by (candidate.revision_id=member.revision_id) desc,(candidate.icon_path<>'') desc,candidate.created_at desc limit 1) resource_snapshot on true
-	left join catalog_import_revisions revision on revision.id=resource_snapshot.revision_id
-	left join mods mod on mod.id=revision.mod_id
-	where entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "resource")+`
-	order by member.ordinal`, tagID)
-	if err != nil {
-		return nil, err
-	}
-	items, err = collectCatalogTagMembers(rows, primary, secondary, true)
-	if err != nil {
-		return nil, err
-	}
-	if err = s.decorateResourceVersionRows(ctx, items, primary, secondary); err != nil {
-		return nil, err
-	}
-	return items, nil
+	page, err := s.tagMembersPage(ctx, tagID, primary, secondary, allowImportFallback, catalogKeyCursor{}, 50)
+	return page.items, err
 }
 
-func collectCatalogTagMembers(rows pgx.Rows, primary, secondary string, imported bool) ([]map[string]any, error) {
+func collectCatalogTagMembers(rows pgx.Rows, primary, secondary string, count *int) ([]map[string]any, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (map[string]any, error) {
 		var entityID int64
 		var publicID, kindCode, canonicalID, namespace, registry, defaultLocale, revisionID, iconPath, modSiteID string
 		var iconID sql.NullString
 		var names []byte
 		var ordinal int
-		if err := row.Scan(&entityID, &publicID, &kindCode, &canonicalID, &namespace, &registry, &ordinal, &defaultLocale, &iconID, &revisionID, &iconPath, &modSiteID, &names); err != nil {
+		var imported bool
+		if err := row.Scan(&entityID, &publicID, &kindCode, &canonicalID, &namespace, &registry, &ordinal, &defaultLocale, &iconID, &revisionID, &iconPath, &modSiteID, &names, &imported, count); err != nil {
 			return nil, err
 		}
 		locale, name := catalogResolvedName(names, primary, secondary, defaultLocale)
@@ -698,7 +668,7 @@ func collectCatalogTagMembers(rows pgx.Rows, primary, secondary string, imported
 		if iconID.Valid {
 			iconURL = "/api/v1/catalog/resources/" + publicID + "/icon"
 		}
-		item := map[string]any{"publicId": publicID, "id": canonicalID, "kind": kindCode,
+		item := map[string]any{"_entityID": entityID, "publicId": publicID, "id": canonicalID, "kind": kindCode,
 			"registry": catalogResourceRegistry(kindCode, registry), "namespace": namespace, "ordinal": ordinal, "locale": locale, "name": name,
 			"names": json.RawMessage(names), "iconFileId": nullableCatalogString(iconID), "iconUrl": iconURL,
 			"revisionId": revisionID, "iconPath": iconPath, "modSiteId": modSiteID}
@@ -730,7 +700,7 @@ func (s *Server) catalogRecipeTypesCatalysts(ctx context.Context, typeIDs []int6
 		from recipe_type_catalysts catalyst join game_resources resource on resource.entity_id=catalyst.resource_id
 		left join catalog_resource_definitions definition on definition.resource_id=resource.entity_id
 		join catalog_entities entity on entity.id=resource.entity_id
-		where catalyst.recipe_type_id=any($1::bigint[]) and `+publicCatalogEntitySQL("entity", "resource")+` order by catalyst.recipe_type_id,catalyst.ordinal`, typeIDs)
+		where catalyst.recipe_type_id=any($1::bigint[]) and `+visibleResourceSQL("entity")+` order by catalyst.recipe_type_id,catalyst.ordinal`, typeIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -773,7 +743,9 @@ func (s *Server) catalogRecipeTypesCatalysts(ctx context.Context, typeIDs []int6
 	rows, err = s.db.Query(ctx, `select distinct on (snapshot.recipe_type_id)
 		snapshot.recipe_type_id,snapshot.catalysts,snapshot.revision_id from recipe_type_import_snapshots snapshot
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		where snapshot.recipe_type_id=any($1::bigint[]) and `+publicImportRevisionSQL+`
+		where snapshot.recipe_type_id=any($1::bigint[]) and not exists(
+ select from catalog_entities manual where manual.id=snapshot.recipe_type_id and manual.published_revision_id is not null)
+ and `+publicImportRevisionSQL+`
 		order by snapshot.recipe_type_id,coalesce(revision.activated_at,revision.created_at) desc,
 			revision.created_at desc,snapshot.id desc`, missing)
 	if err != nil {
@@ -804,7 +776,7 @@ func (s *Server) catalogRecipeTypesCatalysts(ctx context.Context, typeIDs []int6
 }
 
 func (s *Server) catalogTemplateSlotRows(ctx context.Context, templateID int64) ([]map[string]any, error) {
-	rows, err := s.db.Query(ctx, `select slot_key,role,output_index,ordinal,x::float8,y::float8,width::float8,height::float8,definition
+	rows, err := s.db.Query(ctx, `select lower(slot_key),role,output_index,ordinal,x::float8,y::float8,width::float8,height::float8,definition
 		from recipe_template_slots where template_id=$1 order by ordinal`, templateID)
 	if err != nil {
 		return nil, err
@@ -831,17 +803,20 @@ func (s *Server) catalogTemplateSlotRows(ctx context.Context, templateID int64) 
 }
 
 func (s *Server) catalogRecipeBindingRows(ctx context.Context, recipeID int64) (map[string]any, error) {
-	rows, err := s.db.Query(ctx, `select slot.slot_key,binding.definition,(candidate.id is not null),
-		coalesce(entity.public_id,''),coalesce(resource.kind_code,''),coalesce(resource.canonical_id,''),coalesce(resource.resolved,false),
+	rows, err := s.db.Query(ctx, `select lower(slot.slot_key),binding.definition,(entity.id is not null or pending.raw_resource_id is not null),
+ coalesce(entity.public_id,''),coalesce(resource.kind_code,pending.kind_code,''),coalesce(resource.canonical_id,pending.raw_resource_id,''),coalesce(resource.resolved,false),
 		coalesce(candidate.amount::float8,0),candidate.probability::float8,coalesce(candidate.byproduct,false),
 		coalesce(candidate.definition,'{}'::jsonb),coalesce(icon_file.public_id,''),
 		coalesce(imported.revision_id,''),coalesce(imported.icon_path,'')
 		from recipe_bindings binding join recipe_template_slots slot on slot.id=binding.template_slot_id
-		left join recipe_binding_candidates candidate on candidate.binding_id=binding.id and (candidate.resource_id is null or exists(
-			select 1 from catalog_entities public_entity where public_entity.id=candidate.resource_id and public_entity.status='active'
-			and public_entity.archived_at is null and `+publicCatalogEntitySQL("public_entity", "resource")+`))
-		left join game_resources resource on resource.entity_id=candidate.resource_id
-		left join catalog_entities entity on entity.id=resource.entity_id
+ left join recipe_binding_candidates candidate on candidate.binding_id=binding.id
+ left join catalog_entities entity on entity.id=candidate.resource_id and `+visibleResourceSQL("entity")+`
+ left join game_resources resource on resource.entity_id=entity.id
+ left join lateral(select u.raw_resource_id,u.kind_code from unresolved_resource_references u
+ join catalog_entities e on e.id=u.resolved_resource_id and e.status='placeholder' and e.archived_at is null
+ where u.source_entity_id=binding.recipe_id and u.source_revision_id is null and u.status='pending' and u.resolved_resource_id=candidate.resource_id
+ and lower(u.field_path)='bindings.'||lower(slot.slot_key)||'.candidates.'||candidate.candidate_index
+ order by u.id desc limit 1) pending on entity.id is null
 		left join catalog_resource_definitions resource_definition on resource_definition.resource_id=resource.entity_id
 		left join oss_files icon_file on icon_file.id=resource_definition.icon_file_id and icon_file.status='active'
 		left join lateral (select source.revision_id,source.icon_path from resource_import_snapshots source join catalog_import_revisions revision on revision.id=source.revision_id
@@ -968,3 +943,21 @@ func catalogUnresolvedRawID(resolved bool, canonicalID string) string {
 	}
 	return canonicalID
 }
+
+const recipeVersionProjection = `left join lateral (
+    with imported as materialized (
+        select h.revision_id,h.version_code,r.is_active and v.status='active' and r.status in ('ready','partial') active,
+               case when cardinality(v.minecraft_versions)>0 then v.minecraft_versions else array[r.minecraft_version] end current_versions
+        from recipe_import_versions h join catalog_import_revisions r on r.id=h.revision_id
+        join mod_content_versions v on v.id=r.target_version_id and v.mod_id=r.mod_id
+        join mods m on m.id=r.mod_id
+        where h.recipe_id=recipe.entity_id and m.review_status='approved' and r.activated_at is not null
+    )
+    select jsonb_agg(distinct code order by code) filter(where active) versions,
+           jsonb_agg(distinct code order by code) filter(where observed) history
+    from (
+        select version_code code,true active,false observed from recipe_version_bindings where recipe_id=recipe.entity_id and source='editor'
+        union all select version_code,false,true from imported
+        union all select unnest(current_versions),true,false from (select distinct current_versions from imported where active) live
+    ) bindings where btrim(code)<>''
+) applicable on true`

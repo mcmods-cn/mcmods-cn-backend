@@ -110,9 +110,15 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "time()-max by(data_domain)(mcmods_snapshot_last_success_seconds)"
+              "expr": "time()-max by(data_domain)(mcmods_snapshot_last_success_seconds > 0)"
             }
-          ]
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No sample",
+              "unit": "s"
+            }
+          }
         },
         {
           "id": 7,
@@ -151,7 +157,7 @@ data:
         {
           "id": 9,
           "type": "timeseries",
-          "title": "Search ready",
+          "title": "Search readiness by zone and role",
           "gridPos": {
             "w": 12,
             "h": 8,
@@ -160,10 +166,60 @@ data:
           },
           "targets": [
             {
-              "refId": "A",
-              "expr": "sum by(zone)(mcmods_search_ready)"
+              "expr": "sum by(zone,role)(mcmods_search_ready) or on(zone,role) (0 * max by(zone,role) (label_replace(label_replace(kube_deployment_spec_replicas{namespace=~\"mcmods-a|mcmods-b\",deployment=~\"api|worker\"},\"role\",\"$1\",\"deployment\",\"(.+)\"),\"zone\",\"zone-$1\",\"namespace\",\"mcmods-(.+)\")))",
+              "legendFormat": "{{zone}} {{role}} ready",
+              "refId": "A"
+            },
+            {
+              "expr": "max by(zone,role) (label_replace(label_replace(kube_deployment_spec_replicas{namespace=~\"mcmods-a|mcmods-b\",deployment=~\"api|worker\"},\"role\",\"$1\",\"deployment\",\"(.+)\"),\"zone\",\"zone-$1\",\"namespace\",\"mcmods-(.+)\"))",
+              "legendFormat": "{{zone}} {{role}} desired",
+              "refId": "B"
+            },
+            {
+              "expr": "(sum by(zone,role)(mcmods_search_ready) or on(zone,role) (0 * max by(zone,role) (label_replace(label_replace(kube_deployment_spec_replicas{namespace=~\"mcmods-a|mcmods-b\",deployment=~\"api|worker\"},\"role\",\"$1\",\"deployment\",\"(.+)\"),\"zone\",\"zone-$1\",\"namespace\",\"mcmods-(.+)\")))) / (max by(zone,role) (label_replace(label_replace(kube_deployment_spec_replicas{namespace=~\"mcmods-a|mcmods-b\",deployment=~\"api|worker\"},\"role\",\"$1\",\"deployment\",\"(.+)\"),\"zone\",\"zone-$1\",\"namespace\",\"mcmods-(.+)\")) > 0)",
+              "legendFormat": "{{zone}} {{role}} ratio",
+              "refId": "C"
             }
-          ]
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No sample"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "C"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percentunit"
+                  },
+                  {
+                    "id": "thresholds",
+                    "value": {
+                      "mode": "absolute",
+                      "steps": [
+                        {
+                          "color": "red",
+                          "value": null
+                        },
+                        {
+                          "color": "orange",
+                          "value": 0.01
+                        },
+                        {
+                          "color": "green",
+                          "value": 1
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
         },
         {
           "id": 10,

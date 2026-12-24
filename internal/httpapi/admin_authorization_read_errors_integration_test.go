@@ -67,8 +67,8 @@ func TestAdminAuthorizationDatabaseFailuresAreNotEditableEmptyDataIntegration(t 
 	if rolesResponse.Code != http.StatusOK {
 		t.Fatalf("large role catalog status=%d body=%s", rolesResponse.Code, rolesResponse.Body.String())
 	}
-	if got := counter.queries.Load(); got != 3 {
-		t.Fatalf("large role catalog used %d queries; want 3", got)
+	if got := counter.queries.Load(); got != 2 {
+		t.Fatalf("large role catalog used %d queries; want 2", got)
 	}
 
 	var roleID, permissionID int64
