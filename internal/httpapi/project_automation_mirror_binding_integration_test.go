@@ -70,7 +70,7 @@ func TestProjectMirrorRetainsIndependentDownloadsWhenSourceReboundIntegration(t 
 	}
 	run := func(token, projectID string, wantQueued, wantExisting int) {
 		t.Helper()
-		raw := f.require(t, token, http.MethodPost, restPath+projectID+"/automation/runs", map[string]string{"kind": "site_downloads"}, http.StatusAccepted)
+		raw := f.require(t, token, http.MethodPost, restPath+projectID+"/automation/runs", map[string]string{"kind": "site_downloads", "revision": automationRevision(t, f.require(t, token, "GET", restPath+projectID+"/automation", nil, 200), "site_downloads")}, http.StatusAccepted)
 		var submitted struct {
 			Data struct{ ID, Status string }
 		}

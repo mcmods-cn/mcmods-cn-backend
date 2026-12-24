@@ -35,6 +35,7 @@ type RolePermissionEntry struct {
 }
 
 type Permission struct {
+	Revision     string         `json:"revision,omitempty"`
 	Code         string         `json:"code"`
 	Module       string         `json:"module"`
 	Name         string         `json:"name"`

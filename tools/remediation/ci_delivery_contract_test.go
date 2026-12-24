@@ -31,7 +31,7 @@ func TestBackendCIDeliveryContract(t *testing.T) {
 		"uses: ./.github/actions/initialize-test-database",
 		"CGO_ENABLED: \"1\"",
 		"go test -race ./... -count=1",
-		"docker build --pull",
+		"docker buildx build --pull --load", "trusted-buildcache-amd64",
 	} {
 		if !strings.Contains(ci, required) {
 			t.Errorf("backend CI is missing %q", required)

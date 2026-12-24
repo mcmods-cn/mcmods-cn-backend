@@ -3,10 +3,15 @@ package httpapi
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 
 	"github.com/jackc/pgx/v5"
 )
+
+func ossEditRevision(payload ossConfigPayload) string {
+	return hex.EncodeToString(payload.revision[:])
+}
 
 type OSSConfigError struct {
 	State string

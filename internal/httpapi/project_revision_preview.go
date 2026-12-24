@@ -22,6 +22,10 @@ func (s *Server) projectRevisionPreview(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusUnauthorized, "PROJECT_REVIEW_PREVIEW_AUTH_REQUIRED", "authentication required", 0, nil)
 		return
 	}
+	if r.URL.Query().Get("view") == "catalog" {
+		s.catalogRevisionPreview(w, r, revisionID)
+		return
+	}
 	var entityID, submittedBy int64
 	var entityType, projectID, status string
 	var raw []byte

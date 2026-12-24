@@ -93,10 +93,11 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Items []struct {
 				projectAutomationSetting
-				Override *bool `json:"licenseOverride"`
+				Override *bool  `json:"licenseOverride"`
+				Revision string `json:"revision"`
 			} `json:"items"`
 		}
-		if decodeJSON(r, &request) != nil || len(request.Items) != 3 {
+		if decodeJSON(r, &request) != nil || len(request.Items) == 0 || len(request.Items) > 3 {
 			writeError(w, 400, "自动更新配置不完整")
 			return
 		}
@@ -147,6 +148,11 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "无权配置项目自动更新")
 			return
 		}
+		versions, err := automationVersions(r.Context(), tx, target)
+		if err != nil {
+			writeError(w, 500, "读取自动更新版本失败")
+			return
+		}
 		seen := map[string]bool{}
 		for _, input := range request.Items {
 			item := input.projectAutomationSetting
@@ -180,6 +186,10 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			seen[item.Kind] = true
+			if (input.Revision != "" && input.Revision != versions[item.Kind]) || (input.Revision == "" && exists && old != item) {
+				writeAPIError(w, 409, "AUTOMATION_CHANGED", "配置或来源已变更，请重新核对", 0, nil)
+				return
+			}
 			if exists && old == item {
 				continue
 			}
@@ -307,6 +317,11 @@ func loadProjectAutomation(ctx context.Context, query simpleRowQueryer, target p
 		"updated_at": "updatedAt",
 	})
 	settings = completeProjectAutomationSettings(settings, sources)
+	for _, item := range settings {
+		// Bind each kind separately, including the possible new provider's
+		// identity. Never include run history or confidential license evidence.
+		item["revision"] = sha256Hex(catalogJSON([]any{target.RouteID, item["updateKind"], item["updatedAt"], item["sourceType"], item["interval"], item["enabled"], item["licenseOverride"], sources}))
+	}
 	if !evidence {
 		for _, setting := range settings {
 			delete(setting, "licenseOverrideReason")
@@ -314,6 +329,19 @@ func loadProjectAutomation(ctx context.Context, query simpleRowQueryer, target p
 		}
 	}
 	return map[string]any{"project": map[string]any{"id": target.PublicID, "type": target.ProjectType, "url": target.CanonicalURL}, "sources": sources, "settings": settings}, nil
+}
+
+// Caller holds the same route lock used for setting changes and rebinding.
+func automationVersions(ctx context.Context, tx pgx.Tx, target projectAutomationTarget) (map[string]string, error) {
+	data, err := loadProjectAutomation(ctx, tx, target, false)
+	if err != nil {
+		return nil, err
+	}
+	versions := map[string]string{}
+	for _, item := range data["settings"].([]map[string]any) {
+		versions[item["updateKind"].(string)] = item["revision"].(string)
+	}
+	return versions, nil
 }
 
 func renameProjectAutomationFields(rows []map[string]any, names map[string]string) []map[string]any {
@@ -620,7 +648,8 @@ func (s *Server) runProjectAutomation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Kind string `json:"kind"`
+		Kind     string `json:"kind"`
+		Revision string `json:"revision"`
 	}
 	if decodeJSON(r, &request) != nil || !autoUpdateKinds[strings.ToLower(strings.TrimSpace(request.Kind))] {
 		writeError(w, 400, "更新类型不正确")
@@ -645,6 +674,19 @@ func (s *Server) runProjectAutomation(w http.ResponseWriter, r *http.Request) {
 	if !projectAutomationAllowed(actor, "project.auto_update.run", target.PublicID) {
 		writeError(w, 403, "无权运行项目自动更新")
 		return
+	}
+	// Run-only principals do not receive a settings snapshot. Editors must
+	// submit the version they reviewed, including on save-and-run.
+	if request.Revision != "" || projectAutomationAllowed(actor, "project.auto_update.view", target.PublicID) {
+		versions, err := automationVersions(r.Context(), tx, target)
+		if err != nil {
+			writeError(w, 500, "读取自动更新版本失败")
+			return
+		}
+		if request.Revision != versions[request.Kind] {
+			writeAPIError(w, 409, "AUTOMATION_CHANGED", "配置或来源已变更，请重新核对", 0, nil)
+			return
+		}
 	}
 	if err = cancelStaleAutomationRuns(r.Context(), tx, target.RouteID); err != nil {
 		writeError(w, 500, "清理过期任务失败")

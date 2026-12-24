@@ -145,6 +145,18 @@ func TestOCT02ConvertedUploadRegistrationFailureReleasesQuotaConnectionIntegrati
 	body, _ := json.Marshal(ossCompleteUploadRequest{ObjectKey: key, OriginalName: "synthetic.png", ContentType: "image/png", SizeBytes: int64(source.Len()), SHA256: hash, Category: "playground", Source: "playground"})
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/me/oss/uploads/complete", bytes.NewReader(body))
 	request = request.WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: actor, PermissionRules: []security.PermissionRule{{Code: "user.file.single_limit.64", Allow: true}, {Code: "user.file.daily_limit.256", Allow: true}, {Code: "user.file.total_limit.256", Allow: true}}}))
+	issued, err := readOSSConfig(ctx, pool, server.cfg.SettingsEncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits, err := ossUserQuotaLimitsForRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket := ossDirectUploadRequest{OriginalName: "synthetic.png", ContentType: "image/png", SizeBytes: int64(source.Len()), SHA256: hash, Category: ossCategoryFromObjectKey(key, issued.Prefix), Source: "playground"}
+	if err = server.persistOSSUploadTicket(request, issued, ticket, "user", key, "", "", time.Now().Add(time.Hour), limits, true); err != nil {
+		t.Fatal(err)
+	}
 	response := httptest.NewRecorder()
 	start := time.Now()
 	server.completeUserOSSDirectUpload(response, request)

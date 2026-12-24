@@ -25,6 +25,7 @@ func TestEditorIconUploadAndSaveIntegration(t *testing.T) {
 	actor := f.userIDs[f.editor]
 	prefix := "mod_resource:audit-gr-" + f.modCode + ":minecraft.item:"
 	var ids []*int64
+	var files []string
 	for _, n := range []int{32, 128} {
 		v := "icon_" + strconv.Itoa(n)
 		data := testTransparentPNG(t, n)
@@ -35,6 +36,7 @@ func TestEditorIconUploadAndSaveIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		ids = append(ids, id)
+		files = append(files, file)
 		if _, err = resolveModContentImageFileID(f.ctx, f.db, &file, actor, 0, f.versionID, false, "minecraft.block", v); err == nil {
 			t.Fatal("wrong resource kind")
 		}
@@ -45,30 +47,32 @@ func TestEditorIconUploadAndSaveIntegration(t *testing.T) {
 			t.Fatal("slot mismatch")
 		}
 	}
-	tx, err := f.db.Begin(f.ctx)
-	if err != nil {
-		t.Fatal(err)
+	// Bind both completed receipts via the same editor HTTP contract used by the web form.
+	grantTEST044Permissions(t, f.ctx, f.db, actor, "project.no-review."+f.modCode)
+	create := func(path string, body any) string {
+		t.Helper()
+		result := decodeTEST022Data[modContentMutationResult](t, f.require(t, f.editor, "POST", "/api/v1/mods/audit-gr-"+f.modCode+"/"+path, body, 201))
+		if result.PublicID == "" || result.ReviewStatus != "approved" {
+			t.Fatalf("%s was not published: %+v", path, result)
+		}
+		return result.PublicID
 	}
-	defer tx.Rollback(f.ctx)
-	var rid int64
-	if err = tx.QueryRow(f.ctx, `insert into catalog_entities(identity_key,public_id,entity_type,status) values('resource:example:test',$1,'resource','active') returning id`, randomCatalogPublicID()).Scan(&rid); err != nil {
-		t.Fatal(err)
+	localization := func(name string) []catalogLocalizationEdit {
+		return []catalogLocalizationEdit{{Locale: "en-US", Name: name}}
 	}
-	if _, err = tx.Exec(f.ctx, `insert into game_resources(entity_id,kind_code,canonical_id,namespace,resource_path,owner_mod_id,resolved) values($1,'minecraft.item','example:test','example','test',$2,true)`, rid, f.modID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = tx.Exec(f.ctx, `insert into mod_resource_bindings(resource_id,mod_id) values($1,$2)`, rid, f.modID); err != nil {
-		t.Fatal(err)
-	}
-	if err = reserveModContentResourceDetailWithSubtypeTx(f.ctx, tx, rid, f.versionID, f.modID, "item", "zh-CN", []byte("{}"), ids[0], ids[1], nil, actor); err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Commit(f.ctx); err != nil {
-		t.Fatal(err)
-	}
+	template := create("content-templates", modContentTemplateEdit{Code: "icons", DefaultLocale: "en-US", DefaultDisplayMode: "compact", Definition: templateSchemaGuardMap(false, "number", false), Localizations: localization("Machine icons"), Reason: "Define power and machine icons"})
+	section := create("content-sections", modContentSectionEdit{VersionPublicID: f.versionPublic, TemplatePublicID: template, DefaultLocale: "en-US", DisplayMode: "compact", Localizations: localization("Machines"), Reason: "Organize machine resources"})
+	resource := create("content-resources", modContentResourceEdit{
+		VersionPublicID: f.versionPublic, SectionPublicID: &section, CanonicalID: "example:test", KindCode: "minecraft.item", EntryTypeCode: "machine",
+		DefaultLocale: "en-US", Definition: map[string]any{"power": 1}, Localizations: localization("Machine"), Reason: "Bind the two uploaded machine icons",
+		IconSmallFilePublicID: &files[0], IconFilePublicID: &files[1],
+	})
 	var a, b int64
-	if err = f.db.QueryRow(f.ctx, `select icon_small_file_id,icon_file_id from mod_resource_version_details where resource_id=$1 and version_id=$2`, rid, f.versionID).Scan(&a, &b); err != nil || a != *ids[0] || b != *ids[1] {
-		t.Fatal("reopen", err)
+	err := f.db.QueryRow(f.ctx, `select d.icon_small_file_id,d.icon_file_id from mod_resource_version_details d
+ join catalog_entities entity on entity.id=d.resource_id
+ where entity.public_id=$1 and d.version_id=$2 and d.status='active'`, resource, f.versionID).Scan(&a, &b)
+	if err != nil || a != *ids[0] || b != *ids[1] {
+		t.Fatalf("persisted icon slots = (%d, %d), want (%d, %d): %v", a, b, *ids[0], *ids[1], err)
 	}
 }
 
@@ -92,6 +96,7 @@ func TestWaveRenderReadBudgetIntegration(t *testing.T) {
 	before := f.server.ossWrites.snapshot()
 	_, file := auditOSS001UploadTransport(t, f, f.editor, "mod_resource:audit-gr-"+f.modCode+":minecraft.item:render", raw)
 	read := f.server.ossWrites.snapshot().ReadBytes[0] - before.ReadBytes[0]
+	t.Logf("render source=%d verified_read_bytes=%d", len(raw), read)
 	if file.ScanStatus != "clean" || file.StoredSHA256 != sha256Hex(raw) || read != 2*uint64(len(raw)) {
 		t.Fatalf("plain render should read input and verified sealed bytes exactly once each: %d bytes read, image size %d", read, len(raw))
 	}

@@ -29,6 +29,7 @@ func TestWaveSettingsNoGapIntegration(t *testing.T) {
 	callback := func() { close(started); <-release }
 	f.store.lifecycleBarrier.Store(&callback)
 	candidate := f.cfg
+	candidate.EditRevision = ossEditRevision(current)
 	candidate.PublicEndpoint = "https://cdn.private.test"
 	candidate.AccessKeySecret = ""
 	raw, _ := json.Marshal(candidate)
@@ -65,6 +66,9 @@ func TestWaveSettingsNoGapIntegration(t *testing.T) {
 	if e != nil || next.revision == current.revision || next.PublicEndpoint != candidate.PublicEndpoint || next.AccessKeySecret != current.AccessKeySecret {
 		t.Fatal("candidate publication", e)
 	}
+	// Stale writes must fail even when the secret presence flags are unchanged.
+	f.require(t, f.editor, "PUT", "/api/v1/admin/config/oss", candidate, 409)
+	candidate.EditRevision = ossEditRevision(next)
 	candidate.Endpoint = "http://not-allowed.test"
 	f.require(t, f.editor, "PUT", "/api/v1/admin/config/oss", candidate, 400)
 	if got, e := f.server.ossConfigFromSettingsStrictWithQueryer(f.ctx, f.db); e != nil || got.revision != next.revision {

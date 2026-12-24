@@ -118,3 +118,28 @@ func TestEditorApplicationReadFailureRollsBackSubmissionIntegration(t *testing.T
 		t.Fatalf("incomplete application after retry: %+v", created)
 	}
 }
+
+func TestW24ApplicantCorrectionAndWithdrawalIntegration(t *testing.T) {
+	f := newTEST013Fixture(t)
+	for _, actor := range []string{f.otherEditor, f.denied} {
+		grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[actor], "project.editor.apply")
+	}
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.reviewer], "project.editor.review")
+	path := "/api/v1/projects/mod/" + f.modCode + "/editor-applications"
+	a := decodeTEST022Data[projectEditorApplicationResponse](t, f.require(t, f.otherEditor, "POST", path, map[string]string{"proofMarkdown": "Initial proof"}, 201))
+	path += "/" + a.ID
+	change := map[string]string{"proofMarkdown": "Corrected proof", "revision": a.Revision, "action": "correct"}
+	f.require(t, f.denied, "PATCH", path, change, 409)
+	updated := decodeTEST022Data[projectEditorApplicationResponse](t, f.require(t, f.otherEditor, "PATCH", path, change, 200))
+	if updated.Revision == a.Revision || updated.ProofMarkdown != "Corrected proof" {
+		t.Fatal("correction lost")
+	}
+	f.require(t, f.otherEditor, "PATCH", path, change, 409)
+	f.require(t, f.reviewer, "PATCH", "/api/v1/admin/project-editor-applications/"+a.ID, map[string]string{"status": "approved", "revision": a.Revision}, 409)
+	withdraw := map[string]string{"action": "withdraw", "revision": updated.Revision}
+	got := decodeTEST022Data[projectEditorApplicationResponse](t, f.require(t, f.otherEditor, "PATCH", path, withdraw, 200))
+	if got.Status != "withdrawn" {
+		t.Fatal(got)
+	}
+	f.require(t, f.otherEditor, "PATCH", path, withdraw, 409)
+}

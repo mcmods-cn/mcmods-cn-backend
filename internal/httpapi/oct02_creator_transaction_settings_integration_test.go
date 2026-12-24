@@ -13,16 +13,16 @@ import (
 )
 
 func TestOCT02CreatorAvatarReadsSettingsOnItsSingleConnectionTransactionIntegration(t *testing.T) {
-	fixture := oct02AITestPool(t)
+	fixture := newOCT02IsolatedDatabase(t, t.Context())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := fixture.Exec(ctx, `create table oss_files(id bigint primary key,public_id text, uploader_id bigint, object_key text, original_name text,
-		content_type text,size_bytes bigint,status text,scan_status text);
-		insert into oss_files values(1,'c00000042',42,'avatar.png','avatar.png','image/png',12,'active','clean')`); err != nil {
+	if _, err := fixture.Exec(ctx, `insert into users(id,username,email,password_hash) values(42,'avatar-actor','avatar@fixture.invalid','fixture');
+        insert into oss_files(id,public_id,uploader_id,object_key,original_name,content_type,size_bytes,status,scan_status,bucket,endpoint,region,sha256)
+        values(1,'c00000042',42,'avatar.png','avatar.png','image/png',12,'active','clean','images','https://images.example.invalid','cn-test',repeat('a',64))`); err != nil {
 		t.Fatal(err)
 	}
 	pc := fixture.Config()
-	pc.MaxConns = 1
+	pc.MinConns, pc.MaxConns = 0, 1
 	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {
 		t.Fatal(err)

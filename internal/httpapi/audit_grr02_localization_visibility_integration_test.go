@@ -50,6 +50,15 @@ func TestAuditGRR02NormalLocalizationReviewDoesNotProduceNonapprovedPublicProjec
 		}
 	}
 	first := submit("NORMAL_PENDING_ZH")
+	preview := "/api/v1/content-revisions/" + first.RevisionID + "?view=catalog"
+	f.require(t, f.editor, "GET", preview, nil, 403)
+	proposal := decodeTEST022Data[struct {
+		TargetID string
+		After    catalogLocalizationSnapshot
+	}](t, f.require(t, f.reviewer, "GET", preview, nil, 200))
+	if proposal.TargetID != tag.ObjectPublicID || proposal.After.Name != "NORMAL_PENDING_ZH" || proposal.After.Locale != "zh-CN" {
+		t.Fatal("missing pending translation")
+	}
 	assertProjection(1)
 	auditGRR02PublicResponses(t, f, tag.ObjectPublicID, "NORMAL_PENDING_ZH")
 	// The independent review queue retains the exact pending revision ID. This

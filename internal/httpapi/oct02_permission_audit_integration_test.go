@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -52,7 +53,21 @@ func TestOCT02PermissionMutationRollsBackWhenAuditCannotPersistIntegration(t *te
 	if _, err := f.db.Exec(f.ctx, `alter table permission_audit_logs add constraint oct02_reject_permission_audit check(action<>'upsert_permission_node') not valid`); err != nil {
 		t.Fatal(err)
 	}
-	request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/permissions", bytes.NewBufferString(`{"code":"oct02.audit.required","module":"fixture","name":"Unaudited replacement","description":"fixture"}`))
+	var revision string
+	if err := f.db.QueryRow(f.ctx, `select `+permissionRevisionSQL+` from permissions where code='oct02.audit.required'`).Scan(&revision); err != nil {
+		t.Fatal(err)
+	}
+	replace := func(rev string) *http.Request {
+		return httptest.NewRequest(http.MethodPost, "/api/v1/admin/permissions", bytes.NewBufferString(fmt.Sprintf(`{"code":"oct02.audit.required","module":"fixture","name":"Unaudited replacement","description":"fixture","revision":%q}`, rev)))
+	}
+	for _, rev := range []string{"", "stale"} {
+		conflict := httptest.NewRecorder()
+		s.createPermission(conflict, replace(rev).WithContext(request.Context()))
+		if conflict.Code != 409 || !bytes.Contains(conflict.Body.Bytes(), []byte(revision)) {
+			t.Fatalf("expected current node on conflict: %s", conflict.Body)
+		}
+	}
+	request = replace(revision)
 	request = request.WithContext(context.WithValue(f.ctx, claimsContextKey, security.Claims{Subject: f.userIDs[f.editor]}))
 	response = httptest.NewRecorder()
 	s.createPermission(response, request)

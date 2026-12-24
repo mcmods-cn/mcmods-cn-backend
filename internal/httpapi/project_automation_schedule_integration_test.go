@@ -67,13 +67,13 @@ func TestProjectAutomationRetainsNewScheduleWhileRunFinishesIntegration(t *testi
 				t.Helper()
 				f.require(t, f.editor, http.MethodPut, path, map[string]any{"items": []map[string]any{
 					{"kind": "minecraft_versions", "interval": "never"},
-					{"kind": "changelog", "sourceType": "modrinth", "interval": interval, "enabled": true},
+					{"kind": "changelog", "revision": automationRevision(t, f.require(t, f.editor, "GET", path, nil, 200), "changelog"), "sourceType": "modrinth", "interval": interval, "enabled": true},
 					{"kind": "site_downloads", "interval": "never"},
 				}}, http.StatusOK)
 			}
 			configure("week")
 			submitted := decodeTEST022Data[struct{ ID, Status string }](t, f.require(t, f.editor, http.MethodPost, path+"/runs",
-				map[string]string{"kind": "changelog"}, http.StatusAccepted))
+				map[string]string{"kind": "changelog", "revision": automationRevision(t, f.require(t, f.editor, "GET", path, nil, 200), "changelog")}, http.StatusAccepted))
 			if submitted.ID == "" || submitted.Status != "pending" {
 				t.Fatalf("unexpected run admission: %+v", submitted)
 			}

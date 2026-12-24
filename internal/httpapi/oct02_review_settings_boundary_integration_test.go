@@ -125,17 +125,29 @@ func TestOCT02ConcurrentNotificationTemplateSavesKeepDistinctSourceVersionsInteg
 	close(started)
 	group.Wait()
 	close(statuses)
+	counts := map[int]int{}
 	for status := range statuses {
-		if status != http.StatusOK {
-			t.Fatalf("concurrent template save status=%d want200", status)
-		}
+		counts[status]++
+	}
+	if counts[200] != 1 || counts[409] != 1 {
+		t.Fatalf("concurrent template saves: %v, want one commit and one conflict", counts)
 	}
 	current, err := loadNotificationTemplateConfig(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Templates[0].Version != 3 {
-		t.Fatalf("two different committed source edits share version %d", current.Templates[0].Version)
+	if current.Templates[0].Version != 2 {
+		t.Fatalf("concurrent edit committed wrong version: %d", current.Templates[0].Version)
+	}
+	// Rebase the rejected edit on the winning version and commit on a single connection.
+	title := "First synthetic template"
+	if current.Templates[0].Translations["en-US"].Title == title {
+		title = "Second synthetic template"
+	}
+	current.Templates[0].Translations["en-US"] = localizedNotificationTemplate{Title: title, Body: "Synthetic unchanged body"}
+	raw, err = json.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
 	}
 	// A pool with one connection must also save without a nested pool acquisition.
 	pc := db.Config()
@@ -152,6 +164,10 @@ func TestOCT02ConcurrentNotificationTemplateSavesKeepDistinctSourceVersionsInteg
 	(&Server{db: single}).updateNotificationTemplates(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("single connection template save status=%d want200", w.Code)
+	}
+	saved, err := loadNotificationTemplateConfig(ctx, single)
+	if err != nil || saved.Templates[0].Version != 3 || saved.Templates[0].Translations["en-US"].Title != title {
+		t.Fatalf("rebased template edit missing or version reused: %v", err)
 	}
 }
 

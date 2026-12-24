@@ -507,7 +507,7 @@ func newOSSClient(cfg ossConfigPayload, endpoint string, useCName bool) *aliyuno
 }
 
 func redactOSSConfig(payload ossConfigPayload) map[string]any {
-	return map[string]any{
+	return map[string]any{"revision": ossEditRevision(payload),
 		"enabled":                    payload.Enabled,
 		"region":                     payload.Region,
 		"endpoint":                   payload.Endpoint,

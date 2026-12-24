@@ -396,3 +396,41 @@ func TestW13ResourceAssetFallback(t *testing.T) {
 	exec("update catalog_entities set status='archived',archived_at=now() where id=71000")
 	check("", "")
 }
+
+func TestW24RecipeOptionSeekIntegration(t *testing.T) {
+	db := newTEST018IsolatedDatabase(t, t.Context())
+	_, err := db.Exec(t.Context(), `insert into catalog_entities(id,identity_key,entity_type,status)
+        select 901+i,'w24-'||i,'recipe_type','active' from generate_series(0,2)i;
+        insert into recipe_types(entity_id,canonical_id) select 901+i,'wave:type'||i from generate_series(0,2)i`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{db: db}
+	type page struct {
+		Items      []struct{ PublicID, CanonicalID string }
+		NextCursor string
+	}
+	read := func(query string, code int) page {
+		w := httptest.NewRecorder()
+		server.globalRecipeTypes(w, httptest.NewRequest("GET", "/api/v1/recipe-types?view=options&limit=1&"+query, nil))
+		if w.Code != code || strings.Contains(w.Body.String(), "templateCount") || strings.Contains(w.Body.String(), "total") {
+			t.Fatalf("picker result %d %s", w.Code, w.Body)
+		}
+		if code != 200 {
+			return page{}
+		}
+		return decodeTEST022Data[page](t, w.Body.Bytes())
+	}
+	first := read("q=wave", 200)
+	if len(first.Items) != 1 || first.NextCursor == "" {
+		t.Fatalf("first page %+v", first)
+	}
+	next := read("q=wave&cursor="+first.NextCursor, 200)
+	if len(next.Items) != 1 || next.Items[0].CanonicalID != "wave:type1" {
+		t.Fatal(next)
+	}
+	read("q=other&cursor="+first.NextCursor, 400)
+	if exact := read("publicId="+next.Items[0].PublicID, 200); len(exact.Items) != 1 || exact.Items[0] != next.Items[0] || exact.NextCursor != "" {
+		t.Fatal(exact)
+	}
+}

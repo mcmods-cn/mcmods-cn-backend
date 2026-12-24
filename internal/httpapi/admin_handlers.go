@@ -38,6 +38,7 @@ type roleRequest struct {
 }
 
 type permissionNodeRequest struct {
+	Revision     string                `json:"revision,omitempty"`
 	Code         string                `json:"code"`
 	Module       string                `json:"module"`
 	Name         string                `json:"name"`
@@ -103,21 +104,26 @@ func (s *Server) createPermission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	_, err = tx.Exec(
-		r.Context(),
-		`insert into permissions (code, module, name, description, translations)
-		 values ($1, $2, $3, $4, $5)
-		 on conflict (code) do update
-		 set module = excluded.module,
-		     name = excluded.name,
-		     description = excluded.description,
-		     translations = excluded.translations`,
-		req.Code,
-		req.Module,
-		req.Name,
-		req.Description,
-		translationsJSON,
-	)
+	// A missing revision is create-only. An edit cannot resurrect a deleted node.
+	statement := `insert into permissions(code,module,name,description,translations)
+        values ($1,$2,$3,$4,$5) on conflict(code) do nothing`
+	args := []any{req.Code, req.Module, req.Name, req.Description, translationsJSON}
+	if req.Revision != "" {
+		statement = `update permissions set module=$2,name=$3,description=$4,translations=$5
+            where code=$1 and ` + permissionRevisionSQL + `=$6`
+		args = append(args, req.Revision)
+	}
+	tag, err := tx.Exec(r.Context(), statement, args...)
+	if err == nil && tag.RowsAffected() != 1 {
+		var current domain.Permission
+		var raw []byte
+		err = tx.QueryRow(r.Context(), `select code,module,name,description,translations,`+permissionRevisionSQL+` from permissions where code=$1`, req.Code).Scan(&current.Code, &current.Module, &current.Name, &current.Description, &raw, &current.Revision)
+		if err == nil || errors.Is(err, pgx.ErrNoRows) {
+			current.Translations = parseLocalizedTexts(raw)
+			writeAPIError(w, 409, "PERMISSION_NODE_CHANGED", "权限节点已变化，请核对最新内容", 0, current)
+			return
+		}
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "保存权限节点失败")
 		return

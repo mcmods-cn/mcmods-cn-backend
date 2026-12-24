@@ -102,6 +102,10 @@ const publicRecipeTypeNameProjectionSQL = `cross join lateral (
 ) display`
 
 func (s *Server) globalRecipeTypes(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("view") == "options" {
+		s.recipeTypeOptions(w, r)
+		return
+	}
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	canonicalID := strings.TrimSpace(r.URL.Query().Get("canonicalId"))
 	if len(canonicalID) > 512 {

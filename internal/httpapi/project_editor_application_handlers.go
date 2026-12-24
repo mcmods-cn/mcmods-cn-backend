@@ -20,8 +20,9 @@ type createProjectEditorApplicationRequest struct {
 }
 
 type reviewProjectEditorApplicationRequest struct {
-	Status string `json:"status"`
-	Note   string `json:"note"`
+	Revision string `json:"revision,omitempty"`
+	Status   string `json:"status"`
+	Note     string `json:"note"`
 }
 
 type projectEditorApplicationAttachment struct {
@@ -32,6 +33,7 @@ type projectEditorApplicationAttachment struct {
 }
 
 type projectEditorApplicationResponse struct {
+	Revision        string                               `json:"revision"`
 	ID              string                               `json:"id"`
 	InternalID      int64                                `json:"-"`
 	TargetType      string                               `json:"targetType"`
@@ -129,9 +131,20 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 		s.writeProjectEditorApplicationPage(w, r, target.RouteID, claims.Subject)
 		return
 	}
-	var request createProjectEditorApplicationRequest
+	var request struct {
+		createProjectEditorApplicationRequest
+		Action   string `json:"action"`
+		Revision string `json:"revision"`
+	}
 	if decodeJSON(r, &request) != nil {
 		writeError(w, http.StatusBadRequest, "invalid editor application")
+		return
+	}
+	patch := r.Method == http.MethodPatch
+	withdraw := patch && request.Action == "withdraw"
+	if (patch && (!validCatalogPublicID(r.PathValue("id")) || request.Revision == "" || (!withdraw && request.Action != "correct"))) ||
+		(!patch && (request.Action != "" || request.Revision != "")) || (withdraw && (request.ProofMarkdown != "" || len(request.AttachmentIDs) > 0)) {
+		writeError(w, 400, "invalid application operation")
 		return
 	}
 	request.ProofMarkdown = strings.TrimSpace(request.ProofMarkdown)
@@ -140,7 +153,7 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 		writeError(w, 400, err.Error())
 		return
 	}
-	if request.ProofMarkdown == "" || utf8.RuneCountInString(request.ProofMarkdown) > 10000 || len(request.AttachmentIDs) > 10 {
+	if (!withdraw && request.ProofMarkdown == "") || utf8.RuneCountInString(request.ProofMarkdown) > 10000 || len(request.AttachmentIDs) > 10 {
 		writeError(w, http.StatusBadRequest, "proof is required and at most 10 attachments are allowed")
 		return
 	}
@@ -150,6 +163,22 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer tx.Rollback(r.Context())
+	// Match the reviewer's lock order. An application belongs to exactly one
+	// applicant and route. Never disclose a different applicant's receipt.
+	var applicationID int64
+	if patch {
+		err = tx.QueryRow(r.Context(), `select id from project_editor_applications
+            where public_id=$1 and target_route_id=$2 and user_id=$3 and status='pending'
+            and extract(epoch from updated_at)::text=$4 for update`, r.PathValue("id"), target.RouteID, claims.Subject, request.Revision).Scan(&applicationID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeAPIError(w, 409, "APPLICATION_CHANGED", "申请状态或版本已变化", 0, nil)
+			return
+		}
+		if err != nil {
+			writeError(w, 503, "failed to load application")
+			return
+		}
+	}
 	// Lock and revalidate the current target inside the mutation transaction.
 	// A hide/revoke racing application creation or review cannot cross this lock.
 	if _, targetErr := projectEditorTargetNameWithQueryer(r.Context(), tx, target.Type, target.InternalID); errors.Is(targetErr, pgx.ErrNoRows) {
@@ -183,9 +212,18 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusConflict, "you already have access to this project")
 		return
 	}
-	var applicationID int64
-	err = tx.QueryRow(r.Context(), `insert into project_editor_applications(target_route_id,user_id,proof_markdown)
+	if patch {
+		_, err = tx.Exec(r.Context(), `update project_editor_applications set
+          proof_markdown=case when $2 then proof_markdown else $3 end,
+          status=case when $2 then 'withdrawn' else 'pending' end,
+          updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond') where id=$1`, applicationID, withdraw, request.ProofMarkdown)
+		if err == nil && !withdraw {
+			_, err = tx.Exec(r.Context(), `delete from project_editor_application_attachments where application_id=$1`, applicationID)
+		}
+	} else {
+		err = tx.QueryRow(r.Context(), `insert into project_editor_applications(target_route_id,user_id,proof_markdown)
 		values($1,$2,$3) returning id`, target.RouteID, claims.Subject, request.ProofMarkdown).Scan(&applicationID)
+	}
 	if err != nil {
 		if isUniqueViolation(err) {
 			writeError(w, http.StatusConflict, "an editor application is already pending")
@@ -219,7 +257,11 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "failed to submit editor application")
 		return
 	}
-	writeJSON(w, http.StatusCreated, items[0])
+	code := http.StatusCreated
+	if patch {
+		code = 200
+	}
+	writeJSON(w, code, items[0])
 }
 
 func (s *Server) adminProjectEditorApplications(w http.ResponseWriter, r *http.Request) {
@@ -284,7 +326,9 @@ func (s *Server) reviewProjectEditorApplication(w http.ResponseWriter, r *http.R
 	err = tx.QueryRow(r.Context(), `select application.id,application.target_route_id,application.user_id,
 		route.entity_type,route.public_id,route.internal_id
 		from project_editor_applications application join public_routes route on route.id=application.target_route_id
-		where application.public_id=$1 and application.status='pending' for update of application`, applicationPublicID).
+		where application.public_id=$1 and application.status='pending'
+        and (extract(epoch from application.updated_at)::text=$2 or ($2='' and application.updated_at=application.created_at))
+        for update of application`, applicationPublicID, request.Revision).
 		Scan(&applicationID, &targetRouteID, &userID, &targetType, &targetID, &targetInternalID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "application does not exist or was already reviewed")
@@ -482,7 +526,7 @@ func queryProjectEditorApplicationsBounded(
 		coalesce(target_mod.primary_name,target_modpack.primary_name,target_simple.primary_name,target_server.name,
 			target_blueprint.title,target_skin.display_name,target_post.title,''),
 		route.canonical_path,account.public_id,account.username,application.proof_markdown,application.status,
-		application.review_note,application.created_at,application.reviewed_at
+		application.review_note,application.created_at,application.reviewed_at,extract(epoch from application.updated_at)::text
 		from project_editor_applications application
 		join public_routes route on route.id=application.target_route_id
 		join users account on account.id=application.user_id
@@ -511,7 +555,7 @@ func queryProjectEditorApplicationsBounded(
 		var item projectEditorApplicationResponse
 		if err = rows.Scan(&item.ID, &item.InternalID, &item.TargetType, &item.TargetID, &item.TargetName,
 			&item.TargetURL, &item.UserID, &item.Username, &item.ProofMarkdown, &item.Status, &item.ReviewNote,
-			&item.CreatedAt, &item.ReviewedAt); err != nil {
+			&item.CreatedAt, &item.ReviewedAt, &item.Revision); err != nil {
 			return nil, false, err
 		}
 		item.Attachments = []projectEditorApplicationAttachment{}

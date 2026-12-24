@@ -51,6 +51,7 @@ var defaultOSSAllowedExtensions = []string{
 }
 
 type ossConfigPayload struct {
+	EditRevision             string `json:"revision,omitempty"`
 	revision                 [32]byte
 	failure                  error
 	Enabled                  bool     `json:"enabled"`
@@ -134,6 +135,13 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "读取 OSS 配置失败，原配置未更改")
 		return
 	}
+	// Compare the browser's snapshot before provider checks. The locked
+	// comparison below closes the gap between those checks and persistence.
+	if payload.EditRevision != ossEditRevision(before) {
+		writeAPIError(w, 409, "OSS_CONFIG_CHANGED", "OSS 配置已变化，请刷新后重试", 0, nil)
+		return
+	}
+	payload.EditRevision = ""
 	if err = prepareOSSSettings(&payload, before, s.cfg.Env); err != nil {
 		writeError(w, 400, err.Error())
 		return
@@ -225,7 +233,8 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 	if payload.Enabled {
 		state = "ready"
 	}
-	gate.Publish(state, sha256.Sum256(persisted))
+	payload.revision = sha256.Sum256(persisted)
+	gate.Publish(state, payload.revision)
 	if gate != nil {
 		gate.Switch.Unlock()
 	}

@@ -483,6 +483,7 @@ func (s *Server) catalogImportsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/export-revisions/{revisionId}/structures/{structureId}/template", s.optionalAuth(s.modExportStructureTemplate))
 	s.mux.HandleFunc("GET /api/v1/projects/{projectType}/{projectId}/editor-applications", s.requirePermission("project.editor.apply", s.projectEditorApplications))
 	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/editor-applications", s.requirePermission("project.editor.apply", s.projectEditorApplications))
+	s.mux.HandleFunc("PATCH /api/v1/projects/{projectType}/{projectId}/editor-applications/{id}", s.requirePermission("project.editor.apply", s.projectEditorApplications))
 
 }
 

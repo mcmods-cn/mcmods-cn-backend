@@ -55,6 +55,7 @@ func TestAutomationControlDistinguishesMissingSourcesAndUnavailableServicesInteg
 	if _, err = f.db.Exec(f.ctx, `insert into project_auto_update_settings(project_route_id,update_kind,source_type,interval_code) select id,'changelog','curseforge','never' from public_routes where public_id=$1 and entity_type='mod'`, f.modCode); err != nil {
 		t.Fatal(err)
 	}
+	run["revision"] = automationRevision(t, f.require(t, f.editor, "GET", path, nil, 200), "changelog")
 	f.require(t, f.editor, http.MethodPost, path+"/runs", run, http.StatusAccepted)
 	f.require(t, f.editor, http.MethodPost, path+"/runs", run, http.StatusConflict)
 	if _, err = f.db.Exec(f.ctx, `alter table project_auto_update_runs rename to held_synthetic_runs`); err != nil {

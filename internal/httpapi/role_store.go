@@ -113,8 +113,12 @@ func replaceRolePermissionsTx(ctx context.Context, tx pgx.Tx, roleCode string, p
 func (s *Server) permissions(ctx context.Context) ([]domain.Permission, error) {
 	return readPermissions(ctx, s.db)
 }
+
+// Hash the exact editable database values, before UI translation fallback.
+const permissionRevisionSQL = `encode(sha256(convert_to(jsonb_build_array(code,module,name,description,translations)::text,'UTF8')),'hex')`
+
 func readPermissions(ctx context.Context, db permissionQuery) ([]domain.Permission, error) {
-	rows, err := db.Query(ctx, `select code, module, name, description, translations from permissions order by module, code`)
+	rows, err := db.Query(ctx, `select code, module, name, description, translations,`+permissionRevisionSQL+` from permissions order by module, code`)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +128,7 @@ func readPermissions(ctx context.Context, db permissionQuery) ([]domain.Permissi
 	for rows.Next() {
 		var permission domain.Permission
 		var translations []byte
-		if err := rows.Scan(&permission.Code, &permission.Module, &permission.Name, &permission.Description, &translations); err != nil {
+		if err := rows.Scan(&permission.Code, &permission.Module, &permission.Name, &permission.Description, &translations, &permission.Revision); err != nil {
 			return nil, err
 		}
 		permission.Translations = parseLocalizedTexts(translations)
