@@ -35,13 +35,17 @@ func TestOCT02OSSConfigReadFailureCannotEraseSavedCredentialsIntegration(t *test
 	if err = pool.QueryRow(ctx, `select value from system_settings where key='oss.aliyun'`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
+	current, err := readOSSConfig(ctx, pool, server.cfg.SettingsEncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	server.cfg.SettingsEncryptionKey = "synthetic-wrong-settings-key-32-characters"
 	response := httptest.NewRecorder()
 	server.getOSSConfig(response, httptest.NewRequest(http.MethodGet, "/api/v1/admin/oss/config", nil).WithContext(ctx))
 	if response.Code != http.StatusServiceUnavailable {
 		t.Errorf("unreadable stored configuration GET status=%d want503", response.Code)
 	}
-	payload, _ := json.Marshal(ossConfigPayload{Enabled: false, Region: stored.Region, Endpoint: stored.Endpoint, Bucket: stored.Bucket, AccessKeyID: stored.AccessKeyID})
+	payload, _ := json.Marshal(ossConfigPayload{EditRevision: ossEditRevision(current), Enabled: false, Region: stored.Region, Endpoint: stored.Endpoint, Bucket: stored.Bucket, AccessKeyID: stored.AccessKeyID})
 	request := httptest.NewRequest(http.MethodPut, "/api/v1/admin/oss/config", bytes.NewReader(payload)).WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: actor}))
 	response = httptest.NewRecorder()
 	server.updateOSSConfig(response, request)

@@ -34,7 +34,7 @@ func TestRetentionWorkersDiscardSessionsOnFalseUnlockIntegration(t *testing.T) {
 			// Revoke the real session lock during the policy read. The final
 			// unlock will succeed as SQL but must return false.
 			if _, err = pool.Exec(ctx, `create temporary view system_settings as
-				select key, jsonb_build_object('enabled',false) as value
+				select key, 1::bigint as revision, jsonb_build_object('enabled',false) as value
 				from (values ('logs.retention'),('activity.retention')) as policies(key)
 				where pg_advisory_unlock(hashtext(case key when 'logs.retention'
 					then 'mcmods-log-retention' else 'mcmods-activity-retention' end))`); err != nil {

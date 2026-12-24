@@ -64,8 +64,11 @@ func TestSEC021AutomationActorRequiresTheNonInteractiveSystemSubject(t *testing.
 			role_id bigint not null,permission_id bigint not null,allow boolean not null,expires_at timestamptz
 		);
 		create table user_role_bindings (user_id bigint not null,role_id bigint not null,expires_at timestamptz);
-		create table effective_project_access (user_id bigint not null,access_level text not null,project_public_id text not null);
-		create table creators (id bigserial primary key,public_id text not null,kind text not null);
+		create table project_editor_assignments (user_id bigint, target_route_id bigint, status text);
+		create table content_creator_bindings (creator_id bigint, subject_type text, subject_id bigint, status text, permission_granting boolean);
+		create table published_project_routes (id bigint, public_id text, entity_type text, internal_id bigint);
+		create table creator_team_members (member_creator_id bigint, team_id bigint, status text);
+		create table creators (id bigserial primary key,public_id text not null,kind text not null,review_status text not null default 'approved');
 		create table creator_claims (user_id bigint not null,creator_id bigint not null,status text not null);
 		create table user_permissions (
 			user_id bigint not null,permission_id bigint not null,allow boolean not null,

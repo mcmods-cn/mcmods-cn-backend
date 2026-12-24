@@ -27,7 +27,7 @@ func TestBUG050PersistedMailDisabledControlsEveryRuntimeMailerIntegration(t *tes
 	}
 	t.Cleanup(db.Close)
 	ctx := context.Background()
-	if _, err = db.Exec(ctx, `create temp table system_settings(key text primary key, value jsonb not null)`); err != nil {
+	if _, err = db.Exec(ctx, `create temp table system_settings(key text primary key, value jsonb not null, revision bigint not null default 1)`); err != nil {
 		t.Fatal(err)
 	}
 

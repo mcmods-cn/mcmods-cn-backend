@@ -470,6 +470,7 @@ func TestAuditFixGRR01ConcurrentWorkersProgressAtSupportedPoolSizesIntegration(t
 			}
 			secondFiles["manifest.json"] = `{"schema_version":"mcmods-export/v1","exporter_version":"audit-synthetic-current-v7","status":"complete","minecraft_version":"1.20.1","loader":"forge","package_format":"zip","configuration":{"namespaces":["auditother"],"profile":"all"},"stages":[],"errors":[],"error_count":0}`
 			secondFiles["registries/items.json"] = `{"registry":"items","entries":[{"id":"auditother:audit_item","namespace":"auditother","names":{"en-US":"Other item"},"max_stack_size":64}]}`
+			secondFiles["recipes/jei/backgrounds/auditother/pressing/template_0123456789abcdef.png"] = string(auditGeometryPNG(t, 528, 328, color.NRGBA{A: 255}))
 			secondRaw := auditFixGRZip(t, secondFiles)
 			firstJob := f.job(t, f.upload(t, firstRaw))
 			secondJob := other.job(t, other.upload(t, secondRaw))

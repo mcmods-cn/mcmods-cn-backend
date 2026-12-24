@@ -155,8 +155,23 @@ func TestAuditCMP004DefaultPolicyRejectRestoreRevocationAndHiddenTargetHTTPPostg
 		t.Fatal("hidden parent review was not exact404 with zero comment/activity/audit/delivery writes")
 	}
 	queued := f.require(t, f.reviewer, http.MethodGet, "/api/v1/admin/comments/pending", nil, 200)
-	if bytes.Contains(queued, []byte(second.ID)) {
-		t.Fatal("current hidden target leaked a moderation queue card")
+	// Moderators can still reject a pending comment on an unavailable target.
+	queue := decodeTEST022Data[struct {
+		Items []pendingCommentResponse `json:"items"`
+	}](t, queued)
+	found := false
+	for _, item := range queue.Items {
+		if item.ID != second.ID {
+			continue
+		}
+		found = true
+		if !item.TargetUnavailable || item.Body != "" || item.AuthorID != "" || item.Target.Key != "" ||
+			!item.CanReject || item.CanApprove || item.CanRestore || item.RestoreReason != "TARGET_UNAVAILABLE" {
+			t.Fatal("hidden target must yield a redacted, reject-only moderation entry")
+		}
+	}
+	if !found {
+		t.Fatal("pending comment missing from moderation queue")
 	}
 	t.Log("CMP004 unchanged default-policy pending→real reject/recovery queue→real RBAC revoke403/zeroeffects→restore→duplicate409/zeroeffects→approve once; separate current hiddenMod404/zeroeffects; no held-bounty policy decision")
 }
@@ -248,49 +263,23 @@ func TestAuditCMP004DefaultPolicyTwoIndependentModeratorsOneApprovalHTTPPostgres
 func auditCMP004ResolvedAnswerConflict(t *testing.T, a auditCMP004Scenario, path string) {
 	t.Helper()
 	f := a.f
-	request := func() (int, http.Header, []byte) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(f.ctx, http.MethodPost, f.origin.URL+path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer "+f.editor)
-		req.Header.Set("Content-Type", "application/json")
-		response, err := f.origin.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-		response.Body.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return response.StatusCode, response.Header.Clone(), raw
+	if n := f.number(t, `select count(*) from currency_transactions where reference_key=$1 and transaction_type='question_bounty_award'`, a.postID); n != 1 {
+		t.Fatal("answer settlement did not produce exactly one award")
 	}
-	status, headers, raw := request()
-	if status == http.StatusTooManyRequests {
-		var problem struct {
-			Code string `json:"code"`
-		}
-		seconds, err := strconv.Atoi(headers.Get("Retry-After"))
-		if err != nil || seconds <= 0 || seconds > 120 || json.Unmarshal(raw, &problem) != nil || problem.Code != "rate_limited" {
-			t.Fatal("quota rejection did not carry the actual bounded retry contract")
-		}
-		if n := f.number(t, `select count(*) from currency_transactions where reference_key=$1 and transaction_type='question_bounty_award'`, a.postID); n != 1 {
-			t.Fatal("quota-rejected duplicate changed the existing award ledger")
-		}
-		t.Logf("CMP004 legitimate defaultquota429/zeroadditionalaward; one explicit duplicate attempt after actualRetryAfter=%ds; no quota override or automatic product write replay", seconds)
-		timer := time.NewTimer(time.Duration(seconds) * time.Second)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-f.ctx.Done():
-			t.Fatal("fixture did not have the required real quota recovery window")
-		}
-		status, _, raw = request()
+	// Post creation and both answer attempts consume the community burst.
+	// A 429 also counts against the longer per-object window, so reserve the
+	// third answer attempt for the business conflict after the burst resets.
+	policy := antiabuse.DefaultSettings().Policies["community.submit"]
+	timer := time.NewTimer(time.Duration(policy.BurstSeconds) * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-f.ctx.Done():
+		t.Fatal("fixture did not have the required real quota recovery window")
 	}
-	if status != http.StatusConflict || !bytes.Contains(raw, []byte("question has already been resolved")) {
-		t.Fatalf("settled duplicate did not reach exact business409: HTTP%d", status)
+	raw := f.require(t, f.editor, http.MethodPost, path, nil, http.StatusConflict)
+	if !bytes.Contains(raw, []byte("question has already been resolved")) {
+		t.Fatal("duplicate answer did not reach the settled question conflict")
 	}
 }
 
@@ -438,7 +427,7 @@ func TestAuditCMP004DefaultPolicyPendingCanBecomeBountyAnswerHTTPPostgresIntegra
 	}
 	var eventID string
 	var notification []byte
-	if err := f.db.QueryRow(f.ctx, `select event_id,payload from nats_outbox where payload->>'templateKey'='question_answer_accepted' and payload->'data'->>'communityPostId'=$1`, a.postID).Scan(&eventID, &notification); err != nil {
+	if err := f.db.QueryRow(f.ctx, `select event_id,payload from nats_outbox where payload->>'templateKey'='question_bounty_awarded' and payload->'data'->>'communityPostId'=$1`, a.postID).Scan(&eventID, &notification); err != nil {
 		t.Fatal(err)
 	}
 	worker := &NotificationWorker{db: f.db, cache: f.server.cache}

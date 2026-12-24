@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,15 +43,16 @@ func TestAntiAbuseBotRuleWriteContractIsAlwaysReadOnlyIntegration(t *testing.T) 
 		}
 	}()
 
-	var actorID int64
-	stamp := time.Now().UnixNano()
-	if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash,email_verified)
-		values($1,$2,'map002',true) returning id`, fmt.Sprintf("map002-%d", stamp), fmt.Sprintf("map002-%d@example.invalid", stamp)).Scan(&actorID); err != nil {
+	actorID, _, token := createTEST044User(t, ctx, pool, cfg, "map002", "UTC")
+	grantTEST044Permissions(t, ctx, pool, actorID, "security.anti-abuse.write")
+	actor, err := security.ParseToken(cfg.JWTSecret, token)
+	if err != nil {
 		t.Fatal(err)
 	}
+	actor.Subject = actorID
 	cfg.AntiAbuse.Enabled = false
 	server := &Server{db: pool, antiAbuse: antiabuse.New(ctx, cfg.AntiAbuse, pool, nil)}
-	claimsContext := context.WithValue(ctx, claimsContextKey, security.Claims{Subject: actorID})
+	claimsContext := context.WithValue(ctx, claimsContextKey, actor)
 
 	legacyRequest := httptest.NewRequest(http.MethodPost, "/api/v1/admin/anti-abuse/bot-rules",
 		strings.NewReader(`{"kind":"blocked_bot","label":"legacy","matcher":"legacy-agent","readOnly":false}`)).WithContext(claimsContext)

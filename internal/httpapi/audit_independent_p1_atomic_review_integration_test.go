@@ -83,7 +83,14 @@ func TestIndependentP1RPH001LosingTransactionHasNoAdditionalFacts(t *testing.T) 
 			defer releaseOnce.Do(func() { close(release) })
 			cfg := f.db.Config()
 			cfg.ConnConfig.Tracer = independentQueryStartHook(func(data pgx.TraceQueryStartData) {
-				if data.SQL == `select pg_advisory_xact_lock(hashtext($1))` && len(data.Args) > 0 && data.Args[0] == aggregate {
+				// Pause before the first exclusive lock. Version-scoped writes now
+				// serialize with imports before they lock the individual aggregate.
+				versionScoped := kind == "version" || kind == "resource" || kind == "layout"
+				atBarrier := data.SQL == `select pg_advisory_xact_lock(hashtext($1))` && len(data.Args) > 0 && data.Args[0] == aggregate
+				if versionScoped {
+					atBarrier = data.SQL == `select pg_advisory_xact_lock(hashtextextended('mod-content-import:'||$1::bigint::text,0))`
+				}
+				if atBarrier {
 					stopOnce.Do(func() {
 						close(reached)
 						select {

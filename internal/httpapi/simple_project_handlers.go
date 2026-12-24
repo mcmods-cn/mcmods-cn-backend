@@ -518,7 +518,7 @@ func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCr
 	if reviewStatus == "approved" {
 		if err = applySimpleProjectSnapshotTx(ctx, tx, projectID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, snapshot, parents); err == nil {
-			err = resolveContentReviewTx(r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
+			err = resolveContentReviewTx(ctx, r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
 		}
 		if err != nil {
 			return projectFailure(http.StatusInternalServerError, "failed to publish project", err)
@@ -646,7 +646,7 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applySimpleProjectSnapshotTx(r.Context(), tx, current.ID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, request.Snapshot, parents); err == nil {
-			err = resolveContentReviewTx(r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
+			err = resolveContentReviewTx(r.Context(), r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
 		}
 	}
 	if writeCreatorChoice(w, err) {

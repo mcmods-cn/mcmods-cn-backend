@@ -137,7 +137,7 @@ func TestModExportTagAndAssetPagesAreBoundedAndStableIntegration(t *testing.T) {
 			select id,'minecraft.item','example:member_03','example','member_03' from entity returning entity_id
 		), snapshot as (
 			insert into resource_import_snapshots(id,resource_id,revision_id,registry,names)
-			select 'malformed-member',entity_id,$1,'items','[]'::jsonb from resource returning resource_id
+			select 'malformed-member',entity_id,$1,'items','{"en-US":[]}'::jsonb from resource returning resource_id
 		)
 		update tag_import_members set resource_id=(select resource_id from snapshot)
 		where tag_snapshot_id='tag-snapshot-a' and raw_member_id='example:member_03'`, revision); err != nil {

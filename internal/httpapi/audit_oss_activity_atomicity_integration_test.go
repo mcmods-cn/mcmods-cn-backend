@@ -79,9 +79,15 @@ func TestAuditCMP003OSSScanSharesStatusReferencesAndAuditTransactionHTTPIntegrat
 	file := decodeTEST022Data[struct {
 		ID string `json:"id"`
 	}](t, auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201))
-	if _, err := f.db.Exec(f.ctx, `insert into mod_gallery_images(mod_id,oss_file_id,created_by) select mod_id,file.id,$2 from (values($3::bigint),($4::bigint)) refs(mod_id) cross join oss_files file where file.public_id=$1`, file.ID, f.userIDs[f.editor], f.modID, f.otherModID); err != nil {
+	const attach = `insert into mod_gallery_images(mod_id,oss_file_id,created_by)
+		select $3,id,$2 from oss_files where public_id=$1`
+	if _, err := f.db.Exec(f.ctx, attach, file.ID, f.userIDs[f.editor], f.modID); err != nil {
 		t.Fatal(err)
 	}
+	// Each gallery file has one owner. The rejected second binding cannot
+	// affect the original reference or the subsequent scan transaction.
+	_, duplicate := f.db.Exec(f.ctx, attach, file.ID, f.userIDs[f.editor], f.otherModID)
+	requireAccessFixturePGError(t, duplicate, "23505", "mod_gallery_exclusive", "")
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 	before := f.facts(t)
 	raw := auditOSSRequire(t, f, f.editor, http.MethodPatch, "/api/v1/admin/oss/files/"+file.ID+"/scan", map[string]string{"status": "rejected", "note": "Owned reversible scan decision"}, 500)
@@ -98,8 +104,8 @@ func TestAuditCMP003OSSScanSharesStatusReferencesAndAuditTransactionHTTPIntegrat
 	var status, scan string
 	var intents, audits, deletions int
 	var references int
-	if err := f.db.QueryRow(f.ctx, `select count(*) from mod_gallery_images where oss_file_id=(select id from oss_files where public_id=$1)`, file.ID).Scan(&references); err != nil || references != 2 {
-		t.Fatalf("shared references=%d err=%v", references, err)
+	if err := f.db.QueryRow(f.ctx, `select count(*) from mod_gallery_images where oss_file_id=(select id from oss_files where public_id=$1)`, file.ID).Scan(&references); err != nil || references != 1 {
+		t.Fatalf("gallery references=%d err=%v", references, err)
 	}
 	if err := f.db.QueryRow(f.ctx, `select status,scan_status from oss_files where public_id=$1`, file.ID).Scan(&status, &scan); err != nil || status != "quarantined" || scan != "rejected" {
 		t.Fatalf("scan state=%s/%s err=%v", status, scan, err)

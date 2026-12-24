@@ -42,7 +42,9 @@ batches from its package directory under `go tool test2json`. Every batch uses
 30 names and the accepted range is 1 through 100. Fixture timeouts still apply.
 
 The four CI jobs each provision a separate PostgreSQL service. Run all indices
-from 0 through 3 with `-shards 4 -shard INDEX -history tools/testing/db_suite/history.json`.
+from 0 through 3 with `-batch-size 5 -shards 4 -shard INDEX -history tools/testing/db_suite/history.json`.
+CI uses smaller batches because the ten-minute limit covers all tests and
+subtests in a single invocation, including the full HTTP integration matrices.
 Pin the same revision and history in all jobs. For each package the longest
 observed tests are assigned first to the lightest partition. Unseen tests cost
 one second. Keep all four logs and refresh weights from successful top-level

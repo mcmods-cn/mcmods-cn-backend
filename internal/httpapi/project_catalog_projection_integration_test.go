@@ -46,8 +46,8 @@ func TestProjectCatalogCardMetricsAndAvatarQueryBudgetIntegration(t *testing.T) 
 		select 'd'||lpad(n::text,8,'0'),'reviewcard-'||n,'Reviewcard '||n,case when n=4 then 'pending' else 'approved' end from generate_series(1,4)n;
 		insert into modpacks(slug,primary_name,review_status)
 		select 'reviewcard-'||n,'Reviewcard '||n,case when n=4 then 'pending' else 'approved' end from generate_series(1,4)n;
-		insert into oss_files(bucket,endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,status,scan_status)
-		select 'mcmods-test','https://catalog.test.invalid','avatars/a'||n||'.png','creator/avatar','user','a.png','image/png',128,repeat('a',64),'active','clean' from generate_series(1,8)n;
+		insert into oss_files(bucket,endpoint,api_endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,status,scan_status)
+		select 'mcmods-test','https://catalog.test.invalid','https://oss-cn-hangzhou.aliyuncs.com','avatars/a'||n||'.png','creator/avatar','user','a.png','image/png',128,repeat('a',64),'active','clean' from generate_series(1,8)n;
 		insert into creators(kind,name,normalized_name,review_status,avatar_url,avatar_file_id)
 		select 'author',file.object_key,file.object_key,'approved','https://catalog.test.invalid/'||file.object_key,file.id from oss_files file where object_key like 'avatars/a%.png';
 		insert into content_creator_bindings(subject_type,subject_id,creator_id,status,display_order)
@@ -115,18 +115,41 @@ func TestProjectCatalogCardMetricsAndAvatarQueryBudgetIntegration(t *testing.T) 
 				t.Fatalf("anonymous list length = %d, want 3 approved projects", len(got))
 			}
 			if kind == "mods" {
-				imageCount := 0
+				// List cards return names and roles only. Details still need signed
+				// avatars and must authorize repeated files in a single batch.
 				for _, item := range got {
+					if len(item.Authors) != 8 {
+						t.Fatalf("catalog authors = %d, want 8", len(item.Authors))
+					}
 					for _, author := range item.Authors {
-						if !strings.Contains(strings.ToLower(author.AvatarURL), "x-oss-signature") || !strings.Contains(author.AvatarURL, author.Name) {
-							t.Fatalf("incorrect public avatar for %s", author.Name)
+						if author.Name == "" || author.AvatarURL != "" {
+							t.Fatal("unexpected catalog author projection")
 						}
-						imageCount++
 					}
 				}
-				t.Logf("%d approved author avatar positions, %d distinct stored objects, %d authorization queries", imageCount, 8, counter.queries.Load())
-				if imageCount != 24 || counter.queries.Load() != 1 {
-					t.Errorf("avatar positions/authorization queries = %d/%d", imageCount, counter.queries.Load())
+				if counter.queries.Load() != 0 {
+					t.Fatal("catalog fetched unused avatar URLs")
+				}
+				var ids []int64
+				if err := pool.QueryRow(ctx, `select array_agg(id) from mods where slug like 'reviewcard-%' and review_status='approved'`).Scan(&ids); err != nil {
+					t.Fatal(err)
+				}
+				var authors []modAuthorPayload
+				if err := publishedProjectAuthors(ctx, pool, ids, []string{"mod"}, func(_ int64, author modAuthorPayload) {
+					authors = append(authors, author)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.resolveProjectImageFields(ctx, oss, appendProjectAuthorImages(nil, authors)); err != nil {
+					t.Fatal(err)
+				}
+				for _, author := range authors {
+					if !strings.Contains(strings.ToLower(author.AvatarURL), "x-oss-signature") || !strings.Contains(author.AvatarURL, author.Name) {
+						t.Fatalf("incorrect public avatar for %s", author.Name)
+					}
+				}
+				if len(authors) != 24 || counter.queries.Load() != 1 {
+					t.Errorf("avatar positions/authorization queries = %d/%d", len(authors), counter.queries.Load())
 				}
 			}
 			for _, item := range got {

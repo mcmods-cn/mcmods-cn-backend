@@ -297,7 +297,7 @@ type oct03CIndexLockAcknowledgementGate struct {
 }
 
 func (g *oct03CIndexLockAcknowledgementGate) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.Contains(data.SQL, "select pg_advisory_lock(hashtext('mcmods-cn-schema-migrations'))") && !g.armed.Swap(true) {
+	if strings.Contains(data.SQL, "pg_advisory_lock(hashtext('mcmods-cn-tag-prefix-maintenance'))") && !g.armed.Swap(true) {
 		g.pid <- conn.PgConn().PID()
 	}
 	return ctx

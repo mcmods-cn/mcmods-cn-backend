@@ -218,8 +218,8 @@ func TestConnectionPageLoadsAvatarAccessInOneQueryIntegration(t *testing.T) {
 		from generate_series(1,60) n`, external, cfg.PublicEndpoint); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `insert into oss_files(bucket,endpoint,object_key,source,status,scan_status,content_type)
-		select $1::text,$2::text,'avatars/'||n||'.png','user','active','clean','image/png' from generate_series(3,60) n`, cfg.Bucket, cfg.PublicEndpoint); err != nil {
+	if _, err = pool.Exec(ctx, `insert into oss_files(bucket,endpoint,api_endpoint,object_key,source,status,scan_status,content_type)
+		select $1::text,$2::text,$3::text,'avatars/'||n||'.png','user','active','clean','image/png' from generate_series(3,60) n`, cfg.Bucket, cfg.PublicEndpoint, cfg.Endpoint); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `update users u set avatar_file_id=f.id from oss_files f

@@ -236,7 +236,7 @@ func TestCatalogTranslationAdmissionAndReviewRevalidateOriginalTaskIntegration(t
 func TestPublicModAuthorWithSnapshotOnlyRoleIntegration(t *testing.T) {
 	f := newTEST013Fixture(t)
 	var creatorID int64
-	if err := f.db.QueryRow(f.ctx, `insert into creators(kind,name,normalized_name) values('author','Role Snapshot','role snapshot') returning id`).Scan(&creatorID); err != nil {
+	if err := f.db.QueryRow(f.ctx, `insert into creators(kind,name,normalized_name,review_status) values('author','Role Snapshot','role snapshot','approved') returning id`).Scan(&creatorID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.Exec(f.ctx, `insert into content_creator_bindings(subject_type,subject_id,creator_id,role_id,role_snapshot,status) values('mod',$1,$2,null,'历史作者','approved')`, f.modID, creatorID); err != nil {

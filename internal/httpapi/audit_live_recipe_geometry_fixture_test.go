@@ -79,7 +79,7 @@ func auditRecipeGeometryZIP(t *testing.T) []byte {
 		recipes, summaries = append(recipes, recipe), append(summaries, summary)
 	}
 	collection["count"], collection["recipes"] = 3, recipes
-	categories["recipe_count"], categories["recipes"] = 3, summaries
+	categories["recipe_count"], categories["layout_sample_count"], categories["recipes"] = len(recipes), len(summaries), summaries
 	category := categories["categories"].([]any)[0].(map[string]any)
 	for _, field := range []string{"source_recipe_count", "recipe_count", "exported_recipe_count"} {
 		category[field] = 3

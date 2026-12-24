@@ -127,7 +127,7 @@ func TestOSSReuseMetricsAndCleanupFailuresAreObservableIntegration(t *testing.T)
 	f.store.mu.Lock()
 	f.store.objects[job.ObjectKey] = test036Object{data: []byte("x")}
 	f.store.mu.Unlock()
-	if err = worker.deleteObject(ctx, job); err != nil {
+	if err = worker.deleteObject(ctx, job); !errors.Is(err, errOSSDeleteReferenced) {
 		t.Fatalf("late registration guard failed: %v", err)
 	}
 	f.store.mu.Lock()

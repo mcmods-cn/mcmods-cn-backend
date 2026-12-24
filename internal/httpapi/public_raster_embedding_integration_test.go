@@ -270,8 +270,13 @@ func TestPublicRasterEmbeddingMatchesAnonymousAuthorizationIntegration(t *testin
 	kinds := []string{"mod", "modpack", "plugin", "map", "resource_pack", "shader_pack", "datapack", "addon"}
 	var publicProjects []project
 	for _, kind := range kinds {
-		pub := makeProject(kind, "approved", publicURL, true, publicFile)
-		pending := makeProject(kind, "pending", publicURL, false, publicFile) // Same globally public blob: parent route still matters.
+		gallery := publicFile
+		if kind != "mod" {
+			gallery = file("images/public-"+kind+".png", "image/png")
+		}
+		pub := makeProject(kind, "approved", publicURL, true, gallery)
+		// The icon is shared, but each project must own a distinct gallery attachment.
+		pending := makeProject(kind, "pending", publicURL, false, file("images/pending-"+kind+".png", "image/png"))
 		publicProjects = append(publicProjects, pub)
 		for _, path := range []string{pub.iconPath, pub.galleryPath} {
 			for _, token := range []string{"", owner.token, other.token} {

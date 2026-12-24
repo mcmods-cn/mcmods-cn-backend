@@ -65,7 +65,7 @@ func TestInsertMinecraftServerUnresolvedModIntegration(t *testing.T) {
 	}
 	unresolvedModIDs := []string{"unrecorded_test_mod", "another_unrecorded_test_mod"}
 	if err = insertMinecraftServerMods(ctx, tx, serverID, []trustedServerModEvidence{
-		{ID: unresolvedModIDs[0], Source: "configuration", Confidence: "inferred"},
+		{ID: unresolvedModIDs[0], Version: "config-version", Source: "configuration", Confidence: "inferred"},
 		{ID: unresolvedModIDs[1], Source: "manual", Confidence: "declared"},
 		{ID: resolvedModID, Source: "manual", Confidence: "declared"},
 	}); err != nil {
@@ -160,7 +160,7 @@ func TestInsertMinecraftServerUnresolvedModIntegration(t *testing.T) {
 	for _, mod := range updated {
 		updatedByID[mod.ID] = mod
 	}
-	if mod := updatedByID[unresolvedModIDs[0]]; mod.Source != "configuration" || mod.Confidence != "inferred" || mod.Version != "client-version" {
+	if mod := updatedByID[unresolvedModIDs[0]]; mod.Source != "configuration" || mod.Confidence != "inferred" || mod.Version != "config-version" {
 		t.Fatalf("selected trusted evidence was not preserved across update: %#v", mod)
 	}
 	for _, modID := range []string{unresolvedModIDs[1], "new_client_declared_mod"} {

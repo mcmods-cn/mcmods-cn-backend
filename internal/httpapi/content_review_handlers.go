@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -100,7 +101,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, reason)
 	}
 	resolve := func(publish bool) bool {
-		if err := resolveContentReviewTx(r, tx, changeRequestID, claims.Subject, request.Status, request.Note, publish); err != nil {
+		if err := resolveContentReviewTx(r.Context(), r, tx, changeRequestID, claims.Subject, request.Status, request.Note, publish); err != nil {
 			reviewReadError(w, err, "review resolution")
 			return false
 		}
@@ -764,12 +765,12 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status})
 }
 
-func resolveContentReviewTx(r *http.Request, tx pgx.Tx, requestID, actorID int64, status, note string, publish bool) error {
-	if err := appendReviewResolutionTx(r.Context(), tx, requestID, status, actorID, note, r); err != nil {
+func resolveContentReviewTx(ctx context.Context, r *http.Request, tx pgx.Tx, requestID, actorID int64, status, note string, publish bool) error {
+	if err := appendReviewResolutionTx(ctx, tx, requestID, status, actorID, note, r); err != nil {
 		return err
 	}
 	if publish && status == "approved" {
-		return appendCatalogPublishedReviewEventTx(r.Context(), tx, requestID, actorID, note, r)
+		return appendCatalogPublishedReviewEventTx(ctx, tx, requestID, actorID, note, r)
 	}
 	return nil
 }

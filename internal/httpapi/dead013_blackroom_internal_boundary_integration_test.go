@@ -161,8 +161,8 @@ func TestBlackroomAvatarSnapshotsReflectCurrentFileAvailabilityIntegration(t *te
 	const key = "avatars/history.png"
 	storedURL := cfg.PublicEndpoint + "/" + key
 	var file int64
-	if err := f.db.QueryRow(f.ctx, `insert into oss_files(bucket,endpoint,object_key,source,status,scan_status,content_type,uploader_id)
-		values($1,$2,$3,'user','active','clean','image/png',$4) returning id`, cfg.Bucket, cfg.PublicEndpoint, key, f.userIDs[f.editor]).Scan(&file); err != nil {
+	if err := f.db.QueryRow(f.ctx, `insert into oss_files(bucket,endpoint,api_endpoint,object_key,source,status,scan_status,content_type,uploader_id)
+		values($1,$2,$3,$4,'user','active','clean','image/png',$5) returning id`, cfg.Bucket, cfg.PublicEndpoint, cfg.Endpoint, key, f.userIDs[f.editor]).Scan(&file); err != nil {
 		t.Fatal(err)
 	}
 	var subject, ban string

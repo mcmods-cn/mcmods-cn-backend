@@ -32,10 +32,12 @@ func TestProjectUpdateNotificationCountUsesAtomicDeltasAndEventIndexIntegration(
 
 	if _, err = pool.Exec(ctx, `
 		create temporary table project_update_notification_tasks (
-			event_id bigint primary key,status text not null,next_user_id bigint not null default 0,
+			event_id bigint primary key,status text not null,attempt_count integer not null default 0,
+		generation bigint not null default 0,next_user_id bigint not null default 0,
 			notified_count bigint not null default 0,next_attempt_at timestamptz not null default now(),
 			last_error text not null default '',updated_at timestamptz not null default now()
 		);
+		create temporary table nats_outbox (like public.nats_outbox including defaults including identity including indexes);
 		create temporary table notifications (
 			id bigint primary key,recipient_id bigint not null,project_update_event_id bigint
 		);

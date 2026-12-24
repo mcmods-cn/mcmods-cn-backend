@@ -150,7 +150,11 @@ func TestAuditCMP003CatalogAndExportJobsActivityAtomic(t *testing.T) {
 			if strings.HasSuffix(mode, "-cancel") {
 				want = 200
 			}
-			raw := auditImportActivityFailRecover(t, f.test013Fixture, http.MethodPost, path, body, want, activity.ActionCreate, activity.ObjectMod)
+			action := activity.ActionCreate
+			if mode == "confirm-modid" {
+				action = activity.ActionEdit
+			}
+			raw := auditImportActivityFailRecover(t, f.test013Fixture, http.MethodPost, path, body, want, action, activity.ObjectMod)
 			if strings.HasSuffix(mode, "-create") {
 				before := auditImportActivityFacts(t, f.test013Fixture)
 				again := decodeTEST022Data[modExportJobResponse](t, f.require(t, f.editor, http.MethodPost, path, body, 202))

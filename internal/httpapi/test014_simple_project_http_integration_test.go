@@ -130,13 +130,13 @@ func runTEST014CatalogMatrix(t *testing.T) {
 			}
 			a := test014Create(t, f, snapshot)
 			test014Approve(t, f, a.SubmissionRevisionID, f.editor)
-			snapshot.SiteID, snapshot.Localizations[0].Name, snapshot.MinecraftVersions = "test014-"+kind+"-b", "B TEST014 "+kind, []string{"1.21.1", "1.21.2"}
+			snapshot.SiteID, snapshot.Localizations[0].Name, snapshot.MinecraftVersions = "test014-"+kind+"-b", "B TEST014 "+kind, []string{"1.21.1", "1.20.1"}
 			b := test014Create(t, f, snapshot)
 			test014Approve(t, f, b.SubmissionRevisionID, f.editor)
-			snapshot.SiteID, snapshot.Localizations[0].Name, snapshot.MinecraftVersions = "test014-"+kind+"-c", "C TEST014 "+kind, []string{"1.21.2"}
+			snapshot.SiteID, snapshot.Localizations[0].Name, snapshot.MinecraftVersions = "test014-"+kind+"-c", "C TEST014 "+kind, []string{"1.20.1"}
 			c := test014Create(t, f, snapshot)
 			test014Approve(t, f, c.SubmissionRevisionID, f.editor)
-			snapshot.SiteID, snapshot.Localizations[0].Name, snapshot.MinecraftVersions = "test014-"+kind+"-pending", "Z TEST014 private "+kind, []string{"1.21.1", "1.21.2"}
+			snapshot.SiteID, snapshot.Localizations[0].Name, snapshot.MinecraftVersions = "test014-"+kind+"-pending", "Z TEST014 private "+kind, []string{"1.21.1", "1.20.1"}
 			pending := test014Create(t, f, snapshot)
 			for _, token := range []string{"", f.otherEditor, f.reviewer} {
 				page, _ := test014Catalog(t, f, token, kind, nil)
@@ -179,10 +179,10 @@ func runTEST014CatalogMatrix(t *testing.T) {
 				mode  string
 				sites []string
 			}{{"all", []string{b.SiteID}}, {"any", []string{a.SiteID, b.SiteID, c.SiteID}}} {
-				page, _ = test014Catalog(t, f, "", kind, url.Values{"version": {"1.21.1,1.21.2"}, "versionMode": {tc.mode}})
+				page, _ = test014Catalog(t, f, "", kind, url.Values{"version": {"1.21.1,1.20.1"}, "versionMode": {tc.mode}})
 				test014AssertSites(t, page, len(tc.sites), tc.sites...)
 			}
-			page, _ = test014Catalog(t, f, f.editor, kind, url.Values{"version": {"1.21.1,1.21.2"}, "versionMode": {"all"}})
+			page, _ = test014Catalog(t, f, f.editor, kind, url.Values{"version": {"1.21.1,1.20.1"}, "versionMode": {"all"}})
 			test014AssertSites(t, page, 2, b.SiteID, pending.SiteID)
 			page, _ = test014Catalog(t, f, "", kind, url.Values{"excludeSiteId": {b.SiteID}, "limit": {"1"}, "offset": {"0"}})
 			test014AssertSites(t, page, 2, a.SiteID)

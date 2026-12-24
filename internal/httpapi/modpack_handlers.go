@@ -391,7 +391,7 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 	if reviewStatus == "approved" {
 		if err = applyModpackSnapshotTx(r.Context(), tx, modpackID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, snapshot); err == nil {
-			err = resolveContentReviewTx(r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
+			err = resolveContentReviewTx(r.Context(), r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
 		}
 		if err != nil {
 			if writeProjectBindingConflict(w, err) {
@@ -513,7 +513,7 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applyModpackSnapshotTx(r.Context(), tx, current.ID, created.RevisionID, claims.Subject,
 			canManageAuthors, canManageTeams, snapshot); err == nil {
-			err = resolveContentReviewTx(r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
+			err = resolveContentReviewTx(r.Context(), r, tx, created.ChangeRequestID, claims.Subject, "approved", "automatic approval", true)
 		}
 	}
 	if writeProjectBindingConflict(w, err) {

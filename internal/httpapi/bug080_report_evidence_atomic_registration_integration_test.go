@@ -74,6 +74,19 @@ func TestReportEvidenceFileAndMetadataCommitTogetherAndRetryIntegration(t *testi
 		t.Fatal(err)
 	}
 
+	// Exercise the same immutable upload identities as a real presign before
+	// injecting the evidence registration failure at completion.
+	issued, err := readOSSConfig(ctx, pool, server.cfg.SettingsEncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	presign := httptest.NewRequestWithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: 800}), http.MethodPost, "/api/v1/reports/evidence/uploads/presign", nil)
+	for _, key := range rawInputs {
+		intent := ossDirectUploadRequest{OriginalName: path.Base(key), ContentType: "text/plain", SizeBytes: int64(len(evidenceBody)), SHA256: sha, Category: "moderation/report-evidence/800", Source: "report_evidence"}
+		if err = server.persistOSSUploadTicket(presign, issued, intent, ossReportEvidenceScope, key, "", "", time.Now().Add(time.Minute), ossUserQuotaLimits{}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	body := map[string]any{
 		"objectKey": objectKey, "originalName": "bug080-evidence.txt", "contentType": "text/plain",
 		"sizeBytes": len(evidenceBody), "sha256": sha,
@@ -196,7 +209,7 @@ func TestReportEvidenceFileAndMetadataCommitTogetherAndRetryIntegration(t *testi
 	}
 	mismatchedRetry["sha256"] = strings.Repeat("f", 64)
 	mismatchResponse := invokeBUG080ReportEvidenceComplete(t, ctx, server, mismatchedRetry)
-	if mismatchResponse.Code != http.StatusBadRequest || strings.Contains(mismatchResponse.Body.String(), `"idempotent":true`) {
+	if mismatchResponse.Code != http.StatusConflict || strings.Contains(mismatchResponse.Body.String(), `"idempotent":true`) {
 		t.Fatalf("mismatched idempotency status = %d body=%s", mismatchResponse.Code, mismatchResponse.Body.String())
 	}
 	if after := accessFixtureBusinessRows(t, ctx, pool, replayTables...); after != beforeReplay || objects.bytesSnapshot(t) != beforeReplayAssets {

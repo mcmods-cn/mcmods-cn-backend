@@ -44,6 +44,14 @@ func TestUnacknowledgedProjectMirrorRetainsOnlyItsOwnDelayedCleanupIntegration(t
 	defer close(release)
 	cfg := f.server.ossConfigFromSettings(ctx)
 	cfg.Endpoint = local.URL
+	// The cleanup worker checks the registered storage location before DELETE.
+	sealed, err := f.server.sealSystemSetting(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.db.Exec(ctx, `update system_settings set value=$1::jsonb where key='oss.aliyun'`, sealed); err != nil {
+		t.Fatal(err)
+	}
 	client := newOSSClient(cfg, local.URL, true)
 	body := []byte("normal mirror bytes")
 	put := func(requestCtx context.Context, key string) error {
@@ -77,7 +85,7 @@ func TestUnacknowledgedProjectMirrorRetainsOnlyItsOwnDelayedCleanupIntegration(t
 		t.Fatalf("bytes reached storage without a durable delayed cleanup: %v", err)
 	}
 	var lockedID int64
-	err := f.db.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 for update nowait`, expiryID).Scan(&lockedID)
+	err = f.db.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 for update nowait`, expiryID).Scan(&lockedID)
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
 		t.Fatalf("in-flight upload did not hold its cleanup receipt: %v", err)

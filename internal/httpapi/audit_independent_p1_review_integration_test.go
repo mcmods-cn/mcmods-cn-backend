@@ -118,7 +118,7 @@ func TestIndependentP1CMP001PublicUUIDDoesNotFetchNewPrivateNameAfterVisibilityC
 	var once sync.Once
 	cfg := f.db.Config()
 	cfg.ConnConfig.Tracer = independentQueryStartHook(func(data pgx.TraceQueryStartData) {
-		if strings.Contains(data.SQL, "select id,uuid::text,name from player_profiles where id=$1") {
+		if strings.Contains(data.SQL, "select id,uuid::text,name from player_profiles where uuid=$1") {
 			once.Do(func() {
 				f.require(t, f.editor, http.MethodPut, "/api/v1/users/me/player-profiles/"+profile.PublicID, map[string]any{"name": "PrivateRaceName", "visibility": "private"}, 200)
 				withdrew.Store(true)
@@ -146,7 +146,7 @@ func TestIndependentP1CMP001PublicUUIDDoesNotFetchNewPrivateNameAfterVisibilityC
 	if !withdrew.Load() || bytes.Contains(raw, []byte("PrivateRaceName")) {
 		t.Fatal("visibility transition barrier missing or private name exposed")
 	}
-	t.Log("Actual owner HTTP rename+private commits between UUID visibility lookup and record construction; anonymous signedprofile must remain204, never return newly private name")
+	t.Log("Actual owner HTTP rename+private commits before the atomic public UUID lookup; anonymous signedprofile must remain204, never return newly private name")
 }
 
 func TestIndependentP1RPH002SinglePreviewCannotReadHistoricalHiddenSnapshot(t *testing.T) {

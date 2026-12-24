@@ -41,7 +41,7 @@ func TestRelationshipSyncPreservesAuditIdentityAndHiddenStatesIntegration(t *tes
 	defer pool.Close()
 	if _, err = pool.Exec(ctx, `
 		create temporary table creators (
-			id bigint primary key, public_id text not null unique, kind text not null, name text not null
+			id bigint primary key, public_id text not null unique, kind text not null, name text not null, review_status text not null default 'approved'
 		);
 		create temporary table creator_role_definitions (
 			id bigint primary key, public_id text not null unique, name text not null, permission_granting boolean not null

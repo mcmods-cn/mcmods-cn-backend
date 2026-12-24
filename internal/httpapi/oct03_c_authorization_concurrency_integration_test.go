@@ -223,16 +223,21 @@ func TestOCT03CBUG122ConcurrentRoleParentsCannotCommitCycleIntegration(t *testin
 	if _, err := f.db.Exec(f.ctx, `insert into roles(code,name) values('oct03_a','A'),('oct03_b','B')`); err != nil {
 		t.Fatal(err)
 	}
+	var versionA, versionB int64
+	if err := f.db.QueryRow(f.ctx, `select (select edit_revision from roles where code='oct03_a'),
+		(select edit_revision from roles where code='oct03_b')`).Scan(&versionA, &versionB); err != nil {
+		t.Fatal(err)
+	}
 	server, barrier := oct03CTraceAuthorizationPool(t, f, "select code,parents from roles order by code", "pg_advisory_xact_lock(hashtext('mcmods-cn-role-graph'))")
 	ctx, cancel := context.WithTimeout(f.ctx, 15*time.Second)
 	defer cancel()
 	defer barrier.allowFirst()
 	handler := server.requirePermission("permission.write", server.updateRole)
 	first := oct03CStartAuthorizationRequest(ctx, "first", handler, f.reviewer, http.MethodPut,
-		`{"name":"A","parents":["oct03_b"]}`, map[string]string{"code": "oct03_a"})
+		fmt.Sprintf(`{"version":%d,"permissionEntries":[],"confirmClear":true,"name":"A","parents":["oct03_b"]}`, versionA), map[string]string{"code": "oct03_a"})
 	oct03CWaitForAuthorizationBarrier(t, ctx, barrier.firstReached, first)
 	second := oct03CStartAuthorizationRequest(ctx, "second", handler, f.reviewer, http.MethodPut,
-		`{"name":"B","parents":["oct03_a"]}`, map[string]string{"code": "oct03_b"})
+		fmt.Sprintf(`{"version":%d,"permissionEntries":[],"confirmClear":true,"name":"B","parents":["oct03_a"]}`, versionB), map[string]string{"code": "oct03_b"})
 	oct03CWaitForAuthorizationLock(t, f, barrier)
 	barrier.allowFirst()
 	oct03CRequireAuthorizationResponse(t, ctx, first, http.StatusOK)

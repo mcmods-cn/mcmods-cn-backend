@@ -156,7 +156,8 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           result=0
-          go run ./tools/testing/db_suite -race -shards 4 -shard "$SHARD" -history tools/testing/db_suite/history.json || result=$?
+          # A batch shares one 10-minute timeout, including all its subtests.
+          go run ./tools/testing/db_suite -race -batch-size 5 -shards 4 -shard "$SHARD" -history tools/testing/db_suite/history.json || result=$?
           printf 'DB_SUITE runner_exit=%d\n' "$result"
           exit "$result"
 

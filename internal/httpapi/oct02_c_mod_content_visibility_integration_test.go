@@ -140,7 +140,9 @@ func TestResourceDetailsPreviewIsLimitedToTheRouteProjectIntegration(t *testing.
 			}
 		}
 	}
-	check("", version.PublicID, otherVersion.PublicID)
+	// The route is scoped to this project even when both imports are public.
+	check("", version.PublicID)
+	check(f.editor, version.PublicID)
 	if _, err := f.db.Exec(f.ctx, `update mods set review_status='pending' where id=$1`, f.otherModID); err != nil {
 		t.Fatal(err)
 	}

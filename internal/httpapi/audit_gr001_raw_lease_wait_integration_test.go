@@ -28,7 +28,9 @@ func TestAuditGR001RawLeaseRechecksDBClockAfterUnmodifiedRowWaitIntegration(t *t
 				t.Fatal(err)
 			}
 			observerCfg := f.db.Config().Copy()
-			observerCfg.MaxConns, observerCfg.MinConns = 1, 1
+			// Hold the row and observe the waiter outside the single connection
+			// used by the HTTP server and its asynchronous access log writer.
+			observerCfg.MaxConns, observerCfg.MinConns = 2, 1
 			observer, err := pgxpool.NewWithConfig(f.ctx, observerCfg)
 			if err != nil {
 				t.Fatal(err)
@@ -46,7 +48,7 @@ func TestAuditGR001RawLeaseRechecksDBClockAfterUnmodifiedRowWaitIntegration(t *t
 			if err = observer.QueryRow(f.ctx, `select to_jsonb(job)::text from oss_object_deletion_outbox job where id=$1`, job.ID).Scan(&before); err != nil {
 				t.Fatal(err)
 			}
-			holder, err := f.db.Begin(f.ctx)
+			holder, err := observer.Begin(f.ctx)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -165,6 +165,9 @@ func TestAuditTP008ElevenSourceCombinationsProviderHTTPToIndependentPublicationI
 				if kind == "addon" {
 					draft.ParentProjects = []simpleProjectParent{{Type: "mod", PublicID: f.modCode}}
 				}
+				if kind == "datapack" && len(draft.Loaders) == 0 {
+					draft.Loaders = []string{"vanilla"}
+				}
 				draft.Localizations[0].Name += " edited"
 				var created struct {
 					Data simpleProjectResponse `json:"data"`
