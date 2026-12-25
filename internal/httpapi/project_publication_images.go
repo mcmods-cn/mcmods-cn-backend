@@ -28,7 +28,7 @@ func (s *Server) revalidatePublicationImages(w http.ResponseWriter, r *http.Requ
 			writeError(w, 503, "project icon validation is unavailable")
 			return false
 		}
-		*icon, err = validateStoredProjectIconURL(ctx, tx, cfg, *icon, "", owner)
+		*icon, err = validateStoredProjectIconURL(ctx, tx, cfg, *icon, owner)
 		if err != nil {
 			if errors.Is(err, errInvalidStoredProjectIcon) {
 				writeProjectBindingConflict(w, errProjectBindingChanged)

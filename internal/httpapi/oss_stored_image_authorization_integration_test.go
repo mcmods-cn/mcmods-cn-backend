@@ -165,7 +165,7 @@ func TestStoredOSSImagesDoNotSignUnboundPrivateFilesIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validated, validationErr := validateStoredProjectIconURL(ctx, tx, cfg, image+"?old-signature=synthetic", image, actorID)
+		validated, validationErr := validateStoredProjectIconURL(ctx, tx, cfg, image+"?old-signature=synthetic", actorID)
 		if err = tx.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}

@@ -246,9 +246,19 @@ func runMinecraftCatalogSync(ctx context.Context, db *pgxpool.Pool, scheduled bo
 	return normalized, nil
 }
 
+// Keep provider URLs and transport details out of the admin API and runtime log.
+// The original causes remain available for errors.Is / errors.As.
+type minecraftManifestFailure struct{ cause error }
+
+func (e *minecraftManifestFailure) Error() string {
+	return "Minecraft version manifest unavailable from all configured sources"
+}
+
+func (e *minecraftManifestFailure) Unwrap() error { return e.cause }
+
 func fetchMojangVersionManifest(ctx context.Context) (mojangVersionManifest, string, error) {
 	urls := []string{mojangVersionManifestURL, bmclMojangVersionManifestURL}
-	errors := make([]string, 0, len(urls))
+	var failures []error
 	for _, sourceURL := range urls {
 		payload, err := validatedMinecraftSource(ctx, sourceURL, func(raw []byte) error {
 			var m mojangVersionManifest
@@ -263,21 +273,21 @@ func fetchMojangVersionManifest(ctx context.Context) (mojangVersionManifest, str
 			return fmt.Errorf("empty Minecraft manifest")
 		})
 		if err != nil {
-			errors = append(errors, err.Error())
+			failures = append(failures, err)
 			continue
 		}
 		var manifest mojangVersionManifest
 		if err = json.Unmarshal(payload, &manifest); err != nil {
-			errors = append(errors, fmt.Sprintf("decode %s: %v", sourceURL, err))
+			failures = append(failures, err)
 			continue
 		}
 		if len(manifest.Versions) == 0 {
-			errors = append(errors, fmt.Sprintf("%s returned no Minecraft versions", sourceURL))
+			failures = append(failures, errors.New("empty Minecraft manifest"))
 			continue
 		}
 		return manifest, sourceURL, nil
 	}
-	return mojangVersionManifest{}, "", fmt.Errorf("failed to synchronize the Mojang version manifest: %s", strings.Join(errors, "; "))
+	return mojangVersionManifest{}, "", &minecraftManifestFailure{cause: errors.Join(failures...)}
 }
 
 func mergeMojangVersions(manifest mojangVersionManifest, current []minecraftVersionOption) []minecraftVersionOption {

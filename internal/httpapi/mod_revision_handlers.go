@@ -92,7 +92,9 @@ func (s *Server) submitModRevision(w http.ResponseWriter, r *http.Request) {
 		request.Snapshot.SiteID = identity.SiteID
 	}
 	if err = normalizeAndValidateModRequest(&request.Snapshot); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		if !writeProjectIconFailure(w, err) {
+			writeError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 	request.ChangeReason = strings.TrimSpace(request.ChangeReason)
@@ -107,21 +109,10 @@ func (s *Server) submitModRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if request.Snapshot.IconURL != "" {
-		ossCfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
-		if configErr != nil {
-			writeError(w, http.StatusServiceUnavailable, "failed to validate project icon")
-			return
-		}
-		request.Snapshot.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, request.Snapshot.IconURL, "", claims.Subject)
-		if errors.Is(err, errInvalidStoredProjectIcon) {
-			writeError(w, http.StatusBadRequest, errInvalidStoredProjectIcon.Error())
-			return
-		}
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, "failed to validate project icon")
-			return
-		}
+	request.Snapshot.IconURL, err = s.validateRevisionIcon(r.Context(), tx, request.Snapshot.IconURL, claims.Subject)
+	if err != nil {
+		writeProjectIconFailure(w, err)
+		return
 	}
 	snapshot, err := json.Marshal(request.Snapshot)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -424,6 +425,18 @@ func StartMinecraftVersionSyncScheduler(ctx context.Context, db *pgxpool.Pool) {
 	})
 }
 
+func minecraftSyncStage(err error) string {
+	var manifest *minecraftManifestFailure
+	switch {
+	case errors.As(err, &manifest):
+		return "manifest"
+	case errors.Is(err, errMinecraftVersionConfigUnavailable):
+		return "configuration"
+	default:
+		return "catalog"
+	}
+}
+
 func runMinecraftVersionSyncScheduler(ctx context.Context, synchronize func(context.Context) (minecraftVersionConfig, error)) {
 	for {
 		if ctx.Err() != nil {
@@ -432,16 +445,19 @@ func runMinecraftVersionSyncScheduler(ctx context.Context, synchronize func(cont
 		if !lifecycle.Run(ctx, func() {
 			config, err := synchronize(ctx)
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				if errors.Is(err, errMinecraftVersionSyncInProgress) {
-					log.Printf("skip Minecraft version synchronization: %v", err)
+					slog.Info("Minecraft version synchronization already in progress")
 				} else {
-					log.Printf("synchronize Minecraft versions: %v", err)
+					slog.Error("Minecraft version synchronization failed", "stage", minecraftSyncStage(err), "error", err)
 				}
 			} else if config.Versions != nil {
 				log.Printf("Minecraft and mod loader versions synchronized")
 				for _, status := range config.LoaderSyncs {
 					if status.Status == "failed" {
-						log.Printf("synchronize %s versions: %s", status.Code, status.Error)
+						slog.Warn("Minecraft loader synchronization failed", "loader", status.Code, "error", status.Error)
 					}
 				}
 			}

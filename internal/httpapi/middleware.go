@@ -161,6 +161,10 @@ func (s *Server) requireAllPermissions(permissions []string, next http.HandlerFu
 		claims := currentClaims(r)
 		for _, permission := range permissions {
 			if !claimsAllow(claims, permission) {
+				if permission == "project.create" || permission == "modpack.create" {
+					writeCreateDenied(w)
+					return
+				}
 				writeError(w, http.StatusForbidden, "permission denied")
 				return
 			}

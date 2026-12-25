@@ -876,7 +876,11 @@ func (s *Server) requiresStorage(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if health := s.cfg.OSSGate.Health(); health.Blocked() {
 			w.Header().Set("Cache-Control", "private, no-store")
-			writeAPIError(w, http.StatusServiceUnavailable, health.State, "file operations temporarily unavailable", 15, nil)
+			if r.Pattern == "POST /api/v1/users/me/oss/uploads/presign" || r.Pattern == "POST /api/v1/users/me/oss/uploads/complete" {
+				writeAPIError(w, 503, "OSS_STORAGE_UNAVAILABLE", "文件存储暂时不可用，请稍后重试", 15, map[string]any{"requestId": w.Header().Get("X-Request-ID"), "state": "unavailable", "stage": health.State})
+			} else {
+				writeAPIError(w, http.StatusServiceUnavailable, health.State, "file operations temporarily unavailable", 15, nil)
+			}
 			return
 		}
 		next(w, r)

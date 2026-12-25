@@ -228,7 +228,7 @@ func (s *Server) resolveStoredProjectRevisionIconURLs(ctx context.Context, cfg o
 // Call with the mutation transaction so the scanned file cannot be deleted
 // concurrently with accepting the snapshot. A previously stored URL grants no
 // permission by itself; accessible public bindings allow editors to retain it.
-func validateStoredProjectIconURL(ctx context.Context, query revisionQuery, cfg ossConfigPayload, proposedURL, _ string, actorID int64) (string, error) {
+func validateStoredProjectIconURL(ctx context.Context, query revisionQuery, cfg ossConfigPayload, proposedURL string, actorID int64) (string, error) {
 	proposedURL = strings.TrimSpace(proposedURL)
 	if proposedURL == "" {
 		return "", nil

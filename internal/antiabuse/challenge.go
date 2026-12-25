@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+var ErrFormTokenUnavailable = errors.New("form token storage unavailable")
+
 func (s *Service) IssueFormToken(ctx context.Context, userID int64, sessionID, ip, action, objectKey string) (FormToken, error) {
 	action = strings.TrimSpace(action)
 	objectKey = ObjectKey(objectKey)

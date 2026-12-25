@@ -395,8 +395,8 @@ func (s *Server) simpleProjectEditor(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createSimpleProject(w http.ResponseWriter, r *http.Request, projectType string) {
 	claims := currentClaims(r)
-	if !claimsAllow(claims, "project.create."+projectType) && !claimsAllow(claims, "admin.*") {
-		writeError(w, http.StatusForbidden, "project creation permission is required")
+	if !claimsAllow(claims, "project.create."+projectType) {
+		writeCreateDenied(w)
 		return
 	}
 	var snapshot simpleProjectSnapshot
@@ -423,13 +423,12 @@ func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCr
 	if err := normalizeAndValidateSimpleProject(&snapshot); err != nil {
 		return projectFailure(http.StatusBadRequest, err.Error(), err)
 	}
-	ossCfg := s.ossConfigFromSettings(ctx)
 	publicID, err := availableModUniqueID(ctx, s.db)
 	if err != nil {
 		return projectFailure(http.StatusInternalServerError, "failed to allocate project ID", err)
 	}
 	if err = s.prepareImportedSimpleProjectAssets(ctx, &snapshot, publicID, claims.Subject); err != nil {
-		return projectFailure(http.StatusBadRequest, err.Error(), err)
+		return projectCreationTransactionResult{}, err
 	}
 	// External mirroring reads settings and registers files through the pool.
 	// Keep slug allocation, parent checks and final live-file locks in the Tx.
@@ -460,13 +459,10 @@ func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCr
 			return projectFailure(http.StatusInternalServerError, "failed to allocate project site ID", err)
 		}
 	}
-	snapshot.IconURL, err = validateStoredProjectIconURL(ctx, tx, ossCfg, snapshot.IconURL, "", claims.Subject)
+	ossCfg := s.ossConfigFromSettingsWithQueryer(ctx, tx)
+	snapshot.IconURL, err = validateCreationIcon(ctx, tx, ossCfg, snapshot.IconURL, snapshot.SubmissionMethod, projectType, publicID, claims.Subject)
 	if err != nil {
-		if errors.Is(err, errInvalidStoredProjectIcon) {
-			return projectFailure(http.StatusBadRequest, "project icon must be an accessible, scanned raster image", err)
-		} else {
-			return projectFailure(http.StatusServiceUnavailable, "project icon validation is unavailable", err)
-		}
+		return projectCreationTransactionResult{}, err
 	}
 	claims, reviewStatus, err := cmd.authorize(ctx, tx, projectType)
 	if err != nil {
@@ -527,6 +523,9 @@ func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCr
 		claims.Subject, false, canManageAuthors, canManageTeams, snapshot, parents); err != nil {
 		return projectFailure(http.StatusInternalServerError, "failed to save project relations", err)
 	}
+	if err = adoptExternalImages(ctx, tx, ossCfg, snapshot.IconURL, snapshot.Authors, claims.Subject); err != nil {
+		return projectFailure(500, "failed to adopt imported images", err)
+	}
 	result := projectCreationTransactionResult{
 		ProjectType: projectType, ProjectID: projectID, ProjectPublicID: publicID, SiteID: snapshot.SiteID,
 		ProjectTitle: localization.Name, TargetURL: simpleProjectWebPath(projectType, url.PathEscape(snapshot.SiteID)),
@@ -545,7 +544,7 @@ func (s *Server) executeSimpleProjectCreation(ctx context.Context, cmd projectCr
 	item.CanEdit = canEditSimpleProject(claims, item)
 	item.SubmissionRevisionID = created.RevisionPublicID
 	item.ChangeRequestID = created.ChangeRequestPublicID
-	if err = tx.Commit(ctx); err != nil {
+	if err = commitProject(ctx, r, tx, publicID, snapshot.SiteID, reviewStatus, item.SubmissionRevisionID, item.ChangeRequestID); err != nil {
 		return projectFailure(http.StatusInternalServerError, "failed to commit project", err)
 	}
 	result.Response = item
@@ -574,7 +573,9 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 	}
 	request.Snapshot.ProjectType = projectType
 	if err = normalizeAndValidateSimpleProject(&request.Snapshot); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		if !writeProjectIconFailure(w, err) {
+			writeError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 	if !validModSiteID(request.Snapshot.SiteID) {
@@ -589,7 +590,6 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
-	ossCfg := s.ossConfigFromSettings(r.Context())
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to start project revision")
@@ -604,13 +604,9 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		writeSimpleProjectParentValidationError(w, err)
 		return
 	}
-	request.Snapshot.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, request.Snapshot.IconURL, current.IconURL, claims.Subject)
+	request.Snapshot.IconURL, err = s.validateRevisionIcon(r.Context(), tx, request.Snapshot.IconURL, claims.Subject)
 	if err != nil {
-		if errors.Is(err, errInvalidStoredProjectIcon) {
-			writeError(w, http.StatusBadRequest, "project icon must be an accessible, scanned raster image")
-		} else {
-			writeError(w, http.StatusServiceUnavailable, "project icon validation is unavailable")
-		}
+		writeProjectIconFailure(w, err)
 		return
 	}
 	if err = validateSimpleProjectGalleryTx(r.Context(), tx, current.ID, claims.Subject, request.Snapshot.GalleryImages); err != nil {
@@ -720,7 +716,7 @@ func normalizeAndValidateSimpleProjectDraft(snapshot *simpleProjectSnapshot, all
 		return errors.New("invalid project-specific classification")
 	}
 	if snapshot.IconURL != "" && !validHTTPURL(snapshot.IconURL) {
-		return errors.New("invalid project icon URL")
+		return iconFailure("PROJECT_IMAGE_INVALID", "url", errInvalidStoredProjectIcon)
 	}
 	localizations := make([]simpleProjectLocalization, 0, len(snapshot.Localizations))
 	seenLocales := map[string]bool{}
@@ -802,7 +798,7 @@ func (s *Server) prepareImportedSimpleProjectAssets(ctx context.Context, snapsho
 		}
 		avatar, err := s.mirrorExternalCreatorAvatar(ctx, author.AvatarURL, kind, author.Name, actorID)
 		if err != nil {
-			log.Printf("store imported %s author avatar: provider=%s author=%q: %v", snapshot.ProjectType, snapshot.SubmissionMethod, author.Name, err)
+			log.Printf("store imported %s author avatar: provider=%s error_type=%T", snapshot.ProjectType, snapshot.SubmissionMethod, err)
 			author.AvatarURL = ""
 			continue
 		}
@@ -812,7 +808,7 @@ func (s *Server) prepareImportedSimpleProjectAssets(ctx context.Context, snapsho
 	if snapshot.IconURL != "" {
 		iconURL, err := s.mirrorExternalProjectIcon(ctx, snapshot.IconURL, snapshot.ProjectType, publicID, actorID)
 		if err != nil {
-			return fmt.Errorf("failed to store imported project icon: %w", err)
+			return err
 		}
 		snapshot.IconURL = iconURL
 	}

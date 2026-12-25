@@ -120,7 +120,7 @@ func normalizeAndValidateModRequest(req *createModRequest) error {
 		return errors.New("模组分类或状态字段无效")
 	}
 	if req.IconURL != "" && !validHTTPURL(req.IconURL) {
-		return errors.New("模组图标链接无效")
+		return iconFailure("PROJECT_IMAGE_INVALID", "url", errInvalidStoredProjectIcon)
 	}
 
 	req.Tags = uniqueTrimmed(req.Tags, 40)
