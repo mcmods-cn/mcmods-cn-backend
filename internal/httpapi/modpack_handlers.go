@@ -296,10 +296,6 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := normalizeAndValidateModpackRequest(&snapshot); err != nil {
-		if snapshot.IconURL != "" && !validHTTPURL(snapshot.IconURL) {
-			writeProjectIconFailure(w, iconFailure("PROJECT_IMAGE_INVALID", "url", err))
-			return
-		}
 		writeModpackValidation(w, err)
 		return
 	}
@@ -459,20 +455,15 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		writeModpackValidation(w, err)
 		return
 	}
-	ossCfg := s.ossConfigFromSettings(r.Context())
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to start modpack revision")
 		return
 	}
 	defer tx.Rollback(r.Context())
-	snapshot.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, snapshot.IconURL, current.IconURL, claims.Subject)
+	snapshot.IconURL, err = s.validateRevisionIcon(r.Context(), tx, snapshot.IconURL, claims.Subject)
 	if err != nil {
-		if errors.Is(err, errInvalidStoredProjectIcon) {
-			writeError(w, http.StatusBadRequest, "project icon must be an accessible, scanned raster image")
-		} else {
-			writeError(w, http.StatusServiceUnavailable, "project icon validation is unavailable")
-		}
+		writeProjectIconFailure(w, err)
 		return
 	}
 	if err = ensureModpackSiteIDAvailable(r.Context(), tx, snapshot.SiteID, current.ID); err != nil {
@@ -635,7 +626,7 @@ func normalizeAndValidateModpackRequestMode(request *createModpackRequest, impor
 		}
 	}
 	if request.IconURL != "" && !validHTTPURL(request.IconURL) {
-		return fieldError("iconUrl", "invalid modpack icon URL")
+		return iconFailure("PROJECT_IMAGE_INVALID", "url", errInvalidStoredProjectIcon)
 	}
 	if importDraft && (request.ImportSelection == nil || request.ImportSelection.Provider == "" || request.ImportSelection.ProjectID == "" ||
 		request.ImportSelection.VersionID == "" || request.ImportSelection.FileName == "" || request.ImportSelection.ReleaseType != "release" || request.ImportSelection.PublishedAt == "") {

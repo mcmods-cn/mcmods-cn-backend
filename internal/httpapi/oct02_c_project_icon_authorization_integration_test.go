@@ -48,11 +48,11 @@ func TestOCT02CProjectIconMutationRequiresAuthorizedRasterIntegration(t *testing
 				if kind == "plugin" {
 					snapshot := test014Snapshot(f, kind, siteID, "Authorized icon", "1.21.1")
 					snapshot.IconURL = cfg.Endpoint + "/" + key
-					f.require(t, f.editor, http.MethodPost, "/api/v1/content-projects/plugin", snapshot, http.StatusBadRequest)
+					requireInvalidProjectImage(t, f.require(t, f.editor, http.MethodPost, "/api/v1/content-projects/plugin", snapshot, http.StatusUnprocessableEntity), "binding")
 				} else {
 					snapshot := perf020ModpackSnapshot(siteID, 0)
 					snapshot.IconURL = cfg.Endpoint + "/" + key
-					f.require(t, f.editor, http.MethodPost, "/api/v1/modpacks", snapshot, http.StatusBadRequest)
+					requireInvalidProjectImage(t, f.require(t, f.editor, http.MethodPost, "/api/v1/modpacks", snapshot, http.StatusUnprocessableEntity), "binding")
 				}
 			}
 			if kind == "plugin" {
@@ -66,8 +66,8 @@ func TestOCT02CProjectIconMutationRequiresAuthorizedRasterIntegration(t *testing
 				grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.edit."+item.PublicID)
 				path := "/api/v1/content-projects/plugin/" + item.SiteID
 				snapshot.IconURL = cfg.Endpoint + "/private.png"
-				f.require(t, f.editor, http.MethodPut, path,
-					map[string]any{"snapshot": snapshot, "baseRevisionId": item.SubmissionRevisionID}, http.StatusBadRequest)
+				requireInvalidProjectImage(t, f.require(t, f.editor, http.MethodPut, path,
+					map[string]any{"snapshot": snapshot, "baseRevisionId": item.SubmissionRevisionID}, http.StatusUnprocessableEntity), "binding")
 				grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.otherEditor], "project.edit."+item.PublicID)
 				snapshot.IconURL = cfg.Endpoint + "/owner.png"
 				f.require(t, f.otherEditor, http.MethodPut, path,
@@ -81,13 +81,30 @@ func TestOCT02CProjectIconMutationRequiresAuthorizedRasterIntegration(t *testing
 				grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.edit."+item.PublicID)
 				path := "/api/v1/modpacks/" + item.SiteID
 				snapshot.IconURL = cfg.Endpoint + "/private.png"
-				f.require(t, f.editor, http.MethodPut, path,
-					map[string]any{"snapshot": snapshot, "baseRevisionId": item.SubmissionRevisionID}, http.StatusBadRequest)
+				requireInvalidProjectImage(t, f.require(t, f.editor, http.MethodPut, path,
+					map[string]any{"snapshot": snapshot, "baseRevisionId": item.SubmissionRevisionID}, http.StatusUnprocessableEntity), "binding")
 				grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.otherEditor], "project.edit."+item.PublicID)
 				snapshot.IconURL = cfg.Endpoint + "/owner.png"
 				f.require(t, f.otherEditor, http.MethodPut, path,
 					map[string]any{"snapshot": snapshot, "baseRevisionId": item.SubmissionRevisionID}, http.StatusCreated)
 			}
 		})
+	}
+}
+
+func requireInvalidProjectImage(t *testing.T, data []byte, stage string) {
+	t.Helper()
+	var failure struct {
+		Code    string
+		Details struct {
+			Stage                    string
+			Fields                   []string
+			CanRemoveIcon, Retryable bool
+		}
+	}
+	if err := json.Unmarshal(data, &failure); err != nil || failure.Code != "PROJECT_IMAGE_INVALID" ||
+		failure.Details.Stage != stage || len(failure.Details.Fields) != 1 || failure.Details.Fields[0] != "iconUrl" ||
+		!failure.Details.CanRemoveIcon || failure.Details.Retryable {
+		t.Fatalf("expected invalid project image at %s, got %+v (%v)", stage, failure, err)
 	}
 }

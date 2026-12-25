@@ -30,8 +30,10 @@ import (
 
 type responseRecorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int
+	status                 int
+	bytes                  int
+	requestContext         context.Context
+	canceledBeforeResponse bool
 }
 
 type logRetentionConfig struct {
@@ -45,17 +47,24 @@ type logRetentionConfigQueryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func (r *responseRecorder) WriteHeader(status int) {
-	if r.status == 0 && (status >= 200 || status == http.StatusSwitchingProtocols) {
-		r.status = status
+// Snapshot cancellation at the first final write. Sampling at handler exit
+// would label every normally opened SSE stream canceled when the tab closes.
+// Keep the original status for access logs, metrics and activity accounting.
+func (r *responseRecorder) observeStatus(status int) {
+	if r.status != 0 || (status < 200 && status != http.StatusSwitchingProtocols) {
+		return
 	}
+	r.status = status
+	r.canceledBeforeResponse = r.requestContext != nil && errors.Is(r.requestContext.Err(), context.Canceled)
+}
+
+func (r *responseRecorder) WriteHeader(status int) {
+	r.observeStatus(status)
 	r.ResponseWriter.WriteHeader(status)
 }
 
 func (r *responseRecorder) Write(body []byte) (int, error) {
-	if r.status == 0 {
-		r.status = http.StatusOK
-	}
+	r.observeStatus(http.StatusOK)
 	size, err := r.ResponseWriter.Write(body)
 	r.bytes += size
 	return size, err
@@ -64,9 +73,7 @@ func (r *responseRecorder) Write(body []byte) (int, error) {
 func (r *responseRecorder) Flush() { _ = r.FlushError() }
 
 func (r *responseRecorder) FlushError() error {
-	if r.status == 0 {
-		r.status = http.StatusOK
-	}
+	r.observeStatus(http.StatusOK)
 	return http.NewResponseController(r.ResponseWriter).Flush()
 }
 
@@ -94,9 +101,7 @@ func (r *responseRecorder) Push(target string, options *http.PushOptions) error 
 }
 
 func (r *responseRecorder) ReadFrom(source io.Reader) (int64, error) {
-	if r.status == 0 {
-		r.status = http.StatusOK
-	}
+	r.observeStatus(http.StatusOK)
 	if readerFrom, ok := r.ResponseWriter.(io.ReaderFrom); ok {
 		size, err := readerFrom.ReadFrom(source)
 		r.bytes += int(size)
@@ -120,7 +125,7 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 		annotation := &requestActivity{}
 		r = r.WithContext(context.WithValue(r.Context(), requestActivityContextKey, annotation))
 		started := time.Now()
-		recorder := &responseRecorder{ResponseWriter: w}
+		recorder := &responseRecorder{ResponseWriter: w, requestContext: r.Context()}
 		if s.Metrics != nil {
 			finish := s.Metrics.BeginRequest(r.Method == http.MethodGet && r.URL.Path == "/api/v1/realtime/events")
 			defer func() {
@@ -173,10 +178,10 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 			status = http.StatusOK
 		}
 		if status >= 400 || r.Method != http.MethodGet {
-			slog.Info("request completed", "trace_id", tr.ID, "span_id", tr.Span, "request_id", tr.Request, "route", r.Pattern, "status", status, "duration_ms", time.Since(started).Milliseconds())
+			slog.Info("request completed", "trace_id", tr.ID, "span_id", tr.Span, "request_id", tr.Request, "route", r.Pattern, "status", status, "canceled_before_response", recorder.canceledBeforeResponse, "duration_ms", time.Since(started).Milliseconds())
 		}
 		if s.accessLogs != nil {
-			s.accessLogs.captureLazy(r.Method, r.URL.Path, status, func() accessLogRecord { return s.accessLogRecord(r, status, time.Since(started), recorder.bytes) })
+			s.accessLogs.captureLazy(r.Method, r.URL.Path, status, func() accessLogRecord { return s.accessLogRecord(r, status, time.Since(started), recorder) })
 		}
 		if status >= http.StatusOK && status < http.StatusBadRequest {
 			s.recordRequestActivity(r, annotation)
@@ -184,12 +189,14 @@ func (s *Server) logAccess(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) accessLogRecord(r *http.Request, status int, latency time.Duration, responseBytes int) accessLogRecord {
+func (s *Server) accessLogRecord(r *http.Request, status int, latency time.Duration, recorder *responseRecorder) accessLogRecord {
 	payload := struct {
 		diagnostic.Trace
-		QueryPresent bool `json:"queryPresent"`
-		Bytes        int  `json:"bytes"`
-	}{Trace: diagnostic.From(r.Context()), QueryPresent: r.URL.RawQuery != "", Bytes: responseBytes}
+		QueryPresent           bool `json:"queryPresent"`
+		Bytes                  int  `json:"bytes"`
+		CanceledBeforeResponse bool `json:"canceledBeforeResponse,omitempty"`
+	}{Trace: diagnostic.From(r.Context()), QueryPresent: r.URL.RawQuery != "", Bytes: recorder.bytes,
+		CanceledBeforeResponse: recorder.canceledBeforeResponse}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		raw = []byte(`{}`)

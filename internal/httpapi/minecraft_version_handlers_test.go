@@ -8,6 +8,23 @@ import (
 	"time"
 )
 
+func TestMinecraftSyncStagePreservesCausesWithoutExposingSources(t *testing.T) {
+	transport := errors.New("GET https://provider.example.invalid/?private=source")
+	failure := &minecraftManifestFailure{cause: errors.Join(transport, errors.New("invalid response"))}
+	if !errors.Is(failure, transport) || strings.Contains(failure.Error(), "provider") || strings.Contains(failure.Error(), "private") {
+		t.Fatalf("manifest error did not preserve a safe diagnostic: %v", failure)
+	}
+	for err, expected := range map[error]string{
+		errors.Join(failure, errors.New("release")): "manifest",
+		errMinecraftVersionConfigUnavailable:        "configuration",
+		transport:                                   "catalog",
+	} {
+		if stage := minecraftSyncStage(err); stage != expected {
+			t.Errorf("got stage %s, want %s", stage, expected)
+		}
+	}
+}
+
 func TestMinecraftVersionType(t *testing.T) {
 	tests := map[string]string{
 		"release":   "release",

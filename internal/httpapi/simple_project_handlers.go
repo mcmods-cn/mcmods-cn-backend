@@ -573,7 +573,9 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 	}
 	request.Snapshot.ProjectType = projectType
 	if err = normalizeAndValidateSimpleProject(&request.Snapshot); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		if !writeProjectIconFailure(w, err) {
+			writeError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 	if !validModSiteID(request.Snapshot.SiteID) {
@@ -588,7 +590,6 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
-	ossCfg := s.ossConfigFromSettings(r.Context())
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to start project revision")
@@ -603,13 +604,9 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 		writeSimpleProjectParentValidationError(w, err)
 		return
 	}
-	request.Snapshot.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, request.Snapshot.IconURL, current.IconURL, claims.Subject)
+	request.Snapshot.IconURL, err = s.validateRevisionIcon(r.Context(), tx, request.Snapshot.IconURL, claims.Subject)
 	if err != nil {
-		if errors.Is(err, errInvalidStoredProjectIcon) {
-			writeError(w, http.StatusBadRequest, "project icon must be an accessible, scanned raster image")
-		} else {
-			writeError(w, http.StatusServiceUnavailable, "project icon validation is unavailable")
-		}
+		writeProjectIconFailure(w, err)
 		return
 	}
 	if err = validateSimpleProjectGalleryTx(r.Context(), tx, current.ID, claims.Subject, request.Snapshot.GalleryImages); err != nil {

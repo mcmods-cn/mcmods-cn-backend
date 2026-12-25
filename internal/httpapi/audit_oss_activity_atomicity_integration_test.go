@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	xwebp "golang.org/x/image/webp"
@@ -192,8 +193,16 @@ func TestAuditCMP003OSSConfigurationActivitySharesSettingsTransactionHTTPIntegra
 	auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 	before := auditOSSAllFacts(t, f)
 	response := auditOSSRequire(t, f, f.editor, http.MethodPut, "/api/v1/admin/config/oss", payload, 500)
-	if !strings.Contains(string(response), "failed to persist OSS configuration activity") {
-		t.Fatal("configuration rejected at unrelated boundary")
+	var failure struct {
+		Code    string
+		Details struct {
+			Stage, Reason string
+			Unchanged     bool
+		}
+	}
+	if err := json.Unmarshal(response, &failure); err != nil || failure.Code != "OSS_CONFIG_SAVE_FAILED" ||
+		failure.Details.Stage != "persist" || failure.Details.Reason != "activity" || !failure.Details.Unchanged {
+		t.Fatal("configuration rejected at unrelated boundary", failure, err)
 	}
 	if after := auditOSSAllFacts(t, f); !reflect.DeepEqual(before, after) {
 		t.Fatal("failed configuration intent changed settings or business facts")

@@ -13,6 +13,9 @@ type projectFieldError struct{ Path, Message string }
 func (e *projectFieldError) Error() string { return e.Path + ": " + e.Message }
 func fieldError(path, msg string) error    { return &projectFieldError{path, msg} }
 func writeModpackValidation(w http.ResponseWriter, err error) {
+	if writeProjectIconFailure(w, err) {
+		return
+	}
 	path := "snapshot"
 	var field *projectFieldError
 	if errors.As(err, &field) {

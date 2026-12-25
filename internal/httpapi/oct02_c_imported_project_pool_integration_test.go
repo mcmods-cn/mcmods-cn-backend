@@ -39,20 +39,19 @@ func TestImportedProjectIconPreflightDoesNotHoldTheOnlyDatabaseConnectionIntegra
 		name    string
 		payload any
 		handler http.HandlerFunc
-		status  int
 	}{
 		{"modpack", createModpackRequest{PrimaryName: "Imported modpack image pool", DefaultLocale: "en-US",
 			Environment: "bothRequired", PrimaryCategory: "adventure", PackType: "native", PackagingMethod: "other",
 			OfficialStatus: "active", SourceStatus: "open", License: "MIT", SubmissionMethod: "modrinth",
 			IconURL:         "https://unsupported.example.invalid/icon.png",
 			Compatibilities: []modLoaderCompatibilityPayload{{Loader: "Fabric", Versions: []string{"1.21.1"}}}},
-			server.createModpack, http.StatusBadGateway},
+			server.createModpack},
 		{"plugin", simpleProjectSnapshot{ProjectType: "plugin", DefaultLocale: "en-US", MinecraftVersions: []string{"1.21.1"},
 			Loaders: []string{"paper"}, OfficialStatus: "active", SourceStatus: "open", License: "MIT", SubmissionMethod: "modrinth",
 			IconURL:       "https://unsupported.example.invalid/icon.png",
 			Localizations: []simpleProjectLocalization{{Locale: "en-US", Name: "Imported plugin image pool"}},
 			Links:         []modLinkPayload{{Type: "official", URL: "https://example.invalid/project"}}},
-			func(w http.ResponseWriter, r *http.Request) { server.createSimpleProject(w, r, "plugin") }, http.StatusBadRequest},
+			func(w http.ResponseWriter, r *http.Request) { server.createSimpleProject(w, r, "plugin") }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			body, err := json.Marshal(test.payload)
@@ -67,9 +66,10 @@ func TestImportedProjectIconPreflightDoesNotHoldTheOnlyDatabaseConnectionIntegra
 			// This host is rejected before any network request. Settings, identity
 			// allocation and transaction behavior use the actual project schema.
 			test.handler(response, request)
-			if response.Code != test.status || requestCtx.Err() != nil {
-				t.Fatalf("single-connection preflight status=%d want=%d requestError=%v", response.Code, test.status, requestCtx.Err())
+			if response.Code != http.StatusUnprocessableEntity || requestCtx.Err() != nil {
+				t.Fatalf("single-connection preflight status=%d requestError=%v", response.Code, requestCtx.Err())
 			}
+			requireInvalidProjectImage(t, response.Body.Bytes(), "url")
 			var stored int
 			if err = pool.QueryRow(ctx, `select (select count(*) from modpacks where submitted_by=$1)+
 				(select count(*) from simple_projects where submitted_by=$1)`, actor).Scan(&stored); err != nil || stored != 0 {

@@ -128,7 +128,25 @@ func validateCreationIcon(ctx context.Context, tx pgx.Tx, cfg ossConfigPayload, 
 		}
 		return ossStoredObjectURL(cfg, key), nil
 	}
-	canonical, err := validateStoredProjectIconURL(ctx, tx, cfg, raw, "", actor)
+	return validateManualIcon(ctx, tx, cfg, raw, actor)
+}
+
+// Revisions use the same authorization and errors as manual creation. Read
+// settings through the writing transaction so an unavailable configuration
+// cannot make an internal object look like an ordinary external URL.
+func (s *Server) validateRevisionIcon(ctx context.Context, tx pgx.Tx, raw string, actor int64) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)
+	if err != nil {
+		return "", iconStorageFailure(cfg, err)
+	}
+	return validateManualIcon(ctx, tx, cfg, raw, actor)
+}
+
+func validateManualIcon(ctx context.Context, tx pgx.Tx, cfg ossConfigPayload, raw string, actor int64) (string, error) {
+	canonical, err := validateStoredProjectIconURL(ctx, tx, cfg, raw, actor)
 	if err != nil {
 		return "", iconBindingFailure(err)
 	}
