@@ -64,6 +64,8 @@ type RateLimitResult struct {
 	Remaining   int
 	RetryAfter  time.Duration
 	Backend     string
+	// Scope identifies the limiting realtime budget for internal metrics.
+	Scope string
 }
 
 func unavailableRateLimit(window time.Duration) RateLimitResult {

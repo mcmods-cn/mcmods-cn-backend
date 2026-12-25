@@ -16,6 +16,7 @@ import (
 )
 
 var lifecycleChecks singleflight.Group
+var errInvalidOSSEndpoint = errors.New("invalid or unauthorized OSS endpoint")
 
 func checkOSSLifecycleOnce(ctx context.Context, cfg ossConfigPayload) error {
 	encoded, err := json.Marshal(cfg)
@@ -81,7 +82,7 @@ func prepareOSSSettings(p *ossConfigPayload, old ossConfigPayload, env string) e
 	p.AllowedExtensions = normalizeAllowedExtensions(p.AllowedExtensions)
 	*p = normalizeOSSConfig(*p)
 	if p.Enabled && (!validStorageOrigin(p.Endpoint, p.Region, env, true) || !validStorageOrigin(p.PublicEndpoint, p.Region, env, false)) {
-		return errors.New("invalid or unauthorized OSS endpoint")
+		return errInvalidOSSEndpoint
 	}
 	changed := old.AccessKeyID != "" && (p.AccessKeyID != old.AccessKeyID || p.Endpoint != old.Endpoint || p.Bucket != old.Bucket || p.Region != old.Region)
 	if changed && p.AccessKeySecret == "" {

@@ -27,7 +27,7 @@ func (s *Server) antiAbuseFormToken(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	token, err := s.antiAbuse.IssueFormToken(r.Context(), claims.Subject, claims.SessionID, s.requestClientLocation(r).IP, action, objectKey)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "failed to issue form token")
+		writeFormTokenUnavailable(w)
 		return
 	}
 	writeJSON(w, http.StatusOK, token)

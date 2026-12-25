@@ -286,8 +286,8 @@ func (s *Server) modpackEditor(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
-	if !claimsAllow(claims, "modpack.create") && !claimsAllow(claims, "admin.*") {
-		writeError(w, http.StatusForbidden, "modpack creation permission is required")
+	if !claimsAllow(claims, "modpack.create") {
+		writeCreateDenied(w)
 		return
 	}
 	var snapshot createModpackRequest
@@ -296,17 +296,20 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := normalizeAndValidateModpackRequest(&snapshot); err != nil {
+		if snapshot.IconURL != "" && !validHTTPURL(snapshot.IconURL) {
+			writeProjectIconFailure(w, iconFailure("PROJECT_IMAGE_INVALID", "url", err))
+			return
+		}
 		writeModpackValidation(w, err)
 		return
 	}
-	ossCfg := s.ossConfigFromSettings(r.Context())
 	publicID, err := availableModUniqueID(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to allocate modpack ID")
 		return
 	}
 	if err = s.prepareImportedModpackAssets(r.Context(), &snapshot, publicID, claims.Subject); err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeCreationFailure(w, err)
 		return
 	}
 	// External mirroring reads settings and registers files through the pool.
@@ -326,13 +329,10 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 		writeModpackSiteIDError(w, err)
 		return
 	}
-	snapshot.IconURL, err = validateStoredProjectIconURL(r.Context(), tx, ossCfg, snapshot.IconURL, "", claims.Subject)
+	ossCfg := s.ossConfigFromSettingsWithQueryer(r.Context(), tx)
+	snapshot.IconURL, err = validateCreationIcon(r.Context(), tx, ossCfg, snapshot.IconURL, snapshot.SubmissionMethod, "modpack", publicID, claims.Subject)
 	if err != nil {
-		if errors.Is(err, errInvalidStoredProjectIcon) {
-			writeError(w, http.StatusBadRequest, "project icon must be an accessible, scanned raster image")
-		} else {
-			writeError(w, http.StatusServiceUnavailable, "project icon validation is unavailable")
-		}
+		writeCreationFailure(w, err)
 		return
 	}
 	claims, reviewStatus, allowed := currentProjectCreation(w, r, tx, "modpack")
@@ -417,7 +417,10 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 	item.CanEdit = canEditModpack(claims, item)
 	item.SubmissionRevisionID = created.RevisionPublicID
 	item.ChangeRequestID = created.ChangeRequestPublicID
-	if err = tx.Commit(r.Context()); err != nil {
+	if err = commitProject(r.Context(), r, tx, publicID, snapshot.SiteID, reviewStatus, item.SubmissionRevisionID, item.ChangeRequestID); err != nil {
+		if writeProjectReceiptError(w, err) {
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to commit modpack")
 		return
 	}
@@ -720,7 +723,7 @@ func (s *Server) prepareImportedModpackAssets(ctx context.Context, snapshot *cre
 		}
 		avatar, err := s.mirrorExternalCreatorAvatar(ctx, author.AvatarURL, kind, author.Name, actorID)
 		if err != nil {
-			log.Printf("store imported modpack author avatar: provider=%s author=%q: %v", snapshot.SubmissionMethod, author.Name, err)
+			log.Printf("store imported modpack author avatar: provider=%s error_type=%T", snapshot.SubmissionMethod, err)
 			author.AvatarURL = ""
 			continue
 		}
@@ -730,7 +733,7 @@ func (s *Server) prepareImportedModpackAssets(ctx context.Context, snapshot *cre
 	if snapshot.IconURL != "" {
 		iconURL, err := s.mirrorExternalProjectIcon(ctx, snapshot.IconURL, "modpack", publicID, actorID)
 		if err != nil {
-			return fmt.Errorf("failed to store imported modpack icon: %w", err)
+			return err
 		}
 		snapshot.IconURL = iconURL
 	}

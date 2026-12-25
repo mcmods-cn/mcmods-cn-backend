@@ -205,12 +205,14 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decisi
 	}
 
 	score, rules := initialSignals(profile, settings, input, trust)
+	invalidForm := false
 	if input.FormToken != "" {
 		age, valid, storageErr := s.consumeFormToken(ctx, input, sessionHash, ipHash)
 		if storageErr != nil {
-			return Decision{}, fmt.Errorf("form token storage: %w", storageErr)
+			return Decision{}, fmt.Errorf("%w: %w", ErrFormTokenUnavailable, storageErr)
 		}
 		if !valid {
+			invalidForm = true
 			score += 50
 			rules = append(rules, "invalid_form_token")
 		} else if age < s.cfg.FormMinimumAge {
@@ -224,7 +226,7 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decisi
 
 	challengePassed := false
 	challengeUnavailable := false
-	if input.ChallengeProof != "" {
+	if input.ChallengeProof != "" && !invalidForm {
 		var available bool
 		challengePassed, available, err = s.verifyChallenge(ctx, input, sessionHash, ipHash)
 		if err != nil {
@@ -266,10 +268,25 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decisi
 		}
 	}
 
+	// A presented token is single-use. Treat expired, replayed and mismatched
+	// credentials identically to avoid a token-validity oracle. Keep account,
+	// rate and severe risk decisions authoritative. Do not claim content or
+	// consume a human challenge for a request requiring new credentials.
+	if invalidForm {
+		rejected := resolveDecision(profile, settings, input, score, rules, false, false)
+		if rejected.Outcome != Deny && rejected.Outcome != TempBlock && rejected.Outcome != AccountReview {
+			return Decision{Outcome: Deny, Code: "FORM_TOKEN_INVALID", Message: "表单凭据失效，请刷新凭据后重试", RiskScore: score, Rules: rules}, nil
+		}
+		if rejected.Outcome == TempBlock || rejected.Outcome == AccountReview {
+			rejected.restrictionSource, err = randomToken(24)
+		}
+		return rejected, err
+	}
 	normalized := NormalizeContent(duplicateFingerprintContent(input))
 	fingerprint := deriveContent(input, normalized)
 	defer func() { result.fingerprint = fingerprint }()
-	if !challengePassed && normalized != "" && len([]rune(normalized)) >= 3 {
+	checkDuplicate := !challengePassed || input.ConditionalContent != nil && input.Action == "review.submit"
+	if !input.VerifiedReplay && checkDuplicate && normalized != "" && len([]rune(normalized)) >= 3 {
 		duplicateScore, duplicateRules, exactDuplicate, duplicateErr := s.duplicateRisk(ctx, input, normalized, ipHash, settings, fingerprint)
 		var rejection *querycache.RateLimitError
 		if errors.As(duplicateErr, &rejection) {
@@ -395,7 +412,9 @@ func rateLimitNamespace(input Evaluation) string {
 
 func policyFor(settings Settings, action, trust string, rateLimitPercent int) ActionPolicy {
 	policy, ok := settings.Policies[action]
-	if !ok {
+	if !ok && action == "favorite.summary" {
+		policy = DefaultSettings().Policies[action]
+	} else if !ok {
 		policy = settings.Policies["write.generic"]
 	}
 	factorNumerator, factorDenominator := 1, 1

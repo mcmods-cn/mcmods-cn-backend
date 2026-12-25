@@ -113,29 +113,43 @@ func verifyOSSLifecycle(ctx context.Context, cfg ossConfigPayload) error {
 	if err != nil {
 		return fmt.Errorf("verify OSS multipart lifecycle: %w", err)
 	}
-	if result.LifecycleConfiguration == nil || !hasBoundedOSSMultipartLifecycle(result.LifecycleConfiguration.Rules, cfg.Prefix) {
-		return errors.New("OSS bucket requires an enabled unfiltered AbortMultipartUpload lifecycle rule of at most 7 days")
+	if result.LifecycleConfiguration == nil {
+		return lifecycleViolation("missing")
 	}
-	return nil
+	return checkMultipartRules(result.LifecycleConfiguration.Rules, cfg.Prefix)
 }
 
 func hasBoundedOSSMultipartLifecycle(rules []aliyunoss.LifecycleRule, objectPrefix string) bool {
-	objectKeyPrefix := ossRoot(objectPrefix) + "/"
+	return checkMultipartRules(rules, objectPrefix) == nil
+}
+
+// Report the closest matching rule regardless of provider ordering.
+func checkMultipartRules(rules []aliyunoss.LifecycleRule, objectPrefix string) error {
+	prefix := ossRoot(objectPrefix) + "/"
+	best := 0
 	for _, rule := range rules {
-		if rule.Status == nil || !strings.EqualFold(*rule.Status, "Enabled") || rule.AbortMultipartUpload == nil ||
-			rule.AbortMultipartUpload.Days == nil || *rule.AbortMultipartUpload.Days < 1 || *rule.AbortMultipartUpload.Days > 7 ||
-			rule.Filter != nil || len(rule.Tags) != 0 {
+		if rule.AbortMultipartUpload == nil {
 			continue
 		}
-		prefix := ""
-		if rule.Prefix != nil {
-			prefix = *rule.Prefix
+		best = max(best, 1)
+		if rule.Status == nil || !strings.EqualFold(*rule.Status, "Enabled") {
+			continue
 		}
-		if strings.HasPrefix(objectKeyPrefix, prefix) {
-			return true
+		best = max(best, 2)
+		if rule.Prefix != nil && !strings.HasPrefix(prefix, *rule.Prefix) {
+			continue
+		}
+		best = max(best, 3)
+		if rule.Filter != nil || len(rule.Tags) != 0 {
+			continue
+		}
+		best = max(best, 4)
+		days := rule.AbortMultipartUpload.Days
+		if days != nil && *days >= 1 && *days <= 7 {
+			return nil
 		}
 	}
-	return false
+	return [...]lifecycleViolation{"missing", "disabled", "prefix", "filtered", "days"}[best]
 }
 
 func (worker *OSSMultipartCleanupWorker) run(ctx context.Context) {

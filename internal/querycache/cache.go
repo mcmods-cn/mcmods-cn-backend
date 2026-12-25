@@ -528,7 +528,7 @@ func (c *Cache) AcquireRealtimeLease(ctx context.Context, userID int64, sessionI
 			allowed, err := c.redis.Eval(ctx, realtimeLeaseClock+`
 for _,key in ipairs(KEYS) do redis.call('ZREMRANGEBYSCORE',key,'-inf',now) end
 for index,key in ipairs(KEYS) do
- if redis.call('ZCARD',key)>=tonumber(ARGV[2+index]) then return 0 end
+ if redis.call('ZCARD',key)>=tonumber(ARGV[2+index]) then return -index end
 end
 for _,key in ipairs(KEYS) do
  redis.call('ZADD',key,now+ttl,ARGV[2])
@@ -536,13 +536,20 @@ for _,key in ipairs(KEYS) do
 end
 return 1
 `, []string{allKey, userKey, sessionKey}, max(ttl.Milliseconds(), int64(1)), lease.id, totalLimit, userLimit, sessionLimit).Int()
-			if err == nil && allowed != 0 && allowed != 1 {
+			if err == nil && (allowed < -3 || allowed >= 0 && allowed != 1) {
 				err = errors.New("invalid Redis realtime admission result")
 			}
 			c.recordRedisResult(started, err)
+			// A canceled admission may have executed on Redis before the client lost
+			// the reply. Reclaim only this random ID, never another connection.
+			if err != nil && ctx.Err() != nil {
+				lease.shared = true
+				lease.Release(context.WithoutCancel(ctx))
+				return nil, unavailableRateLimit(ttl)
+			}
 			if err == nil {
 				if allowed != 1 {
-					return nil, RateLimitResult{RetryAfter: 30 * time.Second, Backend: "redis"}
+					return nil, RateLimitResult{RetryAfter: 30 * time.Second, Backend: "redis", Scope: [...]string{"", "global", "user", "session"}[-allowed]}
 				}
 				lease.shared = true
 				return lease, RateLimitResult{Allowed: true, Backend: "redis"}
@@ -553,11 +560,11 @@ return 1
 		c.metrics.rateLimitFailClosed.Add(1)
 		return nil, unavailableRateLimit(ttl)
 	}
-	local, allowed := c.acquireLocalRealtimeLease(lease, totalLimit, userLimit, sessionLimit)
-	return local, RateLimitResult{Allowed: allowed, RetryAfter: 30 * time.Second, Backend: "local"}
+	local, scope := c.acquireLocalRealtimeLease(lease, totalLimit, userLimit, sessionLimit)
+	return local, RateLimitResult{Allowed: local != nil, RetryAfter: 30 * time.Second, Backend: "local", Scope: scope}
 }
 
-func (c *Cache) acquireLocalRealtimeLease(lease *RealtimeLease, totalLimit, userLimit, sessionLimit int) (*RealtimeLease, bool) {
+func (c *Cache) acquireLocalRealtimeLease(lease *RealtimeLease, totalLimit, userLimit, sessionLimit int) (*RealtimeLease, string) {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -567,7 +574,7 @@ func (c *Cache) acquireLocalRealtimeLease(lease *RealtimeLease, totalLimit, user
 		}
 	}
 	if len(c.realtimeLeases) >= totalLimit {
-		return nil, false
+		return nil, "global"
 	}
 	userCount, sessionCount := 0, 0
 	for _, existing := range c.realtimeLeases {
@@ -578,11 +585,14 @@ func (c *Cache) acquireLocalRealtimeLease(lease *RealtimeLease, totalLimit, user
 			sessionCount++
 		}
 	}
-	if userCount >= userLimit || sessionCount >= sessionLimit {
-		return nil, false
+	if userCount >= userLimit {
+		return nil, "user"
+	}
+	if sessionCount >= sessionLimit {
+		return nil, "session"
 	}
 	c.realtimeLeases[lease.id] = localRealtimeLease{userID: lease.userID, sessionID: lease.sessionID, expiresAt: now.Add(lease.ttl)}
-	return lease, true
+	return lease, ""
 }
 
 func (lease *RealtimeLease) Refresh(ctx context.Context) bool {

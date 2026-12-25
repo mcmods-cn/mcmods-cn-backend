@@ -27,15 +27,15 @@ const (
 
 type antiAbuseResponseRecorder struct {
 	http.ResponseWriter
-	status                int
-	onPreconditionFailure func()
+	status    int
+	onFailure func(int)
 }
 
 func (r *antiAbuseResponseRecorder) WriteHeader(status int) {
 	if r.status == 0 {
 		r.status = status
-		if r.onPreconditionFailure != nil && (status == http.StatusConflict || status == http.StatusPreconditionRequired) {
-			r.onPreconditionFailure()
+		if r.onFailure != nil && status >= 400 {
+			r.onFailure(status)
 		}
 	}
 	r.ResponseWriter.WriteHeader(status)
@@ -53,6 +53,15 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 	if claims.Subject > 0 && claimsExplicitlyAllow(claims, "account.banned") && !bannedMutationAllowed(r) {
 		writeAPIError(w, http.StatusForbidden, "account_banned", "当前账户处于封禁状态，只能执行登录、退出和必要的账户安全操作", 0, nil)
 		return
+	}
+	r, ok := s.prepareProjectAttempt(w, r)
+	if !ok {
+		return
+	}
+	project := projectAttemptFor(r)
+	replay := project != nil && project.replay != nil
+	if replay {
+		next = s.replayProject
 	}
 	if s.antiAbuse == nil || !s.antiAbuse.Enabled() {
 		next.ServeHTTP(w, r)
@@ -111,13 +120,18 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 		ChallengeProof: r.Header.Get("X-Anti-Abuse-Challenge"), IdempotencyKey: submissionKey, Administrator: claimsAllow(claims, "admin.*"),
 		CrawlerClass: crawlerClassFromRequest(r), Now: time.Now(),
 	}
-	// This route emits 409/428 before its revision can commit. Permit an
-	// immediate retry of the same draft after the editor compares revisions.
-	if r.Pattern == updateCreatorRoute {
+	// Only these handlers can prove that the attempted mutation did not
+	// commit. All rate budgets and previously recorded successes remain intact.
+	if r.Pattern == updateCreatorRoute || project != nil && !replay {
 		input.ConditionalContent = &antiabuse.ContentReservation{}
 	}
+	input.VerifiedReplay = replay
 	decision, err := s.antiAbuse.Evaluate(r.Context(), input)
 	if err != nil {
+		if errors.Is(err, antiabuse.ErrFormTokenUnavailable) {
+			writeFormTokenUnavailable(w)
+			return
+		}
 		var rejection *querycache.RateLimitError
 		if errors.As(err, &rejection) {
 			writeRateLimitError(w, rejection.Result, "rate_limited", "请求过于频繁，请稍后重试")
@@ -131,8 +145,24 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 			"安全状态暂时无法读取，请稍后重试", 1, nil)
 		return
 	}
+	release := func(reservation *antiabuse.ContentReservation) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+		defer cancel()
+		if err := reservation.Release(ctx); err != nil {
+			s.writeAppLog(ctx, "system", "warn", "anti_abuse_claim_release_failed", action, claims.Subject, r,
+				0, 0, map[string]any{"errorType": fmt.Sprintf("%T", err)})
+		}
+	}
 	if antiAbuseDecisionBlocks(decision.Outcome) {
+		// A challenge response never reaches a writer. The solved request must
+		// reacquire its own lease, including on a retry with a new form token.
+		if project != nil && decision.Outcome == antiabuse.Challenge && input.ConditionalContent != nil {
+			release(input.ConditionalContent)
+		}
 		status := http.StatusForbidden
+		if project != nil && decision.Code == "duplicate_content" {
+			status = http.StatusConflict
+		}
 		if decision.Outcome == antiabuse.Delay {
 			status = http.StatusTooManyRequests
 		}
@@ -147,6 +177,10 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 				"安全状态暂时无法保存，请稍后重试", 1, nil)
 			return
 		}
+		if decision.Code == "FORM_TOKEN_INVALID" {
+			writeAPIError(w, http.StatusConflict, decision.Code, decision.Message, 0, map[string]any{"refreshFormToken": true, "accepted": false})
+			return
+		}
 		writeAPIError(w, status, decision.Code, decision.Message, retry, map[string]any{"challenge": decision.Challenge})
 		return
 	}
@@ -155,20 +189,26 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 	}
 	recorder := &antiAbuseResponseRecorder{ResponseWriter: w}
 	if reservation := input.ConditionalContent; reservation != nil {
-		recorder.onPreconditionFailure = func() {
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
-			defer cancel()
-			if err := reservation.Release(ctx); err != nil {
-				s.writeAppLog(ctx, "system", "warn", "anti_abuse_claim_release_failed", action, claims.Subject, r,
-					0, 0, map[string]any{"errorType": fmt.Sprintf("%T", err)})
+		recorder.onFailure = func(status int) {
+			if project != nil {
+				if project.committing || r.Context().Err() != nil {
+					return
+				}
+			} else if status != http.StatusConflict && status != http.StatusPreconditionRequired {
+				return
 			}
+			release(reservation)
 		}
 		input.ConditionalContent = nil
 	}
 	next.ServeHTTP(recorder, r)
-	if recorder.status >= 200 && recorder.status < 400 {
+	if !replay && recorder.status >= 200 && recorder.status < 400 {
 		s.antiAbuse.EnqueueSuccess(input, decision)
 	}
+}
+
+func writeFormTokenUnavailable(w http.ResponseWriter) {
+	writeAPIError(w, 503, "FORM_TOKEN_UNAVAILABLE", "暂时无法验证表单凭据，请稍后重试", 1, map[string]any{"refreshFormToken": true, "accepted": false})
 }
 
 func bannedMutationAllowed(r *http.Request) bool {
@@ -231,6 +271,9 @@ var mutationSegments = map[string]string{
 func antiAbusePolicy(r *http.Request, comment *commentSubmission) mutationPolicy {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 		return mutationPolicy{}
+	}
+	if r.Method == http.MethodPost && (r.Pattern == "POST /api/v1/users/me/favorites/summary" || r.Pattern == "" && r.URL.Path == "/api/v1/users/me/favorites/summary") {
+		return mutationPolicy{action: "favorite.summary"}
 	}
 	if policy, ok := versionPolicies[r.Pattern]; ok {
 		return policy
@@ -301,7 +344,7 @@ func antiAbusePermissionAction(action string) string {
 }
 
 func readAntiAbuseContent(r *http.Request) ([]byte, string, error) {
-	if r.Body == nil || !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") {
+	if r.Body == nil || projectAttemptFor(r) == nil && !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") {
 		return nil, "", nil
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONRequestBodyBytes+1))

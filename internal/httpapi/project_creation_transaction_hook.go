@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
@@ -49,6 +50,17 @@ type projectActorFailure struct{ error }
 type projectParentFailure struct{ error }
 
 func writeCreationFailure(w http.ResponseWriter, err error) {
+	if writeProjectIconFailure(w, err) || writeProjectReceiptError(w, err) {
+		return
+	}
+	if errors.Is(err, errAutomationPermissionDenied) {
+		writeCreateDenied(w)
+		return
+	}
+	if errors.Is(err, errModSiteIDTaken) {
+		writeAPIError(w, 409, "MOD_SITE_ID_CONFLICT", "模组站内 ID 已被占用", 0, map[string]any{"field": "siteId"})
+		return
+	}
 	if writeCreatorChoice(w, err) {
 		return
 	}
@@ -56,6 +68,14 @@ func writeCreationFailure(w http.ResponseWriter, err error) {
 	case *projectCreationError:
 		writeError(w, e.status, e.message)
 	case projectActorFailure:
+		if errors.Is(e.error, errWriteAccountBanned) {
+			writeAPIError(w, 403, "account_banned", "account is banned", 0, nil)
+			return
+		}
+		if errors.Is(e.error, errWritePermissionDenied) {
+			writeCreateDenied(w)
+			return
+		}
 		writeCurrentWriteActorFailure(w, e.error)
 	case projectParentFailure:
 		writeSimpleProjectParentValidationError(w, e.error)
@@ -87,16 +107,14 @@ func (cmd projectCreationCommand) authorize(ctx context.Context, tx pgx.Tx, proj
 		}
 	}
 	config := loadReviewConfig(ctx, tx)
-	var allowed, review bool
+	allowed := claimsAllow(actor, projectCreatePermission(projectType))
+	var review bool
 	switch projectType {
 	case "mod":
-		allowed = claimsAllow(actor, "project.create")
 		review = config.ModCreate && !projectMutationBypassesReview(actor)
 	case "modpack":
-		allowed = claimsAllow(actor, "modpack.create")
 		review = config.ModpackCreate && !claimsAllow(actor, "content.no-review") && !claimsAllow(actor, "admin.*")
 	default:
-		allowed = claimsAllow(actor, "project.create."+projectType) || claimsAllow(actor, "admin.*")
 		review = simpleProjectReviewRequired(config, projectType, "create") && !projectMutationBypassesReview(actor)
 	}
 	if !allowed {

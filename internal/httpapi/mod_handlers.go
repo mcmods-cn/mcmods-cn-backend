@@ -206,6 +206,10 @@ func modIdentifierWriteError(err error) error {
 func writeModCreationError(w http.ResponseWriter, err error) {
 	var association *modAssociationError
 	if errors.As(err, &association) {
+		if association.status == http.StatusConflict && isUniqueViolation(association.error) {
+			writeAPIError(w, 409, "MOD_ID_CONFLICT", association.message, 0, map[string]any{"field": "modIds"})
+			return
+		}
 		writeError(w, association.status, association.message)
 		return
 	}
@@ -237,7 +241,6 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 		return projectFailure(http.StatusBadRequest, err.Error(), err)
 	}
 
-	ossCfg := s.ossConfigFromSettings(ctx)
 	var err error
 	if req.SiteID == "" {
 		req.SiteID, err = availableModSiteID(ctx, s.db, req.PrimaryName)
@@ -245,7 +248,7 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 		err = ensureModSiteIDAvailable(ctx, s.db, req.SiteID, 0)
 	}
 	if errors.Is(err, errModSiteIDTaken) {
-		return projectFailure(http.StatusConflict, "模组站内 ID 已被占用", err)
+		return projectFailure(http.StatusConflict, "模组站内 ID 已被占用", errModSiteIDTaken)
 	}
 	if err != nil {
 		return projectFailure(http.StatusInternalServerError, "生成模组站内 ID 失败", err)
@@ -280,7 +283,7 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 	if req.IconURL != "" && req.SubmissionMethod != "manual" {
 		mirroredIconURL, mirrorErr := s.mirrorExternalProjectIcon(ctx, req.IconURL, "mod", uniqueID, claims.Subject)
 		if mirrorErr != nil {
-			return projectFailure(http.StatusBadGateway, "failed to store imported mod icon", mirrorErr)
+			return projectCreationTransactionResult{}, mirrorErr
 		}
 		req.IconURL = mirroredIconURL
 	}
@@ -292,12 +295,10 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 		return projectFailure(http.StatusInternalServerError, "创建模组失败", err)
 	}
 	defer tx.Rollback(ctx)
-	req.IconURL, err = validateStoredProjectIconURL(ctx, tx, ossCfg, req.IconURL, "", claims.Subject)
-	if errors.Is(err, errInvalidStoredProjectIcon) {
-		return projectFailure(http.StatusBadRequest, errInvalidStoredProjectIcon.Error(), err)
-	}
+	ossCfg := s.ossConfigFromSettingsWithQueryer(ctx, tx)
+	req.IconURL, err = validateCreationIcon(ctx, tx, ossCfg, req.IconURL, req.SubmissionMethod, "mod", uniqueID, claims.Subject)
 	if err != nil {
-		return projectFailure(http.StatusServiceUnavailable, "failed to validate project icon", err)
+		return projectCreationTransactionResult{}, err
 	}
 	claims, reviewStatus, err := cmd.authorize(ctx, tx, "mod")
 	if err != nil {
@@ -318,7 +319,7 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 	).Scan(&modID)
 	if err != nil {
 		if isUniqueViolation(err) {
-			return projectFailure(http.StatusConflict, "模组站内 ID 已被占用", err)
+			return projectFailure(http.StatusConflict, "模组站内 ID 已被占用", errModSiteIDTaken)
 		}
 		return projectFailure(http.StatusInternalServerError, "保存模组资料失败", err)
 	}
@@ -392,7 +393,7 @@ func (s *Server) executeModCreation(ctx context.Context, cmd projectCreationComm
 	}
 	mod.SubmissionRevisionID = createdRevision.RevisionPublicID
 	mod.ChangeRequestID = createdRevision.ChangeRequestPublicID
-	if err = tx.Commit(ctx); err != nil {
+	if err = commitProject(ctx, r, tx, mod.UniqueID, req.SiteID, reviewStatus, mod.SubmissionRevisionID, mod.ChangeRequestID); err != nil {
 		return projectFailure(http.StatusInternalServerError, "提交模组资料失败", err)
 	}
 	result.Response = mod

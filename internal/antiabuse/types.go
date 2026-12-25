@@ -64,6 +64,7 @@ func DefaultSettings() Settings {
 			"review.submit":    {BurstLimit: 3, BurstSeconds: 60, HourLimit: 20, DayLimit: 60, ObjectLimit: 3, ObjectMinutes: 60, PendingLimit: 20},
 			"community.submit": {BurstLimit: 3, BurstSeconds: 60, HourLimit: 15, DayLimit: 40, ObjectLimit: 3, ObjectMinutes: 60, PendingLimit: 15},
 			"reaction.write":   {BurstLimit: 20, BurstSeconds: 30, HourLimit: 500, DayLimit: 2000, ObjectLimit: 8, ObjectMinutes: 10},
+			"favorite.summary": {BurstLimit: 60, BurstSeconds: 30, HourLimit: 1200, DayLimit: 5000, ObjectLimit: 120, ObjectMinutes: 1},
 			"favorite.write":   {BurstLimit: 15, BurstSeconds: 30, HourLimit: 300, DayLimit: 1000, ObjectLimit: 6, ObjectMinutes: 10},
 			"follow.write":     {BurstLimit: 8, BurstSeconds: 60, HourLimit: 100, DayLimit: 300, ObjectLimit: 3, ObjectMinutes: 60},
 			"write.generic":    {BurstLimit: 12, BurstSeconds: 60, HourLimit: 240, DayLimit: 1000, ObjectLimit: 20, ObjectMinutes: 10},
@@ -115,6 +116,8 @@ type Evaluation struct {
 	CrawlerClass     CrawlerClass
 	Now              time.Time
 
+	// VerifiedReplay can only return a previously committed acknowledgement.
+	VerifiedReplay     bool
 	ConditionalContent *ContentReservation
 }
 

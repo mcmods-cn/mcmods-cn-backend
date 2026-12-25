@@ -29,19 +29,24 @@ type mirroredExternalImage struct {
 }
 
 func (s *Server) mirrorExternalProjectIcon(ctx context.Context, sourceURL, projectType, projectUniqueID string, uploaderID int64) (string, error) {
+	result, err := s.mirrorExternalImage(ctx, sourceURL, uploaderID, projectIconOptions(projectType, projectUniqueID, uploaderID))
+	return result.URL, err
+}
+
+func projectIconOptions(projectType, projectUniqueID string, uploaderID int64) externalImageMirrorOptions {
 	// New project IDs change on retries. Scope imports to their purpose and
 	// uploader, with the content digest in the immutable object key.
 	if projectType == "mod" || projectType == "modpack" {
 		projectUniqueID = fmt.Sprintf("import-%d", uploaderID)
 	}
 	projectUniqueID = normalizeProjectObjectSegment(projectUniqueID)
-	result, err := s.mirrorExternalImage(ctx, sourceURL, uploaderID, externalImageMirrorOptions{
-		category:  ossProjectCategory(projectType, projectUniqueID, "icons", "project", "original"),
-		source:    normalizeObjectSegment(projectType) + "_metadata_import",
-		baseName:  "icon",
-		userAgent: "mcmods.cn project metadata importer",
-	})
-	return result.URL, err
+	return externalImageMirrorOptions{
+		projectType: projectType,
+		category:    ossProjectCategory(projectType, projectUniqueID, "icons", "project", "original"),
+		source:      normalizeObjectSegment(projectType) + "_metadata_import",
+		baseName:    "icon",
+		userAgent:   "mcmods.cn project metadata importer",
+	}
 }
 
 func (s *Server) mirrorExternalCreatorAvatar(ctx context.Context, sourceURL, kind, name string, uploaderID int64) (mirroredExternalImage, error) {
@@ -55,10 +60,11 @@ func (s *Server) mirrorExternalCreatorAvatar(ctx context.Context, sourceURL, kin
 }
 
 type externalImageMirrorOptions struct {
-	category  string
-	source    string
-	baseName  string
-	userAgent string
+	projectType string
+	category    string
+	source      string
+	baseName    string
+	userAgent   string
 }
 
 func (s *Server) mirrorExternalImage(ctx context.Context, sourceURL string, uploaderID int64, options externalImageMirrorOptions) (mirroredExternalImage, error) {
@@ -69,55 +75,79 @@ func (s *Server) mirrorExternalImage(ctx context.Context, sourceURL string, uplo
 	if uploaderID <= 0 {
 		return mirroredExternalImage{}, errUnsupportedExternalModIcon
 	}
-	ossClient, ossCfg, err := s.ossClient(ctx)
-	if err != nil {
-		return mirroredExternalImage{}, err
+	parsed, err := url.Parse(sourceURL)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Hostname() == "" {
+		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_INVALID", "url", errUnsupportedExternalModIcon)
 	}
-	if objectKey, ok := ossObjectKeyUnderEndpoint(sourceURL, ossCfg.PublicEndpoint); ok {
+	ossClient, ossCfg, err := s.ossClient(ctx)
+	objectKey, internal := storedOSSObjectKey(ossCfg, sourceURL)
+	if err != nil && !storageDisabled(ossCfg, err) {
+		return mirroredExternalImage{}, iconStorageFailure(ossCfg, err)
+	}
+	if !internal && !allowedIconURL(parsed) {
+		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_INVALID", "url", errUnsupportedExternalModIcon)
+	}
+	if err != nil {
+		return mirroredExternalImage{}, iconStorageFailure(ossCfg, err)
+	}
+	if internal {
+		if options.projectType != "" {
+			upload, err := importedIconFile(ctx, s.db, ossCfg, objectKey, uploaderID, options, false)
+			if err != nil {
+				return mirroredExternalImage{}, iconBindingFailure(err)
+			}
+			if upload {
+				return mirroredExternalImage{URL: ossStoredObjectURL(ossCfg, objectKey)}, nil
+			}
+		}
 		record, err := loadExternalImageRecord(ctx, s.db, ossCfg.Bucket, objectKey, options, uploaderID, false)
 		if err != nil {
-			return mirroredExternalImage{}, err
+			return mirroredExternalImage{}, iconBindingFailure(err)
 		}
 		if err = s.verifyActiveImage(ctx, &record, ossClient, ossCfg, objectKey); err != nil {
-			return mirroredExternalImage{}, err
+			return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_STORAGE_UNAVAILABLE", "verify", err)
 		}
 		return record.result, nil
-	}
-	parsed, err := url.Parse(sourceURL)
-	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Port() != "" || !isAllowedExternalModIconHost(parsed.Hostname()) {
-		return mirroredExternalImage{}, errUnsupportedExternalModIcon
 	}
 	client := &http.Client{
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
-			if len(via) >= 5 || request.URL.Scheme != "https" || request.URL.User != nil || request.URL.Port() != "" || !isAllowedExternalModIconHost(request.URL.Hostname()) {
-				return errors.New("external mod icon redirect is not allowed")
+			if len(via) >= 5 || !allowedIconURL(request.URL) {
+				return errUnsupportedExternalModIcon
 			}
 			return nil
 		},
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
 	if err != nil {
-		return mirroredExternalImage{}, err
+		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_INVALID", "url", err)
 	}
 	request.Header.Set("Accept", "image/webp,image/png,image/jpeg,image/gif")
 	request.Header.Set("User-Agent", options.userAgent)
 	response, err := doProviderRequest(client, request)
 	if err != nil {
-		return mirroredExternalImage{}, fmt.Errorf("download external image: %w", err)
+		if errors.Is(err, errUnsupportedExternalModIcon) {
+			return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_INVALID", "redirect", err)
+		}
+		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_FETCH_FAILED", "request", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return mirroredExternalImage{}, fmt.Errorf("download external image: HTTP %d", response.StatusCode)
+		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_FETCH_FAILED", "response", fmt.Errorf("HTTP %d", response.StatusCode))
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxExternalModIconBytes+1))
 	if err != nil {
-		return mirroredExternalImage{}, err
+		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_FETCH_FAILED", "read", err)
 	}
 	if len(data) == 0 || int64(len(data)) > maxExternalModIconBytes {
-		return mirroredExternalImage{}, errors.New("external image is empty or too large")
+		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_INVALID", "size", errors.New("external image is empty or too large"))
 	}
-	return s.storeExternalImage(ctx, ossClient, ossCfg, parsed, options, uploaderID, data)
+	image, err := s.storeExternalImage(ctx, ossClient, ossCfg, parsed, options, uploaderID, data)
+	var failure *projectIconError
+	if err != nil && !errors.As(err, &failure) {
+		err = iconFailure("PROJECT_IMAGE_STORAGE_UNAVAILABLE", "store", err)
+	}
+	return image, err
 }
 
 // Record ownership before a conditional upload. A failed transfer leaves a private
@@ -125,7 +155,7 @@ func (s *Server) mirrorExternalImage(ctx context.Context, sourceURL string, uplo
 func (s *Server) storeExternalImage(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, sourceURL *url.URL, options externalImageMirrorOptions, uploaderID int64, data []byte) (mirroredExternalImage, error) {
 	contentType, extension, err := externalModIconFormat(data)
 	if err != nil {
-		return mirroredExternalImage{}, err
+		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_INVALID", "decode", err)
 	}
 	digest := sha256Hex(data)
 	objectKey := externalImageObjectKey(cfg.Prefix, options, uploaderID, digest, extension)
@@ -368,7 +398,7 @@ func (record *reusableExternalImageRecord) verify(ctx context.Context, client *a
 func ossObjectKeyUnderEndpoint(rawURL, endpoint string) (string, bool) {
 	parsedURL, urlErr := url.Parse(strings.TrimSpace(rawURL))
 	parsedEndpoint, endpointErr := url.Parse(strings.TrimSpace(endpoint))
-	if urlErr != nil || endpointErr != nil || parsedURL.Scheme != "https" || parsedEndpoint.Scheme != "https" ||
+	if urlErr != nil || endpointErr != nil || parsedURL.User != nil || parsedURL.Scheme != "https" || parsedEndpoint.Scheme != "https" ||
 		!strings.EqualFold(parsedURL.Host, parsedEndpoint.Host) {
 		return "", false
 	}
@@ -419,7 +449,8 @@ func adoptExternalImages(ctx context.Context, tx pgx.Tx, cfg ossConfigPayload, i
 	_, err := tx.Exec(ctx, `delete from oss_object_deletion_outbox o using oss_files f
  where o.oss_file_id=f.id and o.reason=$1 and o.status='pending' and o.attempts=0
  and f.status='active' and f.uploader_id=$2 and f.bucket=$3 and (
- (f.object_key=$4 and $4<>'' and (exists(select from mods where icon_url=$5) or exists(select from modpacks where icon_url=$5)))
+ (f.object_key=$4 and $4<>'' and (exists(select from mods where icon_url=$5) or exists(select from modpacks where icon_url=$5)
+ or exists(select from simple_projects where icon_url=$5)))
  or (f.id=any($6) and exists(select from creators where avatar_file_id=f.id)))`, externalAdoptionExpiry, uploader, cfg.Bucket, key, icon, ids)
 	return err
 }

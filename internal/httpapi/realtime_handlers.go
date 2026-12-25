@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"mcmods-cn-backend/internal/querycache"
 	"mcmods-cn-backend/internal/queue"
 	"mcmods-cn-backend/internal/security"
 )
@@ -175,30 +176,62 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	if claims.SessionID != "" {
 		sessionID = hex.EncodeToString(security.SessionFingerprint(claims.SessionID))
 	}
-	lease, limit := s.cache.AcquireRealtimeLease(r.Context(), claims.Subject, sessionID,
-		maxRealtimeConnections, maxRealtimeConnectionsPerUser, maxRealtimeConnectionsPerSession, realtimeLeaseTTL)
+	coordinator := s.realtimeLeaseCoordinator()
+	acquire := func() (*querycache.RealtimeLease, querycache.RateLimitResult) {
+		return s.cache.AcquireRealtimeLease(stream, claims.Subject, sessionID, maxRealtimeConnections, maxRealtimeConnectionsPerUser, maxRealtimeConnectionsPerSession, realtimeLeaseTTL)
+	}
+	lease, limit := acquire()
+	retried := false
+	if !limit.Allowed && !limit.Unavailable {
+		realtimeCacheLimits.count(limit.Scope)
+		if limit.Scope != "global" && waitForRealtimeRelease(stream) {
+			retried = true
+			lease, limit = acquire()
+			if !limit.Allowed && !limit.Unavailable {
+				realtimeCacheLimits.count(limit.Scope)
+			}
+		}
+	}
 	if !limit.Allowed {
+		if stream.Err() != nil {
+			return
+		}
 		s.realtime.rejected.Add(1)
 		writeRateLimitError(w, limit, "REALTIME_CONNECTION_LIMIT", "realtime connection limit reached")
 		return
 	}
+	admitted := false
 	defer func() {
+		started := time.Now()
+		if admitted {
+			coordinator.Release(lease.ID())
+		}
 		release, stopRelease := context.WithTimeout(context.WithoutCancel(stream), time.Second)
 		defer stopRelease()
 		lease.Release(release)
+		realtimeReleaseMicros.Add(uint64(time.Since(started).Microseconds()))
+		realtimeReleases.Add(1)
 	}()
-	coordinator := s.realtimeLeaseCoordinator()
-	admitted, err := coordinator.Acquire(r.Context(), lease.ID(), claims.Subject, sessionID)
+	admitted, err := coordinator.Acquire(stream, lease.ID(), claims.Subject, sessionID)
+	if err == nil && !admitted && !retried && waitForRealtimeRelease(stream) {
+		retried = true
+		admitted, err = coordinator.Acquire(stream, lease.ID(), claims.Subject, sessionID)
+	}
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "", "realtime admission unavailable", 5, nil)
 		return
 	}
 	if !admitted {
+		if stream.Err() != nil {
+			return
+		}
 		s.realtime.rejected.Add(1)
 		writeAPIError(w, http.StatusTooManyRequests, "REALTIME_CONNECTION_LIMIT", "realtime connection limit reached", 30, nil)
 		return
 	}
-	defer coordinator.Release(lease.ID())
+	if retried {
+		realtimeRecovered.Add(1)
+	}
 	if s.Draining() {
 		writeAPIError(w, http.StatusServiceUnavailable, "", "realtime service is draining", 5, nil)
 		return

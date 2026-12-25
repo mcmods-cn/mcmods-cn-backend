@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"mcmods-cn-backend/internal/querycache"
@@ -34,6 +35,8 @@ type presenceRequest struct {
 	VisitorID string `json:"visitorId"`
 }
 
+var presenceAccepted, presenceRejected atomic.Uint64
+
 func (s *Server) touchSitePresence(w http.ResponseWriter, r *http.Request) {
 	location := s.requestClientLocation(r)
 	claims := currentClaims(r)
@@ -43,9 +46,13 @@ func (s *Server) touchSitePresence(w http.ResponseWriter, r *http.Request) {
 	limit := s.cache.ConsumeRateLimitPolicyWithKeys(r.Context(), source.WithPrefix("presence:"),
 		presenceSharedRequestsPerWindow, presenceLocalRequestsPerWindow, presenceRateWindow)
 	if !limit.Allowed {
+		if !limit.Unavailable {
+			presenceRejected.Add(1)
+		}
 		writeRateLimitError(w, limit, "PRESENCE_RATE_LIMIT", "presence heartbeat rate exceeded")
 		return
 	}
+	presenceAccepted.Add(1)
 	var request presenceRequest
 	if err := decodeJSON(r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, "presence heartbeat request is invalid")

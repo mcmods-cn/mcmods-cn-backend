@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -48,9 +49,64 @@ func (store *postgresRealtimeLeaseCoordinator) Acquire(ctx context.Context, id s
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	var allowed bool
-	err := store.db.QueryRow(ctx, `select acquire_realtime_lease($1,$2,$3,$4,$5,$6,$7)`, id, userID, session, realtimeLeaseTTL.Milliseconds(), maxRealtimeConnections, maxRealtimeConnectionsPerUser, maxRealtimeConnectionsPerSession).Scan(&allowed)
-	return allowed, err
+	// The function is still the only authority. Classify a rejection from
+	// the same statement's snapshot for diagnostics only.
+	var scope string
+	err := store.db.QueryRow(ctx, `select case
+ when acquire_realtime_lease($1,$2,$3,$4,$5,$6,$7) then ''
+ when (select count(*) from realtime_connection_leases where user_id=$2 and expires_at>clock_timestamp())>=$6 then 'user'
+ when (select count(*) from realtime_connection_leases where session_hash=$3 and expires_at>clock_timestamp())>=$7 then 'session'
+ else 'global' end`, id, userID, session, realtimeLeaseTTL.Milliseconds(), maxRealtimeConnections, maxRealtimeConnectionsPerUser, maxRealtimeConnectionsPerSession).Scan(&scope)
+	if err != nil {
+		// Cancellation can race a successful autocommit. This lease ID belongs
+		// only to this attempt and has not been published as a stream.
+		if ctx.Err() != nil {
+			store.Release(id)
+		}
+		return false, err
+	}
+	if scope != "" {
+		realtimeDatabaseLimits.count(scope)
+	}
+	return scope == "", nil
+}
+
+type realtimeLimitCounts struct{ global, user, session atomic.Uint64 }
+
+func (limits *realtimeLimitCounts) count(scope string) {
+	switch scope {
+	case "global":
+		limits.global.Add(1)
+	case "user":
+		limits.user.Add(1)
+	case "session":
+		limits.session.Add(1)
+	}
+}
+
+var realtimeCacheLimits, realtimeDatabaseLimits realtimeLimitCounts
+var realtimeReleaseMicros, realtimeReleases, realtimeRecovered atomic.Uint64
+
+// Navigation can start a replacement before the old socket's FIN and the
+// two lease deletes arrive. Bound waiters independently of active admissions.
+// No locks, DB connections or stream subscribers are held during the wait.
+var realtimeReconnects = make(chan struct{}, 16)
+
+func waitForRealtimeRelease(ctx context.Context) bool {
+	select {
+	case realtimeReconnects <- struct{}{}:
+		defer func() { <-realtimeReconnects }()
+	default:
+		return false
+	}
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
 }
 
 var realtimeAdmissions = make(chan struct{}, 16)

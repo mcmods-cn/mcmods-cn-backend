@@ -109,143 +109,6 @@ type ossCompleteUploadRequest struct {
 	MultipartAction   string `json:"multipartAction"`
 }
 
-func (s *Server) getOSSConfig(w http.ResponseWriter, r *http.Request) {
-	payload, err := readOSSConfig(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
-	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, OSSFailureState(err), "读取 OSS 配置失败", 0, nil)
-		return
-	}
-	view := redactOSSConfig(payload)
-	view["bucketAccess"] = inspectBucketAccess(r.Context(), payload, s.cfg.Env)
-	if s.cfg.OSSGate != nil {
-		view["health"] = s.cfg.OSSGate.Health()
-	}
-	writeJSON(w, http.StatusOK, view)
-}
-
-func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
-	var payload ossConfigPayload
-	if err := decodeJSON(r, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式不正确")
-		return
-	}
-	ctx := r.Context()
-	before, err := readOSSConfig(ctx, s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
-	if err != nil {
-		writeError(w, 503, "读取 OSS 配置失败，原配置未更改")
-		return
-	}
-	// Compare the browser's snapshot before provider checks. The locked
-	// comparison below closes the gap between those checks and persistence.
-	if payload.EditRevision != ossEditRevision(before) {
-		writeAPIError(w, 409, "OSS_CONFIG_CHANGED", "OSS 配置已变化，请刷新后重试", 0, nil)
-		return
-	}
-	payload.EditRevision = ""
-	if err = prepareOSSSettings(&payload, before, s.cfg.Env); err != nil {
-		writeError(w, 400, err.Error())
-		return
-	}
-	if payload.Enabled {
-		// Resolve the exact root against a snapshot. Roll back the tentative
-		// reservation before any provider call and repeat under the writer lock.
-		probe, e := s.db.Begin(ctx)
-		if e == nil {
-			e = reserveLocationPrefix(ctx, probe, before, &payload)
-			_ = probe.Rollback(ctx)
-		}
-		if e != nil {
-			writeAPIError(w, 503, "oss_namespace_unavailable", "无法确认存储位置的独立路径，原配置未更改", 0, nil)
-			return
-		}
-		if e = checkOSSLifecycleOnce(ctx, payload); e != nil {
-			writeAPIError(w, 503, "lifecycle_policy_error", "OSS lifecycle policy validation failed", 0, nil)
-			return
-		}
-	}
-	checkedPrefix := payload.Prefix
-	raw, err := s.sealSystemSetting(payload)
-	if err != nil {
-		writeError(w, 400, "OSS 配置格式不正确")
-		return
-	}
-	gate := s.cfg.OSSGate
-	if gate != nil {
-		gate.Check.Lock()
-		defer gate.Check.Unlock()
-	}
-	tx, err := s.db.Begin(r.Context())
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "读取 OSS 配置失败，原配置未更改")
-		return
-	}
-	defer tx.Rollback(r.Context())
-	// Serialize masked saves, including the initially absent setting, so an
-	// omitted secret cannot restore a credential replaced by another admin.
-	if _, err = tx.Exec(r.Context(), `select pg_advisory_xact_lock(hashtextextended('system-settings:oss.aliyun',0))`); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "读取 OSS 配置失败，原配置未更改")
-		return
-	}
-	current, err := readOSSConfig(r.Context(), tx, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "读取 OSS 配置失败，原配置未更改")
-		return
-	}
-	if payload.Bucket != "" && payload.Endpoint != "" {
-		if err = reserveLocationPrefix(r.Context(), tx, current, &payload); err != nil {
-			writeAPIError(w, 503, "oss_namespace_unavailable", "无法确认存储位置的独立路径，原配置未更改", 0, nil)
-			return
-		}
-	}
-	if before.revision != current.revision || payload.Prefix != checkedPrefix {
-		writeAPIError(w, 409, "OSS_CONFIG_CHANGED", "OSS 配置或根目录已变化，请刷新后重试", 0, nil)
-		return
-	}
-	var persisted []byte
-	err = tx.QueryRow(
-		r.Context(),
-		`insert into system_settings (key, value, updated_by, updated_at)
-		 values ('oss.aliyun', $1::jsonb, $2, now())
-		 on conflict (key) do update
-		 set value = excluded.value, updated_by = excluded.updated_by, updated_at = now() returning value`,
-		raw,
-		currentClaims(r).Subject,
-	).Scan(&persisted)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "保存 OSS 配置失败")
-		return
-	}
-	if err = enqueueRequestActivityTx(r, tx); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist OSS configuration activity")
-		return
-	}
-	if gate != nil {
-		gate.Switch.Lock()
-	}
-	if err = tx.Commit(r.Context()); err != nil {
-		if gate != nil {
-			gate.Switch.Unlock()
-		}
-		writeError(w, http.StatusInternalServerError, "保存 OSS 配置失败")
-		return
-	}
-	state := "disabled"
-	if payload.Enabled {
-		state = "ready"
-	}
-	payload.revision = sha256.Sum256(persisted)
-	gate.Publish(state, payload.revision)
-	if gate != nil {
-		gate.Switch.Unlock()
-	}
-	s.writeAppLog(r.Context(), "admin_operation", "info", "update_oss_config", payload.Bucket, currentClaims(r).Subject, r, http.StatusOK, 0, map[string]any{"enabled": payload.Enabled})
-	view := redactOSSConfig(payload)
-	if s.cfg.OSSGate != nil {
-		view["health"] = s.cfg.OSSGate.Health()
-	}
-	writeJSON(w, http.StatusOK, view)
-}
-
 func (s *Server) createOSSDirectUpload(w http.ResponseWriter, r *http.Request) {
 	s.createOSSDirectUploadWithScope(w, r, "")
 }
@@ -257,7 +120,7 @@ func (s *Server) createUserOSSDirectUpload(w http.ResponseWriter, r *http.Reques
 func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.Request, scope string) {
 	client, cfg, err := s.ossClient(r.Context())
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
+		writeUploadStorageFailure(w, cfg, err)
 		return
 	}
 	var req ossDirectUploadRequest
@@ -557,7 +420,7 @@ func (s *Server) completeUserOSSDirectUpload(w http.ResponseWriter, r *http.Requ
 func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http.Request, scope string) {
 	client, cfg, err := s.ossClient(r.Context())
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
+		writeUploadStorageFailure(w, cfg, err)
 		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), ossReadMetricsKey{}, &s.ossWrites))
@@ -701,7 +564,7 @@ func (s *Server) prepareStoredUpload(w http.ResponseWriter, r *http.Request, cli
 	}
 	if len(byteBinding.raster) > 0 && strings.EqualFold(filepath.Ext(req.OriginalName), ".png") {
 		if err = validateStaticPNG(byteBinding.raster); err != nil {
-			writeError(w, 422, "invalid or animated PNG")
+			writeAPIError(w, 422, "OSS_RASTER_INVALID", "invalid or animated PNG", 0, nil)
 			return preparedOSSUpload{}, false
 		}
 	}
@@ -784,7 +647,7 @@ func (s *Server) prepareStoredUpload(w http.ResponseWriter, r *http.Request, cli
 		}
 		if err != nil {
 			s.insertOSSUploadLog(r.Context(), nil, currentClaims(r).Subject, req.ObjectKey, req.OriginalName, size, s.requestClientLocation(r).IP, r.UserAgent(), "failed", err.Error())
-			writeError(w, http.StatusUnprocessableEntity, "resource image content is invalid")
+			writeAPIError(w, 422, "OSS_RASTER_INVALID", "resource image content is invalid", 0, nil)
 			return preparedOSSUpload{}, false
 		}
 		if contentType == "image/png" {
@@ -1276,8 +1139,8 @@ func (s *Server) prepareUploadHead(w http.ResponseWriter, r *http.Request, clien
 			},
 		)
 		if err != nil {
-			s.insertOSSUploadLog(r.Context(), nil, currentClaims(r).Subject, req.ObjectKey, req.OriginalName, req.SizeBytes, s.requestClientLocation(r).IP, r.UserAgent(), "failed", err.Error())
-			writeOSSVerificationError(w, err)
+			s.insertOSSUploadLog(r.Context(), nil, currentClaims(r).Subject, req.ObjectKey, req.OriginalName, req.SizeBytes, s.requestClientLocation(r).IP, r.UserAgent(), "failed", "upload HEAD failed")
+			writeUploadHeadFailure(w, err, req.MultipartUploadID != "")
 			return nil, false
 		}
 	}
@@ -1309,14 +1172,6 @@ func (s *Server) prepareUploadHead(w http.ResponseWriter, r *http.Request, clien
 
 var errOSSReadFailed = errors.New("read OSS object")
 var errOSSByteMismatch = errors.New("OSS bytes do not match")
-
-func writeOSSVerificationError(w http.ResponseWriter, err error) {
-	if errors.Is(err, errOSSByteMismatch) {
-		writeError(w, http.StatusUnprocessableEntity, "OSS source bytes do not match the declared size and SHA256")
-		return
-	}
-	writeAPIError(w, 503, "OSS_READ_RETRY", "暂时无法读取上传对象，请用原票据重试完成", 1, nil)
-}
 
 func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Request, cfg ossConfigPayload, scope string) (ossCompleteUploadRequest, bool) {
 	var err error

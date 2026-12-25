@@ -55,8 +55,8 @@ func (s *Server) createSimpleProjectMetadataImport(w http.ResponseWriter, r *htt
 		return
 	}
 	claims := currentClaims(r)
-	if !claimsAllow(claims, "project.create."+projectType) && !claimsAllow(claims, "admin.*") {
-		writeError(w, http.StatusForbidden, "project creation permission is required")
+	if !claimsAllow(claims, "project.create."+projectType) {
+		writeCreateDenied(w)
 		return
 	}
 	s.createProjectMetadataImport(w, r, projectType)
