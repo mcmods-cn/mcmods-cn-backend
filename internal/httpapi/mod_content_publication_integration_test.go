@@ -49,7 +49,7 @@ func TestW10LayoutReadAndReviewConflictIntegration(t *testing.T) {
 	seen := map[string]bool{}
 	for p := first; ; p = read("?categoryLimit=45&categoryCursor=" + url.QueryEscape(p.NextCategoryCursor)) {
 		for _, c := range p.Categories {
-			if seen[c.PublicID] || c.TranslationsComplete || len(c.Localizations) == 0 || c.Localizations[0].Summary != "" {
+			if seen[c.PublicID] || c.TranslationsComplete || len(c.Localizations) != 1 || c.Localizations[0].Summary != "" {
 				t.Fatalf("bad category summary: %v", c.PublicID)
 			}
 			seen[c.PublicID] = true
@@ -61,14 +61,31 @@ func TestW10LayoutReadAndReviewConflictIntegration(t *testing.T) {
 	if len(seen) < 300 {
 		t.Fatal(len(seen))
 	}
-	full := read("?categoryId=" + first.Categories[44].PublicID)
-	if len(full.Categories) != 1 || !full.Categories[0].TranslationsComplete || len(full.Categories[0].Localizations[0].Summary) != 3600 {
-		t.Fatal("editable category could not be loaded")
+	target := first.Categories[44].PublicID
+	full := read("?categoryId=" + target)
+	if len(full.Categories) != 1 || full.Categories[0].PublicID != target || !full.Categories[0].TranslationsComplete {
+		t.Fatalf("expected complete translations for category %s", target)
+	}
+	// The detail response merges the category's en-US override with template labels in locale order.
+	labels := full.Categories[0].Localizations
+	if len(labels) != len(systemLocales) {
+		t.Fatalf("category %s has %d translations, want %d", target, len(labels), len(systemLocales))
+	}
+	byLocale := make(map[string]catalogLocalizationEdit, len(labels))
+	for _, label := range labels {
+		byLocale[label.Locale] = label
+	}
+	for _, locale := range systemLocales {
+		if strings.TrimSpace(byLocale[locale].Name) == "" {
+			t.Fatalf("category %s missing %s label", target, locale)
+		}
+	}
+	if en := byLocale["en-US"]; en.Name != "Category" || en.Summary != strings.Repeat("x", 3600) {
+		t.Fatalf("category %s en-US override: name=%q summary length=%d", target, en.Name, len(en.Summary))
 	}
 	patch := modContentLayoutPatch{VersionPublicID: v.PublicID, RootSectionPublicID: sec.PublicID, BaseRevisionID: &sec.RevisionID, Generation: &first.Section.LayoutGeneration, DisplayMode: "large", Reason: "display"}
 	// A single localized edit must leave the other 299 large categories
 	// completely out of the proposal, including gaps in their ordinals.
-	target := full.Categories[0].PublicID
 	var ordinal int
 	if err := f.db.QueryRow(f.ctx, "select ordinal from mod_content_sections where public_id=$1", target).Scan(&ordinal); err != nil {
 		t.Fatal(err)
