@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"net/mail"
 	"os"
@@ -12,6 +13,24 @@ import (
 	"mcmods-cn-backend/internal/security"
 	"mcmods-cn-backend/internal/systemactor"
 )
+
+// The English columns are the source for en-US. Keep the other seven
+// translations keyed by stable codes, independent of insertion order.
+//
+//go:embed translations/permissions.json
+var permissionTranslations string
+
+//go:embed translations/roles.json
+var roleTranslations string
+
+//go:embed translations/creator_role_definitions.json
+var creatorRoleTranslations string
+
+//go:embed translations/currencies.json
+var currencyTranslations string
+
+//go:embed translations/shop_items.json
+var shopItemTranslations string
 
 type seedPermission struct {
 	Code        string
@@ -293,8 +312,10 @@ func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
 		descriptions = append(descriptions, p.Description)
 		kinds = append(kinds, seedPermissionAccessType(p))
 	}
-	if _, err := tx.Exec(ctx, `insert into permissions(code,module,name,description,access_type)
- select * from unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[])`, codes, modules, names, descriptions, kinds); err != nil {
+	if _, err := tx.Exec(ctx, `insert into permissions(code,module,name,description,access_type,translations)
+ select p.*, ($6::jsonb->p.code) || jsonb_build_object('en-US',jsonb_build_object('name',p.name,'description',p.description))
+ from unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[]) p(code,module,name,description,access_type)`,
+		codes, modules, names, descriptions, kinds, permissionTranslations); err != nil {
 		return err
 	}
 	var roles, titles, details, roleCodes, nodes []string
@@ -313,8 +334,10 @@ func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
 			}
 		}
 	}
-	if _, err := tx.Exec(ctx, `insert into roles(code,name,description,weight,status)
- select *,'active' from unnest($1::text[],$2::text[],$3::text[],$4::int[])`, roles, titles, details, weights); err != nil {
+	if _, err := tx.Exec(ctx, `insert into roles(code,name,description,weight,status,translations)
+ select r.*,'active', ($5::jsonb->r.code) || jsonb_build_object('en-US',jsonb_build_object('name',r.name,'description',r.description))
+ from unnest($1::text[],$2::text[],$3::text[],$4::int[]) r(code,name,description,weight)`,
+		roles, titles, details, weights, roleTranslations); err != nil {
 		return err
 	}
 	tag, err := tx.Exec(ctx, `insert into role_permissions(role_id,permission_id,allow)
@@ -331,6 +354,23 @@ func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	if err := seedGovernanceAutomationDefaults(ctx, tx); err != nil {
+		return err
+	}
+	// These rows originate in fingerprinted installation statements. Complete
+	// their localized metadata here without changing the generation-180 DDL.
+	for _, catalog := range []struct{ table, labels string }{
+		{"creator_role_definitions", creatorRoleTranslations},
+		{"currencies", currencyTranslations},
+		{"shop_items", shopItemTranslations},
+	} {
+		if _, err := tx.Exec(ctx, `update `+pgx.Identifier{catalog.table}.Sanitize()+` t
+            set translations = ($1::jsonb->t.code) ||
+                jsonb_build_object('en-US',jsonb_build_object('name',t.name,'description',t.description)) ||
+                t.translations`, catalog.labels); err != nil {
+			return err
+		}
+	}
+	if err := seedContentTranslations(ctx, tx); err != nil {
 		return err
 	}
 	return insertSeedUser(ctx, tx, autobotSeed, "password-login-disabled", false)

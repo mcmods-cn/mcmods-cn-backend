@@ -118,6 +118,25 @@ func TestAuditMSG002RealPostgresLookupFailuresPreserveBusinessState(t *testing.T
 	})
 
 	t.Run("actual_postgres_table_lock_reaches_deadline", func(t *testing.T) {
+		// app_logs.actor_id references users. Drain the setup requests
+		// before taking ACCESS EXCLUSIVE, or their asynchronous FK checks
+		// race the intentionally blocked SELECT against the same deadline.
+		for _, srv := range append([]*Server{f.origin.Config.Handler.(*Server)}, f.servers...) {
+			for {
+				metrics := srv.accessLogs.Metrics()
+				if metrics.Failed != 0 {
+					t.Fatalf("setup access logs failed: %+v", metrics)
+				}
+				if metrics.Flushed == metrics.Enqueued {
+					break
+				}
+				select {
+				case <-f.ctx.Done():
+					t.Fatal("timed out flushing setup access logs")
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}
 		locker, err := f.db.Begin(f.ctx)
 		if err != nil {
 			t.Fatal(err)

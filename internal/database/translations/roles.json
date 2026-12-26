@@ -1,0 +1,38 @@
+{
+  "registered": {
+    "zh-CN": {"name": "注册用户", "description": "注册账号默认获得的权限。"},
+    "zh-TW": {"name": "註冊使用者", "description": "註冊帳號預設取得的權限。"},
+    "ja-JP": {"name": "登録ユーザー", "description": "登録済みのアカウントに初期設定で付与される権限です。"},
+    "fr-FR": {"name": "Utilisateur inscrit", "description": "Permissions accordées par défaut aux comptes inscrits."},
+    "de-DE": {"name": "Registrierter Nutzer", "description": "Standardrechte für registrierte Konten."},
+    "es-ES": {"name": "Usuario registrado", "description": "Permisos predeterminados de las cuentas registradas."},
+    "ru-RU": {"name": "Зарегистрированный пользователь", "description": "Права, которые получает аккаунт при регистрации."}
+  },
+  "project_developer.[ProjectID]": {
+    "zh-CN": {"name": "已认证项目开发者", "description": "通常根据已认证的作者身份授予项目权限。特殊情况下管理员可手动绑定。"},
+    "zh-TW": {"name": "已驗證專案開發者", "description": "通常依已驗證的作者身分授予專案權限。特殊情況下管理員可手動綁定。"},
+    "ja-JP": {"name": "認証済みプロジェクト開発者", "description": "通常は作者の本人確認に基づき権限が付与されます。例外的に管理者が直接割り当てることもできます。"},
+    "fr-FR": {"name": "Développeur de projet vérifié", "description": "L’accès découle normalement du statut d’auteur vérifié. Un administrateur peut exceptionnellement l’attribuer directement."},
+    "de-DE": {"name": "Verifizierter Projektentwickler", "description": "Der Zugriff ergibt sich üblicherweise aus der bestätigten Urheberschaft. In Ausnahmefällen können Administratoren ihn direkt zuweisen."},
+    "es-ES": {"name": "Desarrollador de proyecto verificado", "description": "El acceso suele derivarse de la autoría verificada. En casos excepcionales, un administrador puede asignarlo directamente."},
+    "ru-RU": {"name": "Подтверждённый разработчик проекта", "description": "Обычно доступ предоставляется после подтверждения авторства. В исключительных случаях администратор может назначить роль вручную."}
+  },
+  "project_editor.[ProjectID]": {
+    "zh-CN": {"name": "项目编辑员", "description": "通常在申请获批后取得指定项目的编辑权限。特殊情况下管理员可手动绑定。"},
+    "zh-TW": {"name": "專案編輯", "description": "通常在申請核准後取得指定專案的編輯權限。特殊情況下管理員可手動綁定。"},
+    "ja-JP": {"name": "プロジェクト編集者", "description": "通常は申請の承認後に対象プロジェクトの編集権限が付与されます。例外的に管理者が直接割り当てることもできます。"},
+    "fr-FR": {"name": "Rédacteur de projet", "description": "L’accès en écriture à un projet est normalement accordé sur demande approuvée. Un administrateur peut exceptionnellement l’attribuer directement."},
+    "de-DE": {"name": "Projektredakteur", "description": "Bearbeitungsrechte gelten für ein Projekt und werden meist auf Antrag erteilt. In Ausnahmefällen können Administratoren sie direkt zuweisen."},
+    "es-ES": {"name": "Editor de proyecto", "description": "El permiso de edición de un proyecto suele aprobarse previa solicitud. En casos excepcionales, un administrador puede asignarlo directamente."},
+    "ru-RU": {"name": "Редактор проекта", "description": "Обычно права редактора конкретного проекта предоставляются по заявке. В исключительных случаях администратор может назначить роль вручную."}
+  },
+  "banned": {
+    "zh-CN": {"name": "已封禁账号", "description": "高优先级的拒绝角色，保留已有角色，权限判定失败时拒绝访问。"},
+    "zh-TW": {"name": "已停權帳號", "description": "高優先順序的拒絕角色，保留原有角色，權限判定失敗時拒絕存取。"},
+    "ja-JP": {"name": "利用停止アカウント", "description": "既存のロールを残したままアクセスを優先的に拒否し、判定不能時にも拒否します。"},
+    "fr-FR": {"name": "Compte banni", "description": "Rôle prioritaire qui refuse l’accès même en cas d’erreur de vérification, sans supprimer les rôles existants."},
+    "de-DE": {"name": "Gesperrtes Konto", "description": "Vorrangige Sperrrolle, die auch bei Prüfungsfehlern den Zugriff verweigert. Bestehende Rollen bleiben erhalten."},
+    "es-ES": {"name": "Cuenta suspendida", "description": "Rol prioritario que deniega el acceso incluso si falla la comprobación y conserva los roles existentes."},
+    "ru-RU": {"name": "Заблокированный аккаунт", "description": "Роль высокого приоритета запрещает доступ даже при сбое проверки и сохраняет прежние роли."}
+  }
+}

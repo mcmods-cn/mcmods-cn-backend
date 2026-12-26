@@ -250,7 +250,8 @@ func (s *Server) sendTestMail(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 400, "MAIL_DISABLED", "SMTP is disabled", 0, nil)
 		return
 	}
-	if err := active.Send(req.To, "Mcmods-cn 邮件系统测试", "这是一封来自后台管理界面的测试邮件。"); err != nil {
+	locale := mailLocale(r)
+	if err := active.Send(req.To, testMailSubject.forLocale(locale), testMailBody.forLocale(locale)); err != nil {
 		slog.Warn("send admin test email", "error", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "MAIL_DELIVERY_FAILED", "mail delivery failed", 0, nil)
 		return

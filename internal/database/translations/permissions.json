@@ -1,0 +1,1487 @@
+{
+  "*": {
+    "zh-CN": {"name": "全部权限", "description": "安全角色在无法确认权限时默认拒绝访问所用的内部通配符。"},
+    "zh-TW": {"name": "所有權限", "description": "安全性角色無法確認權限時用來預設拒絕存取的內部萬用字元。"},
+    "ja-JP": {"name": "すべての権限", "description": "判定不能時にアクセスを拒否するセキュリティロール用の内部ワイルドカードです。"},
+    "fr-FR": {"name": "Toutes les permissions", "description": "Joker interne des rôles de sécurité qui refusent l’accès par défaut."},
+    "de-DE": {"name": "Alle Berechtigungen", "description": "Interner Platzhalter für Sicherheitsrollen, die im Zweifel den Zugriff verweigern."},
+    "es-ES": {"name": "Todos los permisos", "description": "Comodín interno de los roles de seguridad que deniegan el acceso en caso de duda."},
+    "ru-RU": {"name": "Все права", "description": "Внутренняя маска для защитных ролей, запрещающих доступ при сбое проверки."}
+  },
+  "admin.*": {
+    "zh-CN": {"name": "全部管理权限", "description": "允许使用全部后台管理功能。"},
+    "zh-TW": {"name": "所有管理權限", "description": "允許使用後台所有管理功能。"},
+    "ja-JP": {"name": "すべての管理権限", "description": "管理機能をすべて利用できます。"},
+    "fr-FR": {"name": "Toutes les permissions d’administration", "description": "Permet d’utiliser toutes les fonctions d’administration."},
+    "de-DE": {"name": "Alle Verwaltungsrechte", "description": "Darf alle Verwaltungsfunktionen nutzen."},
+    "es-ES": {"name": "Todos los permisos de administración", "description": "Permite usar todas las funciones de administración."},
+    "ru-RU": {"name": "Все права администратора", "description": "Можно использовать все функции администрирования."}
+  },
+  "admin.access": {
+    "zh-CN": {"name": "访问管理后台", "description": "允许访问管理后台。"},
+    "zh-TW": {"name": "存取管理後台", "description": "允許存取管理後台。"},
+    "ja-JP": {"name": "管理画面へのアクセス", "description": "管理画面を開けます。"},
+    "fr-FR": {"name": "Accéder à la console d’administration", "description": "Permet d’accéder à la console d’administration."},
+    "de-DE": {"name": "Verwaltungskonsole öffnen", "description": "Darf Verwaltungskonsole öffnen."},
+    "es-ES": {"name": "Acceder al panel de administración", "description": "Permite acceder al panel de administración."},
+    "ru-RU": {"name": "Открывать панель управления", "description": "Можно открывать панель управления."}
+  },
+  "admin.config.read": {
+    "zh-CN": {"name": "查看系统配置", "description": "允许查看系统配置。"},
+    "zh-TW": {"name": "檢視系統設定", "description": "允許檢視系統設定。"},
+    "ja-JP": {"name": "システム設定の閲覧", "description": "システム設定を確認できます。"},
+    "fr-FR": {"name": "Consulter la configuration du système", "description": "Permet de consulter la configuration du système."},
+    "de-DE": {"name": "Systemkonfiguration einsehen", "description": "Darf Systemkonfiguration einsehen."},
+    "es-ES": {"name": "Consultar la configuración del sistema", "description": "Permite consultar la configuración del sistema."},
+    "ru-RU": {"name": "Просматривать настройки системы", "description": "Можно просматривать настройки системы."}
+  },
+  "admin.config.write": {
+    "zh-CN": {"name": "修改系统配置", "description": "允许修改系统配置。"},
+    "zh-TW": {"name": "修改系統設定", "description": "允許修改系統設定。"},
+    "ja-JP": {"name": "システム設定の変更", "description": "システム設定を変更できます。"},
+    "fr-FR": {"name": "Modifier la configuration du système", "description": "Permet de modifier la configuration du système."},
+    "de-DE": {"name": "Systemkonfiguration ändern", "description": "Darf Systemkonfiguration ändern."},
+    "es-ES": {"name": "Modificar la configuración del sistema", "description": "Permite modificar la configuración del sistema."},
+    "ru-RU": {"name": "Изменять настройки системы", "description": "Можно изменять настройки системы."}
+  },
+  "security.anti-abuse.read": {
+    "zh-CN": {"name": "查看反滥用事件", "description": "允许查看反滥用概览、规则与脱敏事件。"},
+    "zh-TW": {"name": "檢視防濫用事件", "description": "允許檢視防濫用摘要、規則和已遮蔽敏感資料的事件。"},
+    "ja-JP": {"name": "不正利用対策の閲覧", "description": "対策の概要、ルール、機密情報を伏せたイベントを確認できます。"},
+    "fr-FR": {"name": "Consulter les abus", "description": "Permet de consulter les bilans, les règles de prévention et les incidents anonymisés."},
+    "de-DE": {"name": "Missbrauchsfälle einsehen", "description": "Darf Übersichten, Schutzregeln und bereinigte Ereignisse einsehen."},
+    "es-ES": {"name": "Consultar incidentes de abuso", "description": "Permite consultar resúmenes, reglas y eventos con datos ocultos."},
+    "ru-RU": {"name": "Просматривать события защиты от злоупотреблений", "description": "Можно просматривать сводки, правила защиты и обезличенные события."}
+  },
+  "security.anti-abuse.write": {
+    "zh-CN": {"name": "管理反滥用措施", "description": "允许修改反滥用规则与限制。"},
+    "zh-TW": {"name": "管理防濫用措施", "description": "允許修改防濫用規則與限制。"},
+    "ja-JP": {"name": "不正利用対策の管理", "description": "不正利用を防ぐルールと制限を変更できます。"},
+    "fr-FR": {"name": "Gérer la prévention des abus", "description": "Permet de modifier les règles et restrictions contre les abus."},
+    "de-DE": {"name": "Missbrauchsschutz verwalten", "description": "Darf Schutzregeln und Einschränkungen ändern."},
+    "es-ES": {"name": "Gestionar la prevención de abusos", "description": "Permite modificar las reglas y restricciones contra abusos."},
+    "ru-RU": {"name": "Управлять защитой от злоупотреблений", "description": "Можно изменять правила защиты и ограничения."}
+  },
+  "security.anti-abuse.sensitive": {
+    "zh-CN": {"name": "查看反滥用敏感标识", "description": "允许查看网络与设备标识的完整哈希值。"},
+    "zh-TW": {"name": "檢視防濫用敏感識別碼", "description": "允許檢視網路與裝置識別碼的完整雜湊值。"},
+    "ja-JP": {"name": "不正利用対策の機密識別子", "description": "ネットワークと端末の識別子のハッシュ値を全文表示できます。"},
+    "fr-FR": {"name": "Consulter les identifiants sensibles", "description": "Permet de voir les empreintes complètes des identifiants réseau et appareil."},
+    "de-DE": {"name": "Sensible Kennungen einsehen", "description": "Darf vollständige Hashwerte der Netzwerk- und Gerätekennungen einsehen."},
+    "es-ES": {"name": "Consultar identificadores sensibles", "description": "Permite ver los hashes íntegros de los identificadores de red y dispositivo."},
+    "ru-RU": {"name": "Просматривать защищённые идентификаторы", "description": "Можно просматривать полные хеши идентификаторов сети и устройства."}
+  },
+  "security.anti-abuse.rate_multiplier.<num>": {
+    "zh-CN": {"name": "反滥用请求额度", "description": "将 <num> 替换为常规请求次数额度的百分比。"},
+    "zh-TW": {"name": "防濫用請求額度", "description": "將 <num> 換成一般請求次數額度的百分比。"},
+    "ja-JP": {"name": "リクエスト上限の倍率", "description": "<num> に通常のリクエスト数上限に対する割合を百分率で指定します。"},
+    "fr-FR": {"name": "Quota de requêtes", "description": "Remplacez <num> par le pourcentage du quota normal de requêtes."},
+    "de-DE": {"name": "Anfragelimit", "description": "Ersetze <num> durch den Prozentsatz des üblichen Anfragelimits."},
+    "es-ES": {"name": "Cuota de solicitudes", "description": "Sustituye <num> por el porcentaje de la cuota normal de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов", "description": "Вместо <num> укажите процент от обычного лимита запросов."}
+  },
+  "security.anti-abuse.rate_multiplier.100": {
+    "zh-CN": {"name": "请求额度 100%", "description": "注册用户的默认请求次数额度。"},
+    "zh-TW": {"name": "請求額度 100%", "description": "註冊使用者的預設請求次數額度。"},
+    "ja-JP": {"name": "リクエスト上限 100%", "description": "登録ユーザーの標準リクエスト数です。"},
+    "fr-FR": {"name": "Quota de requêtes à 100 %", "description": "Quota par défaut des utilisateurs inscrits."},
+    "de-DE": {"name": "Anfragelimit 100 %", "description": "Standardkontingent für registrierte Nutzer."},
+    "es-ES": {"name": "Cuota de solicitudes del 100 %", "description": "Cuota predeterminada de los usuarios registrados."},
+    "ru-RU": {"name": "Лимит запросов 100 %", "description": "Стандартный лимит для зарегистрированных пользователей."}
+  },
+  "security.anti-abuse.rate_multiplier.1000": {
+    "zh-CN": {"name": "请求额度 1000%", "description": "仅供受信任的内部自动化程序使用的高请求额度。"},
+    "zh-TW": {"name": "請求額度 1000%", "description": "僅供受信任的內部自動化程式使用的高額度。"},
+    "ja-JP": {"name": "リクエスト上限 1000%", "description": "信頼済みの内部自動処理専用の高い上限です。"},
+    "fr-FR": {"name": "Quota de requêtes à 1 000 %", "description": "Quota élevé réservé aux automatisations internes de confiance."},
+    "de-DE": {"name": "Anfragelimit 1000 %", "description": "Erhöhtes Kontingent nur für vertrauenswürdige interne Automatisierung."},
+    "es-ES": {"name": "Cuota de solicitudes del 1000 %", "description": "Cuota ampliada para automatizaciones internas de confianza."},
+    "ru-RU": {"name": "Лимит запросов 1000 %", "description": "Повышенная квота только для доверенной внутренней автоматизации."}
+  },
+  "security.anti-abuse.rate_multiplier.review_submit.<num>": {
+    "zh-CN": {"name": "送审请求额度", "description": "将 <num> 替换为 review.submit 请求额度的百分比。"},
+    "zh-TW": {"name": "送審請求額度", "description": "將 <num> 換成 review.submit 請求額度的百分比。"},
+    "ja-JP": {"name": "審査申請の上限倍率", "description": "<num> に review.submit のリクエスト上限の割合を百分率で指定します。"},
+    "fr-FR": {"name": "Quota de soumissions à examen", "description": "Remplacez <num> par le pourcentage du quota de requêtes review.submit."},
+    "de-DE": {"name": "Limit für Prüfanträge", "description": "Ersetze <num> durch den Prozentsatz des Limits für review.submit."},
+    "es-ES": {"name": "Cuota de envíos a revisión", "description": "Sustituye <num> por el porcentaje de la cuota de solicitudes review.submit."},
+    "ru-RU": {"name": "Лимит отправок на проверку", "description": "Вместо <num> укажите процент от лимита запросов review.submit."}
+  },
+  "security.anti-abuse.rate_multiplier.review_submit.1000": {
+    "zh-CN": {"name": "送审额度 1000%", "description": "仅供受信任的内部自动化程序使用的高送审额度。"},
+    "zh-TW": {"name": "送審額度 1000%", "description": "僅供受信任的內部自動化程式使用的高送審額度。"},
+    "ja-JP": {"name": "審査申請上限 1000%", "description": "信頼済みの内部自動処理専用の審査申請枠です。"},
+    "fr-FR": {"name": "Quota de soumissions à 1 000 %", "description": "Quota de soumissions élevé réservé aux automatisations internes de confiance."},
+    "de-DE": {"name": "Prüfantragslimit 1000 %", "description": "Erhöhtes Einreichungslimit nur für vertrauenswürdige interne Automatisierung."},
+    "es-ES": {"name": "Cuota de revisión del 1000 %", "description": "Cuota de revisión ampliada para automatizaciones internas de confianza."},
+    "ru-RU": {"name": "Лимит отправок на проверку 1000 %", "description": "Повышенная квота отправки только для доверенной внутренней автоматизации."}
+  },
+  "user.diagnostics.read": {
+    "zh-CN": {"name": "查看账号诊断信息", "description": "允许出于可审计的目的查看非公开的登录与注册详情。"},
+    "zh-TW": {"name": "檢視帳號診斷資訊", "description": "允許基於可稽核的目的查閱非公開的登入與註冊資料。"},
+    "ja-JP": {"name": "アカウント診断の閲覧", "description": "監査対象の目的に限り、非公開のログイン・登録情報を確認できます。"},
+    "fr-FR": {"name": "Consulter le diagnostic des comptes", "description": "Permet de consulter les données privées de connexion et d’inscription à des fins auditées."},
+    "de-DE": {"name": "Kontodiagnose einsehen", "description": "Darf für einen protokollierten Zweck private Anmelde- und Registrierungsdaten einsehen."},
+    "es-ES": {"name": "Consultar diagnósticos de cuentas", "description": "Permite ver datos privados de acceso y registro con fines sujetos a auditoría."},
+    "ru-RU": {"name": "Просматривать диагностику аккаунтов", "description": "Можно просматривать закрытые сведения о входе и регистрации с фиксацией цели проверки."}
+  },
+  "user.read": {
+    "zh-CN": {"name": "查看用户", "description": "允许查看用户账号和登录信息。"},
+    "zh-TW": {"name": "檢視使用者", "description": "允許檢視使用者帳號和登入資訊。"},
+    "ja-JP": {"name": "ユーザーの閲覧", "description": "アカウントとログイン情報を確認できます。"},
+    "fr-FR": {"name": "Consulter les utilisateurs", "description": "Permet de consulter les comptes et les informations de connexion."},
+    "de-DE": {"name": "Nutzer einsehen", "description": "Darf Benutzerkonten und Anmeldedaten einsehen."},
+    "es-ES": {"name": "Consultar usuarios", "description": "Permite ver cuentas e información de acceso."},
+    "ru-RU": {"name": "Просматривать пользователей", "description": "Можно просматривать аккаунты и сведения о входе."}
+  },
+  "user.write": {
+    "zh-CN": {"name": "管理用户", "description": "允许修改用户账号、状态和安全设置。"},
+    "zh-TW": {"name": "管理使用者", "description": "允許修改使用者帳號、狀態和安全性設定。"},
+    "ja-JP": {"name": "ユーザー管理", "description": "アカウント、状態、セキュリティ設定を変更できます。"},
+    "fr-FR": {"name": "Gérer les utilisateurs", "description": "Permet de modifier les comptes, leur état et leurs paramètres de sécurité."},
+    "de-DE": {"name": "Nutzer verwalten", "description": "Darf Konten, Kontostatus und Sicherheitseinstellungen ändern."},
+    "es-ES": {"name": "Gestionar usuarios", "description": "Permite modificar cuentas, estados y ajustes de seguridad."},
+    "ru-RU": {"name": "Управлять пользователями", "description": "Можно изменять аккаунты, их статус и настройки безопасности."}
+  },
+  "user.follow.create": {
+    "zh-CN": {"name": "关注用户", "description": "允许关注其他用户。"},
+    "zh-TW": {"name": "追蹤使用者", "description": "允許追蹤其他使用者。"},
+    "ja-JP": {"name": "ユーザーのフォロー", "description": "ほかのユーザーをフォローできます。"},
+    "fr-FR": {"name": "Suivre des utilisateurs", "description": "Permet de suivre des utilisateurs."},
+    "de-DE": {"name": "Anderen Nutzern folgen", "description": "Darf anderen Nutzern folgen."},
+    "es-ES": {"name": "Seguir a otros usuarios", "description": "Permite seguir a otros usuarios."},
+    "ru-RU": {"name": "Подписываться на пользователей", "description": "Можно подписываться на пользователей."}
+  },
+  "user.follow.receive": {
+    "zh-CN": {"name": "接受关注", "description": "允许其他用户关注此账号。"},
+    "zh-TW": {"name": "接受追蹤", "description": "允許其他使用者追蹤此帳號。"},
+    "ja-JP": {"name": "フォロワーの受け入れ", "description": "ほかのユーザーからフォローされるようになります。"},
+    "fr-FR": {"name": "Accepter des abonnés", "description": "Permet d’être suivi par d’autres utilisateurs."},
+    "de-DE": {"name": "Follower zulassen", "description": "Darf anderen Nutzern erlauben, diesem Konto zu folgen."},
+    "es-ES": {"name": "Aceptar seguidores", "description": "Permite recibir seguidores en la cuenta."},
+    "ru-RU": {"name": "Принимать подписчиков", "description": "Можно разрешать другим пользователям подписываться на аккаунт."}
+  },
+  "user.message.send": {
+    "zh-CN": {"name": "发送私信", "description": "允许发送私信。"},
+    "zh-TW": {"name": "傳送私人訊息", "description": "允許傳送私人訊息。"},
+    "ja-JP": {"name": "ダイレクトメッセージの送信", "description": "個別にメッセージを送信できます。"},
+    "fr-FR": {"name": "Envoyer des messages privés", "description": "Permet d’envoyer des messages privés."},
+    "de-DE": {"name": "Privatnachrichten senden", "description": "Darf Privatnachrichten senden."},
+    "es-ES": {"name": "Enviar mensajes privados", "description": "Permite enviar mensajes privados."},
+    "ru-RU": {"name": "Отправлять личные сообщения", "description": "Можно отправлять личные сообщения."}
+  },
+  "user.message.receive": {
+    "zh-CN": {"name": "接收私信", "description": "允许接收私信。"},
+    "zh-TW": {"name": "接收私人訊息", "description": "允許接收私人訊息。"},
+    "ja-JP": {"name": "ダイレクトメッセージの受信", "description": "個別のメッセージを受信できます。"},
+    "fr-FR": {"name": "Recevoir des messages privés", "description": "Permet de recevoir des messages privés."},
+    "de-DE": {"name": "Privatnachrichten empfangen", "description": "Darf Privatnachrichten empfangen."},
+    "es-ES": {"name": "Recibir mensajes privados", "description": "Permite recibir mensajes privados."},
+    "ru-RU": {"name": "Получать личные сообщения", "description": "Можно получать личные сообщения."}
+  },
+  "user.avatar.update": {
+    "zh-CN": {"name": "更换头像", "description": "允许更换自己的账号头像。"},
+    "zh-TW": {"name": "變更頭像", "description": "允許變更自己的帳號頭像。"},
+    "ja-JP": {"name": "アバターの変更", "description": "自分のアバターを変更できます。"},
+    "fr-FR": {"name": "Changer d’avatar", "description": "Permet de modifier l’avatar du compte."},
+    "de-DE": {"name": "Profilbild ändern", "description": "Darf das eigene Profilbild ändern."},
+    "es-ES": {"name": "Cambiar el avatar", "description": "Permite modificar el avatar de la cuenta."},
+    "ru-RU": {"name": "Менять аватар", "description": "Можно изменять аватар своего аккаунта."}
+  },
+  "user.avatar.animated": {
+    "zh-CN": {"name": "使用动态头像", "description": "允许使用 GIF 或 APNG 格式的头像。"},
+    "zh-TW": {"name": "使用動態頭像", "description": "允許使用 GIF 或 APNG 格式的頭像。"},
+    "ja-JP": {"name": "アニメーションアバター", "description": "GIF または APNG をアバターに使えます。"},
+    "fr-FR": {"name": "Utiliser un avatar animé", "description": "Permet d’utiliser un avatar GIF ou APNG."},
+    "de-DE": {"name": "Animiertes Profilbild verwenden", "description": "Darf GIF oder APNG als Profilbild verwenden."},
+    "es-ES": {"name": "Usar avatares animados", "description": "Permite usar un avatar GIF o APNG."},
+    "ru-RU": {"name": "Использовать анимированный аватар", "description": "Можно использовать аватары в формате GIF или APNG."}
+  },
+  "user.ai.daily_token_limit.<num>": {
+    "zh-CN": {"name": "每日 AI 令牌上限", "description": "将 <num> 替换为每日令牌额度。"},
+    "zh-TW": {"name": "每日 AI 詞元上限", "description": "將 <num> 換成每日詞元額度。"},
+    "ja-JP": {"name": "AI の1日あたりのトークン上限", "description": "<num> に1日のトークン上限を指定します。"},
+    "fr-FR": {"name": "Quota quotidien de jetons IA", "description": "Remplacez <num> par le nombre de jetons autorisés par jour."},
+    "de-DE": {"name": "Tägliches KI-Tokenlimit", "description": "Ersetze <num> durch die täglich zulässige Tokenzahl."},
+    "es-ES": {"name": "Límite diario de tokens de IA", "description": "Sustituye <num> por la cuota diaria de tokens."},
+    "ru-RU": {"name": "Суточный лимит токенов ИИ", "description": "Вместо <num> укажите число токенов в сутки."}
+  },
+  "user.ai.daily_token_limit.20000": {
+    "zh-CN": {"name": "每日 AI 令牌上限 20,000", "description": "注册用户默认的每日 AI 翻译额度。"},
+    "zh-TW": {"name": "每日 AI 詞元上限 20,000", "description": "註冊使用者預設的每日 AI 翻譯額度。"},
+    "ja-JP": {"name": "AI トークン上限 1日20,000", "description": "登録ユーザーの1日あたりの標準 AI 翻訳枠です。"},
+    "fr-FR": {"name": "20 000 jetons IA par jour", "description": "Quota quotidien de traduction par IA des utilisateurs inscrits."},
+    "de-DE": {"name": "20.000 KI-Token täglich", "description": "Tägliches Standardkontingent für KI-Übersetzungen registrierter Nutzer."},
+    "es-ES": {"name": "20 000 tokens de IA al día", "description": "Cuota diaria predeterminada de traducción con IA para usuarios registrados."},
+    "ru-RU": {"name": "20 000 токенов ИИ в сутки", "description": "Стандартная суточная квота перевода с помощью ИИ для зарегистрированных пользователей."}
+  },
+  "user.file.daily_limit.<num>": {
+    "zh-CN": {"name": "每日上传上限", "description": "将 <num> 替换为每天允许上传的 MiB 数。"},
+    "zh-TW": {"name": "每日上傳上限", "description": "將 <num> 換成每日可上傳的 MiB 數。"},
+    "ja-JP": {"name": "1日のアップロード上限", "description": "<num> に1日の上限を MiB 単位で指定します。"},
+    "fr-FR": {"name": "Quota quotidien d’envoi", "description": "Remplacez <num> par le volume autorisé par jour en MiB."},
+    "de-DE": {"name": "Tägliches Uploadlimit", "description": "Ersetze <num> durch das tägliche Uploadvolumen in MiB."},
+    "es-ES": {"name": "Límite diario de subida", "description": "Sustituye <num> por el máximo diario en MiB."},
+    "ru-RU": {"name": "Суточный лимит загрузки", "description": "Вместо <num> укажите лимит загрузки в MiB за сутки."}
+  },
+  "user.file.total_limit.<num>": {
+    "zh-CN": {"name": "存储总量上限", "description": "将 <num> 替换为可存储的总 MiB 数。"},
+    "zh-TW": {"name": "儲存總量上限", "description": "將 <num> 換成可儲存的 MiB 總數。"},
+    "ja-JP": {"name": "総保存容量の上限", "description": "<num> に保存容量の上限を MiB 単位で指定します。"},
+    "fr-FR": {"name": "Quota de stockage total", "description": "Remplacez <num> par la capacité totale en MiB."},
+    "de-DE": {"name": "Gesamtspeicherlimit", "description": "Ersetze <num> durch die Gesamtkapazität in MiB."},
+    "es-ES": {"name": "Límite total de almacenamiento", "description": "Sustituye <num> por la capacidad total en MiB."},
+    "ru-RU": {"name": "Общий объём хранилища", "description": "Вместо <num> укажите доступный объём в MiB."}
+  },
+  "user.file.single_limit.<num>": {
+    "zh-CN": {"name": "单文件大小上限", "description": "将 <num> 替换为单个文件的最大 MiB 数。"},
+    "zh-TW": {"name": "單一檔案大小上限", "description": "將 <num> 換成單一檔案的最大 MiB 數。"},
+    "ja-JP": {"name": "ファイルサイズの上限", "description": "<num> に1ファイルの上限を MiB 単位で指定します。"},
+    "fr-FR": {"name": "Taille maximale d’un fichier", "description": "Remplacez <num> par la taille maximale par fichier en MiB."},
+    "de-DE": {"name": "Maximale Dateigröße", "description": "Ersetze <num> durch die Höchstgröße pro Datei in MiB."},
+    "es-ES": {"name": "Tamaño máximo de archivo", "description": "Sustituye <num> por el máximo por archivo en MiB."},
+    "ru-RU": {"name": "Максимальный размер файла", "description": "Вместо <num> укажите лимит на файл в MiB."}
+  },
+  "user.draft.retention_seconds.<num>": {
+    "zh-CN": {"name": "草稿保留期限", "description": "将 <num> 替换为自动保存的草稿可保留的秒数。"},
+    "zh-TW": {"name": "草稿保留期限", "description": "將 <num> 換成自動儲存的草稿保留秒數。"},
+    "ja-JP": {"name": "下書きの保存期間", "description": "<num> に自動保存した下書きの保持秒数を指定します。"},
+    "fr-FR": {"name": "Durée de conservation des brouillons", "description": "Remplacez <num> par la durée de conservation des brouillons automatiques en secondes."},
+    "de-DE": {"name": "Aufbewahrungszeit für Entwürfe", "description": "Ersetze <num> durch die Speicherdauer automatisch gesicherter Entwürfe in Sekunden."},
+    "es-ES": {"name": "Conservación de borradores", "description": "Sustituye <num> por los segundos que se conservará cada borrador automático."},
+    "ru-RU": {"name": "Срок хранения черновиков", "description": "Вместо <num> укажите срок хранения автоматически сохранённых черновиков в секундах."}
+  },
+  "user.draft.retention_seconds.2592000": {
+    "zh-CN": {"name": "草稿保留 30 天", "description": "注册用户自动保存的草稿保留 2,592,000 秒。"},
+    "zh-TW": {"name": "草稿保留 30 天", "description": "註冊使用者自動儲存的草稿保留 2,592,000 秒。"},
+    "ja-JP": {"name": "下書きを30日間保存", "description": "登録ユーザーの下書きを自動保存から 2,592,000 秒間保持します。"},
+    "fr-FR": {"name": "Brouillons conservés 30 jours", "description": "Les brouillons automatiques des utilisateurs inscrits sont conservés 2 592 000 secondes."},
+    "de-DE": {"name": "Entwürfe 30 Tage speichern", "description": "Automatisch gesicherte Entwürfe registrierter Nutzer bleiben 2.592.000 Sekunden verfügbar."},
+    "es-ES": {"name": "Borradores durante 30 días", "description": "Los borradores automáticos de usuarios registrados se conservan 2 592 000 segundos."},
+    "ru-RU": {"name": "Хранение черновиков 30 дней", "description": "Автосохранённые черновики зарегистрированных пользователей хранятся 2 592 000 секунд."}
+  },
+  "skin.library.upload": {
+    "zh-CN": {"name": "上传皮肤库资源", "description": "允许将皮肤和披风上传到自己的皮肤库。"},
+    "zh-TW": {"name": "上傳外觀庫資源", "description": "允許將造型與披風上傳至自己的外觀庫。"},
+    "ja-JP": {"name": "スキンのアップロード", "description": "自分のライブラリにスキンとマントを追加できます。"},
+    "fr-FR": {"name": "Importer des apparences", "description": "Permet d’ajouter des skins et des capes à sa bibliothèque."},
+    "de-DE": {"name": "Skins hochladen", "description": "Darf Skins und Umhänge in die eigene Bibliothek hochladen."},
+    "es-ES": {"name": "Subir aspectos", "description": "Permite añadir aspectos y capas a la biblioteca personal."},
+    "ru-RU": {"name": "Загружать облики", "description": "Можно загружать скины и плащи в свою библиотеку."}
+  },
+  "skin.library.limit.<num>": {
+    "zh-CN": {"name": "皮肤库资源上限", "description": "将 <num> 替换为皮肤库中可用资源的最大数量。"},
+    "zh-TW": {"name": "外觀庫資源上限", "description": "將 <num> 換成外觀庫中可用資源的數量上限。"},
+    "ja-JP": {"name": "スキンの登録数上限", "description": "<num> にライブラリ内で有効にできる素材の最大数を指定します。"},
+    "fr-FR": {"name": "Capacité de la bibliothèque de skins", "description": "Remplacez <num> par le nombre maximal de ressources actives."},
+    "de-DE": {"name": "Limit der Skin-Bibliothek", "description": "Ersetze <num> durch die Höchstzahl aktiver Einträge in der Skin-Bibliothek."},
+    "es-ES": {"name": "Capacidad de la biblioteca de aspectos", "description": "Sustituye <num> por el máximo de recursos activos en la biblioteca."},
+    "ru-RU": {"name": "Лимит библиотеки скинов", "description": "Вместо <num> укажите максимальное число активных ресурсов библиотеки."}
+  },
+  "skin.profile.create": {
+    "zh-CN": {"name": "创建玩家档案", "description": "允许创建 Minecraft 玩家档案。"},
+    "zh-TW": {"name": "建立玩家設定檔", "description": "允許建立 Minecraft 玩家設定檔。"},
+    "ja-JP": {"name": "プレイヤープロフィールの作成", "description": "Minecraft のプレイヤープロフィールを作成できます。"},
+    "fr-FR": {"name": "Créer des profils de joueur", "description": "Permet de créer des profils de joueur Minecraft."},
+    "de-DE": {"name": "Spielerprofile erstellen", "description": "Darf Minecraft-Spielerprofile erstellen."},
+    "es-ES": {"name": "Crear perfiles de jugador", "description": "Permite crear perfiles de jugador de Minecraft."},
+    "ru-RU": {"name": "Создавать профили игроков", "description": "Можно создавать профили игроков Minecraft."}
+  },
+  "skin.profile.write": {
+    "zh-CN": {"name": "管理玩家档案", "description": "允许编辑自己的 Minecraft 玩家档案和纹理。"},
+    "zh-TW": {"name": "管理玩家設定檔", "description": "允許編輯自己的 Minecraft 玩家設定檔與材質。"},
+    "ja-JP": {"name": "プレイヤープロフィールの管理", "description": "自分の Minecraft プロフィールとテクスチャを編集できます。"},
+    "fr-FR": {"name": "Gérer les profils de joueur", "description": "Permet de modifier ses profils Minecraft et leurs textures."},
+    "de-DE": {"name": "Spielerprofile verwalten", "description": "Darf eigene Minecraft-Profile und deren Texturen bearbeiten."},
+    "es-ES": {"name": "Gestionar perfiles de jugador", "description": "Permite editar los perfiles propios de Minecraft y sus texturas."},
+    "ru-RU": {"name": "Управлять профилями игроков", "description": "Можно изменять свои профили Minecraft и их текстуры."}
+  },
+  "skin.launcher.login": {
+    "zh-CN": {"name": "使用启动器登录", "description": "允许通过第三方 Yggdrasil 服务进行身份验证。"},
+    "zh-TW": {"name": "使用啟動器登入", "description": "允許透過第三方 Yggdrasil 服務驗證身分。"},
+    "ja-JP": {"name": "ランチャーからのログイン", "description": "外部の Yggdrasil サービスで認証できます。"},
+    "fr-FR": {"name": "Se connecter depuis le lanceur", "description": "Permet de s’authentifier via un service Yggdrasil tiers."},
+    "de-DE": {"name": "Über den Launcher anmelden", "description": "Darf sich über einen externen Yggdrasil-Dienst anmelden."},
+    "es-ES": {"name": "Acceder desde el lanzador", "description": "Permite autenticarse mediante un servicio Yggdrasil externo."},
+    "ru-RU": {"name": "Входить через лаунчер", "description": "Можно проходить проверку через сторонний сервис Yggdrasil."}
+  },
+  "skin.profile.limit.<num>": {
+    "zh-CN": {"name": "玩家档案数量上限", "description": "将 <num> 替换为玩家档案数量上限。"},
+    "zh-TW": {"name": "玩家設定檔數量上限", "description": "將 <num> 換成玩家設定檔數量上限。"},
+    "ja-JP": {"name": "プレイヤープロフィール数の上限", "description": "<num> に作成可能なプロフィールの最大数を指定します。"},
+    "fr-FR": {"name": "Nombre maximal de profils", "description": "Remplacez <num> par le nombre maximal de profils de joueur."},
+    "de-DE": {"name": "Spielerprofillimit", "description": "Ersetze <num> durch die maximale Anzahl von Spielerprofilen."},
+    "es-ES": {"name": "Límite de perfiles", "description": "Sustituye <num> por el máximo de perfiles de jugador."},
+    "ru-RU": {"name": "Лимит профилей", "description": "Вместо <num> укажите максимальное число профилей игрока."}
+  },
+  "skin.admin": {
+    "zh-CN": {"name": "管理皮肤服务", "description": "允许审核和管理皮肤资源、玩家档案和启动器会话。"},
+    "zh-TW": {"name": "管理外觀服務", "description": "允許審核及管理造型資源、玩家設定檔與啟動器工作階段。"},
+    "ja-JP": {"name": "スキンサービスの管理", "description": "スキン、プレイヤープロフィール、ランチャーのセッションを管理できます。"},
+    "fr-FR": {"name": "Gérer le service de skins", "description": "Permet de modérer les skins, les profils et les sessions du lanceur."},
+    "de-DE": {"name": "Skin-Dienst verwalten", "description": "Darf Skins, Spielerprofile und Launcher-Sitzungen moderieren."},
+    "es-ES": {"name": "Gestionar el servicio de aspectos", "description": "Permite moderar aspectos, perfiles y sesiones del lanzador."},
+    "ru-RU": {"name": "Управлять сервисом скинов", "description": "Можно проверять скины, профили игроков и сеансы лаунчера."}
+  },
+  "permission.read": {
+    "zh-CN": {"name": "查看权限", "description": "允许查看权限组、权限节点及分配情况。"},
+    "zh-TW": {"name": "檢視權限", "description": "允許檢視權限群組、節點與指派情形。"},
+    "ja-JP": {"name": "権限の閲覧", "description": "権限グループ、ノード、割り当てを確認できます。"},
+    "fr-FR": {"name": "Consulter les permissions", "description": "Permet de consulter les groupes, les nœuds de permission et leurs attributions."},
+    "de-DE": {"name": "Berechtigungen einsehen", "description": "Darf Gruppen, Berechtigungsknoten und Zuweisungen einsehen."},
+    "es-ES": {"name": "Consultar permisos", "description": "Permite consultar grupos, nodos de permisos y asignaciones."},
+    "ru-RU": {"name": "Просматривать права", "description": "Можно просматривать группы, узлы прав и назначения."}
+  },
+  "permission.write": {
+    "zh-CN": {"name": "管理权限", "description": "允许修改权限组、权限节点及分配关系。"},
+    "zh-TW": {"name": "管理權限", "description": "允許修改權限群組、節點與指派關係。"},
+    "ja-JP": {"name": "権限の管理", "description": "権限グループ、ノード、割り当てを変更できます。"},
+    "fr-FR": {"name": "Gérer les permissions", "description": "Permet de modifier les groupes, les nœuds de permission et leurs attributions."},
+    "de-DE": {"name": "Berechtigungen verwalten", "description": "Darf Gruppen, Berechtigungsknoten und Zuweisungen ändern."},
+    "es-ES": {"name": "Gestionar permisos", "description": "Permite modificar grupos, nodos de permisos y asignaciones."},
+    "ru-RU": {"name": "Управлять правами", "description": "Можно изменять группы, узлы прав и назначения."}
+  },
+  "creator.create": {
+    "zh-CN": {"name": "创建作者与团队", "description": "允许创建作者或团队资料页。"},
+    "zh-TW": {"name": "建立作者與團隊", "description": "允許建立作者或團隊資料頁。"},
+    "ja-JP": {"name": "作者・チームの登録", "description": "作者またはチームのプロフィールを作成できます。"},
+    "fr-FR": {"name": "Créer des auteurs et des équipes", "description": "Permet de créer des profils d’auteur ou d’équipe."},
+    "de-DE": {"name": "Autoren und Teams anlegen", "description": "Darf Autoren- und Teamprofile erstellen."},
+    "es-ES": {"name": "Crear autores y equipos", "description": "Permite crear perfiles de autor o de equipo."},
+    "ru-RU": {"name": "Создавать авторов и команды", "description": "Можно создавать профили авторов и команд."}
+  },
+  "creator.edit": {
+    "zh-CN": {"name": "编辑作者与团队", "description": "允许以管理员身份修改作者或团队资料。"},
+    "zh-TW": {"name": "編輯作者與團隊", "description": "允許以管理員身分修改作者或團隊資料。"},
+    "ja-JP": {"name": "作者・チームの編集", "description": "管理者として作者やチームのプロフィールを変更できます。"},
+    "fr-FR": {"name": "Modifier les auteurs et les équipes", "description": "Permet de modifier les profils d’auteur ou d’équipe en tant qu’administrateur."},
+    "de-DE": {"name": "Autoren und Teams bearbeiten", "description": "Darf Autoren- und Teamprofile als Administrator ändern."},
+    "es-ES": {"name": "Editar autores y equipos", "description": "Permite modificar perfiles de autor o de equipo como administrador."},
+    "ru-RU": {"name": "Редактировать авторов и команды", "description": "Можно изменять профили авторов и команд с правами администратора."}
+  },
+  "creator.claim": {
+    "zh-CN": {"name": "认领个人作者身份", "description": "允许提交个人作者身份认领申请。"},
+    "zh-TW": {"name": "認領個人作者身分", "description": "允許提出個人作者身分認領申請。"},
+    "ja-JP": {"name": "作者の本人確認申請", "description": "個人の作者プロフィールとの紐付けを申請できます。"},
+    "fr-FR": {"name": "Revendiquer un profil d’auteur", "description": "Permet de demander le rattachement d’un profil d’auteur individuel."},
+    "de-DE": {"name": "Autorenprofil beanspruchen", "description": "Darf die Zuordnung eines persönlichen Autorenprofils beantragen."},
+    "es-ES": {"name": "Reclamar un perfil de autor", "description": "Permite solicitar la vinculación de un perfil de autor individual."},
+    "ru-RU": {"name": "Подтверждать авторство", "description": "Можно подавать заявку на привязку личного профиля автора."}
+  },
+  "creator.claim.review": {
+    "zh-CN": {"name": "审核作者认领申请", "description": "允许批准或拒绝个人作者认领申请。"},
+    "zh-TW": {"name": "審核作者認領申請", "description": "允許核准或駁回個人作者認領申請。"},
+    "ja-JP": {"name": "作者の本人確認審査", "description": "作者本人の申請を承認または却下できます。"},
+    "fr-FR": {"name": "Examiner les demandes d’auteur", "description": "Permet d’accepter ou refuser les demandes de rattachement de profils personnels."},
+    "de-DE": {"name": "Profilanträge prüfen", "description": "Darf Anträge auf Zuordnung persönlicher Autorenprofile genehmigen oder ablehnen."},
+    "es-ES": {"name": "Revisar solicitudes de autor", "description": "Permite aprobar o rechazar solicitudes de vinculación de autor."},
+    "ru-RU": {"name": "Проверять заявки авторов", "description": "Можно принимать или отклонять заявки на привязку профиля автора."}
+  },
+  "project.editor.apply": {
+    "zh-CN": {"name": "申请成为项目编辑员", "description": "允许申请担任指定项目的站内编辑员。"},
+    "zh-TW": {"name": "申請成為專案編輯", "description": "允許申請擔任指定專案的站內編輯。"},
+    "ja-JP": {"name": "プロジェクト編集者への応募", "description": "指定したプロジェクトの編集者に応募できます。"},
+    "fr-FR": {"name": "Postuler comme rédacteur de projet", "description": "Permet de demander le droit de modifier un projet précis sur le site."},
+    "de-DE": {"name": "Projektmitarbeit beantragen", "description": "Darf sich als Redakteur für ein bestimmtes Projekt bewerben."},
+    "es-ES": {"name": "Solicitar el rol de editor", "description": "Permite solicitar permisos de edición para un proyecto concreto."},
+    "ru-RU": {"name": "Подавать заявку в редакторы", "description": "Можно запрашивать роль редактора конкретного проекта."}
+  },
+  "project.editor.review": {
+    "zh-CN": {"name": "审核编辑员申请", "description": "允许批准或撤销指定项目的编辑员资格。"},
+    "zh-TW": {"name": "審核編輯申請", "description": "允許核准或撤銷指定專案的編輯資格。"},
+    "ja-JP": {"name": "編集者申請の審査", "description": "プロジェクトごとに編集権限を付与または取り消せます。"},
+    "fr-FR": {"name": "Examiner les candidatures", "description": "Permet d’accorder ou retirer le rôle de rédacteur d’un projet."},
+    "de-DE": {"name": "Bewerbungen prüfen", "description": "Darf Redaktionsrechte für ein Projekt erteilen oder entziehen."},
+    "es-ES": {"name": "Revisar solicitudes de edición", "description": "Permite conceder o revocar el rol de editor de un proyecto."},
+    "ru-RU": {"name": "Проверять заявки редакторов", "description": "Можно назначать и отзывать редакторов проекта."}
+  },
+  "project.authorship.manage": {
+    "zh-CN": {"name": "管理项目作者关系", "description": "允许修改会授予权限的项目作者关联。"},
+    "zh-TW": {"name": "管理專案作者關係", "description": "允許修改會授予權限的專案作者關聯。"},
+    "ja-JP": {"name": "プロジェクト作者の管理", "description": "権限を伴うプロジェクトと作者の紐付けを変更できます。"},
+    "fr-FR": {"name": "Gérer les auteurs de projet", "description": "Permet de modifier les liens entre projets et auteurs qui confèrent des droits."},
+    "de-DE": {"name": "Projektautoren verwalten", "description": "Darf Projektzuordnungen von Autoren mit Rechtevergabe ändern."},
+    "es-ES": {"name": "Gestionar autores del proyecto", "description": "Permite modificar vínculos de autor que otorgan permisos en el proyecto."},
+    "ru-RU": {"name": "Управлять авторством проекта", "description": "Можно изменять связи проекта с авторами, предоставляющие права."}
+  },
+  "project.team_relation.manage": {
+    "zh-CN": {"name": "管理项目团队关系", "description": "允许修改会授予权限的项目团队关联。"},
+    "zh-TW": {"name": "管理專案團隊關係", "description": "允許修改會授予權限的專案團隊關聯。"},
+    "ja-JP": {"name": "プロジェクトのチーム管理", "description": "権限を伴うプロジェクトとチームの紐付けを変更できます。"},
+    "fr-FR": {"name": "Gérer les équipes de projet", "description": "Permet de modifier les liens entre projets et équipes qui confèrent des droits."},
+    "de-DE": {"name": "Projektteams verwalten", "description": "Darf Projektzuordnungen von Teams mit Rechtevergabe ändern."},
+    "es-ES": {"name": "Gestionar equipos del proyecto", "description": "Permite modificar vínculos de equipo que otorgan permisos en el proyecto."},
+    "ru-RU": {"name": "Управлять командами проекта", "description": "Можно изменять связи проекта с командами, предоставляющие права."}
+  },
+  "team.members.manage": {
+    "zh-CN": {"name": "管理团队作者", "description": "允许调整团队中的作者成员。"},
+    "zh-TW": {"name": "管理團隊作者", "description": "允許調整團隊的作者名單。"},
+    "ja-JP": {"name": "チームメンバーの管理", "description": "チームに所属する作者を変更できます。"},
+    "fr-FR": {"name": "Gérer les auteurs d’une équipe", "description": "Permet de modifier la liste des auteurs d’une équipe."},
+    "de-DE": {"name": "Teammitglieder verwalten", "description": "Darf die Autorenliste eines Teams ändern."},
+    "es-ES": {"name": "Gestionar autores del equipo", "description": "Permite modificar la lista de autores del equipo."},
+    "ru-RU": {"name": "Управлять составом команды", "description": "Можно изменять список авторов в команде."}
+  },
+  "team.members.review": {
+    "zh-CN": {"name": "审核团队成员变更", "description": "允许批准涉及权限的团队成员变更。"},
+    "zh-TW": {"name": "審核團隊成員異動", "description": "允許核准涉及權限的團隊成員異動。"},
+    "ja-JP": {"name": "チーム構成変更の審査", "description": "権限に影響するメンバー変更を承認できます。"},
+    "fr-FR": {"name": "Examiner les changements d’équipe", "description": "Permet d’approuver les changements de membres qui affectent les permissions."},
+    "de-DE": {"name": "Teamänderungen prüfen", "description": "Darf Mitgliedschaftsänderungen mit Auswirkungen auf Rechte genehmigen."},
+    "es-ES": {"name": "Revisar cambios de miembros", "description": "Permite aprobar cambios en el equipo que afectan a los permisos."},
+    "ru-RU": {"name": "Проверять изменения состава", "description": "Можно одобрять изменения состава команды, влияющие на права."}
+  },
+  "creator.role.write": {
+    "zh-CN": {"name": "管理团队角色", "description": "允许创建自定义团队角色。"},
+    "zh-TW": {"name": "管理團隊角色", "description": "允許建立自訂團隊角色。"},
+    "ja-JP": {"name": "チームロールの管理", "description": "独自のチームロールを作成できます。"},
+    "fr-FR": {"name": "Gérer les rôles d’équipe", "description": "Permet de créer des rôles d’équipe personnalisés."},
+    "de-DE": {"name": "Teamrollen verwalten", "description": "Darf eigene Teamrollen erstellen."},
+    "es-ES": {"name": "Gestionar roles de equipo", "description": "Permite crear roles personalizados para el equipo."},
+    "ru-RU": {"name": "Управлять ролями команды", "description": "Можно создавать собственные роли команды."}
+  },
+  "activity.read": {
+    "zh-CN": {"name": "查看用户动态", "description": "允许搜索按批次汇总的用户操作日志。"},
+    "zh-TW": {"name": "檢視使用者動態", "description": "允許搜尋批次彙整的使用者操作記錄。"},
+    "ja-JP": {"name": "ユーザー活動の閲覧", "description": "一括記録された操作ログを検索できます。"},
+    "fr-FR": {"name": "Consulter l’activité", "description": "Permet de rechercher des opérations dans le journal d’activité groupé."},
+    "de-DE": {"name": "Nutzeraktivität einsehen", "description": "Darf gebündelte Nutzeraktivitätsprotokolle durchsuchen."},
+    "es-ES": {"name": "Consultar actividad", "description": "Permite buscar en el registro agrupado de acciones de usuarios."},
+    "ru-RU": {"name": "Просматривать активность", "description": "Можно искать действия в сводном журнале пользователей."}
+  },
+  "economy.read": {
+    "zh-CN": {"name": "查看经济设置", "description": "允许查看货币、余额和经济系统设置。"},
+    "zh-TW": {"name": "檢視經濟設定", "description": "允許檢視貨幣、餘額與經濟系統設定。"},
+    "ja-JP": {"name": "経済設定の閲覧", "description": "通貨、残高、経済システムの設定を確認できます。"},
+    "fr-FR": {"name": "Consulter les paramètres économiques", "description": "Permet de consulter les devises, les soldes et les paramètres économiques."},
+    "de-DE": {"name": "Wirtschaftseinstellungen einsehen", "description": "Darf Währungen, Guthaben und Wirtschaftseinstellungen einsehen."},
+    "es-ES": {"name": "Consultar la economía", "description": "Permite consultar monedas, saldos y ajustes económicos."},
+    "ru-RU": {"name": "Просматривать экономику", "description": "Можно просматривать валюты, балансы и настройки экономики."}
+  },
+  "economy.write": {
+    "zh-CN": {"name": "管理经济设置", "description": "允许修改货币和经济系统设置。"},
+    "zh-TW": {"name": "管理經濟設定", "description": "允許修改貨幣與經濟系統設定。"},
+    "ja-JP": {"name": "経済設定の管理", "description": "通貨と経済システムの設定を変更できます。"},
+    "fr-FR": {"name": "Gérer l’économie", "description": "Permet de modifier les devises et les paramètres économiques."},
+    "de-DE": {"name": "Wirtschaft verwalten", "description": "Darf Währungen und Wirtschaftseinstellungen ändern."},
+    "es-ES": {"name": "Gestionar la economía", "description": "Permite modificar monedas y ajustes económicos."},
+    "ru-RU": {"name": "Управлять экономикой", "description": "Можно изменять валюты и настройки экономики."}
+  },
+  "economy.balance.write": {
+    "zh-CN": {"name": "调整用户余额", "description": "允许调整用户货币余额并写入不可修改的账目。"},
+    "zh-TW": {"name": "調整使用者餘額", "description": "允許調整使用者貨幣餘額並寫入不可竄改的帳目。"},
+    "ja-JP": {"name": "ユーザー残高の調整", "description": "残高を変更し、改変できない取引記録を残します。"},
+    "fr-FR": {"name": "Ajuster les soldes", "description": "Permet de modifier le solde d’un utilisateur avec inscription immuable au registre."},
+    "de-DE": {"name": "Guthaben anpassen", "description": "Darf Nutzerguthaben mit unveränderlichem Buchungseintrag ändern."},
+    "es-ES": {"name": "Ajustar saldos", "description": "Permite modificar el saldo de un usuario con un asiento contable inmutable."},
+    "ru-RU": {"name": "Корректировать баланс", "description": "Можно менять баланс пользователя с неизменяемой записью в журнале операций."}
+  },
+  "economy.checkin": {
+    "zh-CN": {"name": "每日签到", "description": "允许领取设置的每日签到奖励。"},
+    "zh-TW": {"name": "每日簽到", "description": "允許領取設定的每日簽到獎勵。"},
+    "ja-JP": {"name": "デイリーチェックイン", "description": "設定された毎日の報酬を受け取れます。"},
+    "fr-FR": {"name": "Valider sa présence", "description": "Permet de récupérer la récompense quotidienne prévue."},
+    "de-DE": {"name": "Täglich einchecken", "description": "Darf die festgelegte tägliche Belohnung abholen."},
+    "es-ES": {"name": "Registrar la visita diaria", "description": "Permite recoger la recompensa diaria configurada."},
+    "ru-RU": {"name": "Отмечаться ежедневно", "description": "Можно получать установленную ежедневную награду."}
+  },
+  "economy.transfer": {
+    "zh-CN": {"name": "转账", "description": "允许向其他用户转账。"},
+    "zh-TW": {"name": "轉帳", "description": "允許轉帳給其他使用者。"},
+    "ja-JP": {"name": "送金", "description": "ほかのユーザーに通貨を送れます。"},
+    "fr-FR": {"name": "Transférer des fonds", "description": "Permet d’envoyer de la monnaie à un autre utilisateur."},
+    "de-DE": {"name": "Guthaben überweisen", "description": "Darf anderen Nutzern Guthaben übertragen."},
+    "es-ES": {"name": "Transferir fondos", "description": "Permite enviar monedas a otro usuario."},
+    "ru-RU": {"name": "Переводить средства", "description": "Можно отправлять валюту другому пользователю."}
+  },
+  "shop.read": {
+    "zh-CN": {"name": "查看商店设置", "description": "允许查看全部商品和商店配置。"},
+    "zh-TW": {"name": "檢視商店設定", "description": "允許檢視所有商品與商店設定。"},
+    "ja-JP": {"name": "ショップ設定の閲覧", "description": "全商品とショップ設定を確認できます。"},
+    "fr-FR": {"name": "Consulter la boutique", "description": "Permet de voir tous les articles et les paramètres de la boutique."},
+    "de-DE": {"name": "Shopeinstellungen einsehen", "description": "Darf alle Artikel und Shopeinstellungen einsehen."},
+    "es-ES": {"name": "Consultar la tienda", "description": "Permite ver todos los artículos y ajustes de la tienda."},
+    "ru-RU": {"name": "Просматривать магазин", "description": "Можно просматривать все товары и настройки магазина."}
+  },
+  "shop.write": {
+    "zh-CN": {"name": "管理商店设置", "description": "允许创建或修改商店商品。"},
+    "zh-TW": {"name": "管理商店設定", "description": "允許新增或修改商店商品。"},
+    "ja-JP": {"name": "ショップの管理", "description": "商品を登録・変更できます。"},
+    "fr-FR": {"name": "Gérer la boutique", "description": "Permet de créer et modifier les articles de la boutique."},
+    "de-DE": {"name": "Shop verwalten", "description": "Darf Shopartikel anlegen und bearbeiten."},
+    "es-ES": {"name": "Gestionar la tienda", "description": "Permite crear y modificar artículos de la tienda."},
+    "ru-RU": {"name": "Управлять магазином", "description": "Можно создавать и изменять товары."}
+  },
+  "shop.purchase": {
+    "zh-CN": {"name": "购买商店商品", "description": "允许在站内商店购买商品。"},
+    "zh-TW": {"name": "購買商店商品", "description": "允許在站內商店購買商品。"},
+    "ja-JP": {"name": "商品の購入", "description": "サイト内のショップで商品を購入できます。"},
+    "fr-FR": {"name": "Acheter des articles", "description": "Permet d’acheter un article dans la boutique du site."},
+    "de-DE": {"name": "Shopartikel kaufen", "description": "Darf Artikel im Shop der Website kaufen."},
+    "es-ES": {"name": "Comprar artículos", "description": "Permite comprar artículos en la tienda del sitio."},
+    "ru-RU": {"name": "Покупать товары", "description": "Можно приобретать товары в магазине сайта."}
+  },
+  "shop.use": {
+    "zh-CN": {"name": "使用商店商品", "description": "允许使用已拥有的商店商品。"},
+    "zh-TW": {"name": "使用商店商品", "description": "允許使用已擁有的商店商品。"},
+    "ja-JP": {"name": "商品の使用", "description": "所持しているショップ商品を使用できます。"},
+    "fr-FR": {"name": "Utiliser des articles", "description": "Permet d’utiliser un article acheté en boutique."},
+    "de-DE": {"name": "Shopartikel verwenden", "description": "Darf eigene Shopartikel einsetzen."},
+    "es-ES": {"name": "Usar artículos", "description": "Permite usar artículos adquiridos en la tienda."},
+    "ru-RU": {"name": "Использовать товары", "description": "Можно применять приобретённые в магазине товары."}
+  },
+  "shop.profile_background.purchase": {
+    "zh-CN": {"name": "购买个人主页背景", "description": "允许购买个人主页背景。"},
+    "zh-TW": {"name": "購買個人頁面背景", "description": "允許購買個人頁面背景。"},
+    "ja-JP": {"name": "プロフィール背景の購入", "description": "プロフィールの背景を購入できます。"},
+    "fr-FR": {"name": "Acheter un fond de profil", "description": "Permet d’acheter un fond de profil."},
+    "de-DE": {"name": "Profilhintergrund kaufen", "description": "Darf Profilhintergrund kaufen."},
+    "es-ES": {"name": "Comprar un fondo de perfil", "description": "Permite comprar un fondo de perfil."},
+    "ru-RU": {"name": "Покупать фон профиля", "description": "Можно покупать фон профиля."}
+  },
+  "shop.profile_background.use": {
+    "zh-CN": {"name": "使用个人主页背景", "description": "允许设置自定义个人主页背景。"},
+    "zh-TW": {"name": "套用個人頁面背景", "description": "允許設定自訂個人頁面背景。"},
+    "ja-JP": {"name": "プロフィール背景の使用", "description": "プロフィールに独自の背景を適用できます。"},
+    "fr-FR": {"name": "Appliquer un fond de profil", "description": "Permet d’appliquer un fond de profil personnalisé."},
+    "de-DE": {"name": "Profilhintergrund verwenden", "description": "Darf einen eigenen Profilhintergrund festlegen."},
+    "es-ES": {"name": "Usar un fondo de perfil", "description": "Permite aplicar un fondo de perfil personalizado."},
+    "ru-RU": {"name": "Применять фон профиля", "description": "Можно устанавливать собственный фон профиля."}
+  },
+  "shop.project_heat_boost.purchase": {
+    "zh-CN": {"name": "购买项目热度提升道具", "description": "允许购买项目热度提升道具。"},
+    "zh-TW": {"name": "購買專案熱度提升道具", "description": "允許購買專案熱度提升道具。"},
+    "ja-JP": {"name": "プロジェクト注目度アップの購入", "description": "プロジェクトの注目度を上げるアイテムを購入できます。"},
+    "fr-FR": {"name": "Acheter un bonus de visibilité de projet", "description": "Permet d’acheter un bonus de visibilité de projet."},
+    "de-DE": {"name": "Sichtbarkeitsschub für Projekte kaufen", "description": "Darf Sichtbarkeitsschub für Projekte kaufen."},
+    "es-ES": {"name": "Comprar una mejora de visibilidad de proyecto", "description": "Permite comprar una mejora de visibilidad de proyecto."},
+    "ru-RU": {"name": "Покупать продвижение проекта", "description": "Можно покупать продвижение проекта."}
+  },
+  "shop.project_heat_boost.use": {
+    "zh-CN": {"name": "使用项目热度提升道具", "description": "允许为有编辑权限的项目使用已拥有的热度提升道具。"},
+    "zh-TW": {"name": "使用專案熱度提升道具", "description": "允許對可編輯的專案套用已擁有的熱度提升道具。"},
+    "ja-JP": {"name": "プロジェクト注目度アップの使用", "description": "編集できるプロジェクトに所持中の注目度アップを適用できます。"},
+    "fr-FR": {"name": "Promouvoir un projet", "description": "Permet d’appliquer un bonus acquis à un projet que l’on peut modifier."},
+    "de-DE": {"name": "Projekt hervorheben", "description": "Darf einen erworbenen Schub auf ein bearbeitbares Projekt anwenden."},
+    "es-ES": {"name": "Promocionar un proyecto", "description": "Permite aplicar una mejora adquirida a un proyecto que se puede editar."},
+    "ru-RU": {"name": "Продвигать проект", "description": "Можно применять купленное продвижение к проекту с правом редактирования."}
+  },
+  "shop.server_heat_boost.purchase": {
+    "zh-CN": {"name": "购买服务器热度提升道具", "description": "允许购买服务器热度提升道具。"},
+    "zh-TW": {"name": "購買伺服器熱度提升道具", "description": "允許購買伺服器熱度提升道具。"},
+    "ja-JP": {"name": "サーバー注目度アップの購入", "description": "サーバーの注目度を上げるアイテムを購入できます。"},
+    "fr-FR": {"name": "Acheter un bonus de visibilité de serveur", "description": "Permet d’acheter un bonus de visibilité de serveur."},
+    "de-DE": {"name": "Sichtbarkeitsschub für Server kaufen", "description": "Darf Sichtbarkeitsschub für Server kaufen."},
+    "es-ES": {"name": "Comprar una mejora de visibilidad de servidor", "description": "Permite comprar una mejora de visibilidad de servidor."},
+    "ru-RU": {"name": "Покупать продвижение сервера", "description": "Можно покупать продвижение сервера."}
+  },
+  "shop.server_heat_boost.use": {
+    "zh-CN": {"name": "使用服务器热度提升道具", "description": "允许为有编辑权限的服务器使用已拥有的热度提升道具。"},
+    "zh-TW": {"name": "使用伺服器熱度提升道具", "description": "允許對可編輯的伺服器套用已擁有的熱度提升道具。"},
+    "ja-JP": {"name": "サーバー注目度アップの使用", "description": "編集できるサーバーに所持中の注目度アップを適用できます。"},
+    "fr-FR": {"name": "Promouvoir un serveur", "description": "Permet d’appliquer un bonus acquis à un serveur que l’on peut modifier."},
+    "de-DE": {"name": "Server hervorheben", "description": "Darf einen erworbenen Schub auf einen bearbeitbaren Server anwenden."},
+    "es-ES": {"name": "Promocionar un servidor", "description": "Permite aplicar una mejora adquirida a un servidor que se puede editar."},
+    "ru-RU": {"name": "Продвигать сервер", "description": "Можно применять купленное продвижение к серверу с правом редактирования."}
+  },
+  "level.read": {
+    "zh-CN": {"name": "查看等级设置", "description": "允许查看等级门槛和角色成长路线绑定。"},
+    "zh-TW": {"name": "檢視等級設定", "description": "允許檢視升級門檻與角色成長路線的綁定。"},
+    "ja-JP": {"name": "レベル設定の閲覧", "description": "レベルのしきい値とロール進行ルートの紐付けを確認できます。"},
+    "fr-FR": {"name": "Consulter les niveaux", "description": "Permet de consulter les seuils de niveau et les parcours de rôles associés."},
+    "de-DE": {"name": "Stufeneinstellungen einsehen", "description": "Darf Stufengrenzen und verknüpfte Rollenpfade einsehen."},
+    "es-ES": {"name": "Consultar niveles", "description": "Permite ver umbrales de nivel y rutas de roles vinculadas."},
+    "ru-RU": {"name": "Просматривать уровни", "description": "Можно просматривать пороги уровней и привязки цепочек ролей."}
+  },
+  "level.write": {
+    "zh-CN": {"name": "管理等级设置", "description": "允许修改等级门槛和角色成长路线绑定。"},
+    "zh-TW": {"name": "管理等級設定", "description": "允許修改升級門檻與角色成長路線的綁定。"},
+    "ja-JP": {"name": "レベル設定の管理", "description": "レベルのしきい値とロール進行ルートの紐付けを変更できます。"},
+    "fr-FR": {"name": "Gérer les niveaux", "description": "Permet de modifier les seuils de niveau et les parcours de rôles associés."},
+    "de-DE": {"name": "Stufen verwalten", "description": "Darf Stufengrenzen und verknüpfte Rollenpfade ändern."},
+    "es-ES": {"name": "Gestionar niveles", "description": "Permite modificar umbrales de nivel y rutas de roles vinculadas."},
+    "ru-RU": {"name": "Управлять уровнями", "description": "Можно изменять пороги уровней и привязки цепочек ролей."}
+  },
+  "task.read": {
+    "zh-CN": {"name": "查看任务设置", "description": "允许查看所有任务定义和进度规则。"},
+    "zh-TW": {"name": "檢視任務設定", "description": "允許檢視所有任務定義與進度規則。"},
+    "ja-JP": {"name": "タスク設定の閲覧", "description": "すべてのタスク定義と進捗ルールを確認できます。"},
+    "fr-FR": {"name": "Consulter les tâches", "description": "Permet de voir toutes les définitions de tâches et les règles de progression."},
+    "de-DE": {"name": "Aufgaben einsehen", "description": "Darf alle Aufgabendefinitionen und Fortschrittsregeln einsehen."},
+    "es-ES": {"name": "Consultar tareas", "description": "Permite ver todas las definiciones de tareas y reglas de progreso."},
+    "ru-RU": {"name": "Просматривать задания", "description": "Можно просматривать все определения заданий и правила прогресса."}
+  },
+  "task.write": {
+    "zh-CN": {"name": "管理任务设置", "description": "允许创建和修改任务定义。"},
+    "zh-TW": {"name": "管理任務設定", "description": "允許建立及修改任務定義。"},
+    "ja-JP": {"name": "タスク設定の管理", "description": "タスク定義を作成・変更できます。"},
+    "fr-FR": {"name": "Gérer les tâches", "description": "Permet de créer et modifier des définitions de tâches."},
+    "de-DE": {"name": "Aufgaben verwalten", "description": "Darf Aufgabendefinitionen erstellen und ändern."},
+    "es-ES": {"name": "Gestionar tareas", "description": "Permite crear y modificar definiciones de tareas."},
+    "ru-RU": {"name": "Управлять заданиями", "description": "Можно создавать и изменять определения заданий."}
+  },
+  "mail.read": {
+    "zh-CN": {"name": "查看邮件配置", "description": "允许查看邮件服务配置与邮件模板。"},
+    "zh-TW": {"name": "檢視郵件設定", "description": "允許檢視郵件服務設定與郵件範本。"},
+    "ja-JP": {"name": "メール設定の閲覧", "description": "メールサービスの設定とテンプレートを確認できます。"},
+    "fr-FR": {"name": "Consulter la messagerie", "description": "Permet de voir les paramètres du service et les modèles d’e-mails."},
+    "de-DE": {"name": "E-Mail-Einstellungen einsehen", "description": "Darf Mailserver-Einstellungen und Vorlagen einsehen."},
+    "es-ES": {"name": "Consultar el correo", "description": "Permite ver los ajustes del servicio y las plantillas de correo."},
+    "ru-RU": {"name": "Просматривать настройки почты", "description": "Можно просматривать параметры почтовой службы и шаблоны писем."}
+  },
+  "mail.write": {
+    "zh-CN": {"name": "管理邮件配置", "description": "允许修改 SMTP 设置和邮件模板并发送测试邮件。"},
+    "zh-TW": {"name": "管理郵件設定", "description": "允許修改 SMTP 設定與郵件範本並傳送測試郵件。"},
+    "ja-JP": {"name": "メール設定の管理", "description": "SMTP 設定とテンプレートを変更し、テストメールを送信できます。"},
+    "fr-FR": {"name": "Gérer la messagerie", "description": "Permet de modifier les réglages SMTP et les modèles et envoyer des tests."},
+    "de-DE": {"name": "E-Mail-Einstellungen verwalten", "description": "Darf SMTP-Einstellungen und Vorlagen ändern sowie Testnachrichten senden."},
+    "es-ES": {"name": "Gestionar el correo", "description": "Permite editar ajustes SMTP y plantillas y enviar correos de prueba."},
+    "ru-RU": {"name": "Управлять почтой", "description": "Можно изменять настройки SMTP и шаблоны, отправлять тестовые письма."}
+  },
+  "oss.read": {
+    "zh-CN": {"name": "查看 OSS", "description": "允许查看 OSS 设置、文件、扫描结果与统计数据。"},
+    "zh-TW": {"name": "檢視 OSS", "description": "允許檢視 OSS 設定、檔案、掃描結果與統計資料。"},
+    "ja-JP": {"name": "OSS の閲覧", "description": "OSS の設定、ファイル、スキャン結果、統計を確認できます。"},
+    "fr-FR": {"name": "Consulter OSS", "description": "Permet de voir la configuration, les fichiers, les analyses et les statistiques OSS."},
+    "de-DE": {"name": "OSS einsehen", "description": "Darf OSS-Einstellungen, Dateien, Scanergebnisse und Statistiken einsehen."},
+    "es-ES": {"name": "Consultar OSS", "description": "Permite ver ajustes, archivos, análisis y estadísticas de OSS."},
+    "ru-RU": {"name": "Просматривать OSS", "description": "Можно просматривать настройки, файлы, результаты проверок и статистику OSS."}
+  },
+  "oss.write": {
+    "zh-CN": {"name": "管理 OSS", "description": "允许修改 OSS 设置并管理私有对象。"},
+    "zh-TW": {"name": "管理 OSS", "description": "允許修改 OSS 設定及管理私有物件。"},
+    "ja-JP": {"name": "OSS の管理", "description": "OSS の設定を変更し、非公開オブジェクトを管理できます。"},
+    "fr-FR": {"name": "Gérer OSS", "description": "Permet de modifier les paramètres OSS et gérer les objets privés."},
+    "de-DE": {"name": "OSS verwalten", "description": "Darf OSS-Einstellungen ändern und private Objekte verwalten."},
+    "es-ES": {"name": "Gestionar OSS", "description": "Permite modificar ajustes de OSS y gestionar objetos privados."},
+    "ru-RU": {"name": "Управлять OSS", "description": "Можно изменять настройки OSS и управлять закрытыми объектами."}
+  },
+  "log.read": {
+    "zh-CN": {"name": "查看日志", "description": "允许搜索系统、用户、安全、API 和任务日志。"},
+    "zh-TW": {"name": "檢視記錄", "description": "允許搜尋系統、使用者、安全性、API 與任務記錄。"},
+    "ja-JP": {"name": "ログの閲覧", "description": "システム、ユーザー、セキュリティ、API、タスクのログを検索できます。"},
+    "fr-FR": {"name": "Consulter les journaux", "description": "Permet de rechercher dans les journaux du système, des utilisateurs, de sécurité, de l’API et des tâches."},
+    "de-DE": {"name": "Protokolle einsehen", "description": "Darf System-, Nutzer-, Sicherheits-, API- und Aufgabenprotokolle durchsuchen."},
+    "es-ES": {"name": "Consultar registros", "description": "Permite buscar en registros del sistema, usuarios, seguridad, API y tareas."},
+    "ru-RU": {"name": "Просматривать журналы", "description": "Можно искать записи в журналах системы, пользователей, безопасности, API и задач."}
+  },
+  "log.write": {
+    "zh-CN": {"name": "管理日志", "description": "允许修改日志保留与清理策略。"},
+    "zh-TW": {"name": "管理記錄", "description": "允許修改記錄保留及清理原則。"},
+    "ja-JP": {"name": "ログの管理", "description": "ログの保持・削除ポリシーを変更できます。"},
+    "fr-FR": {"name": "Gérer les journaux", "description": "Permet de modifier les règles de conservation et de nettoyage des journaux."},
+    "de-DE": {"name": "Protokolle verwalten", "description": "Darf Aufbewahrungs- und Löschregeln für Protokolle ändern."},
+    "es-ES": {"name": "Gestionar registros", "description": "Permite modificar las políticas de conservación y limpieza de registros."},
+    "ru-RU": {"name": "Управлять журналами", "description": "Можно изменять правила хранения и очистки журналов."}
+  },
+  "ai.read": {
+    "zh-CN": {"name": "查看 AI 系统", "description": "允许查看 AI 服务商、模型、任务及用量。"},
+    "zh-TW": {"name": "檢視 AI 系統", "description": "允許檢視 AI 供應商、模型、任務與用量。"},
+    "ja-JP": {"name": "AI システムの閲覧", "description": "AI プロバイダー、モデル、タスク、使用量を確認できます。"},
+    "fr-FR": {"name": "Consulter le système d’IA", "description": "Permet de voir les fournisseurs, modèles, tâches et données d’utilisation de l’IA."},
+    "de-DE": {"name": "KI-System einsehen", "description": "Darf KI-Anbieter, Modelle, Aufgaben und Nutzung einsehen."},
+    "es-ES": {"name": "Consultar el sistema de IA", "description": "Permite ver proveedores, modelos, tareas y consumo de IA."},
+    "ru-RU": {"name": "Просматривать систему ИИ", "description": "Можно просматривать поставщиков ИИ, модели, задачи и расход ресурсов."}
+  },
+  "ai.write": {
+    "zh-CN": {"name": "管理 AI 系统", "description": "允许修改 AI 服务商、模型和任务绑定。"},
+    "zh-TW": {"name": "管理 AI 系統", "description": "允許修改 AI 供應商、模型與任務綁定。"},
+    "ja-JP": {"name": "AI システムの管理", "description": "AI プロバイダー、モデル、タスクの紐付けを変更できます。"},
+    "fr-FR": {"name": "Gérer le système d’IA", "description": "Permet de modifier les fournisseurs, les modèles et les associations de tâches d’IA."},
+    "de-DE": {"name": "KI-System verwalten", "description": "Darf KI-Anbieter, Modelle und Aufgabenzuordnungen ändern."},
+    "es-ES": {"name": "Gestionar el sistema de IA", "description": "Permite modificar proveedores, modelos y asignaciones de tareas de IA."},
+    "ru-RU": {"name": "Управлять системой ИИ", "description": "Можно изменять поставщиков ИИ, модели и привязки задач."}
+  },
+  "ai.task.enqueue": {
+    "zh-CN": {"name": "将 AI 任务加入队列", "description": "允许将异步 AI 任务加入处理队列。"},
+    "zh-TW": {"name": "將 AI 任務加入佇列", "description": "允許將非同步 AI 任務加入處理佇列。"},
+    "ja-JP": {"name": "AI タスクのキュー登録", "description": "非同期 AI タスクをキューに追加できます。"},
+    "fr-FR": {"name": "Mettre les tâches d’IA en file", "description": "Permet d’ajouter des tâches d’IA asynchrones à la file d’attente."},
+    "de-DE": {"name": "KI-Aufgaben einreihen", "description": "Darf asynchrone KI-Aufgaben in die Warteschlange stellen."},
+    "es-ES": {"name": "Encolar tareas de IA", "description": "Permite añadir tareas asíncronas de IA a la cola."},
+    "ru-RU": {"name": "Ставить задачи ИИ в очередь", "description": "Можно добавлять асинхронные задачи ИИ в очередь."}
+  },
+  "ai.task.consume": {
+    "zh-CN": {"name": "消费 AI 任务", "description": "允许由工作进程从队列获取并处理异步 AI 任务。"},
+    "zh-TW": {"name": "取用 AI 任務", "description": "允許由工作程序從佇列取出並處理非同步 AI 任務。"},
+    "ja-JP": {"name": "AI タスクの処理", "description": "ワーカーがキューから非同期 AI タスクを取得し処理できます。"},
+    "fr-FR": {"name": "Traiter les tâches d’IA", "description": "Permet de traiter les tâches asynchrones de la file dans un processus de travail."},
+    "de-DE": {"name": "KI-Aufgaben verarbeiten", "description": "Darf als Worker asynchrone KI-Aufgaben aus der Warteschlange verarbeiten."},
+    "es-ES": {"name": "Procesar tareas de IA", "description": "Permite procesar tareas asíncronas de IA desde un proceso de trabajo."},
+    "ru-RU": {"name": "Обрабатывать задачи ИИ", "description": "Можно получать и выполнять асинхронные задачи ИИ в рабочем процессе."}
+  },
+  "notification.system.publish": {
+    "zh-CN": {"name": "发布系统通知", "description": "允许向用户发布系统通知。"},
+    "zh-TW": {"name": "發佈系統通知", "description": "允許向使用者發佈系統通知。"},
+    "ja-JP": {"name": "システム通知の配信", "description": "ユーザーにシステム通知を送れます。"},
+    "fr-FR": {"name": "Publier des notifications système", "description": "Permet de diffuser des notifications système aux utilisateurs."},
+    "de-DE": {"name": "Systemnachrichten veröffentlichen", "description": "Darf Systemnachrichten an Nutzer senden."},
+    "es-ES": {"name": "Publicar avisos del sistema", "description": "Permite enviar avisos del sistema a los usuarios."},
+    "ru-RU": {"name": "Публиковать системные уведомления", "description": "Можно рассылать пользователям системные уведомления."}
+  },
+  "notification.translate": {
+    "zh-CN": {"name": "翻译通知", "description": "允许使用 AI 翻译收到的通知。"},
+    "zh-TW": {"name": "翻譯通知", "description": "允許使用 AI 翻譯收到的通知。"},
+    "ja-JP": {"name": "通知の翻訳", "description": "受信した通知を AI で翻訳できます。"},
+    "fr-FR": {"name": "Traduire les notifications", "description": "Permet de traduire les notifications reçues par IA."},
+    "de-DE": {"name": "Benachrichtigungen übersetzen", "description": "Darf empfangene Benachrichtigungen mit KI übersetzen."},
+    "es-ES": {"name": "Traducir notificaciones", "description": "Permite traducir las notificaciones recibidas con IA."},
+    "ru-RU": {"name": "Переводить уведомления", "description": "Можно переводить полученные уведомления с помощью ИИ."}
+  },
+  "notification.template.manage": {
+    "zh-CN": {"name": "管理通知模板", "description": "允许编辑多语言系统通知模板。"},
+    "zh-TW": {"name": "管理通知範本", "description": "允許編輯多語系系統通知範本。"},
+    "ja-JP": {"name": "通知テンプレートの管理", "description": "言語別のシステム通知テンプレートを編集できます。"},
+    "fr-FR": {"name": "Gérer les modèles de notification", "description": "Permet de modifier les versions traduites des modèles de notifications système."},
+    "de-DE": {"name": "Benachrichtigungsvorlagen verwalten", "description": "Darf lokalisierte Vorlagen für Systemnachrichten bearbeiten."},
+    "es-ES": {"name": "Gestionar plantillas de avisos", "description": "Permite editar las plantillas traducidas de avisos del sistema."},
+    "ru-RU": {"name": "Управлять шаблонами уведомлений", "description": "Можно редактировать переводы шаблонов системных уведомлений."}
+  },
+  "favorite.modpack_export": {
+    "zh-CN": {"name": "导出收藏夹", "description": "允许将收藏夹中的兼容模组导出为 Modrinth 整合包。"},
+    "zh-TW": {"name": "匯出收藏集", "description": "允許將收藏集中相容的模組匯出為 Modrinth 模組包。"},
+    "ja-JP": {"name": "お気に入りの書き出し", "description": "互換性のあるお気に入りの Mod を Modrinth 形式の Mod パックに書き出せます。"},
+    "fr-FR": {"name": "Exporter les favoris", "description": "Permet d’exporter les mods favoris compatibles en modpack Modrinth."},
+    "de-DE": {"name": "Favoriten exportieren", "description": "Darf kompatible Mods aus den Favoriten als Modrinth-Modpack exportieren."},
+    "es-ES": {"name": "Exportar favoritos", "description": "Permite exportar mods favoritos compatibles como modpack de Modrinth."},
+    "ru-RU": {"name": "Экспортировать избранное", "description": "Можно экспортировать совместимые моды из избранного в сборку Modrinth."}
+  },
+  "favorite.modpack_export.view_own": {
+    "zh-CN": {"name": "查看自己的导出报告", "description": "允许查看自己收藏夹的导出任务和报告。"},
+    "zh-TW": {"name": "檢視自己的匯出報告", "description": "允許檢視自己收藏集的匯出任務與報告。"},
+    "ja-JP": {"name": "自分の書き出しレポート", "description": "自分のお気に入りの書き出しタスクと結果を確認できます。"},
+    "fr-FR": {"name": "Consulter ses rapports d’export", "description": "Permet de voir les tâches et rapports d’export de ses propres favoris."},
+    "de-DE": {"name": "Eigene Exportberichte einsehen", "description": "Darf Exportaufträge und Berichte der eigenen Favoriten einsehen."},
+    "es-ES": {"name": "Consultar informes propios", "description": "Permite ver tareas e informes de exportación de los favoritos propios."},
+    "ru-RU": {"name": "Просматривать свои отчёты", "description": "Можно просматривать свои задачи и отчёты об экспорте избранного."}
+  },
+  "sticker.view": {
+    "zh-CN": {"name": "查看表情贴纸", "description": "允许读取已启用的系统贴纸元数据。"},
+    "zh-TW": {"name": "檢視貼圖", "description": "允許讀取已啟用的系統貼圖中繼資料。"},
+    "ja-JP": {"name": "スタンプの閲覧", "description": "有効なシステムスタンプのメタデータを取得できます。"},
+    "fr-FR": {"name": "Voir les autocollants", "description": "Permet de lire les métadonnées des autocollants système actifs."},
+    "de-DE": {"name": "Sticker anzeigen", "description": "Darf Metadaten aktiver Systemsticker abrufen."},
+    "es-ES": {"name": "Ver pegatinas", "description": "Permite consultar los metadatos de pegatinas activas del sistema."},
+    "ru-RU": {"name": "Просматривать стикеры", "description": "Можно получать метаданные активных системных стикеров."}
+  },
+  "sticker.manage": {
+    "zh-CN": {"name": "管理表情贴纸", "description": "允许管理贴纸包、翻译与发布状态。"},
+    "zh-TW": {"name": "管理貼圖", "description": "允許管理貼圖包、翻譯與發佈狀態。"},
+    "ja-JP": {"name": "スタンプの管理", "description": "スタンプセット、翻訳、公開状態を管理できます。"},
+    "fr-FR": {"name": "Gérer les autocollants", "description": "Permet de gérer les packs, les traductions et l’état de publication des autocollants."},
+    "de-DE": {"name": "Sticker verwalten", "description": "Darf Stickerpakete, Übersetzungen und Veröffentlichungsstatus verwalten."},
+    "es-ES": {"name": "Gestionar pegatinas", "description": "Permite gestionar paquetes, traducciones y estado de publicación."},
+    "ru-RU": {"name": "Управлять стикерами", "description": "Можно управлять наборами стикеров, переводами и статусом публикации."}
+  },
+  "sticker.upload": {
+    "zh-CN": {"name": "上传贴纸图片", "description": "允许为系统贴纸添加验证通过的 PNG 和 GIF 图片。"},
+    "zh-TW": {"name": "上傳貼圖圖片", "description": "允許為系統貼圖加入通過驗證的 PNG 與 GIF 圖片。"},
+    "ja-JP": {"name": "スタンプ画像のアップロード", "description": "検証済みの PNG・GIF 画像をシステムスタンプに追加できます。"},
+    "fr-FR": {"name": "Importer des images d’autocollants", "description": "Permet d’associer des images PNG et GIF validées aux autocollants système."},
+    "de-DE": {"name": "Stickerbilder hochladen", "description": "Darf geprüfte PNG- und GIF-Dateien mit Systemstickern verknüpfen."},
+    "es-ES": {"name": "Subir imágenes de pegatinas", "description": "Permite adjuntar imágenes PNG y GIF validadas a las pegatinas del sistema."},
+    "ru-RU": {"name": "Загружать изображения стикеров", "description": "Можно прикреплять проверенные PNG и GIF к системным стикерам."}
+  },
+  "project.follow": {
+    "zh-CN": {"name": "关注项目", "description": "允许订阅公开项目的更新。"},
+    "zh-TW": {"name": "追蹤專案", "description": "允許訂閱公開專案的更新。"},
+    "ja-JP": {"name": "プロジェクトのフォロー", "description": "公開プロジェクトの更新を購読できます。"},
+    "fr-FR": {"name": "Suivre des projets", "description": "Permet de s’abonner aux mises à jour des projets publics."},
+    "de-DE": {"name": "Projekten folgen", "description": "Darf Aktualisierungen öffentlicher Projekte abonnieren."},
+    "es-ES": {"name": "Seguir proyectos", "description": "Permite suscribirse a las actualizaciones de proyectos públicos."},
+    "ru-RU": {"name": "Подписываться на проекты", "description": "Можно подписываться на обновления открытых проектов."}
+  },
+  "project.follow.view_own": {
+    "zh-CN": {"name": "查看关注的项目", "description": "允许查看和管理自己的项目订阅。"},
+    "zh-TW": {"name": "檢視追蹤的專案", "description": "允許檢視及管理自己的專案訂閱。"},
+    "ja-JP": {"name": "フォロー中のプロジェクト", "description": "自分のプロジェクト購読を確認・管理できます。"},
+    "fr-FR": {"name": "Voir ses projets suivis", "description": "Permet de consulter et gérer ses propres abonnements aux projets."},
+    "de-DE": {"name": "Eigene Projektabos einsehen", "description": "Darf eigene Projektabonnements einsehen und verwalten."},
+    "es-ES": {"name": "Ver proyectos seguidos", "description": "Permite consultar y gestionar las suscripciones propias a proyectos."},
+    "ru-RU": {"name": "Просматривать подписки", "description": "Можно просматривать свои подписки на проекты и управлять ими."}
+  },
+  "content.review": {
+    "zh-CN": {"name": "审核内容", "description": "允许审核内容变更、文件和举报。"},
+    "zh-TW": {"name": "審核內容", "description": "允許審核內容變更、檔案與檢舉。"},
+    "ja-JP": {"name": "コンテンツの審査", "description": "内容の変更、ファイル、通報を審査できます。"},
+    "fr-FR": {"name": "Modérer le contenu", "description": "Permet d’examiner les modifications, les fichiers et les signalements."},
+    "de-DE": {"name": "Inhalte prüfen", "description": "Darf Inhaltsänderungen, Dateien und Meldungen prüfen."},
+    "es-ES": {"name": "Revisar contenido", "description": "Permite revisar cambios de contenido, archivos y denuncias."},
+    "ru-RU": {"name": "Проверять материалы", "description": "Можно рассматривать изменения материалов, файлы и жалобы."}
+  },
+  "content.write": {
+    "zh-CN": {"name": "管理内容", "description": "允许创建和编辑站内内容。"},
+    "zh-TW": {"name": "管理內容", "description": "允許建立及編輯站內內容。"},
+    "ja-JP": {"name": "コンテンツの管理", "description": "サイトのコンテンツを作成・編集できます。"},
+    "fr-FR": {"name": "Gérer le contenu", "description": "Permet de créer et modifier le contenu du site."},
+    "de-DE": {"name": "Inhalte verwalten", "description": "Darf Websiteinhalte erstellen und bearbeiten."},
+    "es-ES": {"name": "Gestionar contenido", "description": "Permite crear y editar contenido del sitio."},
+    "ru-RU": {"name": "Управлять материалами", "description": "Можно создавать и редактировать материалы сайта."}
+  },
+  "content.no-review": {
+    "zh-CN": {"name": "内容免审发布", "description": "允许免审发布目录和本地化内容的变更。"},
+    "zh-TW": {"name": "內容免審發佈", "description": "允許免審發佈目錄和在地化內容的變更。"},
+    "ja-JP": {"name": "コンテンツの審査免除", "description": "カタログや翻訳の変更を審査なしで公開できます。"},
+    "fr-FR": {"name": "Publier sans examen", "description": "Permet de publier les changements du catalogue et des traductions sans examen."},
+    "de-DE": {"name": "Inhalte ohne Prüfung veröffentlichen", "description": "Darf Katalogänderungen und Übersetzungen ohne Prüfung veröffentlichen."},
+    "es-ES": {"name": "Publicar sin revisión", "description": "Permite publicar cambios del catálogo y traducciones sin revisión."},
+    "ru-RU": {"name": "Публиковать без проверки", "description": "Можно публиковать изменения каталога и переводов без проверки."}
+  },
+  "content.translate": {
+    "zh-CN": {"name": "翻译内容", "description": "允许使用额度请求 AI 翻译未提供的语言版本。"},
+    "zh-TW": {"name": "翻譯內容", "description": "允許使用額度要求 AI 翻譯尚未提供的語言版本。"},
+    "ja-JP": {"name": "コンテンツの翻訳", "description": "未対応の言語への AI 翻訳を利用枠内で依頼できます。"},
+    "fr-FR": {"name": "Traduire le contenu", "description": "Permet de demander dans la limite du quota une traduction par IA vers une langue non proposée."},
+    "de-DE": {"name": "Inhalte übersetzen", "description": "Darf im Rahmen des Kontingents KI-Übersetzungen für fehlende Sprachen anfordern."},
+    "es-ES": {"name": "Traducir contenido", "description": "Permite solicitar traducciones con IA a idiomas no disponibles con cargo a la cuota."},
+    "ru-RU": {"name": "Переводить материалы", "description": "Можно запрашивать перевод на недоступные языки с помощью ИИ в пределах квоты."}
+  },
+  "global_resource.list": {
+    "zh-CN": {"name": "列出全局资源", "description": "允许浏览仅限管理员访问的全局资源目录。"},
+    "zh-TW": {"name": "列出全域資源", "description": "允許瀏覽僅供管理員存取的全域資源目錄。"},
+    "ja-JP": {"name": "グローバルリソース一覧", "description": "管理者専用のグローバルリソース一覧を閲覧できます。"},
+    "fr-FR": {"name": "Lister les ressources globales", "description": "Permet de parcourir le répertoire global réservé aux administrateurs."},
+    "de-DE": {"name": "Globale Ressourcen auflisten", "description": "Darf den administrativen Katalog globaler Ressourcen durchsuchen."},
+    "es-ES": {"name": "Listar recursos globales", "description": "Permite explorar el directorio global reservado a administradores."},
+    "ru-RU": {"name": "Получать список глобальных ресурсов", "description": "Можно просматривать каталог глобальных ресурсов для администраторов."}
+  },
+  "global_resource.view": {
+    "zh-CN": {"name": "查看全局资源", "description": "允许查看仅限管理员访问的全局资源技术详情。"},
+    "zh-TW": {"name": "檢視全域資源", "description": "允許檢視僅供管理員存取的全域資源技術細節。"},
+    "ja-JP": {"name": "グローバルリソースの閲覧", "description": "管理者向けのグローバルリソースの技術情報を確認できます。"},
+    "fr-FR": {"name": "Consulter les ressources globales", "description": "Permet de voir les détails techniques réservés aux administrateurs."},
+    "de-DE": {"name": "Globale Ressourcen einsehen", "description": "Darf technische Details globaler Ressourcen im Verwaltungsbereich einsehen."},
+    "es-ES": {"name": "Consultar recursos globales", "description": "Permite ver detalles técnicos de recursos globales reservados a administradores."},
+    "ru-RU": {"name": "Просматривать глобальные ресурсы", "description": "Можно открывать технические данные глобальных ресурсов для администраторов."}
+  },
+  "global_resource.binding.view": {
+    "zh-CN": {"name": "查看全局资源绑定", "description": "允许查看关联的项目与数据版本。"},
+    "zh-TW": {"name": "檢視全域資源綁定", "description": "允許檢視關聯的專案與資料版本。"},
+    "ja-JP": {"name": "グローバルリソースの関連付け", "description": "紐付けられたプロジェクトとデータバージョンを確認できます。"},
+    "fr-FR": {"name": "Voir les associations de ressources", "description": "Permet de consulter les projets et versions de données liés à une ressource globale."},
+    "de-DE": {"name": "Ressourcenzuordnungen einsehen", "description": "Darf mit einer globalen Ressource verknüpfte Projekte und Datenversionen einsehen."},
+    "es-ES": {"name": "Ver vínculos de recursos", "description": "Permite consultar proyectos y versiones de datos vinculados a un recurso global."},
+    "ru-RU": {"name": "Просматривать связи ресурсов", "description": "Можно просматривать проекты и версии данных, связанные с глобальным ресурсом."}
+  },
+  "log_share.list": {
+    "zh-CN": {"name": "列出日志分享", "description": "允许以管理员身份列出脱敏后的日志分享。"},
+    "zh-TW": {"name": "列出記錄分享", "description": "允許以管理員身分列出已遮蔽敏感資訊的記錄分享。"},
+    "ja-JP": {"name": "共有ログの一覧", "description": "管理者として機密情報を伏せた共有ログの一覧を確認できます。"},
+    "fr-FR": {"name": "Lister les journaux partagés", "description": "Permet d’afficher les partages anonymisés dans l’administration."},
+    "de-DE": {"name": "Geteilte Protokolle auflisten", "description": "Darf bereinigte Protokollfreigaben im Verwaltungsbereich auflisten."},
+    "es-ES": {"name": "Listar registros compartidos", "description": "Permite listar como administrador los registros compartidos depurados."},
+    "ru-RU": {"name": "Получать список общих журналов", "description": "Можно просматривать список обезличенных общих журналов в панели управления."}
+  },
+  "log_share.view": {
+    "zh-CN": {"name": "查看分享的日志", "description": "允许查看已脱敏的日志内容及分享元数据。"},
+    "zh-TW": {"name": "檢視分享的記錄", "description": "允許檢視已遮蔽敏感資訊的記錄內容與分享中繼資料。"},
+    "ja-JP": {"name": "共有ログの閲覧", "description": "機密情報を伏せた共有ログの内容とメタデータを確認できます。"},
+    "fr-FR": {"name": "Consulter les journaux partagés", "description": "Permet d’examiner le contenu anonymisé et les métadonnées des partages."},
+    "de-DE": {"name": "Geteilte Protokolle einsehen", "description": "Darf bereinigte Inhalte und Metadaten der Freigaben einsehen."},
+    "es-ES": {"name": "Ver registros compartidos", "description": "Permite examinar el contenido depurado y los metadatos compartidos."},
+    "ru-RU": {"name": "Просматривать общие журналы", "description": "Можно проверять обезличенное содержимое и метаданные общих журналов."}
+  },
+  "log_share.moderate": {
+    "zh-CN": {"name": "审核日志分享", "description": "允许管理脱敏后的日志分享。"},
+    "zh-TW": {"name": "審核記錄分享", "description": "允許管理已遮蔽敏感資訊的記錄分享。"},
+    "ja-JP": {"name": "共有ログの審査", "description": "機密情報を伏せた共有ログを審査・管理できます。"},
+    "fr-FR": {"name": "Modérer les journaux partagés", "description": "Permet de modérer les partages de journaux anonymisés."},
+    "de-DE": {"name": "Protokollfreigaben moderieren", "description": "Darf bereinigte Protokollfreigaben moderieren."},
+    "es-ES": {"name": "Moderar registros compartidos", "description": "Permite moderar las publicaciones de registros depurados."},
+    "ru-RU": {"name": "Модерировать общие журналы", "description": "Можно проверять публикации обезличенных журналов."}
+  },
+  "log_share.delete": {
+    "zh-CN": {"name": "删除日志分享", "description": "允许使其他用户的日志分享失效。"},
+    "zh-TW": {"name": "刪除記錄分享", "description": "允許使其他使用者的記錄分享失效。"},
+    "ja-JP": {"name": "共有ログの削除", "description": "ほかのユーザーのログ共有を無効にできます。"},
+    "fr-FR": {"name": "Supprimer un partage", "description": "Permet de révoquer le partage de journal d’un autre utilisateur."},
+    "de-DE": {"name": "Protokollfreigaben löschen", "description": "Darf Protokollfreigaben anderer Nutzer deaktivieren."},
+    "es-ES": {"name": "Eliminar registros compartidos", "description": "Permite invalidar el enlace al registro de otro usuario."},
+    "ru-RU": {"name": "Удалять общие журналы", "description": "Можно отключать общий доступ к журналам других пользователей."}
+  },
+  "log_share.redaction_reprocess": {
+    "zh-CN": {"name": "重新脱敏日志", "description": "允许按当前规则版本重新处理日志中的敏感信息。"},
+    "zh-TW": {"name": "重新遮蔽記錄", "description": "允許依目前版本的規則重新遮蔽記錄中的敏感資訊。"},
+    "ja-JP": {"name": "ログの再マスキング", "description": "現在のルールでログの機密情報を再度マスクできます。"},
+    "fr-FR": {"name": "Relancer l’anonymisation", "description": "Permet de redemander le masquage des données selon les règles actuelles."},
+    "de-DE": {"name": "Protokolle erneut bereinigen", "description": "Darf die Bereinigung nach den aktuellen Regeln erneut anfordern."},
+    "es-ES": {"name": "Repetir la ocultación de datos", "description": "Permite solicitar otra depuración con las reglas actuales."},
+    "ru-RU": {"name": "Повторно скрывать данные", "description": "Можно запрашивать повторную обработку журнала по действующим правилам."}
+  },
+  "rating.create": {
+    "zh-CN": {"name": "评价项目", "description": "允许提交、修改或删除自己对项目和服务器的评分。"},
+    "zh-TW": {"name": "評價專案", "description": "允許提交、修改或刪除自己對專案與伺服器的評分。"},
+    "ja-JP": {"name": "プロジェクトの評価", "description": "プロジェクトやサーバーに自分の評価を投稿・変更・削除できます。"},
+    "fr-FR": {"name": "Noter les projets", "description": "Permet d’ajouter, modifier ou retirer ses notes de projets et de serveurs."},
+    "de-DE": {"name": "Projekte bewerten", "description": "Darf eigene Projekt- und Serverbewertungen abgeben, ändern oder löschen."},
+    "es-ES": {"name": "Valorar proyectos", "description": "Permite publicar, modificar y retirar valoraciones propias de proyectos y servidores."},
+    "ru-RU": {"name": "Оценивать проекты", "description": "Можно ставить, изменять и удалять свои оценки проектов и серверов."}
+  },
+  "rating.read": {
+    "zh-CN": {"name": "查看评分详情", "description": "允许查看其他用户的单条评分和留言。"},
+    "zh-TW": {"name": "檢視評分詳情", "description": "允許檢視其他使用者的個別評分與留言。"},
+    "ja-JP": {"name": "評価の詳細表示", "description": "ほかのユーザーの評価とメッセージを個別に確認できます。"},
+    "fr-FR": {"name": "Consulter le détail des notes", "description": "Permet de lire les notes individuelles et les messages des autres utilisateurs."},
+    "de-DE": {"name": "Bewertungen im Detail einsehen", "description": "Darf einzelne Bewertungen und Nachrichten anderer Nutzer einsehen."},
+    "es-ES": {"name": "Ver detalles de valoraciones", "description": "Permite leer puntuaciones y mensajes individuales de otros usuarios."},
+    "ru-RU": {"name": "Просматривать оценки", "description": "Можно читать отдельные оценки и сообщения других пользователей."}
+  },
+  "community.tutorial.create": {
+    "zh-CN": {"name": "发布教程", "description": "允许向社区提交教程。"},
+    "zh-TW": {"name": "發佈教學", "description": "允許向社群提交教學文章。"},
+    "ja-JP": {"name": "チュートリアルの投稿", "description": "コミュニティに解説記事を投稿できます。"},
+    "fr-FR": {"name": "Publier des tutoriels", "description": "Permet de soumettre des tutoriels à la communauté."},
+    "de-DE": {"name": "Anleitungen veröffentlichen", "description": "Darf Anleitungen für die Community einreichen."},
+    "es-ES": {"name": "Publicar tutoriales", "description": "Permite enviar tutoriales a la comunidad."},
+    "ru-RU": {"name": "Публиковать руководства", "description": "Можно отправлять руководства в сообщество."}
+  },
+  "community.issue.create": {
+    "zh-CN": {"name": "发布问题反馈", "description": "允许提交错误报告和功能建议。"},
+    "zh-TW": {"name": "發佈問題回報", "description": "允許提交錯誤報告與功能建議。"},
+    "ja-JP": {"name": "問題の報告", "description": "不具合報告や機能の要望を投稿できます。"},
+    "fr-FR": {"name": "Publier des signalements", "description": "Permet de signaler des bugs et proposer des fonctionnalités."},
+    "de-DE": {"name": "Probleme melden", "description": "Darf Fehlerberichte und Funktionswünsche einreichen."},
+    "es-ES": {"name": "Publicar incidencias", "description": "Permite informar de errores y proponer funciones."},
+    "ru-RU": {"name": "Сообщать о проблемах", "description": "Можно отправлять отчёты об ошибках и предложения новых функций."}
+  },
+  "community.news.create": {
+    "zh-CN": {"name": "发布新闻", "description": "允许向社区提交新闻稿件。"},
+    "zh-TW": {"name": "發佈新聞", "description": "允許向社群提交新聞稿件。"},
+    "ja-JP": {"name": "ニュースの投稿", "description": "ニュース記事を投稿できます。"},
+    "fr-FR": {"name": "Publier des actualités", "description": "Permet de soumettre des articles d’actualité."},
+    "de-DE": {"name": "Neuigkeiten veröffentlichen", "description": "Darf Nachrichtenartikel einreichen."},
+    "es-ES": {"name": "Publicar noticias", "description": "Permite enviar artículos de actualidad."},
+    "ru-RU": {"name": "Публиковать новости", "description": "Можно отправлять новостные статьи."}
+  },
+  "community.discussion.create": {
+    "zh-CN": {"name": "发布问题", "description": "允许提交提问和讨论帖。"},
+    "zh-TW": {"name": "發佈問題", "description": "允許提交提問與討論文章。"},
+    "ja-JP": {"name": "質問の投稿", "description": "質問やディスカッションを投稿できます。"},
+    "fr-FR": {"name": "Poser des questions", "description": "Permet de publier des questions et des sujets de discussion."},
+    "de-DE": {"name": "Fragen stellen", "description": "Darf Fragen und Diskussionsbeiträge veröffentlichen."},
+    "es-ES": {"name": "Publicar preguntas", "description": "Permite enviar preguntas y temas de debate."},
+    "ru-RU": {"name": "Задавать вопросы", "description": "Можно публиковать вопросы и открывать обсуждения."}
+  },
+  "community.edit": {
+    "zh-CN": {"name": "编辑社区帖子", "description": "允许编辑所有社区文章和帖子。"},
+    "zh-TW": {"name": "編輯社群文章", "description": "允許編輯所有社群貼文。"},
+    "ja-JP": {"name": "コミュニティ投稿の編集", "description": "すべてのコミュニティ投稿を編集できます。"},
+    "fr-FR": {"name": "Modifier les publications", "description": "Permet de modifier toutes les publications de la communauté."},
+    "de-DE": {"name": "Community-Beiträge bearbeiten", "description": "Darf alle Beiträge der Community bearbeiten."},
+    "es-ES": {"name": "Editar publicaciones", "description": "Permite editar todas las publicaciones de la comunidad."},
+    "ru-RU": {"name": "Редактировать публикации", "description": "Можно изменять все публикации сообщества."}
+  },
+  "community.no-review": {
+    "zh-CN": {"name": "社区内容免审发布", "description": "允许直接发布社区帖子，无需审核。"},
+    "zh-TW": {"name": "社群文章免審發佈", "description": "允許直接發佈社群貼文，無須審核。"},
+    "ja-JP": {"name": "コミュニティ投稿の審査免除", "description": "審査なしでコミュニティ投稿を公開できます。"},
+    "fr-FR": {"name": "Publier sans modération préalable", "description": "Permet de publier des messages communautaires sans examen préalable."},
+    "de-DE": {"name": "Community-Prüfung umgehen", "description": "Darf Community-Beiträge ohne Prüfung veröffentlichen."},
+    "es-ES": {"name": "Omitir la revisión de la comunidad", "description": "Permite publicar en la comunidad sin revisión previa."},
+    "ru-RU": {"name": "Публиковать в сообществе без проверки", "description": "Можно размещать записи в сообществе без предварительной проверки."}
+  },
+  "modpack.create": {
+    "zh-CN": {"name": "提交整合包", "description": "允许创建整合包项目。"},
+    "zh-TW": {"name": "提交模組包", "description": "允許建立模組包專案。"},
+    "ja-JP": {"name": "Mod パックの投稿", "description": "Mod パックのプロジェクトを作成できます。"},
+    "fr-FR": {"name": "Soumettre des modpacks", "description": "Permet de créer des projets de modpacks."},
+    "de-DE": {"name": "Modpacks einreichen", "description": "Darf Modpack-Projekte erstellen."},
+    "es-ES": {"name": "Enviar modpacks", "description": "Permite crear proyectos de modpacks."},
+    "ru-RU": {"name": "Публиковать сборки", "description": "Можно создавать проекты сборок модов."}
+  },
+  "reference.unresolved.read": {
+    "zh-CN": {"name": "查看未解析的引用", "description": "允许查看全站引用但尚未收录的项目与资源列表。"},
+    "zh-TW": {"name": "檢視未解析的參照", "description": "允許檢視全站已參照但尚未收錄的專案與資源清單。"},
+    "ja-JP": {"name": "未解決の参照の閲覧", "description": "サイト全体で参照されている未登録のプロジェクトとリソースを確認できます。"},
+    "fr-FR": {"name": "Consulter les références non résolues", "description": "Permet de voir tous les projets et ressources référencés mais absents du catalogue du site."},
+    "de-DE": {"name": "Offene Verweise einsehen", "description": "Darf alle auf der Website referenzierten, noch nicht erfassten Projekte und Ressourcen einsehen."},
+    "es-ES": {"name": "Ver referencias sin resolver", "description": "Permite consultar todos los proyectos y recursos citados aún sin catalogar."},
+    "ru-RU": {"name": "Просматривать неразрешённые ссылки", "description": "Можно видеть все упомянутые на сайте проекты и ресурсы, которых ещё нет в каталоге."}
+  },
+  "server.create": {
+    "zh-CN": {"name": "提交服务器", "description": "允许提交可访问的 Minecraft 服务器供审核。"},
+    "zh-TW": {"name": "提交伺服器", "description": "允許提交可連線的 Minecraft 伺服器以供審核。"},
+    "ja-JP": {"name": "サーバーの掲載申請", "description": "接続可能な Minecraft サーバーを審査に提出できます。"},
+    "fr-FR": {"name": "Soumettre un serveur", "description": "Permet de proposer un serveur Minecraft accessible pour examen."},
+    "de-DE": {"name": "Server einreichen", "description": "Darf einen erreichbaren Minecraft-Server zur Prüfung einreichen."},
+    "es-ES": {"name": "Enviar servidores", "description": "Permite enviar a revisión un servidor de Minecraft accesible."},
+    "ru-RU": {"name": "Добавлять серверы", "description": "Можно отправлять доступный сервер Minecraft на проверку."}
+  },
+  "server.create.no-review": {
+    "zh-CN": {"name": "服务器免审发布", "description": "允许立即发布提交的 Minecraft 服务器。"},
+    "zh-TW": {"name": "伺服器免審發佈", "description": "允許立即發佈提交的 Minecraft 伺服器。"},
+    "ja-JP": {"name": "サーバーの審査免除", "description": "申請した Minecraft サーバーをすぐに公開できます。"},
+    "fr-FR": {"name": "Publier des serveurs sans examen", "description": "Permet de publier immédiatement les serveurs Minecraft soumis."},
+    "de-DE": {"name": "Server ohne Prüfung veröffentlichen", "description": "Darf eingereichte Minecraft-Server sofort veröffentlichen."},
+    "es-ES": {"name": "Publicar servidores sin revisión", "description": "Permite publicar de inmediato los servidores de Minecraft enviados."},
+    "ru-RU": {"name": "Публиковать серверы без проверки", "description": "Можно сразу размещать добавленные серверы Minecraft."}
+  },
+  "server.review": {
+    "zh-CN": {"name": "审核服务器", "description": "允许审核服务器申请与证明文件。"},
+    "zh-TW": {"name": "審核伺服器", "description": "允許審查伺服器申請與證明檔案。"},
+    "ja-JP": {"name": "サーバーの審査", "description": "サーバーの申請と証明ファイルを審査できます。"},
+    "fr-FR": {"name": "Examiner les serveurs", "description": "Permet d’examiner les demandes d’ajout de serveur et leurs justificatifs."},
+    "de-DE": {"name": "Server prüfen", "description": "Darf Serveranträge und zugehörige Nachweise prüfen."},
+    "es-ES": {"name": "Revisar servidores", "description": "Permite examinar solicitudes de servidor y archivos justificativos."},
+    "ru-RU": {"name": "Проверять серверы", "description": "Можно рассматривать заявки серверов и подтверждающие файлы."}
+  },
+  "server.edit.<serverID>": {
+    "zh-CN": {"name": "编辑指定服务器", "description": "将 <serverID> 替换为服务器的公开 ID。"},
+    "zh-TW": {"name": "編輯指定伺服器", "description": "將 <serverID> 換成伺服器的公開 ID。"},
+    "ja-JP": {"name": "指定サーバーの編集", "description": "<serverID> をサーバーの公開 ID に置き換えます。"},
+    "fr-FR": {"name": "Modifier un serveur précis", "description": "Remplacez <serverID> par l’ID public du serveur."},
+    "de-DE": {"name": "Bestimmten Server bearbeiten", "description": "Ersetze <serverID> durch die öffentliche ID des Servers."},
+    "es-ES": {"name": "Editar un servidor concreto", "description": "Sustituye <serverID> por el ID público del servidor."},
+    "ru-RU": {"name": "Изменять отдельный сервер", "description": "Вместо <serverID> укажите публичный ID сервера."}
+  },
+  "project.create": {
+    "zh-CN": {"name": "创建项目", "description": "允许创建模组及其他类型的项目。"},
+    "zh-TW": {"name": "建立專案", "description": "允許建立模組及其他類型的專案。"},
+    "ja-JP": {"name": "プロジェクトの作成", "description": "Mod などのプロジェクトを作成できます。"},
+    "fr-FR": {"name": "Créer des projets", "description": "Permet de créer des mods et d’autres types de projets."},
+    "de-DE": {"name": "Projekte erstellen", "description": "Darf Mods und andere Projekte erstellen."},
+    "es-ES": {"name": "Crear proyectos", "description": "Permite crear mods y otros tipos de proyectos."},
+    "ru-RU": {"name": "Создавать проекты", "description": "Можно добавлять моды и другие типы проектов."}
+  },
+  "project.create.plugin": {
+    "zh-CN": {"name": "提交插件", "description": "允许创建插件项目。"},
+    "zh-TW": {"name": "提交外掛", "description": "允許建立外掛專案。"},
+    "ja-JP": {"name": "プラグインの投稿", "description": "プラグインのプロジェクトを作成できます。"},
+    "fr-FR": {"name": "Soumettre des plugins", "description": "Permet de créer des projets de plugins."},
+    "de-DE": {"name": "Plugins einreichen", "description": "Darf Plugin-Projekte erstellen."},
+    "es-ES": {"name": "Enviar plugins", "description": "Permite crear proyectos de plugins."},
+    "ru-RU": {"name": "Добавлять плагины", "description": "Можно создавать проекты плагинов."}
+  },
+  "project.create.map": {
+    "zh-CN": {"name": "提交地图", "description": "允许创建地图项目。"},
+    "zh-TW": {"name": "提交地圖", "description": "允許建立地圖專案。"},
+    "ja-JP": {"name": "マップの投稿", "description": "マップのプロジェクトを作成できます。"},
+    "fr-FR": {"name": "Soumettre des cartes", "description": "Permet de créer des projets de cartes."},
+    "de-DE": {"name": "Karten einreichen", "description": "Darf Kartenprojekte erstellen."},
+    "es-ES": {"name": "Enviar mapas", "description": "Permite crear proyectos de mapas."},
+    "ru-RU": {"name": "Добавлять карты", "description": "Можно создавать проекты карт."}
+  },
+  "project.create.resource_pack": {
+    "zh-CN": {"name": "提交资源包", "description": "允许创建资源包项目。"},
+    "zh-TW": {"name": "提交資源包", "description": "允許建立資源包專案。"},
+    "ja-JP": {"name": "リソースパックの投稿", "description": "リソースパックのプロジェクトを作成できます。"},
+    "fr-FR": {"name": "Soumettre des packs de ressources", "description": "Permet de créer des projets de packs de ressources."},
+    "de-DE": {"name": "Ressourcenpakete einreichen", "description": "Darf Projekte für Ressourcenpakete erstellen."},
+    "es-ES": {"name": "Enviar paquetes de recursos", "description": "Permite crear proyectos de paquetes de recursos."},
+    "ru-RU": {"name": "Добавлять наборы ресурсов", "description": "Можно создавать проекты наборов ресурсов."}
+  },
+  "project.create.shader_pack": {
+    "zh-CN": {"name": "提交光影包", "description": "允许创建光影包项目。"},
+    "zh-TW": {"name": "提交光影包", "description": "允許建立光影包專案。"},
+    "ja-JP": {"name": "シェーダーパックの投稿", "description": "シェーダーパックのプロジェクトを作成できます。"},
+    "fr-FR": {"name": "Soumettre des packs de shaders", "description": "Permet de créer des projets de packs de shaders."},
+    "de-DE": {"name": "Shaderpakete einreichen", "description": "Darf Projekte für Shaderpakete erstellen."},
+    "es-ES": {"name": "Enviar paquetes de shaders", "description": "Permite crear proyectos de paquetes de shaders."},
+    "ru-RU": {"name": "Добавлять шейдеры", "description": "Можно создавать проекты наборов шейдеров."}
+  },
+  "project.create.datapack": {
+    "zh-CN": {"name": "提交数据包", "description": "允许创建数据包项目。"},
+    "zh-TW": {"name": "提交資料包", "description": "允許建立資料包專案。"},
+    "ja-JP": {"name": "データパックの投稿", "description": "データパックのプロジェクトを作成できます。"},
+    "fr-FR": {"name": "Soumettre des packs de données", "description": "Permet de créer des projets de packs de données."},
+    "de-DE": {"name": "Datenpakete einreichen", "description": "Darf Projekte für Datenpakete erstellen."},
+    "es-ES": {"name": "Enviar paquetes de datos", "description": "Permite crear proyectos de paquetes de datos."},
+    "ru-RU": {"name": "Добавлять наборы данных", "description": "Можно создавать проекты наборов данных."}
+  },
+  "project.create.addon": {
+    "zh-CN": {"name": "提交附加资源", "description": "允许创建附加资源项目。"},
+    "zh-TW": {"name": "提交附加資源", "description": "允許建立附加資源專案。"},
+    "ja-JP": {"name": "アドオンの投稿", "description": "アドオンのプロジェクトを作成できます。"},
+    "fr-FR": {"name": "Soumettre des extensions", "description": "Permet de créer des projets d’extensions."},
+    "de-DE": {"name": "Add-ons einreichen", "description": "Darf Add-on-Projekte erstellen."},
+    "es-ES": {"name": "Enviar complementos", "description": "Permite crear proyectos de complementos."},
+    "ru-RU": {"name": "Добавлять дополнения", "description": "Можно создавать проекты дополнений."}
+  },
+  "project.edit": {
+    "zh-CN": {"name": "编辑项目及其内容", "description": "允许编辑所有项目和各项目下的全部内容。"},
+    "zh-TW": {"name": "編輯專案及其內容", "description": "允許編輯所有專案及其所屬的全部內容。"},
+    "ja-JP": {"name": "プロジェクトと内容の編集", "description": "すべてのプロジェクトとその配下のコンテンツを編集できます。"},
+    "fr-FR": {"name": "Modifier les projets et leur contenu", "description": "Permet de modifier tous les projets et l’ensemble des contenus associés."},
+    "de-DE": {"name": "Projekte und Inhalte bearbeiten", "description": "Darf alle Projekte und deren sämtliche Inhalte bearbeiten."},
+    "es-ES": {"name": "Editar proyectos y contenido", "description": "Permite editar todos los proyectos y todo su contenido asociado."},
+    "ru-RU": {"name": "Редактировать проекты и материалы", "description": "Можно изменять все проекты и все связанные с ними материалы."}
+  },
+  "project.review": {
+    "zh-CN": {"name": "审核项目", "description": "允许审核项目变更。"},
+    "zh-TW": {"name": "審核專案", "description": "允許審核專案變更。"},
+    "ja-JP": {"name": "プロジェクトの審査", "description": "プロジェクトの変更を審査できます。"},
+    "fr-FR": {"name": "Examiner les projets", "description": "Permet d’examiner les modifications de projets."},
+    "de-DE": {"name": "Projekte prüfen", "description": "Darf Projektänderungen prüfen."},
+    "es-ES": {"name": "Revisar proyectos", "description": "Permite revisar los cambios en los proyectos."},
+    "ru-RU": {"name": "Проверять проекты", "description": "Можно рассматривать изменения проектов."}
+  },
+  "project.no-review": {
+    "zh-CN": {"name": "项目免审发布", "description": "允许无需审核即可发布项目变更。"},
+    "zh-TW": {"name": "專案免審發佈", "description": "允許免審發佈專案變更。"},
+    "ja-JP": {"name": "プロジェクトの審査免除", "description": "プロジェクトの変更を審査なしで公開できます。"},
+    "fr-FR": {"name": "Publier des projets sans examen", "description": "Permet de publier les modifications de projets sans examen."},
+    "de-DE": {"name": "Projektprüfung umgehen", "description": "Darf Projektänderungen ohne Prüfung veröffentlichen."},
+    "es-ES": {"name": "Omitir la revisión de proyectos", "description": "Permite publicar cambios de proyectos sin revisión."},
+    "ru-RU": {"name": "Публиковать проекты без проверки", "description": "Можно публиковать изменения проектов без проверки."}
+  },
+  "project.edit.<projectID>": {
+    "zh-CN": {"name": "编辑指定项目及其内容", "description": "将 <projectID> 替换为项目唯一 ID。允许编辑该项目及其全部内容。"},
+    "zh-TW": {"name": "編輯指定專案及其內容", "description": "將 <projectID> 換成專案唯一 ID。允許編輯該專案及其所有內容。"},
+    "ja-JP": {"name": "指定プロジェクトの編集", "description": "<projectID> をプロジェクトの一意の ID に置き換えます。対象のプロジェクトとその全内容を編集できます。"},
+    "fr-FR": {"name": "Modifier un projet et son contenu", "description": "Remplacez <projectID> par l’identifiant unique du projet. Permet de modifier ce projet et tous ses contenus."},
+    "de-DE": {"name": "Einzelnes Projekt bearbeiten", "description": "Ersetze <projectID> durch die eindeutige Projekt-ID. Darf das Projekt und alle zugehörigen Inhalte bearbeiten."},
+    "es-ES": {"name": "Editar un proyecto y su contenido", "description": "Sustituye <projectID> por el ID único del proyecto. Permite editar el proyecto y todo su contenido."},
+    "ru-RU": {"name": "Редактировать отдельный проект", "description": "Вместо <projectID> укажите уникальный ID проекта. Можно изменять проект и все его материалы."}
+  },
+  "project.review.<projectID>": {
+    "zh-CN": {"name": "项目审核模板", "description": "将 <projectID> 替换为项目唯一 ID。允许审核该项目。"},
+    "zh-TW": {"name": "專案審核範本", "description": "將 <projectID> 換成專案唯一 ID。允許審核該專案。"},
+    "ja-JP": {"name": "プロジェクト審査テンプレート", "description": "<projectID> をプロジェクトの一意の ID に置き換えます。対象のプロジェクトを審査できます。"},
+    "fr-FR": {"name": "Modèle d’examen de projet", "description": "Remplacez <projectID> par l’identifiant unique du projet. Permet d’examiner ce projet."},
+    "de-DE": {"name": "Vorlage für Projektprüfung", "description": "Ersetze <projectID> durch die eindeutige Projekt-ID. Darf das Projekt prüfen."},
+    "es-ES": {"name": "Plantilla de revisión", "description": "Sustituye <projectID> por el ID único del proyecto. Permite revisar el proyecto."},
+    "ru-RU": {"name": "Шаблон проверки проекта", "description": "Вместо <projectID> укажите уникальный ID проекта. Можно проверять проект."}
+  },
+  "project.delete.<projectID>": {
+    "zh-CN": {"name": "项目删除模板", "description": "将 <projectID> 替换为项目唯一 ID。允许删除该项目。"},
+    "zh-TW": {"name": "專案刪除範本", "description": "將 <projectID> 換成專案唯一 ID。允許刪除該專案。"},
+    "ja-JP": {"name": "プロジェクト削除テンプレート", "description": "<projectID> をプロジェクトの一意の ID に置き換えます。対象のプロジェクトを削除できます。"},
+    "fr-FR": {"name": "Modèle de suppression de projet", "description": "Remplacez <projectID> par l’identifiant unique du projet. Permet de supprimer ce projet."},
+    "de-DE": {"name": "Vorlage für Projektlöschung", "description": "Ersetze <projectID> durch die eindeutige Projekt-ID. Darf das Projekt löschen."},
+    "es-ES": {"name": "Plantilla de eliminación", "description": "Sustituye <projectID> por el ID único del proyecto. Permite eliminar el proyecto."},
+    "ru-RU": {"name": "Шаблон удаления проекта", "description": "Вместо <projectID> укажите уникальный ID проекта. Можно удалять проект."}
+  },
+  "project.no-review.<projectID>": {
+    "zh-CN": {"name": "项目免审模板", "description": "将 <projectID> 替换为项目唯一 ID。允许免审发布该项目的变更。"},
+    "zh-TW": {"name": "專案免審範本", "description": "將 <projectID> 換成專案唯一 ID。允許免審發佈該專案的變更。"},
+    "ja-JP": {"name": "審査免除テンプレート", "description": "<projectID> をプロジェクトの一意の ID に置き換えます。対象プロジェクトの変更を審査なしで公開できます。"},
+    "fr-FR": {"name": "Modèle de dispense d’examen", "description": "Remplacez <projectID> par l’identifiant unique du projet. Permet de publier les modifications de ce projet sans examen."},
+    "de-DE": {"name": "Vorlage für prüfungsfreie Veröffentlichung", "description": "Ersetze <projectID> durch die eindeutige Projekt-ID. Darf Projektänderungen ohne Prüfung veröffentlichen."},
+    "es-ES": {"name": "Plantilla de exención de revisión", "description": "Sustituye <projectID> por el ID único del proyecto. Permite publicar los cambios del proyecto sin revisión."},
+    "ru-RU": {"name": "Шаблон освобождения от проверки", "description": "Вместо <projectID> укажите уникальный ID проекта. Можно публиковать изменения проекта без проверки."}
+  },
+  "project.download.upload.<projectID>": {
+    "zh-CN": {"name": "项目文件上传模板", "description": "将 <projectID> 替换为项目唯一 ID。允许上传并管理该项目的站内下载文件。"},
+    "zh-TW": {"name": "專案檔案上傳範本", "description": "將 <projectID> 換成專案唯一 ID。允許上傳並管理該專案的站內下載檔案。"},
+    "ja-JP": {"name": "ファイル投稿テンプレート", "description": "<projectID> をプロジェクトの一意の ID に置き換えます。対象プロジェクトのダウンロードファイルをサイトにアップロードし管理できます。"},
+    "fr-FR": {"name": "Modèle d’envoi de fichiers", "description": "Remplacez <projectID> par l’identifiant unique du projet. Permet d’envoyer et gérer les fichiers de ce projet hébergés sur le site."},
+    "de-DE": {"name": "Vorlage für Projektdateien", "description": "Ersetze <projectID> durch die eindeutige Projekt-ID. Darf Download-Dateien des Projekts auf der Website hochladen und verwalten."},
+    "es-ES": {"name": "Plantilla de subida de archivos", "description": "Sustituye <projectID> por el ID único del proyecto. Permite subir y gestionar los archivos de descarga del proyecto alojados en el sitio."},
+    "ru-RU": {"name": "Шаблон загрузки файлов", "description": "Вместо <projectID> укажите уникальный ID проекта. Можно загружать и администрировать файлы проекта для скачивания с сайта."}
+  },
+  "comment.create": {
+    "zh-CN": {"name": "发表评论", "description": "允许发表评论和回复。"},
+    "zh-TW": {"name": "發表留言", "description": "允許發表留言與回覆。"},
+    "ja-JP": {"name": "コメントの投稿", "description": "コメントや返信を投稿できます。"},
+    "fr-FR": {"name": "Publier des commentaires", "description": "Permet de publier des commentaires et des réponses."},
+    "de-DE": {"name": "Kommentare veröffentlichen", "description": "Darf Kommentare und Antworten verfassen."},
+    "es-ES": {"name": "Publicar comentarios", "description": "Permite publicar comentarios y respuestas."},
+    "ru-RU": {"name": "Писать комментарии", "description": "Можно публиковать комментарии и ответы."}
+  },
+  "comment.edit.own": {
+    "zh-CN": {"name": "编辑自己的评论", "description": "允许编辑自己的评论。"},
+    "zh-TW": {"name": "編輯自己的留言", "description": "允許編輯自己的留言。"},
+    "ja-JP": {"name": "自分のコメントの編集", "description": "自分が投稿したコメントを編集できます。"},
+    "fr-FR": {"name": "Modifier ses commentaires", "description": "Permet de modifier ses commentaires."},
+    "de-DE": {"name": "Eigene Kommentare bearbeiten", "description": "Darf eigene Kommentare bearbeiten."},
+    "es-ES": {"name": "Editar los comentarios propios", "description": "Permite editar los comentarios propios."},
+    "ru-RU": {"name": "Редактировать свои комментарии", "description": "Можно редактировать свои комментарии."}
+  },
+  "comment.delete.own": {
+    "zh-CN": {"name": "删除自己的评论", "description": "允许删除自己的评论。"},
+    "zh-TW": {"name": "刪除自己的留言", "description": "允許刪除自己的留言。"},
+    "ja-JP": {"name": "自分のコメントの削除", "description": "自分が投稿したコメントを削除できます。"},
+    "fr-FR": {"name": "Supprimer ses commentaires", "description": "Permet de supprimer ses commentaires."},
+    "de-DE": {"name": "Eigene Kommentare löschen", "description": "Darf eigene Kommentare löschen."},
+    "es-ES": {"name": "Eliminar los comentarios propios", "description": "Permite eliminar los comentarios propios."},
+    "ru-RU": {"name": "Удалять свои комментарии", "description": "Можно удалять свои комментарии."}
+  },
+  "comment.react": {
+    "zh-CN": {"name": "回应评论", "description": "允许添加或撤销对评论的表情回应。"},
+    "zh-TW": {"name": "回應留言", "description": "允許新增或移除對留言的表情回應。"},
+    "ja-JP": {"name": "コメントへのリアクション", "description": "コメントにリアクションを付けたり取り消したりできます。"},
+    "fr-FR": {"name": "Réagir aux commentaires", "description": "Permet d’ajouter ou retirer des réactions aux commentaires."},
+    "de-DE": {"name": "Auf Kommentare reagieren", "description": "Darf Reaktionen auf Kommentare hinzufügen oder entfernen."},
+    "es-ES": {"name": "Reaccionar a comentarios", "description": "Permite añadir o quitar reacciones a comentarios."},
+    "ru-RU": {"name": "Реагировать на комментарии", "description": "Можно добавлять и снимать реакции на комментарии."}
+  },
+  "report.create": {
+    "zh-CN": {"name": "提交举报", "description": "允许举报支持的站内内容、评论和用户资料。"},
+    "zh-TW": {"name": "提出檢舉", "description": "允許檢舉支援的站內內容、留言與個人資料。"},
+    "ja-JP": {"name": "違反の通報", "description": "対象のコンテンツ、コメント、プロフィールを通報できます。"},
+    "fr-FR": {"name": "Envoyer des signalements", "description": "Permet de signaler les contenus, commentaires et profils concernés."},
+    "de-DE": {"name": "Verstöße melden", "description": "Darf unterstützte Inhalte, Kommentare und Profile melden."},
+    "es-ES": {"name": "Presentar denuncias", "description": "Permite denunciar contenidos, comentarios y perfiles admitidos."},
+    "ru-RU": {"name": "Отправлять жалобы", "description": "Можно жаловаться на поддерживаемые материалы, комментарии и профили."}
+  },
+  "report.view_own": {
+    "zh-CN": {"name": "查看自己的举报", "description": "允许查看自己提交的举报。"},
+    "zh-TW": {"name": "檢視自己的檢舉", "description": "允許檢視自己提出的檢舉。"},
+    "ja-JP": {"name": "自分の通報の閲覧", "description": "自分が提出した通報を確認できます。"},
+    "fr-FR": {"name": "Consulter ses signalements", "description": "Permet de consulter ses signalements."},
+    "de-DE": {"name": "Eigene Meldungen einsehen", "description": "Darf eigene Meldungen einsehen."},
+    "es-ES": {"name": "Ver las denuncias propias", "description": "Permite ver las denuncias propias."},
+    "ru-RU": {"name": "Просматривать свои жалобы", "description": "Можно просматривать свои жалобы."}
+  },
+  "report.review": {
+    "zh-CN": {"name": "审核举报", "description": "允许认领并处理队列中的举报。"},
+    "zh-TW": {"name": "審核檢舉", "description": "允許認領並處理佇列中的檢舉。"},
+    "ja-JP": {"name": "通報の審査", "description": "待機中の通報を引き受けて処理できます。"},
+    "fr-FR": {"name": "Examiner les signalements", "description": "Permet de prendre en charge et traiter les signalements en attente."},
+    "de-DE": {"name": "Meldungen prüfen", "description": "Darf ausstehende Meldungen übernehmen und abschließen."},
+    "es-ES": {"name": "Revisar denuncias", "description": "Permite asumir y resolver denuncias pendientes."},
+    "ru-RU": {"name": "Рассматривать жалобы", "description": "Можно брать в работу и закрывать жалобы из очереди."}
+  },
+  "report.snapshot.view": {
+    "zh-CN": {"name": "查看举报快照", "description": "允许查看被举报内容的不可变快照。"},
+    "zh-TW": {"name": "檢視檢舉快照", "description": "允許檢視遭檢舉內容的唯讀快照。"},
+    "ja-JP": {"name": "通報時の記録の閲覧", "description": "変更できない通報時点のコンテンツを確認できます。"},
+    "fr-FR": {"name": "Voir les instantanés", "description": "Permet de consulter les copies immuables des contenus signalés."},
+    "de-DE": {"name": "Momentaufnahmen einsehen", "description": "Darf unveränderliche Kopien gemeldeter Inhalte einsehen."},
+    "es-ES": {"name": "Consultar instantáneas", "description": "Permite ver copias inmutables del contenido denunciado."},
+    "ru-RU": {"name": "Просматривать снимки жалоб", "description": "Можно открывать неизменяемые копии материалов, на которые пожаловались."}
+  },
+  "report.evidence.view": {
+    "zh-CN": {"name": "查看举报证据", "description": "允许签发私密证据的短期访问凭据。"},
+    "zh-TW": {"name": "檢視檢舉證據", "description": "允許核發非公開證據的短期存取憑證。"},
+    "ja-JP": {"name": "通報の証拠の閲覧", "description": "非公開の証拠への一時的なアクセス権を発行できます。"},
+    "fr-FR": {"name": "Consulter les preuves", "description": "Permet d’accorder un accès temporaire aux preuves privées."},
+    "de-DE": {"name": "Belege einsehen", "description": "Darf kurzzeitigen Zugriff auf private Belege gewähren."},
+    "es-ES": {"name": "Ver pruebas", "description": "Permite conceder acceso temporal a pruebas privadas."},
+    "ru-RU": {"name": "Просматривать доказательства", "description": "Можно выдавать временный доступ к закрытым доказательствам."}
+  },
+  "report.action.delete": {
+    "zh-CN": {"name": "删除被举报内容", "description": "允许从举报记录发起常规删除流程。"},
+    "zh-TW": {"name": "刪除遭檢舉內容", "description": "允許從檢舉紀錄啟動一般刪除流程。"},
+    "ja-JP": {"name": "通報対象の削除", "description": "通報から通常の削除手続きを開始できます。"},
+    "fr-FR": {"name": "Supprimer un contenu signalé", "description": "Permet de lancer la procédure de suppression habituelle depuis un signalement."},
+    "de-DE": {"name": "Gemeldete Inhalte löschen", "description": "Darf den regulären Löschvorgang aus einer Meldung starten."},
+    "es-ES": {"name": "Eliminar contenido denunciado", "description": "Permite iniciar el proceso habitual de eliminación desde una denuncia."},
+    "ru-RU": {"name": "Удалять обжалованные материалы", "description": "Можно запускать стандартную процедуру удаления из жалобы."}
+  },
+  "report.action.ban": {
+    "zh-CN": {"name": "封禁被举报用户", "description": "允许根据成立的举报创建封禁记录。"},
+    "zh-TW": {"name": "將遭檢舉的使用者停權", "description": "允許依成立的檢舉建立停權紀錄。"},
+    "ja-JP": {"name": "通報対象者の利用停止", "description": "確認済みの違反に基づいて利用停止を記録できます。"},
+    "fr-FR": {"name": "Bannir un utilisateur signalé", "description": "Permet d’enregistrer un bannissement à partir d’un signalement fondé."},
+    "de-DE": {"name": "Gemeldete Nutzer sperren", "description": "Darf bei berechtigten Meldungen eine Sperre eintragen."},
+    "es-ES": {"name": "Suspender usuarios denunciados", "description": "Permite registrar una suspensión a partir de una denuncia confirmada."},
+    "ru-RU": {"name": "Блокировать нарушителей", "description": "Можно оформлять блокировку по подтверждённой жалобе."}
+  },
+  "report.action.reopen": {
+    "zh-CN": {"name": "重新开启举报", "description": "允许重新处理已结案的举报。"},
+    "zh-TW": {"name": "重啟檢舉", "description": "允許重新處理已結案的檢舉。"},
+    "ja-JP": {"name": "通報の再審査", "description": "処理済みの通報を再度開けます。"},
+    "fr-FR": {"name": "Rouvrir un signalement", "description": "Permet de rouvrir un signalement déjà traité."},
+    "de-DE": {"name": "Meldungen wieder öffnen", "description": "Darf abgeschlossene Meldungen erneut öffnen."},
+    "es-ES": {"name": "Reabrir denuncias", "description": "Permite reabrir denuncias resueltas."},
+    "ru-RU": {"name": "Возобновлять жалобы", "description": "Можно открывать закрытые жалобы повторно."}
+  },
+  "report.action.takeover": {
+    "zh-CN": {"name": "接管举报", "description": "允许记录可审计的理由后接管其他审核员已认领的举报。"},
+    "zh-TW": {"name": "接手檢舉", "description": "允許記錄可稽核的理由後接手其他審核人員已認領的檢舉。"},
+    "ja-JP": {"name": "通報の引き継ぎ", "description": "監査用に理由を記録して別の担当者の通報を引き継げます。"},
+    "fr-FR": {"name": "Reprendre un signalement", "description": "Permet de reprendre le dossier d’un autre modérateur en consignant le motif pour audit."},
+    "de-DE": {"name": "Meldungen übernehmen", "description": "Darf fremde Prüffälle mit protokollierter Begründung übernehmen."},
+    "es-ES": {"name": "Asumir denuncias", "description": "Permite reasignarse una denuncia de otro moderador dejando constancia del motivo."},
+    "ru-RU": {"name": "Переназначать жалобы", "description": "Можно забирать жалобу у другого модератора с записью причины для аудита."}
+  },
+  "ban.create": {
+    "zh-CN": {"name": "封禁账号", "description": "允许临时或永久封禁账号。"},
+    "zh-TW": {"name": "將帳號停權", "description": "允許暫時或永久停用帳號。"},
+    "ja-JP": {"name": "アカウントの利用停止", "description": "アカウントの利用を一時的または無期限に停止できます。"},
+    "fr-FR": {"name": "Bannir des comptes", "description": "Permet de bannir des comptes temporairement ou définitivement."},
+    "de-DE": {"name": "Konten sperren", "description": "Darf Konten vorübergehend oder dauerhaft sperren."},
+    "es-ES": {"name": "Suspender cuentas", "description": "Permite suspender cuentas de forma temporal o permanente."},
+    "ru-RU": {"name": "Блокировать аккаунты", "description": "Можно временно или бессрочно блокировать аккаунты."}
+  },
+  "ban.revoke": {
+    "zh-CN": {"name": "解除封禁", "description": "允许终止生效中的账号封禁。"},
+    "zh-TW": {"name": "解除停權", "description": "允許終止生效中的帳號停權處分。"},
+    "ja-JP": {"name": "利用停止の解除", "description": "現在のアカウント停止を解除できます。"},
+    "fr-FR": {"name": "Lever un bannissement", "description": "Permet de mettre fin au bannissement actif d’un compte."},
+    "de-DE": {"name": "Sperren aufheben", "description": "Darf eine aktive Kontosperre beenden."},
+    "es-ES": {"name": "Levantar suspensiones", "description": "Permite anular una suspensión de cuenta vigente."},
+    "ru-RU": {"name": "Снимать блокировки", "description": "Можно завершать действующую блокировку аккаунта."}
+  },
+  "ban.view_internal": {
+    "zh-CN": {"name": "查看内部封禁备注", "description": "允许查看不公开的站务处置备注。"},
+    "zh-TW": {"name": "檢視內部停權備註", "description": "允許檢視非公開的站務處置備註。"},
+    "ja-JP": {"name": "利用停止の内部メモ", "description": "非公開のモデレーション記録を確認できます。"},
+    "fr-FR": {"name": "Voir les notes internes", "description": "Permet de lire les notes de modération non publiques sur les bannissements."},
+    "de-DE": {"name": "Interne Sperrnotizen einsehen", "description": "Darf nicht öffentliche Moderationsnotizen lesen."},
+    "es-ES": {"name": "Consultar notas internas", "description": "Permite leer las notas privadas de moderación sobre suspensiones."},
+    "ru-RU": {"name": "Просматривать внутренние заметки", "description": "Можно читать закрытые комментарии модераторов к блокировкам."}
+  },
+  "account.banned": {
+    "zh-CN": {"name": "账号已封禁", "description": "写操作防护机制用来识别已封禁账号的标记权限。"},
+    "zh-TW": {"name": "帳號已停權", "description": "寫入防護機制用來識別停權帳號的標記權限。"},
+    "ja-JP": {"name": "アカウント停止中", "description": "書き込み制御で利用停止中のアカウントを識別する印です。"},
+    "fr-FR": {"name": "Compte banni", "description": "Marqueur utilisé par le contrôle des écritures pour repérer les comptes bannis."},
+    "de-DE": {"name": "Gesperrtes Konto", "description": "Kennzeichen für die Sperrprüfung bei Schreibzugriffen."},
+    "es-ES": {"name": "Cuenta suspendida", "description": "Indicador que utiliza el control de escritura para detectar cuentas suspendidas."},
+    "ru-RU": {"name": "Аккаунт заблокирован", "description": "Признак блокировки для механизма контроля операций записи."}
+  },
+  "site_affairs.about.manage": {
+    "zh-CN": {"name": "管理关于本站页面", "description": "允许编辑各语言版本的站点介绍。"},
+    "zh-TW": {"name": "管理關於本站頁面", "description": "允許編輯各語系的網站介紹。"},
+    "ja-JP": {"name": "サイト紹介の管理", "description": "各言語のサイト紹介ページを編集できます。"},
+    "fr-FR": {"name": "Gérer la page À propos", "description": "Permet de modifier les versions traduites de la présentation du site."},
+    "de-DE": {"name": "Infoseite verwalten", "description": "Darf die übersetzten Informationen zur Website bearbeiten."},
+    "es-ES": {"name": "Gestionar la página Acerca de", "description": "Permite editar las traducciones de la presentación del sitio."},
+    "ru-RU": {"name": "Управлять страницей «О сайте»", "description": "Можно редактировать переводы описания сайта."}
+  },
+  "site_affairs.changelog.manage": {
+    "zh-CN": {"name": "管理站点更新日志", "description": "允许发布多语言站点更新日志。"},
+    "zh-TW": {"name": "管理網站更新日誌", "description": "允許發佈多語系網站更新日誌。"},
+    "ja-JP": {"name": "サイト更新履歴の管理", "description": "各言語のサイト更新履歴を公開できます。"},
+    "fr-FR": {"name": "Gérer le journal du site", "description": "Permet de publier les notes de mise à jour du site en plusieurs langues."},
+    "de-DE": {"name": "Website-Änderungsprotokoll verwalten", "description": "Darf mehrsprachige Änderungseinträge zur Website veröffentlichen."},
+    "es-ES": {"name": "Gestionar el historial del sitio", "description": "Permite publicar cambios del sitio en varios idiomas."},
+    "ru-RU": {"name": "Управлять историей изменений сайта", "description": "Можно публиковать записи об изменениях сайта на разных языках."}
+  },
+  "seed_crawler.view": {
+    "zh-CN": {"name": "查看资源采集器", "description": "允许查看采集配置与运行记录。"},
+    "zh-TW": {"name": "檢視資源擷取工具", "description": "允許檢視擷取設定與執行記錄。"},
+    "ja-JP": {"name": "初期収集クローラーの閲覧", "description": "クローラーの設定と実行履歴を確認できます。"},
+    "fr-FR": {"name": "Consulter le robot de collecte", "description": "Permet de voir les paramètres et les exécutions du robot de collecte initiale."},
+    "de-DE": {"name": "Import-Crawler einsehen", "description": "Darf Konfiguration und Läufe des Import-Crawlers einsehen."},
+    "es-ES": {"name": "Consultar el rastreador inicial", "description": "Permite ver la configuración y ejecuciones del rastreador inicial."},
+    "ru-RU": {"name": "Просматривать сборщик ресурсов", "description": "Можно просматривать настройки и запуски сборщика исходных данных."}
+  },
+  "seed_crawler.configure": {
+    "zh-CN": {"name": "配置资源采集器", "description": "允许修改资源采集策略。"},
+    "zh-TW": {"name": "設定資源擷取工具", "description": "允許修改資源擷取原則。"},
+    "ja-JP": {"name": "初期収集クローラーの設定", "description": "リソースの収集方針を変更できます。"},
+    "fr-FR": {"name": "Configurer le robot de collecte", "description": "Permet de modifier les règles de collecte initiale."},
+    "de-DE": {"name": "Import-Crawler konfigurieren", "description": "Darf die Regeln des Import-Crawlers ändern."},
+    "es-ES": {"name": "Configurar el rastreador inicial", "description": "Permite modificar la política de recopilación inicial."},
+    "ru-RU": {"name": "Настраивать сборщик ресурсов", "description": "Можно изменять правила первоначального сбора данных."}
+  },
+  "seed_crawler.run": {
+    "zh-CN": {"name": "运行资源采集器", "description": "允许模拟运行或安排定时采集。"},
+    "zh-TW": {"name": "執行資源擷取工具", "description": "允許模擬執行或排程擷取作業。"},
+    "ja-JP": {"name": "初期収集クローラーの実行", "description": "収集の試行やスケジュール設定ができます。"},
+    "fr-FR": {"name": "Lancer le robot de collecte", "description": "Permet de simuler ou planifier la collecte initiale."},
+    "de-DE": {"name": "Import-Crawler ausführen", "description": "Darf Testläufe starten oder die Erfassung planen."},
+    "es-ES": {"name": "Ejecutar el rastreador inicial", "description": "Permite simular o programar la recopilación inicial."},
+    "ru-RU": {"name": "Запускать сборщик ресурсов", "description": "Можно выполнять пробный запуск или планировать сбор данных."}
+  },
+  "project.auto_update.view": {
+    "zh-CN": {"name": "查看项目自动更新", "description": "允许查看自动更新设置与运行记录。"},
+    "zh-TW": {"name": "檢視專案自動更新", "description": "允許檢視自動更新設定與執行記錄。"},
+    "ja-JP": {"name": "自動更新の閲覧", "description": "プロジェクトの自動更新設定と実行履歴を確認できます。"},
+    "fr-FR": {"name": "Consulter les mises à jour automatiques", "description": "Permet de voir les paramètres et l’historique des mises à jour du projet."},
+    "de-DE": {"name": "Automatische Updates einsehen", "description": "Darf Einstellungen und Läufe der Projektaktualisierung einsehen."},
+    "es-ES": {"name": "Ver actualizaciones automáticas", "description": "Permite consultar ajustes y ejecuciones de actualización del proyecto."},
+    "ru-RU": {"name": "Просматривать автообновление", "description": "Можно просматривать настройки и историю обновлений проекта."}
+  },
+  "project.auto_update.configure": {
+    "zh-CN": {"name": "配置项目自动更新", "description": "允许为已获授权的项目设置自动更新。"},
+    "zh-TW": {"name": "設定專案自動更新", "description": "允許為已獲授權的專案設定自動更新。"},
+    "ja-JP": {"name": "自動更新の設定", "description": "権限のあるプロジェクトの自動更新を設定できます。"},
+    "fr-FR": {"name": "Configurer les mises à jour", "description": "Permet de régler les mises à jour automatiques d’un projet autorisé."},
+    "de-DE": {"name": "Automatische Updates konfigurieren", "description": "Darf Updates für ein freigegebenes Projekt einrichten."},
+    "es-ES": {"name": "Configurar actualizaciones", "description": "Permite ajustar las actualizaciones automáticas de un proyecto autorizado."},
+    "ru-RU": {"name": "Настраивать автообновление", "description": "Можно настраивать обновления проекта при наличии прав."}
+  },
+  "project.auto_update.run": {
+    "zh-CN": {"name": "运行项目自动更新", "description": "允许立即检查已获授权的项目是否有更新。"},
+    "zh-TW": {"name": "執行專案自動更新", "description": "允許立即檢查已獲授權的專案是否有更新。"},
+    "ja-JP": {"name": "自動更新の実行", "description": "権限のあるプロジェクトの更新を今すぐ確認できます。"},
+    "fr-FR": {"name": "Lancer la mise à jour", "description": "Permet de vérifier immédiatement les mises à jour d’un projet autorisé."},
+    "de-DE": {"name": "Automatisches Update starten", "description": "Darf ein freigegebenes Projekt sofort auf Updates prüfen."},
+    "es-ES": {"name": "Ejecutar la actualización", "description": "Permite comprobar de inmediato las actualizaciones de un proyecto autorizado."},
+    "ru-RU": {"name": "Запускать автообновление", "description": "Можно немедленно проверять обновления проекта при наличии прав."}
+  },
+  "project.auto_update.view_logs": {
+    "zh-CN": {"name": "查看项目更新日志", "description": "允许查看项目自动更新的执行日志。"},
+    "zh-TW": {"name": "檢視專案更新記錄", "description": "允許檢視專案自動更新的執行記錄。"},
+    "ja-JP": {"name": "更新ログの閲覧", "description": "プロジェクトの自動更新の実行ログを確認できます。"},
+    "fr-FR": {"name": "Voir les journaux de mise à jour", "description": "Permet de consulter les journaux d’exécution des mises à jour du projet."},
+    "de-DE": {"name": "Updateprotokolle einsehen", "description": "Darf Ausführungsprotokolle der Projektupdates lesen."},
+    "es-ES": {"name": "Consultar registros de actualización", "description": "Permite ver los registros de ejecución de las actualizaciones del proyecto."},
+    "ru-RU": {"name": "Читать журналы обновлений", "description": "Можно просматривать журналы выполнения обновлений проекта."}
+  },
+  "project.auto_update.redistribution_override": {
+    "zh-CN": {"name": "覆盖再分发策略", "description": "允许在记录许可依据后为再分发规则设置例外。"},
+    "zh-TW": {"name": "覆寫再散布原則", "description": "允許記錄授權依據後為再散布規則設定例外。"},
+    "ja-JP": {"name": "再配布ポリシーの例外設定", "description": "ライセンス上の根拠を記録して再配布の例外を設定できます。"},
+    "fr-FR": {"name": "Définir une exception de redistribution", "description": "Permet de déroger aux règles de licence avec justification documentée."},
+    "de-DE": {"name": "Weitergaberichtlinie übersteuern", "description": "Darf dokumentierte Ausnahmen von Lizenzregeln festlegen."},
+    "es-ES": {"name": "Establecer excepciones de redistribución", "description": "Permite aplicar excepciones de licencia documentadas."},
+    "ru-RU": {"name": "Изменять правила распространения", "description": "Можно устанавливать документированные исключения из лицензионных правил."}
+  },
+  "project.external_source.bind": {
+    "zh-CN": {"name": "绑定项目外部来源", "description": "允许绑定已验证的外部项目来源。"},
+    "zh-TW": {"name": "綁定專案外部來源", "description": "允許綁定已驗證的外部專案來源。"},
+    "ja-JP": {"name": "外部ソースの紐付け", "description": "検証済みの外部ソースをプロジェクトに紐付けられます。"},
+    "fr-FR": {"name": "Associer une source externe", "description": "Permet de lier une source externe vérifiée au projet."},
+    "de-DE": {"name": "Externe Quelle verknüpfen", "description": "Darf eine geprüfte externe Quelle mit dem Projekt verknüpfen."},
+    "es-ES": {"name": "Vincular una fuente externa", "description": "Permite asociar una fuente externa verificada al proyecto."},
+    "ru-RU": {"name": "Привязывать внешний источник", "description": "Можно привязывать проверенный внешний источник проекта."}
+  },
+  "comment.watch": {
+    "zh-CN": {"name": "关注评论", "description": "允许订阅评论分支中的新回复。"},
+    "zh-TW": {"name": "追蹤留言", "description": "允許訂閱留言串中的新回覆。"},
+    "ja-JP": {"name": "コメントのウォッチ", "description": "コメントスレッドの新着返信を購読できます。"},
+    "fr-FR": {"name": "Suivre des commentaires", "description": "Permet de recevoir les réponses d’un fil de commentaires."},
+    "de-DE": {"name": "Kommentaren folgen", "description": "Darf Antworten in Kommentarsträngen abonnieren."},
+    "es-ES": {"name": "Seguir comentarios", "description": "Permite suscribirse a las respuestas de un hilo de comentarios."},
+    "ru-RU": {"name": "Следить за комментариями", "description": "Можно подписываться на ответы в ветках комментариев."}
+  },
+  "comment.moderate": {
+    "zh-CN": {"name": "管理全部评论", "description": "允许编辑和删除所有对象下的评论。"},
+    "zh-TW": {"name": "管理所有留言", "description": "允許編輯及刪除所有對象下的留言。"},
+    "ja-JP": {"name": "全コメントの管理", "description": "すべての投稿先でコメントを編集・削除できます。"},
+    "fr-FR": {"name": "Modérer tous les commentaires", "description": "Permet de modifier et supprimer des commentaires sur tous les contenus."},
+    "de-DE": {"name": "Alle Kommentare moderieren", "description": "Darf Kommentare überall bearbeiten und löschen."},
+    "es-ES": {"name": "Moderar todos los comentarios", "description": "Permite editar y borrar comentarios en cualquier contenido."},
+    "ru-RU": {"name": "Модерировать все комментарии", "description": "Можно редактировать и удалять комментарии на всех страницах."}
+  },
+  "comment.pin": {
+    "zh-CN": {"name": "全站评论置顶", "description": "允许在所有对象下置顶一级评论。"},
+    "zh-TW": {"name": "全站留言置頂", "description": "允許在所有對象下置頂第一層留言。"},
+    "ja-JP": {"name": "全体のコメント固定", "description": "すべての投稿先で最上位のコメントを固定できます。"},
+    "fr-FR": {"name": "Épingler des commentaires partout", "description": "Permet d’épingler les commentaires de premier niveau sur tous les contenus."},
+    "de-DE": {"name": "Kommentare überall anheften", "description": "Darf Hauptkommentare bei allen Inhalten anheften."},
+    "es-ES": {"name": "Fijar comentarios en todo el sitio", "description": "Permite fijar comentarios de primer nivel en cualquier contenido."},
+    "ru-RU": {"name": "Закреплять комментарии на сайте", "description": "Можно закреплять корневые комментарии у любых материалов."}
+  },
+  "project.comment.moderate.<projectID>": {
+    "zh-CN": {"name": "管理项目评论", "description": "将 <projectID> 替换为项目唯一 ID。允许管理该项目下的评论。"},
+    "zh-TW": {"name": "管理專案留言", "description": "將 <projectID> 換成專案唯一 ID。允許管理該專案的留言。"},
+    "ja-JP": {"name": "プロジェクトのコメント管理", "description": "<projectID> をプロジェクトの一意の ID に置き換えます。対象プロジェクトのコメントを管理できます。"},
+    "fr-FR": {"name": "Modérer les commentaires du projet", "description": "Remplacez <projectID> par l’identifiant unique du projet. Permet de modérer les commentaires de ce projet."},
+    "de-DE": {"name": "Projektkommentare moderieren", "description": "Ersetze <projectID> durch die eindeutige Projekt-ID. Darf Kommentare dieses Projekts moderieren."},
+    "es-ES": {"name": "Moderar comentarios del proyecto", "description": "Sustituye <projectID> por el ID único del proyecto. Permite moderar los comentarios de este proyecto."},
+    "ru-RU": {"name": "Модерировать комментарии проекта", "description": "Вместо <projectID> укажите уникальный ID проекта. Можно проверять комментарии этого проекта."}
+  },
+  "project.comment.pin.<projectID>": {
+    "zh-CN": {"name": "置顶项目评论", "description": "将 <projectID> 替换为项目唯一 ID。允许置顶该项目下的一级评论。"},
+    "zh-TW": {"name": "置頂專案留言", "description": "將 <projectID> 換成專案唯一 ID。允許置頂該專案的第一層留言。"},
+    "ja-JP": {"name": "プロジェクトのコメント固定", "description": "<projectID> をプロジェクトの一意の ID に置き換えます。対象プロジェクトの最上位のコメントを固定できます。"},
+    "fr-FR": {"name": "Épingler les commentaires du projet", "description": "Remplacez <projectID> par l’identifiant unique du projet. Permet d’épingler les commentaires de premier niveau de ce projet."},
+    "de-DE": {"name": "Projektkommentare anheften", "description": "Ersetze <projectID> durch die eindeutige Projekt-ID. Darf Hauptkommentare dieses Projekts anheften."},
+    "es-ES": {"name": "Fijar comentarios del proyecto", "description": "Sustituye <projectID> por el ID único del proyecto. Permite fijar los comentarios de primer nivel del proyecto."},
+    "ru-RU": {"name": "Закреплять комментарии проекта", "description": "Вместо <projectID> укажите уникальный ID проекта. Можно закреплять корневые комментарии этого проекта."}
+  },
+  "project.comment.role.developer.<projectID>": {
+    "zh-CN": {"name": "显示已认证项目开发者徽章", "description": "控制是否在该项目的评论旁显示已认证开发者徽章。"},
+    "zh-TW": {"name": "顯示已驗證開發者徽章", "description": "控制是否在此專案的留言旁顯示已驗證開發者徽章。"},
+    "ja-JP": {"name": "認証済み開発者バッジの表示", "description": "このプロジェクトのコメントに認証済み開発者バッジを表示できます。"},
+    "fr-FR": {"name": "Afficher le badge de développeur vérifié", "description": "Permet d’afficher le badge de développeur vérifié à côté des commentaires de ce projet."},
+    "de-DE": {"name": "Entwicklerabzeichen anzeigen", "description": "Darf das Abzeichen für verifizierte Entwickler neben Projektkommentaren anzeigen."},
+    "es-ES": {"name": "Mostrar la insignia de desarrollador verificado", "description": "Permite mostrar la insignia de desarrollador verificado junto a los comentarios del proyecto."},
+    "ru-RU": {"name": "Показывать значок разработчика", "description": "Можно показывать значок подтверждённого разработчика рядом с комментариями проекта."}
+  },
+  "project.comment.role.editor.<projectID>": {
+    "zh-CN": {"name": "显示项目编辑员徽章", "description": "控制是否在该项目的评论旁显示编辑员徽章。"},
+    "zh-TW": {"name": "顯示專案編輯徽章", "description": "控制是否在此專案的留言旁顯示編輯徽章。"},
+    "ja-JP": {"name": "編集者バッジの表示", "description": "このプロジェクトのコメントに編集者バッジを表示できます。"},
+    "fr-FR": {"name": "Afficher le badge de rédacteur", "description": "Permet d’afficher le badge de rédacteur à côté des commentaires de ce projet."},
+    "de-DE": {"name": "Redaktionsabzeichen anzeigen", "description": "Darf das Redaktionsabzeichen neben Projektkommentaren anzeigen."},
+    "es-ES": {"name": "Mostrar la insignia de editor", "description": "Permite mostrar la insignia de editor junto a los comentarios del proyecto."},
+    "ru-RU": {"name": "Показывать значок редактора", "description": "Можно показывать значок редактора рядом с комментариями проекта."}
+  }
+}

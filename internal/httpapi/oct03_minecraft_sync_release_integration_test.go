@@ -32,12 +32,13 @@ func TestOCT03MinecraftSyncReleasesLeaseAfterFetchCancellationAndPersistenceFail
 			previous := minecraftVersionHTTPClient
 			resetMinecraftSourceCacheForTest()
 			t.Cleanup(func() { minecraftVersionHTTPClient = previous; resetMinecraftSourceCacheForTest() })
+			outage := errors.New("owned OCT03 upstream unavailable")
 			syncCtx, syncCancel := context.WithCancel(ctx)
 			defer syncCancel()
 			minecraftVersionHTTPClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 				switch scenario {
 				case "upstream error":
-					return nil, errors.New("owned OCT03 upstream unavailable")
+					return nil, outage
 				case "cancelled fetch":
 					syncCancel()
 					return nil, context.Canceled
@@ -59,8 +60,11 @@ func TestOCT03MinecraftSyncReleasesLeaseAfterFetchCancellationAndPersistenceFail
 			if syncErr == nil {
 				t.Fatal("fault-injected synchronization returned success")
 			}
-			if scenario == "upstream error" && !strings.Contains(syncErr.Error(), "owned OCT03 upstream unavailable") {
+			if scenario == "upstream error" && (!errors.Is(syncErr, outage) || minecraftSyncStage(syncErr) != "manifest" || strings.Contains(syncErr.Error(), outage.Error())) {
 				t.Fatalf("upstream error was not preserved: %v", syncErr)
+			}
+			if scenario == "cancelled fetch" && !errors.Is(syncErr, context.Canceled) {
+				t.Fatalf("cancellation was not preserved: %v", syncErr)
 			}
 			if scenario == "settings read failure" {
 				if !strings.Contains(syncErr.Error(), "load Minecraft version configuration") {

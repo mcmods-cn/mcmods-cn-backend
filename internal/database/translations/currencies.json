@@ -1,0 +1,29 @@
+{
+  "gold_nugget": {
+    "zh-CN": {"name": "金粒", "description": "默认小额货币"},
+    "zh-TW": {"name": "金粒", "description": "預設的小額貨幣"},
+    "ja-JP": {"name": "金塊", "description": "少額決済用の標準通貨"},
+    "fr-FR": {"name": "Pépite d’or", "description": "Monnaie par défaut pour les petits montants"},
+    "de-DE": {"name": "Goldklumpen", "description": "Standardwährung für kleine Beträge"},
+    "es-ES": {"name": "Pepita de oro", "description": "Moneda predeterminada para importes pequeños"},
+    "ru-RU": {"name": "Кусочек золота", "description": "Основная валюта для небольших сумм"}
+  },
+  "diamond": {
+    "zh-CN": {"name": "钻石", "description": "默认高价值货币"},
+    "zh-TW": {"name": "鑽石", "description": "預設的高價值貨幣"},
+    "ja-JP": {"name": "ダイヤモンド", "description": "高額決済用の標準通貨"},
+    "fr-FR": {"name": "Diamant", "description": "Monnaie par défaut pour les montants élevés"},
+    "de-DE": {"name": "Diamant", "description": "Standardwährung für hohe Beträge"},
+    "es-ES": {"name": "Diamante", "description": "Moneda predeterminada para importes elevados"},
+    "ru-RU": {"name": "Алмаз", "description": "Основная валюта для крупных сумм"}
+  },
+  "emerald": {
+    "zh-CN": {"name": "绿宝石", "description": "默认交易货币"},
+    "zh-TW": {"name": "綠寶石", "description": "預設的交易貨幣"},
+    "ja-JP": {"name": "エメラルド", "description": "取引用の標準通貨"},
+    "fr-FR": {"name": "Émeraude", "description": "Monnaie d’échange par défaut"},
+    "de-DE": {"name": "Smaragd", "description": "Standardwährung für den Handel"},
+    "es-ES": {"name": "Esmeralda", "description": "Moneda de intercambio predeterminada"},
+    "ru-RU": {"name": "Изумруд", "description": "Основная валюта для торговли"}
+  }
+}

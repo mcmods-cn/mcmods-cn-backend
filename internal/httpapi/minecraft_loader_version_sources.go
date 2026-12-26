@@ -121,10 +121,6 @@ func (cache *minecraftSourceResponseCache) reset() {
 	cache.access = 0
 }
 
-func resetMinecraftSourceCacheForTest() {
-	minecraftSourceResponses.reset()
-}
-
 type minecraftLoaderVersionSource struct {
 	code       string
 	primaryURL string
@@ -260,6 +256,10 @@ func fetchMojangVersionManifest(ctx context.Context) (mojangVersionManifest, str
 	urls := []string{mojangVersionManifestURL, bmclMojangVersionManifestURL}
 	var failures []error
 	for _, sourceURL := range urls {
+		// A cancelled caller must not launch detached fallback downloads.
+		if err := ctx.Err(); err != nil {
+			return mojangVersionManifest{}, "", err
+		}
 		payload, err := validatedMinecraftSource(ctx, sourceURL, func(raw []byte) error {
 			var m mojangVersionManifest
 			if err := json.Unmarshal(raw, &m); err != nil {
@@ -506,11 +506,14 @@ func validatedMinecraftSource(ctx context.Context, sourceURL string, validate fu
 	if payload, ok := minecraftSourceResponses.fresh(sourceURL, time.Now()); ok {
 		return payload, nil
 	}
+	// Resolve the client before handing off the shared fetch. A cancelled
+	// caller can return while the detached download is still running.
+	client := minecraftVersionHTTPClient
 	result := minecraftSourceFetchGroup.DoChan(sourceURL, func() (any, error) {
 		if payload, ok := minecraftSourceResponses.fresh(sourceURL, time.Now()); ok {
 			return payload, nil
 		}
-		return downloadMinecraftSource(context.WithoutCancel(ctx), sourceURL, validate)
+		return downloadMinecraftSource(context.WithoutCancel(ctx), client, sourceURL, validate)
 	})
 	select {
 	case <-ctx.Done():
@@ -527,7 +530,7 @@ func validatedMinecraftSource(ctx context.Context, sourceURL string, validate fu
 	}
 }
 
-func downloadMinecraftSource(ctx context.Context, sourceURL string, validate func([]byte) error) ([]byte, error) {
+func downloadMinecraftSource(ctx context.Context, client *http.Client, sourceURL string, validate func([]byte) error) ([]byte, error) {
 	select {
 	case minecraftSourceFetchSlots <- struct{}{}:
 		defer func() { <-minecraftSourceFetchSlots }()
@@ -549,7 +552,7 @@ func downloadMinecraftSource(ctx context.Context, sourceURL string, validate fun
 			request.Header.Set("If-Modified-Since", stale.lastModified)
 		}
 	}
-	response, err := doProviderRequest(minecraftVersionHTTPClient, request)
+	response, err := doProviderRequest(client, request)
 	if err != nil {
 		return nil, fmt.Errorf("request %s: %w", sourceURL, err)
 	}

@@ -205,17 +205,25 @@ func (s *Server) ensureRoleForBinding(ctx context.Context, tx pgx.Tx, roleCode s
 	if len(parents) == 0 {
 		parents = []string{template.Code}
 	}
+	suffix := " " + roleTemplateSuffix(variables)
+	for locale, text := range template.Translations {
+		if text.Name != "" {
+			text.Name += suffix
+			template.Translations[locale] = text
+		}
+	}
 	var roleID int64
 	err = tx.QueryRow(
 		ctx,
-		`insert into roles (code, name, description, weight, parents, status, updated_at)
-		 values ($1, $2, $3, $4, $5, 'active', now())
+		`insert into roles (code, name, description, weight, parents, translations, status, updated_at)
+         values ($1, $2, $3, $4, $5, $6, 'active', now())
 		 on conflict (code) do nothing returning id`,
 		roleCode,
-		template.Name+" "+roleTemplateSuffix(variables),
+		template.Name+suffix,
 		template.Description,
 		template.Weight,
 		parents,
+		template.Translations,
 	).Scan(&roleID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// A concurrent creator owns the permission copy for its new role.
@@ -239,7 +247,7 @@ func (s *Server) ensureRoleForBinding(ctx context.Context, tx pgx.Tx, roleCode s
 func matchRoleTemplateTx(ctx context.Context, tx pgx.Tx, roleCode string) (domain.Role, map[string]string, bool, error) {
 	rows, err := tx.Query(
 		ctx,
-		`select code, name, description, weight, parents
+		`select code, name, description, weight, parents, translations
 		 from roles
 		 where code like '%[%' or code like '%<%'
 		 order by length(code) desc, code`,
@@ -250,7 +258,7 @@ func matchRoleTemplateTx(ctx context.Context, tx pgx.Tx, roleCode string) (domai
 	defer rows.Close()
 	for rows.Next() {
 		var role domain.Role
-		if err := rows.Scan(&role.Code, &role.Name, &role.Description, &role.Weight, &role.Parents); err != nil {
+		if err := rows.Scan(&role.Code, &role.Name, &role.Description, &role.Weight, &role.Parents, &role.Translations); err != nil {
 			return domain.Role{}, nil, false, err
 		}
 		if variables, ok := matchRoleTemplateCode(role.Code, roleCode); ok {

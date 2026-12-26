@@ -180,7 +180,7 @@ func (worker *NotificationWorker) createDirectNotification(ctx context.Context, 
 	}
 	var templateVersion int
 	var templateParams []byte
-	if event.Kind == "system" && event.TemplateKey != "" {
+	if (event.Kind == "system" || event.Kind == commentReplyNoticeKind) && event.TemplateKey != "" {
 		rendered, err := renderNotificationTemplate(ctx, worker.db, event.RecipientID, event.TemplateKey, event.TemplateValues)
 		if err != nil {
 			return err
@@ -304,20 +304,29 @@ func (worker *NotificationWorker) aggregateCommentWatchNotification(ctx context.
  and n.updated_at>now()-interval '5 minutes' and `+notificationUnreadPredicateSQL+`
  order by n.updated_at desc,n.id desc limit 1 for update of n`, event.RecipientID, watchID).
 		Scan(&notificationID, &replyCount)
+	create := errors.Is(err, pgx.ErrNoRows)
+	if err != nil && !create {
+		return err
+	}
+	replyCount++
+	event.Data["replyCount"] = replyCount
+	if event.Kind == commentWatchNoticeKind {
+		rendered, err := renderNotificationTemplate(ctx, tx, event.RecipientID, "comment_watch_reply", map[string]string{"count": strconv.Itoa(replyCount)})
+		if err != nil {
+			return err
+		}
+		event.Title, event.Body, event.SourceLocale = rendered.Title, rendered.Body, rendered.Locale
+	}
 	rawData, _ := json.Marshal(event.Data)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if create {
 		err = tx.QueryRow(ctx, `insert into notifications(recipient_id,kind,title,body,source_locale,data)
-			values($1,'comment_watch_reply',$2,$3,$4,$5::jsonb) returning id`,
+            values($1,'comment_watch_reply',$2,$3,$4,$5::jsonb) returning id`,
 			event.RecipientID, strings.TrimSpace(event.Title), strings.TrimSpace(event.Body),
 			defaultString(event.SourceLocale, "zh-CN"), string(rawData)).Scan(&notificationID)
-	} else if err == nil {
-		replyCount++
-		event.Data["replyCount"] = replyCount
-		rawData, _ = json.Marshal(event.Data)
+	} else {
 		_, err = tx.Exec(ctx, `update notifications set title=$2,
-			body=$3,data=data||$4::jsonb,updated_at=clock_timestamp() where id=$1`,
-			notificationID, fmt.Sprintf("插眼的评论有了 %d 条新回复", replyCount),
-			strings.TrimSpace(event.Body), string(rawData))
+            body=$3,data=data||$4::jsonb,source_locale=$5,updated_at=clock_timestamp() where id=$1`,
+			notificationID, strings.TrimSpace(event.Title), strings.TrimSpace(event.Body), string(rawData), defaultString(event.SourceLocale, "zh-CN"))
 		if err == nil {
 			_, err = tx.Exec(ctx, `delete from notification_translations where notification_id=$1`, notificationID)
 		}

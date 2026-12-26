@@ -52,7 +52,9 @@ func ensureItemBlockSystemCategoriesTx(
 		cross join (values
 			('blocks'::text,'en-US'::text,'Blocks'::text),
 			('blocks','zh-CN','方块'),('blocks','zh-TW','方塊'),
-			('items','en-US','Items'),('items','zh-CN','物品'),('items','zh-TW','物品')
+			('blocks','ja-JP','ブロック'),('blocks','fr-FR','Blocs'),('blocks','de-DE','Blöcke'),('blocks','es-ES','Bloques'),('blocks','ru-RU','Блоки'),
+			('items','en-US','Items'),('items','zh-CN','物品'),('items','zh-TW','物品'),
+			('items','ja-JP','アイテム'),('items','fr-FR','Objets'),('items','de-DE','Gegenstände'),('items','es-ES','Objetos'),('items','ru-RU','Предметы')
 		) localization(system_key,locale,name)
 		where child.version_id=$2 and child.parent_id=$1
 		  and child.status='active' and child.system_key=localization.system_key
@@ -63,7 +65,8 @@ func ensureItemBlockSystemCategoriesTx(
 }
 
 func systemCategoryLocale(locale string) string {
-	if locale == "zh-CN" || locale == "zh-TW" {
+	locale = normalizeContentLocale(locale)
+	if isEditableContentLocale(locale) {
 		return locale
 	}
 	return "en-US"

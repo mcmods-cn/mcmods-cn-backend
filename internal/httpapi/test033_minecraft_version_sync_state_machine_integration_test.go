@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
 	"strings"
@@ -19,6 +20,24 @@ import (
 	appconfig "mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/database"
 )
+
+// The cache and the per-origin breaker both outlive a mock transport.
+// An injected outage must not suppress requests in the next scenario.
+func resetMinecraftSourceCacheForTest() {
+	minecraftSourceResponses.reset()
+	providerCircuits.mu.Lock()
+	defer providerCircuits.mu.Unlock()
+	for _, raw := range []string{
+		mojangVersionManifestURL, bmclMojangVersionManifestURL,
+		forgeMavenMetadataURL, neoForgeMavenMetadataURL, fabricGameVersionsURL, liteLoaderVersionsURL,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			panic(err)
+		}
+		delete(providerCircuits.origins, strings.ToLower(u.Scheme+"://"+u.Host))
+	}
+}
 
 func TestTEST033SchedulerRunsOnceAtStartupAndNeoForgeRetainsAllSources(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -143,10 +162,11 @@ func TestTEST033MinecraftVersionSyncUsesCrossInstanceLeasePersistsProvenanceAndF
 	}
 
 	resetMinecraftSourceCacheForTest()
+	outage := errors.New("TEST033 upstream outage")
 	minecraftVersionHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return nil, errors.New("TEST033 upstream outage")
+		return nil, outage
 	})}
-	if _, err = syncMinecraftVersionCatalog(ctx, poolA); err == nil || !strings.Contains(err.Error(), "TEST033 upstream outage") {
+	if _, err = syncMinecraftVersionCatalog(ctx, poolA); !errors.Is(err, outage) || minecraftSyncStage(err) != "manifest" || strings.Contains(err.Error(), outage.Error()) {
 		t.Fatalf("network failure error=%v", err)
 	}
 	var settingAfter, artifactsAfter string

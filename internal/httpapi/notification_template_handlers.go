@@ -46,63 +46,7 @@ type renderedNotificationTemplate struct {
 	Values  map[string]string
 }
 
-var notificationTemplateVariablePattern = regexp.MustCompile(`\{([a-z][a-z0-9_]*)\}`)
-
-func defaultNotificationTemplateConfig() notificationTemplateConfig {
-	definitions := []struct {
-		code      string
-		variables []string
-		zhTitle   string
-		zhBody    string
-		enTitle   string
-		enBody    string
-	}{
-		{"mod_import_success", []string{"name", "stage", "stageEn"}, "模组资料处理完成", "{name} 的资料处理完成，当前状态为{stage}。", "Mod import processed", "{name} was processed. {stageEn}."},
-		{"mod_import_partial", []string{"name", "skipped", "stage", "stageEn"}, "模组资料处理有警告", "{name} 的资料处理跳过了 {skipped} 条翻译，当前状态为{stage}。", "Mod import warnings", "{name} skipped {skipped} translations. {stageEn}."},
-		{"mod_import_review", []string{"name", "stage", "stageEn"}, "模组资料审核完成", "{name} 的资料审核结果为{stage}。", "Mod import reviewed", "{name} review completed. {stageEn}."},
-		{"mod_import_failure", []string{"name", "error"}, "模组资料导入失败", "{name} 的资料导入失败：{error}", "Mod import failed", "The data import for {name} failed: {error}"},
-		{"blueprint_conversion_success", []string{"name"}, "蓝图处理完成", "{name} 已处理完成，可以在蓝图库中查看。", "Blueprint processing completed", "{name} is ready in the blueprint library."},
-		{"blueprint_conversion_failure", []string{"name", "error"}, "蓝图处理失败", "{name} 处理失败：{error}", "Blueprint processing failed", "{name} could not be processed: {error}"},
-		{"blueprint_format_success", []string{"name", "format"}, "蓝图格式转换完成", "{name} 已转换为 {format} 格式。", "Blueprint format converted", "{name} has been converted to {format}."},
-		{"direct_message_email", []string{"sender", "preview"}, "{sender} 给你发来一条私聊", "{preview}", "New private message from {sender}", "{preview}"},
-		{"review_approved", []string{"name"}, "内容审核通过", "您提交的 {name} 已通过审核。", "Content approved", "Your submission for {name} was approved."},
-		{"review_rejected", []string{"name", "reason"}, "内容审核未通过", "您提交的 {name} 未通过审核。原因：{reason}", "Content rejected", "Your submission for {name} was rejected. Reason: {reason}"},
-		{"question_answer_accepted", []string{"name"}, "回答已被采纳", "您在问题「{name}」下的回答已被采纳。", "Answer accepted", "Your answer to {name} was accepted."},
-		{"question_bounty_awarded", []string{"name", "currency", "tax", "net"}, "回答已被采纳", "「{name}」悬赏扣税 {tax} {currency}，税后应收 {net} {currency}。钱包余额达到上限时，余款会在消费后自动入账。", "Bounty awarded", "Your answer to {name} earned {net} {currency} after tax of {tax} {currency}. Any excess is credited automatically as wallet space becomes available."},
-		{"creator_claim_approved", []string{"name"}, "个人作者认领已通过", "您对个人作者 {name} 的认领已通过审核。", "Personal author claim approved", "Your claim for the personal author {name} was approved."},
-		{"creator_claim_rejected", []string{"name", "reason"}, "个人作者认领未通过", "您对个人作者 {name} 的认领未通过审核。原因：{reason}", "Personal author claim rejected", "Your claim for the personal author {name} was rejected. Reason: {reason}"},
-		{"project_editor_application_approved", []string{"name", "note"}, "项目编辑员申请已通过", "您对 {name} 的编辑员申请已通过。审核备注：{note}", "Project editor application approved", "Your editor application for {name} was approved. Review note: {note}"},
-		{"project_editor_application_rejected", []string{"name", "note"}, "项目编辑员申请未通过", "您对 {name} 的编辑员申请未通过。审核备注：{note}", "Project editor application rejected", "Your editor application for {name} was rejected. Review note: {note}"},
-		{"creator_claim_revoked", []string{"name", "reason"}, "个人作者认领已撤销", "您对个人作者 {name} 的已验证认领被撤销。原因：{reason}", "Personal author claim revoked", "Your verified claim for the personal author {name} was revoked. Reason: {reason}"},
-		{"review_completed", []string{"name"}, "项目审核已完成", "您订阅的「{name}」审核已经完成。", "Project review completed", "The review you subscribed to for {name} has completed."},
-		{"new_follower", []string{"actors", "count"}, "新增粉丝", "{actors} 关注了你（共 {count} 位）。", "New followers", "{actors} followed you ({count} total)."},
-		{"account_banned", nil, "账号已被封禁", "你的账号已受到封禁处罚，请在小黑屋记录中查看公开理由和期限。", "Account banned", "Your account has been banned. Review the public reason and duration in the moderation record."},
-		{"ban_released", nil, "封禁已解除", "你的账号封禁已解除，可以恢复正常使用。", "Ban released", "Your account ban has been released and normal access has been restored."},
-		{"report_resolved_valid", nil, "举报处理完成", "你提交的举报经审核成立，站务团队已完成相应处置。", "Report resolved", "Your report was upheld and the moderation team completed the corresponding action."},
-		{"report_resolved_invalid", nil, "举报处理完成", "你提交的举报经审核未成立。", "Report resolved", "Your report was reviewed and was not upheld."},
-		{"moderation_action", nil, "内容已被站务处置", "你的内容经举报审核后已被隐藏；公开通知不包含举报人或内部审核信息。", "Content moderated", "Your content was hidden after moderation review. The public notification does not identify the reporter or include internal review information."},
-		{"project_updated", []string{"project_name", "changed_sections"}, "关注的项目有新更新", "{project_name} 更新了{changed_sections}。", "A followed project was updated", "{project_name} updated {changed_sections}."},
-		{"modpack_export_completed", []string{"pack_name", "minecraft_version", "loader", "exported", "dependencies", "skipped"}, "收藏夹整合包导出完成", "{pack_name} 已导出完成。Minecraft {minecraft_version} / {loader}；成功 {exported} 个，自动依赖 {dependencies} 个，未导出 {skipped} 个。", "Collection modpack export completed", "{pack_name} is ready for Minecraft {minecraft_version} / {loader}: {exported} exported, {dependencies} dependencies, {skipped} skipped."},
-		{"modpack_export_completed_with_skips", []string{"pack_name", "minecraft_version", "loader", "exported", "dependencies", "skipped"}, "收藏夹整合包导出完成（存在未导出项目）", "{pack_name} 已导出完成。Minecraft {minecraft_version} / {loader}；成功 {exported} 个，自动依赖 {dependencies} 个，未导出 {skipped} 个。请查看完整报告。", "Collection modpack export completed with skipped items", "{pack_name} is ready for Minecraft {minecraft_version} / {loader}: {exported} exported, {dependencies} dependencies, {skipped} skipped. Review the complete report."},
-		{"modpack_export_failed", []string{"pack_name", "stage", "reason"}, "收藏夹整合包导出失败", "{pack_name} 在 {stage} 阶段导出失败：{reason}", "Collection modpack export failed", "{pack_name} failed during {stage}: {reason}"},
-		{"modpack_export_expired", []string{"pack_name"}, "收藏夹整合包下载已过期", "{pack_name} 的临时下载文件已过期，导出报告仍可查看。", "Collection modpack download expired", "The temporary download for {pack_name} expired. The export report remains available."},
-	}
-	result := notificationTemplateConfig{Templates: make([]notificationTemplateDefinition, 0, len(definitions))}
-	for _, value := range definitions {
-		result.Templates = append(result.Templates, notificationTemplateDefinition{
-			Code: value.code, Version: 1, Variables: value.variables,
-			Translations: defaultNotificationTranslations(value.zhTitle, value.zhBody, value.enTitle, value.enBody),
-		})
-	}
-	return result
-}
-
-func defaultNotificationTranslations(zhTitle, zhBody, enTitle, enBody string) map[string]localizedNotificationTemplate {
-	return map[string]localizedNotificationTemplate{
-		"zh-CN": {Title: zhTitle, Body: zhBody},
-		"en-US": {Title: enTitle, Body: enBody},
-	}
-}
+var notificationTemplateVariablePattern = regexp.MustCompile(`\{([a-z][a-zA-Z0-9_]*)\}`)
 
 func mergeNotificationTemplates(config notificationTemplateConfig) notificationTemplateConfig {
 	defaults := defaultNotificationTemplateConfig()
@@ -248,6 +192,7 @@ func renderNotificationTemplateForLocale(config notificationTemplateConfig, requ
 	for key, value := range values {
 		valuesCopy[key] = value
 	}
+	localizeNotificationValues(code, selectedLocale, valuesCopy)
 	missing := make([]string, 0)
 	for _, key := range unresolvedNotificationVariables(selected.Title + "\n" + selected.Body) {
 		if _, exists := values[key]; !exists {
@@ -279,7 +224,7 @@ func renderNotificationTemplateForLocale(config notificationTemplateConfig, requ
 	// data, even when a project name or rejection reason contains braces.
 	render := func(template string) string {
 		return notificationTemplateVariablePattern.ReplaceAllStringFunc(template, func(match string) string {
-			return values[match[1:len(match)-1]]
+			return valuesCopy[match[1:len(match)-1]]
 		})
 	}
 	selected.Title, selected.Body = render(selected.Title), render(selected.Body)
