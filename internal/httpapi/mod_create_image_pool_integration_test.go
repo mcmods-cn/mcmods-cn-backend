@@ -49,7 +49,17 @@ func TestImportedModIconPreflightDoesNotHoldTheOnlyDatabaseConnectionIntegration
 	// The unsupported host is rejected before any network request. Actual settings,
 	// identity allocation and transaction handling run against the real schema.
 	(&Server{db: pool, cfg: config.Config{SettingsEncryptionKey: "synthetic-image-pool-key"}}).createMod(response, request)
-	if response.Code != http.StatusBadGateway || requestContext.Err() != nil {
+	var rejection struct {
+		Code    string
+		Details struct {
+			Stage                    string
+			Retryable, CanRemoveIcon bool
+		}
+	}
+	if response.Code != http.StatusUnprocessableEntity || requestContext.Err() != nil ||
+		json.Unmarshal(response.Body.Bytes(), &rejection) != nil || rejection.Code != "PROJECT_IMAGE_INVALID" ||
+		rejection.Details.Stage != "url" || rejection.Details.Retryable || !rejection.Details.CanRemoveIcon ||
+		pool.Stat().AcquiredConns() != 0 {
 		t.Fatalf("import icon preflight status=%d requestError=%v body=%s", response.Code, requestContext.Err(), response.Body.String())
 	}
 	var stored int

@@ -340,13 +340,9 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subject := "Mcmods-cn 登录验证码"
-	if req.Purpose == "register" {
-		subject = "Mcmods-cn 注册验证码（如已注册，请使用登录入口）"
-	} else if req.Purpose == "reset" {
-		subject = "Mcmods-cn 重设密码验证码"
-	}
-	body := fmt.Sprintf("你的验证码是：%s\n\n验证码 10 分钟内有效。如果不是你本人操作，请忽略这封邮件。", code)
+	locale := mailLocale(r)
+	subject := verificationSubjects[req.Purpose].forLocale(locale)
+	body := fmt.Sprintf(verificationBody.forLocale(locale), code)
 	active, err := s.activeMailer(r.Context())
 	if err == nil {
 		err = active.Send(req.Email, subject, body)

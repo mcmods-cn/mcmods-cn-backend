@@ -107,6 +107,24 @@ func TestImportedItemBlockCategoriesUseSharedAuthorityIntegration(t *testing.T) 
 		t.Fatal(err)
 	}
 
+	// Exercise each imported loot branch as well as the shared item/block
+	// authority. Both must survive a reimport without overwriting an edit.
+	lootCategories := []string{"blocks", "chests", "entities", "fishing", "archaeology", "equipment", "gameplay", "other"}
+	for _, category := range lootCategories {
+		path := "test/" + category
+		if _, err = tx.Exec(ctx, `with entity as (
+            insert into catalog_entities(identity_key,public_id,entity_type,status)
+            values($1,$2,'resource','active') returning id
+        ),resource as (
+            insert into game_resources(entity_id,kind_code,canonical_id,namespace,resource_path,owner_mod_id,resolved)
+            select id,'minecraft.loot_table','minecraft:'||$3,'minecraft',$3,$4,true from entity returning entity_id
+        )
+        insert into resource_import_snapshots(id,resource_id,revision_id,registry,names,data)
+        select $5,entity_id,$6,'loot_tables','{}',jsonb_build_object('category',$7::text) from resource`,
+			"resource:loot:"+category, randomCatalogPublicID(), path, modID, newExportID(), revisionID, category); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var unrelatedTemplateID, unrelatedRootID, unrelatedChildID int64
 	if err = tx.QueryRow(ctx, `select id from mod_content_templates where builtin and code<>'item_block' order by id limit 1`).Scan(&unrelatedTemplateID); err != nil {
 		t.Fatal(err)
@@ -154,11 +172,31 @@ func TestImportedItemBlockCategoriesUseSharedAuthorityIntegration(t *testing.T) 
 		t.Fatal(err)
 	}
 	wantLocalizedFacts := []string{
-		"blocks|en-US|Blocks", "blocks|zh-CN|方块", "blocks|zh-TW|方塊",
-		"items|en-US|Items", "items|zh-CN|物品", "items|zh-TW|物品",
+		"blocks|de-DE|Blöcke", "blocks|en-US|Blocks", "blocks|es-ES|Bloques", "blocks|fr-FR|Blocs", "blocks|ja-JP|ブロック", "blocks|ru-RU|Блоки", "blocks|zh-CN|方块", "blocks|zh-TW|方塊",
+		"items|de-DE|Gegenstände", "items|en-US|Items", "items|es-ES|Objetos", "items|fr-FR|Objets", "items|ja-JP|アイテム", "items|ru-RU|Предметы", "items|zh-CN|物品", "items|zh-TW|物品",
 	}
 	if !reflect.DeepEqual(localizedFacts, wantLocalizedFacts) {
 		t.Fatalf("localized system categories=%v want=%v", localizedFacts, wantLocalizedFacts)
+	}
+	var translatedLoot int
+	if err = tx.QueryRow(ctx, `select count(*) from mod_content_section_localizations l
+        join mod_content_sections s on s.id=l.section_id
+        where s.version_id=$1 and s.system_key like 'loot:%' and l.locale=any($2)
+          and btrim(l.name)<>'' and (l.locale='en-US' or l.name not like '%loot tables')`, versionID, systemLocales).Scan(&translatedLoot); err != nil || translatedLoot != len(lootCategories)*len(systemLocales) {
+		t.Fatalf("localized loot labels=%d err=%v", translatedLoot, err)
+	}
+	if tag, err := tx.Exec(ctx, `update mod_content_section_localizations l set name='独自の分類'
+        from mod_content_sections s where s.id=l.section_id and s.version_id=$1 and s.system_key in ('loot:blocks','items') and l.locale='ja-JP'`, versionID); err != nil || tag.RowsAffected() != 2 {
+		t.Fatalf("category edits=%d err=%v", tag.RowsAffected(), err)
+	}
+	if err := ensureImportedContentSectionsTx(ctx, tx, []string{revisionID}, versionID, modID, actorID); err != nil {
+		t.Fatal(err)
+	}
+	var retained int
+	if err = tx.QueryRow(ctx, `select count(*) from mod_content_section_localizations l
+        join mod_content_sections s on s.id=l.section_id
+        where s.version_id=$1 and s.status='active' and l.locale='ja-JP' and l.name='独自の分類'`, versionID).Scan(&retained); err != nil || retained != 2 {
+		t.Fatalf("retained edited categories=%d err=%v", retained, err)
 	}
 	var unrelatedLocalizationCount int
 	if err = tx.QueryRow(ctx, `select count(*)::int from mod_content_section_localizations where section_id=$1`,

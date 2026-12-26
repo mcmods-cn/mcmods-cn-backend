@@ -57,7 +57,7 @@ func TestW10LayoutDeltaRetainsOnlyChangedEntries(t *testing.T) {
 		t.Fatalf("unexpected delta %d bytes", len(raw))
 	}
 	for _, locale := range []string{"en-US", "zh-CN", "zh-TW", "ja-JP", "es-ES", "fr-FR", "de-DE", "ru-RU"} {
-		if got := systemCategoryLocale(locale); got != "zh-TW" && got != "en-US" && got != "zh-CN" {
+		if got := systemCategoryLocale(locale); got != locale {
 			t.Fatalf("missing default %q", got)
 		}
 	}

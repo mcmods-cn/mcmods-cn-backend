@@ -15,6 +15,9 @@ func TestCommentNotificationsUseCurrentRecipientVisibilityIntegration(t *testing
 	f.require(t, f.editor, http.MethodPut, "/api/v1/comments/"+root.ID+"/watch", nil, http.StatusOK)
 	worker := NewNotificationWorker(f.db, nil, f.server.cache, f.server.cfg.SMTP, f.server.cfg.SettingsEncryptionKey)
 	const noticePath = "/api/v1/notifications"
+	if _, err := f.db.Exec(f.ctx, `update users set preferred_ui_language='fr-FR' where id=$1`, f.userIDs[f.editor]); err != nil {
+		t.Fatal(err)
+	}
 
 	publicReply := f.comment(t, f.otherEditor, f.otherModCode, "notice-public-reply", "A normal new comment", directParent.ID)
 	deliverTestCommentNotices(t, f, worker, publicReply.ID, 1)
@@ -25,6 +28,9 @@ func TestCommentNotificationsUseCurrentRecipientVisibilityIntegration(t *testing
 		t.Fatalf("visible reply and watch notifications=%d, want both", len(visible.Items))
 	}
 	for _, item := range visible.Items {
+		if item.SourceLocale != "fr-FR" || (item.Title != "Nouvelle réponse à votre commentaire" && item.Title != "Nouvelles réponses au commentaire suivi (1)") {
+			t.Fatalf("unlocalized comment notice: %s %q", item.SourceLocale, item.Title)
+		}
 		origin := publicReply
 		if item.Kind == "comment_watch_reply" {
 			origin = publicWatch

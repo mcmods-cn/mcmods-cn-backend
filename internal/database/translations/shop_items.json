@@ -1,0 +1,29 @@
+{
+  "profile_background": {
+    "zh-CN": {"name": "个人主页背景", "description": "可设置一张自定义个人主页背景图"},
+    "zh-TW": {"name": "個人頁面背景", "description": "可設定一張自訂個人頁面背景圖片"},
+    "ja-JP": {"name": "プロフィール背景", "description": "プロフィールに好きな背景画像を1枚設定できます。"},
+    "fr-FR": {"name": "Fond de profil", "description": "Permet de choisir une image de fond personnalisée pour le profil."},
+    "de-DE": {"name": "Profilhintergrund", "description": "Ermöglicht ein eigenes Hintergrundbild für dein Profil."},
+    "es-ES": {"name": "Fondo de perfil", "description": "Permite usar una imagen personalizada como fondo del perfil."},
+    "ru-RU": {"name": "Фон профиля", "description": "Позволяет установить одно собственное фоновое изображение профиля."}
+  },
+  "project_heat_boost": {
+    "zh-CN": {"name": "项目热度提升", "description": "临时提升一个模组、整合包或其他大型资源的展示热度"},
+    "zh-TW": {"name": "專案熱度提升", "description": "暫時提升一個模組、模組包或其他大型資源的曝光度"},
+    "ja-JP": {"name": "プロジェクト注目度アップ", "description": "Mod や Mod パックなど、1件のプロジェクトの注目度を一時的に上げます。"},
+    "fr-FR": {"name": "Bonus de visibilité de projet", "description": "Augmente temporairement la visibilité d’un projet dans les découvertes."},
+    "de-DE": {"name": "Sichtbarkeitsschub für Projekte", "description": "Erhöht vorübergehend die Sichtbarkeit eines Projekts im Entdecken-Bereich."},
+    "es-ES": {"name": "Mejora de visibilidad de proyecto", "description": "Aumenta temporalmente la visibilidad de un proyecto en la sección de descubrimiento."},
+    "ru-RU": {"name": "Продвижение проекта", "description": "Временно повышает популярность одного проекта в рекомендациях."}
+  },
+  "server_heat_boost": {
+    "zh-CN": {"name": "服务器热度提升", "description": "临时提升一个 Minecraft 服务器的展示热度"},
+    "zh-TW": {"name": "伺服器熱度提升", "description": "暫時提升一個 Minecraft 伺服器的曝光度"},
+    "ja-JP": {"name": "サーバー注目度アップ", "description": "Minecraft サーバー1件の注目度を一時的に上げます。"},
+    "fr-FR": {"name": "Bonus de visibilité de serveur", "description": "Augmente temporairement la visibilité d’un serveur Minecraft dans les découvertes."},
+    "de-DE": {"name": "Sichtbarkeitsschub für Server", "description": "Erhöht vorübergehend die Sichtbarkeit eines Minecraft-Servers im Entdecken-Bereich."},
+    "es-ES": {"name": "Mejora de visibilidad de servidor", "description": "Aumenta temporalmente la visibilidad de un servidor de Minecraft en la sección de descubrimiento."},
+    "ru-RU": {"name": "Продвижение сервера", "description": "Временно повышает популярность одного сервера Minecraft в рекомендациях."}
+  }
+}

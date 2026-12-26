@@ -334,7 +334,7 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 		from root left join mod_content_sections child on child.parent_id=root.id and child.status='active'
 	)
 	insert into mod_content_sections(mod_id,version_id,template_id,parent_id,system_key,default_locale,display_mode,ordinal,status,created_by,updated_by)
-	select root.mod_id,root.version_id,root.template_id,root.id,'loot:'||missing.category,case when root.default_locale in ('zh-CN','zh-TW') then root.default_locale else 'en-US' end,root.display_mode,
+	select root.mod_id,root.version_id,root.template_id,root.id,'loot:'||missing.category,case when root.default_locale in ('zh-CN','zh-TW','en-US','ja-JP','fr-FR','de-DE','es-ES','ru-RU') then root.default_locale else 'en-US' end,root.display_mode,
 		offset_value.value+missing.ordinal,'active',nullif($3::bigint,0),nullif($3::bigint,0)
 	from root cross join missing cross join offset_value`, "{{loot_category}}", importedLootCategorySQL("snapshot", "resource"))
 	if _, err := tx.Exec(ctx, lootCategorySectionSQL, versionID, revisionIDs, actorID); err != nil {
@@ -345,13 +345,21 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 		from mod_content_sections section
 		cross join (values
 			('loot:blocks'::text,'en-US'::text,'Block loot tables'::text),('loot:blocks','zh-CN','方块战利品表'),('loot:blocks','zh-TW','方塊戰利品表'),
+			('loot:blocks','ja-JP','ブロックの戦利品テーブル'),('loot:blocks','fr-FR','Tables de butin des blocs'),('loot:blocks','de-DE','Beutetabellen für Blöcke'),('loot:blocks','es-ES','Tablas de botín de bloques'),('loot:blocks','ru-RU','Таблицы добычи блоков'),
 			('loot:chests','en-US','Chest loot tables'),('loot:chests','zh-CN','宝藏箱战利品表'),('loot:chests','zh-TW','寶藏箱戰利品表'),
+			('loot:chests','ja-JP','チェストの戦利品テーブル'),('loot:chests','fr-FR','Tables de butin des coffres'),('loot:chests','de-DE','Beutetabellen für Truhen'),('loot:chests','es-ES','Tablas de botín de cofres'),('loot:chests','ru-RU','Таблицы добычи сундуков'),
 			('loot:entities','en-US','Entity loot tables'),('loot:entities','zh-CN','生物战利品表'),('loot:entities','zh-TW','生物戰利品表'),
+			('loot:entities','ja-JP','エンティティの戦利品テーブル'),('loot:entities','fr-FR','Tables de butin des entités'),('loot:entities','de-DE','Beutetabellen für Entitäten'),('loot:entities','es-ES','Tablas de botín de entidades'),('loot:entities','ru-RU','Таблицы добычи сущностей'),
 			('loot:fishing','en-US','Fishing loot tables'),('loot:fishing','zh-CN','钓鱼战利品表'),('loot:fishing','zh-TW','釣魚戰利品表'),
+			('loot:fishing','ja-JP','釣りの戦利品テーブル'),('loot:fishing','fr-FR','Tables de butin de pêche'),('loot:fishing','de-DE','Beutetabellen fürs Angeln'),('loot:fishing','es-ES','Tablas de botín de pesca'),('loot:fishing','ru-RU','Таблицы добычи при рыбалке'),
 			('loot:archaeology','en-US','Archaeology loot tables'),('loot:archaeology','zh-CN','考古战利品表'),('loot:archaeology','zh-TW','考古戰利品表'),
+			('loot:archaeology','ja-JP','考古学の戦利品テーブル'),('loot:archaeology','fr-FR','Tables de butin d’archéologie'),('loot:archaeology','de-DE','Beutetabellen für Archäologie'),('loot:archaeology','es-ES','Tablas de botín de arqueología'),('loot:archaeology','ru-RU','Таблицы археологических находок'),
 			('loot:equipment','en-US','Equipment loot tables'),('loot:equipment','zh-CN','装备战利品表'),('loot:equipment','zh-TW','裝備戰利品表'),
+			('loot:equipment','ja-JP','装備の戦利品テーブル'),('loot:equipment','fr-FR','Tables de butin d’équipement'),('loot:equipment','de-DE','Beutetabellen für Ausrüstung'),('loot:equipment','es-ES','Tablas de botín de equipo'),('loot:equipment','ru-RU','Таблицы добычи снаряжения'),
 			('loot:gameplay','en-US','Gameplay loot tables'),('loot:gameplay','zh-CN','玩法战利品表'),('loot:gameplay','zh-TW','玩法戰利品表'),
-			('loot:other','en-US','Other loot tables'),('loot:other','zh-CN','其他战利品表'),('loot:other','zh-TW','其他戰利品表')
+			('loot:gameplay','ja-JP','ゲームプレイの戦利品テーブル'),('loot:gameplay','fr-FR','Tables de butin liées au jeu'),('loot:gameplay','de-DE','Beutetabellen für Spielmechaniken'),('loot:gameplay','es-ES','Tablas de botín de mecánicas de juego'),('loot:gameplay','ru-RU','Таблицы добычи игровых механик'),
+			('loot:other','en-US','Other loot tables'),('loot:other','zh-CN','其他战利品表'),('loot:other','zh-TW','其他戰利品表'),
+			('loot:other','ja-JP','その他の戦利品テーブル'),('loot:other','fr-FR','Autres tables de butin'),('loot:other','de-DE','Sonstige Beutetabellen'),('loot:other','es-ES','Otras tablas de botín'),('loot:other','ru-RU','Прочие таблицы добычи')
 		) localization(system_key,locale,name)
 		where section.version_id=$1 and section.status='active'
 		  and section.system_key=localization.system_key

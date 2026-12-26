@@ -540,7 +540,7 @@ type adminActivityEventRow struct {
 	occurredAt         time.Time
 }
 
-func collectAdminActivityEvents(rows checkedRows) ([]map[string]any, error) {
+func collectAdminActivityEvents(rows checkedRows, locale string) ([]map[string]any, error) {
 	defer rows.Close()
 	items := make([]map[string]any, 0)
 	for rows.Next() {
@@ -551,8 +551,8 @@ func collectAdminActivityEvents(rows checkedRows) ([]map[string]any, error) {
 		}
 		items = append(items, map[string]any{
 			"id": item.id, "userId": item.userID, "username": item.username,
-			"action": item.actionCode, "actionName": item.actionName,
-			"objectType": item.objectCode, "objectTypeName": item.objectName,
+			"action": item.actionCode, "actionName": activityLabel(activityActions, item.actionCode, item.actionName, locale),
+			"objectType": item.objectCode, "objectTypeName": activityLabel(activityObjects, item.objectCode, item.objectName, locale),
 			"objectPublicId": item.objectPublicID, "markdownAddedBytes": item.markdownAddedBytes,
 			"occurredAt": item.occurredAt,
 		})
@@ -636,7 +636,7 @@ func (s *Server) adminActivityEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load activity events")
 		return
 	}
-	items, err := collectAdminActivityEvents(rows)
+	items, err := collectAdminActivityEvents(rows, firstAcceptedContentLocale(r.Header.Get("Accept-Language")))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load activity events")
 		return

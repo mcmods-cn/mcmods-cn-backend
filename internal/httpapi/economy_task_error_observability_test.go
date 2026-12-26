@@ -46,7 +46,7 @@ func TestEconomyAndActivityCollectorsRejectTerminalRowErrors(t *testing.T) {
 		t.Fatal("balance rows were not closed")
 	}
 	activity := &arch027Rows{err: databaseFailure}
-	if _, err := collectAdminActivityEvents(activity); !errors.Is(err, databaseFailure) {
+	if _, err := collectAdminActivityEvents(activity, "en-US"); !errors.Is(err, databaseFailure) {
 		t.Fatalf("activity terminal error = %v", err)
 	}
 	if !activity.closed {

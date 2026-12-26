@@ -5,12 +5,6 @@ import (
 	"sync/atomic"
 )
 
-type projectUpdateSectionTranslation struct {
-	zhCN string
-	zhTW string
-	enUS string
-}
-
 type projectUpdateNotificationMetrics struct {
 	UnknownSectionFallbacks uint64 `json:"unknownSectionFallbacks"`
 }
@@ -84,51 +78,51 @@ var projectUpdateSectionAliases = map[string]string{
 	"resource":            "content_resource",
 }
 
-var projectUpdateSectionTranslations = map[string]projectUpdateSectionTranslation{
-	"project_details":    {zhCN: "项目资料", zhTW: "專案資料", enUS: "project details"},
-	"description":        {zhCN: "详情介绍", zhTW: "詳細介紹", enUS: "description"},
-	"summary":            {zhCN: "项目简介", zhTW: "專案簡介", enUS: "summary"},
-	"downloads":          {zhCN: "下载文件", zhTW: "下載檔案", enUS: "download files"},
-	"minecraft_versions": {zhCN: "Minecraft 版本", zhTW: "Minecraft 版本", enUS: "Minecraft versions"},
-	"project_version":    {zhCN: "项目版本", zhTW: "專案版本", enUS: "project version"},
-	"changelog":          {zhCN: "更新日志", zhTW: "更新日誌", enUS: "changelog"},
-	"release_date":       {zhCN: "发布日期", zhTW: "發佈日期", enUS: "release date"},
-	"project_name":       {zhCN: "项目名称", zhTW: "專案名稱", enUS: "project name"},
-	"project_identity":   {zhCN: "项目标识", zhTW: "專案識別碼", enUS: "project identity"},
-	"localizations":      {zhCN: "本地化内容", zhTW: "本地化內容", enUS: "translations"},
-	"identifiers":        {zhCN: "模组标识", zhTW: "模組識別碼", enUS: "mod identifiers"},
-	"environment":        {zhCN: "运行环境", zhTW: "執行環境", enUS: "environment"},
-	"categories":         {zhCN: "分类与标签", zhTW: "分類與標籤", enUS: "categories and tags"},
-	"compatibility":      {zhCN: "兼容版本", zhTW: "相容版本", enUS: "compatibility"},
-	"search_keywords":    {zhCN: "搜索关键词", zhTW: "搜尋關鍵字", enUS: "search keywords"},
-	"authors":            {zhCN: "作者信息", zhTW: "作者資訊", enUS: "authors"},
-	"project_status":     {zhCN: "项目状态", zhTW: "專案狀態", enUS: "project status"},
-	"license":            {zhCN: "许可证", zhTW: "授權條款", enUS: "license"},
-	"external_sources":   {zhCN: "外部来源", zhTW: "外部來源", enUS: "external sources"},
-	"icon":               {zhCN: "项目图标", zhTW: "專案圖示", enUS: "project icon"},
-	"submission":         {zhCN: "提交信息", zhTW: "提交資訊", enUS: "submission information"},
-	"links":              {zhCN: "相关链接", zhTW: "相關連結", enUS: "links"},
-	"relationships":      {zhCN: "关联项目", zhTW: "關聯專案", enUS: "related projects"},
-	"gallery":            {zhCN: "项目图库", zhTW: "專案圖庫", enUS: "gallery"},
-	"pack_configuration": {zhCN: "整合包配置", zhTW: "整合包設定", enUS: "modpack configuration"},
-	"features":           {zhCN: "项目特性", zhTW: "專案功能", enUS: "features"},
-	"performance":        {zhCN: "性能信息", zhTW: "效能資訊", enUS: "performance"},
-	"resolution":         {zhCN: "分辨率", zhTW: "解析度", enUS: "resolution"},
-	"map_size":           {zhCN: "地图大小", zhTW: "地圖大小", enUS: "map size"},
-	"project_type":       {zhCN: "项目类型", zhTW: "專案類型", enUS: "project type"},
-	"changelog_category": {zhCN: "日志分类", zhTW: "日誌分類", enUS: "changelog category"},
-	"project_content":    {zhCN: "项目内容", zhTW: "專案內容", enUS: "project content"},
-	"content_version":    {zhCN: "内容版本", zhTW: "內容版本", enUS: "content version"},
-	"content_template":   {zhCN: "内容模板", zhTW: "內容範本", enUS: "content template"},
-	"content_section":    {zhCN: "内容章节", zhTW: "內容章節", enUS: "content section"},
-	"content_layout":     {zhCN: "内容布局", zhTW: "內容版面", enUS: "content layout"},
-	"content_resource":   {zhCN: "内容资源", zhTW: "內容資源", enUS: "content resource"},
+var projectUpdateSectionTranslations = map[string]systemText{
+	"project_details":    {"项目资料", "專案資料", "project details", "プロジェクトの詳細", "détails du projet", "Projektdetails", "detalles del proyecto", "сведения о проекте"},
+	"description":        {"详情介绍", "詳細介紹", "description", "説明", "description", "Beschreibung", "descripción", "описание"},
+	"summary":            {"项目简介", "專案簡介", "summary", "概要", "résumé", "Kurzbeschreibung", "resumen", "краткое описание"},
+	"downloads":          {"下载文件", "下載檔案", "download files", "ダウンロードファイル", "fichiers à télécharger", "Download-Dateien", "archivos de descarga", "файлы для скачивания"},
+	"minecraft_versions": {"Minecraft 版本", "Minecraft 版本", "Minecraft versions", "Minecraft のバージョン", "versions de Minecraft", "Minecraft-Versionen", "versiones de Minecraft", "версии Minecraft"},
+	"project_version":    {"项目版本", "專案版本", "project version", "プロジェクトのバージョン", "version du projet", "Projektversion", "versión del proyecto", "версия проекта"},
+	"changelog":          {"更新日志", "更新日誌", "changelog", "変更履歴", "journal des modifications", "Änderungsprotokoll", "registro de cambios", "список изменений"},
+	"release_date":       {"发布日期", "發佈日期", "release date", "公開日", "date de publication", "Veröffentlichungsdatum", "fecha de publicación", "дата публикации"},
+	"project_name":       {"项目名称", "專案名稱", "project name", "プロジェクト名", "nom du projet", "Projektname", "nombre del proyecto", "название проекта"},
+	"project_identity":   {"项目标识", "專案識別碼", "project identity", "プロジェクト識別子", "identifiant du projet", "Projektkennung", "identificador del proyecto", "идентификатор проекта"},
+	"localizations":      {"本地化内容", "本地化內容", "translations", "翻訳", "traductions", "Übersetzungen", "traducciones", "переводы"},
+	"identifiers":        {"模组标识", "模組識別碼", "mod identifiers", "Mod の識別子", "identifiants du mod", "Mod-Kennungen", "identificadores del mod", "идентификаторы мода"},
+	"environment":        {"运行环境", "執行環境", "environment", "動作環境", "environnement d’exécution", "Laufzeitumgebung", "entorno de ejecución", "среда выполнения"},
+	"categories":         {"分类与标签", "分類與標籤", "categories and tags", "カテゴリーとタグ", "catégories et étiquettes", "Kategorien und Tags", "categorías y etiquetas", "категории и теги"},
+	"compatibility":      {"兼容版本", "相容版本", "compatibility", "対応バージョン", "compatibilité", "Kompatibilität", "compatibilidad", "совместимость"},
+	"search_keywords":    {"搜索关键词", "搜尋關鍵字", "search keywords", "検索キーワード", "mots-clés de recherche", "Suchbegriffe", "palabras clave de búsqueda", "ключевые слова для поиска"},
+	"authors":            {"作者信息", "作者資訊", "authors", "作者情報", "auteurs", "Autoren", "autores", "авторы"},
+	"project_status":     {"项目状态", "專案狀態", "project status", "プロジェクトの状態", "état du projet", "Projektstatus", "estado del proyecto", "статус проекта"},
+	"license":            {"许可证", "授權條款", "license", "ライセンス", "licence", "Lizenz", "licencia", "лицензия"},
+	"external_sources":   {"外部来源", "外部來源", "external sources", "外部ソース", "sources externes", "Externe Quellen", "fuentes externas", "внешние источники"},
+	"icon":               {"项目图标", "專案圖示", "project icon", "プロジェクトのアイコン", "icône du projet", "Projektsymbol", "icono del proyecto", "значок проекта"},
+	"submission":         {"提交信息", "提交資訊", "submission information", "申請内容", "informations de soumission", "Einreichungsdetails", "datos del envío", "сведения о заявке"},
+	"links":              {"相关链接", "相關連結", "links", "関連リンク", "liens", "Links", "enlaces", "ссылки"},
+	"relationships":      {"关联项目", "關聯專案", "related projects", "関連プロジェクト", "projets associés", "Verknüpfte Projekte", "proyectos relacionados", "связанные проекты"},
+	"gallery":            {"项目图库", "專案圖庫", "gallery", "ギャラリー", "galerie", "Galerie", "galería", "галерея"},
+	"pack_configuration": {"整合包配置", "整合包設定", "modpack configuration", "Mod パックの設定", "configuration du modpack", "Modpack-Einstellungen", "configuración del modpack", "настройки сборки"},
+	"features":           {"项目特性", "專案功能", "features", "機能", "fonctionnalités", "Funktionen", "características", "возможности"},
+	"performance":        {"性能信息", "效能資訊", "performance", "パフォーマンス", "performances", "Leistung", "rendimiento", "производительность"},
+	"resolution":         {"分辨率", "解析度", "resolution", "解像度", "résolution", "Auflösung", "resolución", "разрешение"},
+	"map_size":           {"地图大小", "地圖大小", "map size", "マップのサイズ", "taille de la carte", "Kartengröße", "tamaño del mapa", "размер карты"},
+	"project_type":       {"项目类型", "專案類型", "project type", "プロジェクトの種類", "type de projet", "Projekttyp", "tipo de proyecto", "тип проекта"},
+	"changelog_category": {"日志分类", "日誌分類", "changelog category", "変更履歴のカテゴリー", "catégorie du journal des modifications", "Kategorie des Änderungsprotokolls", "categoría del registro de cambios", "категория изменений"},
+	"project_content":    {"项目内容", "專案內容", "project content", "プロジェクトの内容", "contenu du projet", "Projektinhalte", "contenido del proyecto", "содержимое проекта"},
+	"content_version":    {"内容版本", "內容版本", "content version", "コンテンツのバージョン", "version du contenu", "Inhaltsversion", "versión del contenido", "версия материала"},
+	"content_template":   {"内容模板", "內容範本", "content template", "コンテンツテンプレート", "modèle de contenu", "Inhaltsvorlage", "plantilla de contenido", "шаблон материала"},
+	"content_section":    {"内容章节", "內容章節", "content section", "コンテンツのセクション", "section du contenu", "Inhaltsabschnitt", "sección de contenido", "раздел материала"},
+	"content_layout":     {"内容布局", "內容版面", "content layout", "コンテンツのレイアウト", "mise en page du contenu", "Inhaltslayout", "distribución del contenido", "оформление материала"},
+	"content_resource":   {"内容资源", "內容資源", "content resource", "コンテンツのリソース", "ressource du contenu", "Inhaltsressource", "recurso del contenido", "ресурс материала"},
 }
 
 func localizedProjectUpdateSectionText(locale string, sections []string) string {
 	locale = normalizeContentLocale(locale)
 	separator := ", "
-	if locale == "zh-CN" || locale == "zh-TW" {
+	if locale == "zh-CN" || locale == "zh-TW" || locale == "ja-JP" {
 		separator = "、"
 	}
 	fallback := projectUpdateSectionTranslations["project_details"]
@@ -139,13 +133,7 @@ func localizedProjectUpdateSectionText(locale string, sections []string) string 
 		if alias, known := projectUpdateSectionAliases[section]; known {
 			translation = projectUpdateSectionTranslations[alias]
 		}
-		label := translation.enUS
-		switch locale {
-		case "zh-CN":
-			label = translation.zhCN
-		case "zh-TW":
-			label = translation.zhTW
-		}
+		label := translation.forLocale(locale)
 		if _, duplicate := seen[label]; duplicate {
 			continue
 		}

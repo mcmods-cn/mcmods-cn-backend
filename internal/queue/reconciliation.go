@@ -141,6 +141,12 @@ func (c *Client) restoreExhausted(js nats.JetStreamContext, cfg config.NATSConfi
 			if _, e, err := UnwrapEvent(raw.Data); err == nil {
 				l.EventID, l.OperationID, l.DeliveryID = e.EventID, e.OperationID, e.DeliveryID
 				l.EventType, l.AggregateType, l.AggregateID = e.EventType, e.AggregateType, e.AggregateID
+				// A worker can die after the DLQ publish but before the source
+				// TERM reaches JetStream. Use the same per-delivery message ID
+				// so the advisory cannot race the recovery consumer with a
+				// second, less informative database write. A publish failure
+				// leaves the advisory unacknowledged for another attempt.
+				return c.publishDeadLetter(js, cfg, l)
 			}
 		}
 		return c.persistExhausted(l)

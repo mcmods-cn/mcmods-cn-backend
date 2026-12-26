@@ -129,6 +129,16 @@ func TestDeadLetterDatabaseRecoverySurvivesWorkerRestartIntegration(t *testing.T
 	case <-ctx.Done():
 		t.Fatal("dead-letter database outage was not exercised")
 	}
+	// Force the crash window even if the worker managed to send TERM:
+	// the broker has a detailed letter and also reports the same delivery
+	// exhausted. No second database write may bypass durable recovery.
+	source, err := js.GetLastMsg(stream, fullSubject(cfg.SubjectPrefix, "ai.tasks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.restoreExhausted(js, cfg, maximumDeliveries{Stream: stream, Consumer: cleanDurable(cfg.Tasks[0].QueueGroup), Sequence: source.Sequence, Deliveries: 1}); err != nil {
+		t.Fatalf("duplicate exhaustion advisory: %v", err)
+	}
 	first.Close()
 
 	recovered := make(chan DeadLetter, 2)
@@ -176,6 +186,65 @@ func TestDeadLetterDatabaseRecoverySurvivesWorkerRestartIntegration(t *testing.T
 	case extra := <-recovered:
 		t.Fatalf("competing healthy workers persisted the same broker delivery twice: %+v", extra)
 	default:
+	}
+}
+
+func TestExhaustionAdvisoryRecoversWithoutPriorDeadLetter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	stream := uniqueJetStreamName("ADVISORY_RECOVER_")
+	cfg := config.NATSConfig{Enabled: true, URL: jetStreamIntegrationURL(t), SubjectPrefix: "advisory-" + randomEventID(),
+		JetStream: config.JetStreamConfig{Enabled: true, Stream: stream, MaxDeliver: 1, AckWait: time.Second, PublishTimeout: time.Second},
+		Tasks:     []config.NATSTaskConfig{{Code: "ai", Enabled: true, Subject: "ai.tasks", QueueGroup: "advisory-ai", MaxConcurrent: 1, TimeoutSeconds: 1}}}
+	client := New(ctx, cfg)
+	defer client.Close()
+	client.mu.RLock()
+	js := client.jetStream
+	client.mu.RUnlock()
+	if js == nil {
+		t.Fatal("owned JetStream server unavailable")
+	}
+	defer js.DeleteStream(stream)
+	defer js.DeleteStream(stream + "_DLQ")
+	recovered := make(chan DeadLetter, 2)
+	client.SetDeadLetterSink(func(ctx context.Context, l DeadLetter) error {
+		select {
+		case recovered <- l:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	// No task subscriber: only the advisory can produce a recovery record.
+	e := EventEnvelope{EventID: "missing-term", OperationID: "operation", DeliveryID: "attempt-1", EventType: "ai.synthetic", SchemaVersion: 1, OccurredAt: time.Now(), AggregateType: "synthetic", AggregateID: "subject", Payload: json.RawMessage(`{"synthetic":true}`)}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := js.Publish(fullSubject(cfg.SubjectPrefix, "ai.tasks"), raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advisory := maximumDeliveries{Stream: stream, Consumer: cleanDurable(cfg.Tasks[0].QueueGroup), Sequence: a.Sequence, Deliveries: 1}
+	for range 2 {
+		if err = client.restoreExhausted(js, cfg, advisory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := js.StreamInfo(stream + "_DLQ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.Msgs != 1 {
+		t.Fatalf("advisory recovery published %d records, want one", info.State.Msgs)
+	}
+	select {
+	case l := <-recovered:
+		if l.EventID != e.EventID || l.OperationID != e.OperationID || l.DeliveryID != e.DeliveryID || string(l.Payload) != string(raw) || !strings.Contains(l.LastError, "missing committed receipt") {
+			t.Fatalf("lost advisory evidence: %+v", l)
+		}
+	case <-ctx.Done():
+		t.Fatal("advisory was not recovered")
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,16 +74,31 @@ func TestFormAndHumanChallengesAreBoundAndSingleUse(t *testing.T) {
 		t.Fatalf("valid form token was blocked: decision=%+v err=%v", first, err)
 	}
 	second, err := service.Evaluate(ctx, withEvaluation(base, form.Token, "second unique integration comment", ""))
-	if err != nil || second.Outcome != Challenge || second.Challenge == nil {
-		t.Fatalf("replayed form token did not trigger a challenge: decision=%+v err=%v", second, err)
+	if err != nil || second.Outcome != Deny || second.Code != "FORM_TOKEN_INVALID" || second.Challenge != nil {
+		t.Fatalf("replayed form token must require fresh credentials: decision=%+v err=%v", second, err)
 	}
-	answer := solveProofPrompt(t, second.Challenge.Prompt)
-	passed, err := service.Evaluate(ctx, withEvaluation(base, "", "second unique integration comment", second.Challenge.ID+":"+answer))
-	if err != nil || antiAbuseTestBlocks(passed.Outcome) {
+
+	// Independently exercise the risk-based challenge path. A new account
+	// submitting an automated reply without a form token requires a proof.
+	reply := base
+	reply.Action, reply.CrawlerClass = "comment.reply", UnknownCrawler
+	challenged, err := service.Evaluate(ctx, withEvaluation(reply, "", "a separate reply requiring proof", ""))
+	if err != nil || challenged.Outcome != Challenge || challenged.Challenge == nil {
+		t.Fatalf("expected a bound challenge: decision=%+v err=%v", challenged, err)
+	}
+	answer := challenged.Challenge.ID + ":" + solveProofPrompt(t, challenged.Challenge.Prompt)
+	// A proof for a reply cannot be moved to a different action. A
+	// mismatched request must leave it available to its rightful owner.
+	other := withEvaluation(base, "", "", answer)
+	if ok, available, verifyErr := service.verifyChallenge(ctx, other, service.privateHash("session", sessionID), service.privateHash("ip", ip)); verifyErr != nil || !available || ok {
+		t.Fatalf("challenge accepted for wrong action: ok=%t available=%t err=%v", ok, available, verifyErr)
+	}
+	passed, err := service.Evaluate(ctx, withEvaluation(reply, "", "a separate reply requiring proof", answer))
+	if err != nil || antiAbuseTestBlocks(passed.Outcome) || !slices.Contains(passed.Rules, "challenge_passed") {
 		t.Fatalf("valid one-time challenge was blocked: decision=%+v err=%v", passed, err)
 	}
-	reused, err := service.Evaluate(ctx, withEvaluation(base, "", "third unique integration comment", second.Challenge.ID+":"+answer))
-	if err != nil || reused.Outcome == Allow {
+	reused, err := service.Evaluate(ctx, withEvaluation(reply, "", "third unique integration comment", answer))
+	if err != nil || !antiAbuseTestBlocks(reused.Outcome) || !slices.Contains(reused.Rules, "challenge_failed") {
 		t.Fatalf("reused challenge proof unexpectedly allowed: decision=%+v err=%v", reused, err)
 	}
 
@@ -98,7 +114,9 @@ func TestFormAndHumanChallengesAreBoundAndSingleUse(t *testing.T) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			if _, ok, storageErr := service.consumeFormToken(ctx, input, service.privateHash("session", sessionID), service.privateHash("ip", ip)); storageErr != nil || ok {
+			if _, ok, storageErr := service.consumeFormToken(ctx, input, service.privateHash("session", sessionID), service.privateHash("ip", ip)); storageErr != nil {
+				t.Errorf("concurrent form token storage: %v", storageErr)
+			} else if ok {
 				successes.Add(1)
 			}
 		}()

@@ -1,0 +1,101 @@
+{
+  "owner": {
+    "zh-CN": {"name": "所有者", "description": "项目所有者或主要维护者"},
+    "zh-TW": {"name": "擁有者", "description": "專案擁有者或主要維護者"},
+    "ja-JP": {"name": "オーナー", "description": "プロジェクトの所有者または主なメンテナー"},
+    "fr-FR": {"name": "Propriétaire", "description": "Propriétaire ou responsable principal du projet"},
+    "de-DE": {"name": "Inhaber", "description": "Inhaber oder Hauptverantwortlicher des Projekts"},
+    "es-ES": {"name": "Propietario", "description": "Propietario o responsable principal del mantenimiento del proyecto"},
+    "ru-RU": {"name": "Владелец", "description": "Владелец или основной сопровождающий проекта"}
+  },
+  "developer": {
+    "zh-CN": {"name": "开发者", "description": "负责软件开发"},
+    "zh-TW": {"name": "開發者", "description": "負責軟體開發"},
+    "ja-JP": {"name": "開発者", "description": "ソフトウェアの開発を担当"},
+    "fr-FR": {"name": "Développeur", "description": "Développement du logiciel"},
+    "de-DE": {"name": "Entwickler", "description": "Entwicklung der Software"},
+    "es-ES": {"name": "Desarrollador", "description": "Desarrollo del software"},
+    "ru-RU": {"name": "Разработчик", "description": "Разработка программного обеспечения"}
+  },
+  "artist": {
+    "zh-CN": {"name": "美术设计师", "description": "负责美术与视觉设计"},
+    "zh-TW": {"name": "美術設計師", "description": "負責美術與視覺設計"},
+    "ja-JP": {"name": "アーティスト", "description": "アートとビジュアルデザインを担当"},
+    "fr-FR": {"name": "Artiste", "description": "Création graphique et conception visuelle"},
+    "de-DE": {"name": "Grafiker", "description": "Grafik und visuelle Gestaltung"},
+    "es-ES": {"name": "Artista", "description": "Arte y diseño visual"},
+    "ru-RU": {"name": "Художник", "description": "Графика и визуальное оформление"}
+  },
+  "mascot": {
+    "zh-CN": {"name": "吉祥物", "description": "团队的吉祥物"},
+    "zh-TW": {"name": "吉祥物", "description": "團隊的吉祥物"},
+    "ja-JP": {"name": "マスコット", "description": "チームのマスコット"},
+    "fr-FR": {"name": "Mascotte", "description": "Mascotte de l’équipe"},
+    "de-DE": {"name": "Maskottchen", "description": "Maskottchen des Teams"},
+    "es-ES": {"name": "Mascota", "description": "Mascota del equipo"},
+    "ru-RU": {"name": "Талисман", "description": "Талисман команды"}
+  },
+  "former_developer": {
+    "zh-CN": {"name": "前开发者", "description": "曾参与软件开发"},
+    "zh-TW": {"name": "前開發者", "description": "曾參與軟體開發"},
+    "ja-JP": {"name": "元開発者", "description": "以前ソフトウェア開発を担当"},
+    "fr-FR": {"name": "Ancien développeur", "description": "A participé au développement du logiciel"},
+    "de-DE": {"name": "Ehemaliger Entwickler", "description": "War an der Softwareentwicklung beteiligt"},
+    "es-ES": {"name": "Antiguo desarrollador", "description": "Participó en el desarrollo del software"},
+    "ru-RU": {"name": "Бывший разработчик", "description": "Ранее участвовал в разработке программы"}
+  },
+  "former_artist": {
+    "zh-CN": {"name": "前美术设计师", "description": "曾负责美术与视觉设计"},
+    "zh-TW": {"name": "前美術設計師", "description": "曾負責美術與視覺設計"},
+    "ja-JP": {"name": "元アーティスト", "description": "以前アートとビジュアルデザインを担当"},
+    "fr-FR": {"name": "Ancien artiste", "description": "A participé à la création graphique et visuelle"},
+    "de-DE": {"name": "Ehemaliger Grafiker", "description": "War für Grafik und visuelle Gestaltung zuständig"},
+    "es-ES": {"name": "Antiguo artista", "description": "Participó en el arte y el diseño visual"},
+    "ru-RU": {"name": "Бывший художник", "description": "Ранее отвечал за графику и визуальное оформление"}
+  },
+  "former_owner": {
+    "zh-CN": {"name": "前所有者", "description": "原项目所有者"},
+    "zh-TW": {"name": "前擁有者", "description": "原專案擁有者"},
+    "ja-JP": {"name": "元オーナー", "description": "プロジェクトの以前の所有者"},
+    "fr-FR": {"name": "Ancien propriétaire", "description": "Ancien propriétaire du projet"},
+    "de-DE": {"name": "Früherer Inhaber", "description": "Ehemaliger Inhaber des Projekts"},
+    "es-ES": {"name": "Antiguo propietario", "description": "Anterior propietario del proyecto"},
+    "ru-RU": {"name": "Бывший владелец", "description": "Прежний владелец проекта"}
+  },
+  "sponsor": {
+    "zh-CN": {"name": "赞助者", "description": "为团队提供赞助"},
+    "zh-TW": {"name": "贊助者", "description": "為團隊提供贊助"},
+    "ja-JP": {"name": "スポンサー", "description": "チームの活動を資金面で支援"},
+    "fr-FR": {"name": "Mécène", "description": "Soutien financier de l’équipe"},
+    "de-DE": {"name": "Sponsor", "description": "Finanzielle Unterstützung des Teams"},
+    "es-ES": {"name": "Patrocinador", "description": "Apoyo económico del equipo"},
+    "ru-RU": {"name": "Спонсор", "description": "Финансовая поддержка команды"}
+  },
+  "leader": {
+    "zh-CN": {"name": "团队负责人", "description": "负责领导团队"},
+    "zh-TW": {"name": "團隊負責人", "description": "負責帶領團隊"},
+    "ja-JP": {"name": "リーダー", "description": "チームを統括"},
+    "fr-FR": {"name": "Responsable", "description": "Direction de l’équipe"},
+    "de-DE": {"name": "Teamleitung", "description": "Leitung des Teams"},
+    "es-ES": {"name": "Líder", "description": "Dirección del equipo"},
+    "ru-RU": {"name": "Руководитель", "description": "Руководство командой"}
+  },
+  "contributor": {
+    "zh-CN": {"name": "贡献者", "description": "参与一般贡献，不获得项目访问权限"},
+    "zh-TW": {"name": "貢獻者", "description": "參與一般貢獻，未授予專案存取權"},
+    "ja-JP": {"name": "貢献者", "description": "一般的な貢献を行います。プロジェクトのアクセス権は付与されません。"},
+    "fr-FR": {"name": "Contributeur", "description": "Contribution générale sans droit d’accès au projet"},
+    "de-DE": {"name": "Mitwirkender", "description": "Allgemeine Mitarbeit ohne Projektzugriff"},
+    "es-ES": {"name": "Colaborador", "description": "Contribución general sin acceso al proyecto"},
+    "ru-RU": {"name": "Участник", "description": "Общий вклад без предоставления доступа к проекту"}
+  },
+  "maintainer": {
+    "zh-CN": {"name": "维护者", "description": "维护软件并拥有项目访问权限"},
+    "zh-TW": {"name": "維護者", "description": "維護軟體並擁有專案存取權"},
+    "ja-JP": {"name": "メンテナー", "description": "プロジェクトへのアクセス権を持ち、ソフトウェアを保守します。"},
+    "fr-FR": {"name": "Mainteneur", "description": "Maintenance du logiciel avec accès au projet"},
+    "de-DE": {"name": "Projektbetreuer", "description": "Softwarepflege mit Projektzugriff"},
+    "es-ES": {"name": "Responsable de mantenimiento", "description": "Mantenimiento del software con acceso al proyecto"},
+    "ru-RU": {"name": "Сопровождающий", "description": "Поддержка программы с доступом к проекту"}
+  }
+}

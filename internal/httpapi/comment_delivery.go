@@ -14,7 +14,6 @@ import (
 const (
 	commentReplyNoticeKind = "reply_mention"
 	commentWatchNoticeKind = "comment_watch_reply"
-	commentNoticeBody      = "打开评论查看回复"
 )
 
 // A comment, its watch counters and its durable delivery intents have one
@@ -24,10 +23,10 @@ func enqueueCommentDeliveryNotificationsTx(ctx context.Context, tx pgx.Tx, actor
 	// then returns nearest ancestors first. Direct replies take precedence.
 	events := make([]queue.OutboxEntry, 0, len(pendingWatches)+1)
 	add := func(recipient, watch int64) {
-		event := notificationEvent{Action: "direct", RecipientID: recipient, ActorID: actorID, Kind: commentReplyNoticeKind, Title: "评论收到回复", Body: commentNoticeBody, SourceLocale: "zh-CN",
+		event := notificationEvent{Action: "direct", RecipientID: recipient, ActorID: actorID, Kind: commentReplyNoticeKind, TemplateKey: "comment_reply",
 			Data: map[string]any{"commentId": publicID, "url": "/comments/" + publicID}}
 		if watch > 0 {
-			event.Action, event.Kind, event.Title = "comment_watch", commentWatchNoticeKind, "插眼的评论有了新回复"
+			event.Action, event.Kind, event.TemplateKey = "comment_watch", commentWatchNoticeKind, "comment_watch_reply"
 			event.WatchID = watch
 			event.Data["watchId"], event.Data["replyCount"] = watch, 1
 		}

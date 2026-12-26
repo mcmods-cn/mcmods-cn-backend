@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,12 +20,12 @@ import (
 func TestTP001ModrinthPublicSourceGatePrecedesPrivateSubrequests(t *testing.T) {
 	for _, status := range []string{"private", "draft", "rejected", "processing", "unknown", "", "approved", "archived", "unlisted"} {
 		t.Run(status, func(t *testing.T) {
-			secondary := 0
+			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/project/source" {
 					_ = json.NewEncoder(w).Encode(map[string]any{"id": "source", "project_type": "mod", "status": status, "body": "SYNTHETIC_PRIVATE_DOCUMENT", "team": "team"})
 				} else {
-					secondary++
+					calls.Add(1)
 					_, _ = io.WriteString(w, "[]")
 				}
 			}))
@@ -32,6 +33,7 @@ func TestTP001ModrinthPublicSourceGatePrecedesPrivateSubrequests(t *testing.T) {
 			cfg := defaultModImportConfig()
 			cfg.Modrinth.BaseURL = server.URL
 			snapshot, err := loadModrinthProviderSnapshot(context.Background(), server.Client(), cfg, "source")
+			secondary := calls.Load()
 			public := status == "approved" || status == "archived" || status == "unlisted"
 			if public {
 				if err != nil || snapshot.Project.ID != "source" || secondary != 2 {

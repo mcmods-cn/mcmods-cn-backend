@@ -31,10 +31,7 @@ func TestDefaultNotificationTemplatesCoverEveryEnabledLocale(t *testing.T) {
 	for _, template := range defaultNotificationTemplateConfig().Templates {
 		for _, locale := range locales {
 			_, selected, value, err := selectNotificationTemplateForLocale(defaultNotificationTemplateConfig(), locale, template.Code)
-			want := "en-US"
-			if locale == "zh-CN" || locale == "zh-TW" {
-				want = "zh-CN"
-			}
+			want := locale
 			if err != nil || selected != want || value.Title == "" || value.Body == "" {
 				t.Fatalf("template %q request %q used %q, want %q: %v", template.Code, locale, selected, want, err)
 			}
