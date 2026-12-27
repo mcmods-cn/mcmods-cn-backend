@@ -107,24 +107,52 @@ func collectEconomyBalances(rows checkedRows) ([]map[string]any, error) {
 }
 
 func (s *Server) publicCurrencies(w http.ResponseWriter, r *http.Request) {
-	items, err := s.loadCurrencies(r.Context(), false)
+	page, ok := readWindow(w, r, "", 50)
+	if !ok {
+		return
+	}
+	items, err := s.loadCurrencies(r.Context(), false, page)
+	if errors.Is(err, errEconomyPageSize) {
+		writeAPIError(w, 422, "PAGE_TOO_LARGE", "reduce limit", 0, map[string]int{"maxBytes": collectionResponseBytes})
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load currencies")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeCollection(w, items, page)
 }
 
 func (s *Server) publicShopItems(w http.ResponseWriter, r *http.Request) {
-	items, err := s.loadShopItems(r.Context(), false, currentClaims(r).Subject)
+	page, ok := readWindow(w, r, "", 50)
+	if !ok {
+		return
+	}
+	items, err := s.loadShopItems(r.Context(), false, currentClaims(r).Subject, page)
+	if errors.Is(err, errEconomyPageSize) {
+		writeAPIError(w, 422, "PAGE_TOO_LARGE", "reduce limit", 0, map[string]int{"maxBytes": collectionResponseBytes})
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load shop items")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeCollection(w, items, page)
 }
 
 func (s *Server) userEconomyOverview(w http.ResponseWriter, r *http.Request) {
+	bp, ok := readWindow(w, r, "balance", 50)
+	if !ok {
+		return
+	}
+	ip, ok := readWindow(w, r, "inventory", 50)
+	if !ok {
+		return
+	}
+	pp, ok := readWindow(w, r, "pending", 50)
+	if !ok {
+		return
+	}
 	userID := currentClaims(r).Subject
 	ctx := r.Context()
 	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -136,18 +164,18 @@ func (s *Server) userEconomyOverview(w http.ResponseWriter, r *http.Request) {
 	batch := &pgx.Batch{}
 	batch.Queue(`select currency.public_id,currency.code,currency.name,currency.icon,coalesce(balance.balance,0)
  from currencies currency left join user_currency_balances balance on balance.currency_id=currency.id and balance.user_id=$1
- where currency.status='active' order by currency.display_order,currency.id`, userID)
+ where currency.status='active' order by currency.display_order,currency.id limit $2 offset $3`, userID, bp.Limit+1, bp.Offset)
 	batch.Queue(`select u.timezone,coalesce(x.experience,0),coalesce(x.level,0),c.claimed_at,coalesce(c.local_date::text,''),
  (select value from system_settings where key=$2),
  (select coalesce(jsonb_object_agg(code,total::text),'{}') from (select code,sum(remaining) total from (
  select currency_id,remaining from currency_reward_claims where user_id=$1 and remaining>0
- union all select currency_id,remaining from community_bounty_refund_claims where user_id=$1) claims join currencies on id=currency_id group by code) due),
+ union all select currency_id,remaining from community_bounty_refund_claims where user_id=$1) claims join currencies on id=currency_id group by code order by code collate "C" limit $3 offset $4) due),
  (select coalesce(sum(amount),0)::text from pending_experience_rewards where user_id=$1)
  from users u left join user_experience x on x.user_id=u.id
- left join lateral (select claimed_at,local_date from user_checkins where user_id=u.id order by claimed_at desc limit 1)c on true where u.id=$1`, userID, economyConfigSettingKey)
+ left join lateral (select claimed_at,local_date from user_checkins where user_id=u.id order by claimed_at desc limit 1)c on true where u.id=$1`, userID, economyConfigSettingKey, pp.Limit+1, pp.Offset)
 	batch.Queue(`select item.public_id,item.code,item.item_type,item.name,item.icon,inventory.quantity,item.status,item.use_permission
  from user_inventory inventory join shop_items item on item.id=inventory.shop_item_id
- where inventory.user_id=$1 and inventory.quantity>0 order by item.name,item.id`, userID)
+ where inventory.user_id=$1 and inventory.quantity>0 order by item.name,item.id limit $2 offset $3`, userID, ip.Limit+1, ip.Offset)
 	results := tx.SendBatch(ctx, batch)
 	defer results.Close()
 	rows, err := results.Query()
@@ -190,7 +218,21 @@ func (s *Server) userEconomyOverview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "failed to load inventory")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	balances = finishWindow(balances, &bp)
+	inventory = finishWindow(inventory, &ip)
+	if len(pending) > pp.Limit {
+		var last string
+		for code := range pending {
+			if code > last {
+				last = code
+			}
+		}
+		delete(pending, last)
+		pp.HasMore = true
+		pp.NextOffset = pp.Offset + pp.Limit
+	}
+	writeLimitedPage(w, map[string]any{
+		"balancePage": bp, "inventoryPage": ip, "pendingPage": pp,
 		"balances": balances, "pendingCurrency": pending, "pendingExperience": pendingExperience,
 		"experience": experience,
 		"level":      level,
@@ -201,7 +243,7 @@ func (s *Server) userEconomyOverview(w http.ResponseWriter, r *http.Request) {
 			"amount":     config.Checkin.Amount, "checkedInToday": checkedInToday, "eligibleAt": eligibleAt,
 		},
 		"inventory": inventory,
-	})
+	}, collectionResponseBytes)
 }
 
 func (s *Server) userCurrencyTransactions(w http.ResponseWriter, r *http.Request) {
@@ -359,7 +401,7 @@ func (s *Server) checkIn(w http.ResponseWriter, r *http.Request) {
 		"checkin", nil, "checkin", localDate, nil,
 	)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to grant check-in reward")
+		writeCurrencyCreditFailure(w, err, "failed to grant check-in reward")
 		return
 	}
 	if err = enqueueRequestActivityTx(r, tx); err != nil {
@@ -480,7 +522,7 @@ func (s *Server) transferCurrency(w http.ResponseWriter, r *http.Request) {
 		&senderID, "transfer", referenceKey, map[string]any{"tax": tax, "sent": request.Amount},
 	)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to credit recipient")
+		writeCurrencyCreditFailure(w, err, "failed to credit recipient")
 		return
 	}
 	if err = enqueueRequestActivityTx(r, tx); err != nil {
@@ -592,7 +634,7 @@ func (s *Server) purchaseShopItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to record purchase")
 		return
 	}
-	if err = activity.EnqueueDurableTx(r.Context(), tx, activity.Event{UserID: userID, ActionID: activity.ActionCreate, ObjectTypeID: activity.ObjectShopItem, ObjectPublicID: publicID}); err != nil {
+	if err = activity.EnqueueDurableTx(r.Context(), tx, activity.Event{UserID: userID, ActionID: activity.ActionPurchase, ObjectTypeID: activity.ObjectShopItem, ObjectPublicID: publicID}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to persist shop activity")
 		return
 	}
@@ -775,12 +817,20 @@ func (s *Server) updateEconomyConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminCurrencies(w http.ResponseWriter, r *http.Request) {
-	items, err := s.loadCurrencies(r.Context(), true)
+	page, ok := readWindow(w, r, "", 50)
+	if !ok {
+		return
+	}
+	items, err := s.loadCurrencies(r.Context(), true, page)
+	if errors.Is(err, errEconomyPageSize) {
+		writeAPIError(w, 422, "PAGE_TOO_LARGE", "reduce limit", 0, map[string]int{"maxBytes": collectionResponseBytes})
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load currencies")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeCollection(w, items, page)
 }
 
 func (s *Server) createCurrency(w http.ResponseWriter, r *http.Request) {
@@ -887,12 +937,20 @@ func (s *Server) saveCurrency(w http.ResponseWriter, r *http.Request, currentPub
 }
 
 func (s *Server) adminShopItems(w http.ResponseWriter, r *http.Request) {
-	items, err := s.loadShopItems(r.Context(), true, 0)
+	page, ok := readWindow(w, r, "", 50)
+	if !ok {
+		return
+	}
+	items, err := s.loadShopItems(r.Context(), true, 0, page)
+	if errors.Is(err, errEconomyPageSize) {
+		writeAPIError(w, 422, "PAGE_TOO_LARGE", "reduce limit", 0, map[string]int{"maxBytes": collectionResponseBytes})
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load shop items")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeCollection(w, items, page)
 }
 
 func (s *Server) createShopItem(w http.ResponseWriter, r *http.Request) {
@@ -1029,24 +1087,36 @@ func (s *Server) saveShopItem(w http.ResponseWriter, r *http.Request, currentPub
 	writeJSON(w, map[bool]int{true: http.StatusCreated, false: http.StatusOK}[currentPublicID == ""], payload)
 }
 
-func (s *Server) loadCurrencies(ctx context.Context, includeDisabled bool) ([]currencyPayload, error) {
+var errEconomyPageSize = errors.New("economy page exceeds byte budget")
+
+func (s *Server) loadCurrencies(ctx context.Context, includeDisabled bool, page collectionWindow) ([]currencyPayload, error) {
 	where := "where status='active'"
 	if includeDisabled {
 		where = ""
 	}
 	rows, err := s.db.Query(ctx, `select public_id,code,name,description,icon,translations,
-		transfer_tax_bps,status,display_order from currencies `+where+` order by display_order,id`)
+		transfer_tax_bps,status,display_order from currencies `+where+` order by display_order,id limit $1 offset $2`, page.Limit+1, page.Offset)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := make([]currencyPayload, 0)
+	remaining := collectionResponseBytes
 	for rows.Next() {
+		if len(items) == page.Limit {
+			items = append(items, currencyPayload{})
+			break
+		}
 		var item currencyPayload
 		var translations []byte
 		if err = rows.Scan(&item.PublicID, &item.Code, &item.Name, &item.Description, &item.Icon,
 			&translations, &item.TransferTaxBPS, &item.Status, &item.DisplayOrder); err != nil {
 			return nil, err
+		}
+
+		remaining -= len(translations)
+		if remaining < 0 {
+			return nil, errEconomyPageSize
 		}
 		item.Translations, err = decodeStoredJSONObject(translations, "currency translations")
 		if err != nil {
@@ -1057,7 +1127,7 @@ func (s *Server) loadCurrencies(ctx context.Context, includeDisabled bool) ([]cu
 	return items, rows.Err()
 }
 
-func (s *Server) loadShopItems(ctx context.Context, includeDisabled bool, userID int64) ([]map[string]any, error) {
+func (s *Server) loadShopItems(ctx context.Context, includeDisabled bool, userID int64, page collectionWindow) ([]map[string]any, error) {
 	var resolved []security.PermissionRule
 	if userID > 0 {
 		_, permissions, permissionErr := s.resolveUserRootPermissions(ctx, userID)
@@ -1076,7 +1146,7 @@ func (s *Server) loadShopItems(ctx context.Context, includeDisabled bool, userID
 		from shop_items item
 		join currencies currency on currency.id=item.price_currency_id
 		left join user_inventory inventory on inventory.shop_item_id=item.id and inventory.user_id=$1 `+where+`
-		order by item.created_at,item.id`, userID)
+		order by item.created_at,item.id limit $2 offset $3`, userID, page.Limit+1, page.Offset)
 	if err != nil {
 		return nil, err
 	}
@@ -1088,7 +1158,12 @@ func (s *Server) loadShopItems(ctx context.Context, includeDisabled bool, userID
 		return permissionRulesAllow(resolved, permission)
 	}
 	items := make([]map[string]any, 0)
+	remaining := collectionResponseBytes
 	for rows.Next() {
+		if len(items) == page.Limit {
+			items = append(items, nil)
+			break
+		}
 		var publicID, code, itemType, name, description, icon, priceCurrency, purchasePermission, usePermission, status string
 		var currencyStatus string
 		var priceAmount int64
@@ -1097,6 +1172,11 @@ func (s *Server) loadShopItems(ctx context.Context, includeDisabled bool, userID
 		if err = rows.Scan(&publicID, &code, &itemType, &name, &description, &icon, &translationsRaw,
 			&priceCurrency, &priceAmount, &purchasePermission, &usePermission, &configRaw, &status, &quantity, &currencyStatus); err != nil {
 			return nil, err
+		}
+
+		remaining -= len(translationsRaw) + len(configRaw)
+		if remaining < 0 {
+			return nil, errEconomyPageSize
 		}
 		translations, decodeErr := decodeStoredJSONObject(translationsRaw, "shop item translations")
 		if decodeErr != nil {
@@ -1402,4 +1482,12 @@ func walletCursor(w http.ResponseWriter, r *http.Request) (int64, bool) {
 		return 0, false
 	}
 	return cursor, true
+}
+
+func writeCurrencyCreditFailure(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, errCurrencyOutOfRange) {
+		writeAPIError(w, 409, "WALLET_CAPACITY", "wallet capacity exceeded", 0, nil)
+		return
+	}
+	writeError(w, 500, message)
 }

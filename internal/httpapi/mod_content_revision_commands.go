@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"time"
 
 	"mcmods-cn-backend/internal/activity"
 
@@ -192,9 +191,5 @@ func insertModContentActivityTx(ctx context.Context, tx pgx.Tx, actorID int64, s
 	} else if snapshot.Operation == "delete" {
 		actionID = activity.ActionDelete
 	}
-	var eventID string
-	err := tx.QueryRow(ctx, `insert into user_activity_events(user_id,action_id,object_type_id,object_route_id,occurred_at)
-		select $1,$2,$3,route.id,$5 from public_routes route
-		where route.entity_type='mod' and route.internal_id=$4 returning id::text`, actorID, actionID, activity.ObjectMod, snapshot.ModID, time.Now().UTC()).Scan(&eventID)
-	return eventID, err
+	return activity.RecordWithIDTx(ctx, tx, activity.Event{UserID: actorID, ActionID: actionID, ObjectTypeID: activity.ObjectMod, ObjectEntityType: "mod", ObjectInternalID: snapshot.ModID})
 }

@@ -3,13 +3,19 @@ package database
 import "testing"
 
 func TestF03Generation182Upgrade(t *testing.T) {
+	verifyCommunityUpgrade(t, 182, generation182Definition, 2)
+}
+func TestF05Generation183Upgrade(t *testing.T) {
+	verifyCommunityUpgrade(t, 183, generation183Definition, 1)
+}
+func verifyCommunityUpgrade(t *testing.T, source int, definition string, steps int) {
 	statements := schemaInstallationStatements()
-	if statements[len(statements)-1] != runtime183 {
+	if statements[len(statements)-1] != community184 || statements[len(statements)-2] != runtime183 {
 		t.Fatal("unexpected migration order")
 	}
-	previous := statements[:len(statements)-1]
-	if definitionFingerprint(previous) != generation182Definition {
-		t.Fatal("generation 182 definition drift")
+	previous := statements[:len(statements)-steps]
+	if definitionFingerprint(previous) != definition {
+		t.Fatalf("generation %d definition drift", source)
 	}
 	ctx := t.Context()
 	pool := newBaselineTestDatabase(t, ctx)
@@ -33,7 +39,7 @@ func TestF03Generation182Upgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.Exec(ctx, `insert into schema_metadata values(true,182,$1,$2,false,now())`, generation182Definition, fp); err != nil {
+	if _, err = tx.Exec(ctx, `insert into schema_metadata values(true,$1,$2,$3,false,now())`, source, definition, fp); err != nil {
 		t.Fatal(err)
 	}
 	if err = tx.Commit(ctx); err != nil {

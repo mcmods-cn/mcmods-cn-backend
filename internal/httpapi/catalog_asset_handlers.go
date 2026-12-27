@@ -3,6 +3,7 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -184,4 +185,12 @@ func (s *Server) redirectCatalogOSSAsset(w http.ResponseWriter, r *http.Request,
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	http.Redirect(w, r, access.URL, http.StatusTemporaryRedirect)
+}
+
+func catalogResourceAssetURL(id, kind, version string) string {
+	path := "/api/v1/catalog/resources/" + url.PathEscape(id) + "/" + url.PathEscape(kind)
+	if version != "" {
+		path += "?version=" + url.QueryEscape(version)
+	}
+	return path
 }

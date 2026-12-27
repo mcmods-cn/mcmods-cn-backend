@@ -88,7 +88,7 @@ func TestOCT02FavoriteDependencyGraphBoundsTraversalWorkIntegration(t *testing.T
 			var encodedPlan []byte
 			if err = pool.QueryRow(ctx, "explain (analyze,buffers,format json) "+favoriteExportDependencyGraphSQL,
 				[]int64{1}, request.MinecraftVersion, request.Loader,
-				maxFavoriteExportDependencyNodes+1, maxFavoriteExportDependencyEdges+1).Scan(&encodedPlan); err != nil {
+				maxFavoriteExportDependencyNodes+1, maxFavoriteExportDependencyEdges+1, map[int64]string{}, []int64{}).Scan(&encodedPlan); err != nil {
 				t.Fatal(err)
 			}
 			var plans []struct {
@@ -110,7 +110,7 @@ func TestOCT02FavoriteDependencyGraphBoundsTraversalWorkIntegration(t *testing.T
 			if relationshipWork > workBudget {
 				t.Errorf("traversal read %.0f relationship rows beyond work budget %.0f", relationshipWork, workBudget)
 			}
-			_, err = (&Server{db: pool}).loadFavoriteExportDependencyGraph(ctx, []int64{1}, request)
+			_, err = (&Server{db: pool}).loadFavoriteExportDependencyGraph(ctx, []int64{1}, request, dependencyBatch{})
 			if !errors.Is(err, errFavoriteExportDependencyLimit) {
 				t.Fatalf("over-limit %s graph error = %v", shape, err)
 			}

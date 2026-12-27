@@ -667,7 +667,7 @@ func collectCatalogTagMembers(rows pgx.Rows, primary, secondary string, count *i
 		locale, name := catalogResolvedName(names, primary, secondary, defaultLocale)
 		iconURL := ""
 		if iconID.Valid {
-			iconURL = "/api/v1/catalog/resources/" + publicID + "/icon"
+			iconURL = catalogResourceAssetURL(publicID, "icon", "")
 		}
 		item := map[string]any{"_entityID": entityID, "publicId": publicID, "id": canonicalID, "kind": kindCode,
 			"registry": catalogResourceRegistry(kindCode, registry), "namespace": namespace, "ordinal": ordinal, "locale": locale, "name": name,
@@ -718,7 +718,7 @@ func (s *Server) catalogRecipeTypesCatalysts(ctx context.Context, typeIDs []int6
 		locale, name := catalogResolvedName(names, primary, secondary, defaultLocale)
 		iconURL := ""
 		if iconID.Valid {
-			iconURL = "/api/v1/catalog/resources/" + publicID + "/icon"
+			iconURL = catalogResourceAssetURL(publicID, "icon", "")
 		}
 		result[typeID] = append(result[typeID], map[string]any{"publicId": publicID, "id": canonicalID, "kind": kindCode,
 			"registry": catalogResourceRegistry(kindCode, ""), "namespace": namespace, "ordinal": ordinal, "locale": locale, "name": name,

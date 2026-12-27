@@ -198,7 +198,7 @@ func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim mi
 		return err
 	}
 	if errors.Is(probeErr, serverprobe.ErrDestinationPolicy) {
-		if _, err = tx.Exec(ctx, `update minecraft_servers set last_error='SERVER_DESTINATION_POLICY',last_checked_at=now() where id=$1`, serverID); err != nil {
+		if _, err = tx.Exec(ctx, `update minecraft_servers set last_online=false,last_players_online=null,last_players_max=null,last_latency_ms=null,last_error='SERVER_DESTINATION_POLICY',last_checked_at=now() where id=$1`, serverID); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
@@ -211,7 +211,7 @@ func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim mi
 			return err
 		}
 		if _, err = tx.Exec(ctx, `update minecraft_servers set last_online=false,
-			last_latency_ms=null,last_checked_at=now(),last_error=$2,mod_list_complete=false,loader='',detected_modded=false,modded=exists(select from minecraft_server_mods m join minecraft_server_mod_evidence e on e.server_mod_id=m.id where m.server_id=$1 and e.source='manual')
+			last_players_online=null,last_players_max=null,last_latency_ms=null,last_checked_at=now(),last_error=$2,mod_list_complete=false,loader='',detected_modded=false,modded=exists(select from minecraft_server_mods m join minecraft_server_mod_evidence e on e.server_mod_id=m.id where m.server_id=$1 and e.source='manual')
 			where id=$1`, serverID, message); err != nil {
 			return err
 		}
@@ -234,7 +234,7 @@ func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim mi
 		last_error='',icon_digest=$8,detected_modded=$9,
  modded=$9 or exists(select from minecraft_server_mods m join minecraft_server_mod_evidence e on e.server_mod_id=m.id where m.server_id=$1 and e.source='manual'),
  loader=$10,mod_list_complete=$11,last_complete_at=case when $11 then now() else last_complete_at end
-		where id=$1`, serverID, result.LatencyMS, result.PlayersOnline, result.PlayersMax,
+		where id=$1`, serverID, result.LatencyMS, playersOnline, playersMax,
 		result.MOTD, result.MinecraftVersion, result.Protocol, icon,
 		result.Modded || len(result.Mods) > 0, result.Loader, result.ModListComplete); err != nil {
 		return err

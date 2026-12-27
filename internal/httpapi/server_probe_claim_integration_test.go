@@ -37,7 +37,7 @@ func TestTEST015SchedulerIgnoresSupersededObservationsIntegration(t *testing.T) 
 			case <-f.ctx.Done():
 				t.Fatal(f.ctx.Err())
 			}
-			wantSamples, wantPlayers := 0, 0
+			wantSamples, wantPlayers := 0, -1
 			switch name {
 			case "moderated":
 				if _, err := f.db.Exec(f.ctx, `update minecraft_servers set review_status='rejected' where id=$1`, id); err != nil {
@@ -58,7 +58,7 @@ func TestTEST015SchedulerIgnoresSupersededObservationsIntegration(t *testing.T) 
 			<-done
 			var samples, players int
 			if err := f.db.QueryRow(f.ctx, `select (select count(*) from minecraft_server_status_samples where server_id=$1),
-				last_players_online from minecraft_servers where id=$1`, id).Scan(&samples, &players); err != nil {
+				coalesce(last_players_online,-1) from minecraft_servers where id=$1`, id).Scan(&samples, &players); err != nil {
 				t.Fatal(err)
 			}
 			if samples != wantSamples || players != wantPlayers {

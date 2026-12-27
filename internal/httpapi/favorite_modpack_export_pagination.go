@@ -114,15 +114,17 @@ func encodeFavoriteExportPageCursor(request favoriteExportPageRequest, createdAt
 	return base64.RawURLEncoding.EncodeToString(payload), nil
 }
 
+const exportHistoryStatusSQL = `case when task.status='ready' and (task.expires_at is null or task.expires_at<=statement_timestamp()) then 'expired' else task.status end`
+
 func favoriteExportPageSQL(request favoriteExportPageRequest) (string, []any) {
 	query := `select task.id,task.public_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,
-		loader_version,allow_compatible_only,report_version,status,collection_item_count,exported_mod_count,auto_dependency_count,skipped_item_count,
+		loader_version,allow_compatible_only,report_version,` + exportHistoryStatusSQL + `,collection_item_count,exported_mod_count,auto_dependency_count,skipped_item_count,
 		failed_item_count,final_file_count,result_file_size,result_sha256,error_code,task.created_at,finished_at,expires_at
 		from favorite_modpack_export_tasks task
 		where task.owner_user_id=$1`
 	arguments := []any{request.OwnerUserID}
 	if request.Status != "all" {
-		query += " and task.status=$2"
+		query += " and " + exportHistoryStatusSQL + "=$2"
 		arguments = append(arguments, request.Status)
 	}
 	if request.AfterID != 0 {

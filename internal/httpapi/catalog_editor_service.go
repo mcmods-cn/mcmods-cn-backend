@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"mcmods-cn-backend/internal/activity"
 	"mcmods-cn-backend/internal/security"
@@ -266,11 +265,7 @@ func insertCatalogActivityTx(ctx context.Context, tx pgx.Tx, actorID int64, snap
 	} else if snapshot.Operation == "delete" {
 		actionID = activity.ActionDelete
 	}
-	var eventID string
-	err := tx.QueryRow(ctx, `insert into user_activity_events(user_id,action_id,object_type_id,object_route_id,markdown_added_bytes,occurred_at)
-		select $1,$2,$3,route.id,0,$5 from public_routes route where route.public_id=$4
-		returning id::text`, actorID, actionID, catalogActivityObjectType(snapshot.Kind), snapshot.PublicID, time.Now().UTC()).Scan(&eventID)
-	return eventID, err
+	return activity.RecordWithIDTx(ctx, tx, activity.Event{UserID: actorID, ActionID: actionID, ObjectTypeID: catalogActivityObjectType(snapshot.Kind), ObjectPublicID: snapshot.PublicID})
 }
 
 func appendCatalogPublishedReviewEventTx(ctx context.Context, tx pgx.Tx, requestID, actorID int64, note string, r *http.Request) error {

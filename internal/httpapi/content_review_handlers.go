@@ -283,8 +283,15 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			if err = applyCommunityPostSnapshotTx(r.Context(), tx, postID, revisionID, snapshot, security.Claims{Subject: submittedBy}); errors.Is(err, errCommunityPostProjectReferenceNotVisible) {
 				writeError(w, http.StatusConflict, "community post project reference is no longer visible")
 				return
+			} else if errors.Is(err, errResourceMissing) || errors.Is(err, errResourceKind) {
+				writeAPIError(w, 409, "COMMUNITY_REFERENCE_CHANGED", "return the proposal for correction and resubmit its resource references", 0, nil)
+				return
 			} else if err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to publish community post")
+				return
+			}
+			if err = tx.QueryRow(r.Context(), `select title from community_posts where id=$1`, postID).Scan(&title); err != nil {
+				writeError(w, 503, "failed to read published title")
 				return
 			}
 		} else {
@@ -353,6 +360,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				writeError(w, http.StatusInternalServerError, "failed to publish modpack")
+				return
+			}
+			if err = tx.QueryRow(r.Context(), `select primary_name from modpacks where id=$1`, modpackID).Scan(&title); err != nil {
+				writeError(w, 503, "failed to read published title")
 				return
 			}
 		} else {

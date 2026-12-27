@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -557,11 +556,11 @@ func checkedImportedContentSQLAlias(value string) string {
 }
 
 func insertModExportImportActivityTx(ctx context.Context, tx pgx.Tx, actorID int64, versionPublicID string) error {
-	_, err := tx.Exec(ctx, `insert into user_activity_events(user_id,action_id,object_type_id,object_route_id,occurred_at)
-		select nullif($1::bigint,0),$2,$3,route.id,$5
-		from mod_content_versions version
-		join public_routes route on route.entity_type='mod' and route.internal_id=version.mod_id
-		where version.public_id=$4`, actorID, activity.ActionUpload, activity.ObjectMod, versionPublicID, time.Now().UTC())
+	var modID int64
+	if err := tx.QueryRow(ctx, `select mod_id from mod_content_versions where public_id=$1`, versionPublicID).Scan(&modID); err != nil {
+		return err
+	}
+	_, err := activity.RecordWithIDTx(ctx, tx, activity.Event{UserID: actorID, ActionID: activity.ActionUpload, ObjectTypeID: activity.ObjectMod, ObjectEntityType: "mod", ObjectInternalID: modID})
 	return err
 }
 

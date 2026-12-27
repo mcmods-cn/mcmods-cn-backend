@@ -621,7 +621,9 @@ func checkLockedUserDraftQuota(ctx context.Context, tx pgx.Tx, userID int64, dra
 	var incomingBytes int64
 	err := tx.QueryRow(ctx, `select
 		count(*) filter(where submitted_at is null),
-		count(distinct (change_request_id,review_target_id)) filter(where submitted_at is not null),
+		count(distinct coalesce(substring(completion_key from '^[^:]+:[^:]+'),
+ (select 'change:'||public_id from change_requests where id=user_drafts.change_request_id),
+ (select 'server:'||public_id from minecraft_servers where id=user_drafts.review_target_id))) filter(where submitted_at is not null),
 		coalesce(sum(payload_bytes),0),
 		coalesce(max(payload_bytes) filter(where submitted_at is null and draft_key=$2),0),
 		coalesce(bool_or(submitted_at is null and draft_key=$2),false),

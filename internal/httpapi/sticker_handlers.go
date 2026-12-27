@@ -390,6 +390,9 @@ func (s *Server) createStickerPack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid sticker pack request")
 		return
 	}
+	if !validStickerOrder(w, request.SortOrder) {
+		return
+	}
 	request.Code = strings.ToLower(strings.TrimSpace(request.Code))
 	status, ok := normalizeStickerStatus(request.Status)
 	names, err := normalizeStickerTranslations(request.Translations)
@@ -439,6 +442,9 @@ func (s *Server) updateStickerPack(w http.ResponseWriter, r *http.Request) {
 	var request stickerPackMutation
 	if decodeJSON(r, &request) != nil {
 		writeError(w, 400, "invalid sticker pack request")
+		return
+	}
+	if !validStickerOrder(w, request.SortOrder) {
 		return
 	}
 	status, ok := normalizeStickerStatus(request.Status)
@@ -531,6 +537,9 @@ func (s *Server) mutateSticker(w http.ResponseWriter, r *http.Request, update bo
 	var request stickerMutation
 	if decodeJSON(r, &request) != nil {
 		writeError(w, 400, "invalid sticker request")
+		return
+	}
+	if !validStickerOrder(w, request.SortOrder) {
 		return
 	}
 	if !update {
@@ -1100,4 +1109,12 @@ func (s *Server) validateStickerOSSFile(ctx context.Context, publicID string, up
 	sanitizedDigest := sha256.Sum256(result.SanitizedData)
 	result.SHA256 = hex.EncodeToString(sanitizedDigest[:])
 	return result, nil
+}
+
+func validStickerOrder(w http.ResponseWriter, order int) bool {
+	if int(int32(order)) != order {
+		writeAPIError(w, 400, "STICKER_SORT_ORDER_INVALID", "sortOrder must be a signed 32-bit integer", 0, map[string]any{"field": "sortOrder"})
+		return false
+	}
+	return true
 }

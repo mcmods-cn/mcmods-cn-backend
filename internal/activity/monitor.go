@@ -85,7 +85,8 @@ type RewardPolicy struct {
 	Timezone string
 }
 type Event struct {
-	Reward *RewardPolicy `json:"-"`
+	historyRecorded bool
+	Reward          *RewardPolicy `json:"-"`
 	// Populated only on the transaction-local copy, for post-commit cache invalidation.
 	RoleChanged   bool `json:"-"`
 	UserID        int64

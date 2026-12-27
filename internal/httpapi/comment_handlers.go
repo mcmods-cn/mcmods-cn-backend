@@ -356,19 +356,15 @@ func (s *Server) listTargetComments(w http.ResponseWriter, r *http.Request, targ
 		writeError(w, http.StatusInternalServerError, "读取评论权限失败")
 		return
 	}
-	nextCursor := ""
-	if hasMore && len(pageRows) > 0 {
-		last := pageRows[len(pageRows)-1]
-		nextCursor = encodeCommentRootPageCursor(commentRootPageCursor{
+	anchors := make(map[int64]string, len(pageRows))
+	for _, last := range pageRows {
+		anchors[last.id] = encodeCommentRootPageCursor(commentRootPageCursor{
 			Version: commentPageCursorVersion, Scope: scope, Sort: sortName, Pinned: last.pinnedAt != nil,
 			PinnedAt: last.pinnedAt, CreatedAt: last.createdAt, HotScore: last.hotScore,
 			DescendantCount: last.descendantCount, ID: last.id,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "target": target, "nextCursor": nextCursor,
-		"capabilities": map[string]bool{"canCreate": claimsAllow(claims, "comment.create") && !ownerBlocks},
-	})
+	writeCommentList(w, items, anchors, hasMore, map[string]any{"total": total, "target": target, "capabilities": map[string]bool{"canCreate": claimsAllow(claims, "comment.create") && !ownerBlocks}})
 }
 
 func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target commentTargetInfo) {
@@ -784,14 +780,13 @@ func (s *Server) commentReplies(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取回复失败")
 		return
 	}
-	nextCursor := ""
-	if hasMore && len(pageRows) > 0 {
-		last := pageRows[len(pageRows)-1]
-		nextCursor = encodeCommentReplyPageCursor(commentReplyPageCursor{
+	anchors := make(map[int64]string, len(pageRows))
+	for _, last := range pageRows {
+		anchors[last.id] = encodeCommentReplyPageCursor(commentReplyPageCursor{
 			Version: commentPageCursorVersion, Scope: scope, CreatedAt: last.createdAt, ID: last.id,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nextCursor})
+	writeCommentList(w, items, anchors, hasMore, map[string]any{})
 }
 
 func (s *Server) commentItem(w http.ResponseWriter, r *http.Request) {
@@ -1311,11 +1306,7 @@ func (s *Server) myCommentWatches(w http.ResponseWriter, r *http.Request) {
 			WatchedReplies: value.watchedReplyCount, CreatedAt: value.createdAt, LastActivityAt: value.lastActivityAt,
 		})
 	}
-	nextCursor := ""
-	if hasMore && len(values) > 0 {
-		nextCursor = encodeCommentWatchPageCursor(*cursorFor(values[len(values)-1]))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nextCursor})
+	writeCommentWindow(w, items, hasMore, func(i int) string { return encodeCommentWatchPageCursor(*cursorFor(values[i])) })
 }
 
 func (request createCommentRequest) digest() []byte {

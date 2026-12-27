@@ -172,10 +172,15 @@ func (worker *NotificationWorker) createSystemNotification(ctx context.Context, 
 			return err
 		}
 	}
+	var revision int64
+	if err = tx.QueryRow(ctx, globalInboxRevisionSQL).Scan(&revision); err != nil {
+		return err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
 	worker.cache.BumpUnreadEpoch(ctx)
+	publishUserBroadcast(worker.queue, 0, globalInboxHint(revision))
 	return nil
 }
 

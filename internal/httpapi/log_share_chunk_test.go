@@ -30,13 +30,13 @@ func TestLogShareChunkRouteAndConcurrencyBudget(t *testing.T) {
 }
 
 func TestLogShareChunkCursorIsStrictAndEntryScoped(t *testing.T) {
-	scope := logShareChunkCursorScope("public-code", 7)
+	scope := logShareChunkCursorScope("public-code", 7, "single-checksum")
 	cursor := encodeLogShareChunkCursor(scope, maxLogShareChunkRunes)
 	offset, err := decodeLogShareChunkCursor(cursor, scope)
 	if err != nil || offset != maxLogShareChunkRunes {
 		t.Fatalf("decode chunk cursor: offset=%d err=%v", offset, err)
 	}
-	if _, err = decodeLogShareChunkCursor(cursor, logShareChunkCursorScope("public-code", 8)); err == nil {
+	if _, err = decodeLogShareChunkCursor(cursor, logShareChunkCursorScope("public-code", 8, "single-checksum")); err == nil {
 		t.Fatal("chunk cursor crossed an entry boundary")
 	}
 	if _, err = decodeLogShareChunkCursor(cursor+"garbage", scope); err == nil {
@@ -45,7 +45,7 @@ func TestLogShareChunkCursorIsStrictAndEntryScoped(t *testing.T) {
 }
 
 func TestLogShareChunkPageHasHardJSONBudget(t *testing.T) {
-	scope := logShareChunkCursorScope("public-code", 0)
+	scope := logShareChunkCursorScope("public-code", 0, "single-checksum")
 	page := makeLogShareChunkPage(strings.Repeat("<", maxLogShareChunkRunes+17), 0, scope)
 	if utf8.RuneCountInString(page.Text) != maxLogShareChunkRunes || !page.HasMore || page.NextCursor == "" {
 		t.Fatalf("unexpected first chunk: runes=%d hasMore=%v next=%q", utf8.RuneCountInString(page.Text), page.HasMore, page.NextCursor)

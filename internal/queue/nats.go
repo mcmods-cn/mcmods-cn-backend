@@ -121,6 +121,7 @@ type DeadLetter struct {
 type DeadLetterSink func(context.Context, DeadLetter) error
 
 type Client struct {
+	onBroadcastRecovery              func()
 	admission                        *semaphore.Weighted
 	held                             chan struct{}
 	broadcasts                       chan struct{}
@@ -618,8 +619,13 @@ func (c *Client) activate(next *candidate) {
 	changed := c.filesBlocked != c.taskBlocked("mod_export_import") || next.js != nil && next.paused == c.canClaimLocked()
 	c.subscriptionsPending = next.paused || changed
 	c.liveTasks, c.liveBroadcasts = next.tasks, next.broadcasts
+	recovered := c.onBroadcastRecovery
+	hasBroadcasts := len(next.broadcasts) > 0
 	c.mu.Unlock()
 	close(next.gate.ready)
+	if hasBroadcasts && recovered != nil {
+		recovered()
+	}
 	if changed {
 		c.RecheckClaims()
 	}
@@ -664,6 +670,13 @@ func (c *Client) connect(cfg config.NATSConfig) (*nats.Conn, *broadcastReplay, e
 	return conn, replay, err
 }
 
+// OnBroadcastRecovery registers a nonblocking local catch-up hint. Live
+// subscriptions cannot replay messages published while disconnected.
+func (c *Client) OnBroadcastRecovery(callback func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onBroadcastRecovery = callback
+}
 func (c *Client) confirmBroadcastReplay(conn *nats.Conn, replay *broadcastReplay) {
 	if !conn.IsConnected() {
 		return
@@ -683,6 +696,13 @@ func (c *Client) confirmBroadcastReplay(conn *nats.Conn, replay *broadcastReplay
 	}
 	replay.result.Store(&broadcastReplayResult{reconnects: reconnects, failed: err != nil})
 	c.setConnectionError(conn, err)
+	c.mu.RLock()
+	recovered := c.onBroadcastRecovery
+	active := !c.closed && conn == c.conn && len(c.liveBroadcasts) > 0
+	c.mu.RUnlock()
+	if err == nil && active && recovered != nil {
+		recovered()
+	}
 }
 
 func (c *Client) Close() {

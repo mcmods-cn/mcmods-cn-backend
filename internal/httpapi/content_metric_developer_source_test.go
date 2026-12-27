@@ -16,7 +16,7 @@ func TestMetricEditorsUseOnlyTheEffectiveAccessSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{db: f.db}
-	items, err := s.loadMetricProjectEditors(f.ctx, metricTarget{Type: "mod", InternalID: f.modID})
+	items, err := s.metricProjectEditorRows(f.ctx, metricTarget{Type: "mod", InternalID: f.modID}, collectionWindow{Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}

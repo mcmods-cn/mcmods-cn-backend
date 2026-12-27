@@ -315,14 +315,14 @@ func directMessagePageSQL(conversationID, userID int64, request directMessagePag
 		recent.body,case when recent.sender_id=$2 and not recipient.show_online_status then null else recent.read_at end,recent.created_at
 	from (
 		select message.id,message.public_id,message.sender_id,message.recipient_id,message.body,message.read_at,message.created_at
-		from direct_messages message where ` + messagePredicate + ` order by ` + messageOrder + ` limit ` + limitParameter + `
+		from direct_messages message where ` + messagePredicate + ` and (message.sender_id=$2 or message.recipient_id=$2) order by ` + messageOrder + ` limit ` + limitParameter + `
 	) recent
 	join users sender on sender.id=recent.sender_id
 	join users recipient on recipient.id=recent.recipient_id
 	order by recent.id`
 	if request.AfterID != "" {
 		// No row means an invalid anchor. A null extension means no new messages.
-		query = `with anchor as (select id from direct_messages where public_id=$3 and conversation_id=$1)
+		query = `with anchor as (select id from direct_messages where public_id=$3 and conversation_id=$1 and (sender_id=$2 or recipient_id=$2))
  select page.* from anchor left join lateral (` + query + `) page on true order by page.id`
 	}
 	return query, args

@@ -26,6 +26,7 @@ type localizedNotificationTemplate struct {
 }
 
 type notificationTemplateDefinition struct {
+	repaired     bool
 	Code         string                                   `json:"code"`
 	Version      int                                      `json:"version"`
 	Variables    []string                                 `json:"variables"`
@@ -106,6 +107,9 @@ func loadNotificationTemplateConfig(ctx context.Context, db notificationTemplate
 }
 
 func decodeTemplateConfig(raw []byte) (notificationTemplateConfig, error) {
+	return decodeTemplateDocument(raw, nil, false)
+}
+func decodeTemplateDocument(raw []byte, repair *notificationTemplateConfig, delivery bool) (notificationTemplateConfig, error) {
 	var document struct {
 		notificationTemplateConfig
 		LocaleFormat int `json:"localeFormat"`
@@ -114,6 +118,9 @@ func decodeTemplateConfig(raw []byte) (notificationTemplateConfig, error) {
 		return notificationTemplateConfig{}, errors.New("decode notification templates: invalid configuration")
 	}
 	config := document.notificationTemplateConfig
+	if err := normalizeTemplateLocales(config, repair, delivery); err != nil {
+		return notificationTemplateConfig{}, err
+	}
 	if document.LocaleFormat < 2 {
 		for _, builtin := range defaultNotificationTemplateConfig().Templates {
 			for _, item := range config.Templates {
@@ -169,7 +176,7 @@ func renderNotificationTemplate(ctx context.Context, db notificationTemplateQuer
 		if revision == "builtin" {
 			config = defaultNotificationTemplateConfig()
 		} else {
-			config, err = decodeTemplateConfig(raw)
+			config, err = decodeTemplateDocument(raw, nil, true)
 			if err != nil {
 				return renderedNotificationTemplate{}, err
 			}
@@ -300,7 +307,7 @@ func (s *Server) sendTemplatedNotification(ctx context.Context, userID int64, co
 func (s *Server) getNotificationTemplates(w http.ResponseWriter, r *http.Request) {
 	config, err := loadNotificationTemplateConfig(r.Context(), s.db)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取通知模板失败")
+		writeTemplateLocaleError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, config)
@@ -317,6 +324,10 @@ func (s *Server) updateNotificationTemplates(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := canonicalTemplateLocales(request); err != nil {
+		writeTemplateLocaleError(w, err)
+		return
+	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "保存通知模板失败")
@@ -330,8 +341,15 @@ func (s *Server) updateNotificationTemplates(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	current, err := loadNotificationTemplateConfig(r.Context(), tx)
+	var collision *localeCollision
+	if errors.As(err, &collision) {
+		var raw []byte
+		if err = tx.QueryRow(r.Context(), `select value from system_settings where key=$1`, notificationTemplatesSettingKey).Scan(&raw); err == nil {
+			current, err = decodeTemplateDocument(raw, &request, false)
+		}
+	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取通知模板失败")
+		writeTemplateLocaleError(w, err)
 		return
 	}
 	next, conflict := patchTemplates(current, request)
@@ -390,7 +408,7 @@ func versionNotificationTemplateChanges(current, next notificationTemplateConfig
 			next.Templates[index].Version = 1
 			continue
 		}
-		if reflect.DeepEqual(previous.Variables, next.Templates[index].Variables) && reflect.DeepEqual(previous.Translations, next.Templates[index].Translations) {
+		if !previous.repaired && reflect.DeepEqual(previous.Variables, next.Templates[index].Variables) && reflect.DeepEqual(previous.Translations, next.Templates[index].Translations) {
 			next.Templates[index].Version = max(1, previous.Version)
 		} else {
 			next.Templates[index].Version = max(1, previous.Version) + 1
@@ -476,4 +494,73 @@ func patchTemplates(current, request notificationTemplateConfig) (notificationTe
 		next.Templates[i].Translations = translations
 	}
 	return next, nil
+}
+
+type localeCollision struct {
+	Code         string                                   `json:"code"`
+	Locale       string                                   `json:"locale"`
+	Version      int                                      `json:"version"`
+	Translations map[string]localizedNotificationTemplate `json:"translations"`
+}
+
+func (c *localeCollision) Error() string {
+	return "conflicting notification locales for " + c.Code + " / " + c.Locale
+}
+
+func writeTemplateLocaleError(w http.ResponseWriter, err error) {
+	var collision *localeCollision
+	if errors.As(err, &collision) {
+		writeAPIError(w, 409, "TEMPLATE_LOCALE_CONFLICT", err.Error(), 0, collision)
+		return
+	}
+	writeError(w, 500, "读取通知模板失败")
+}
+
+func canonicalTemplateLocales(config notificationTemplateConfig) error {
+	return normalizeTemplateLocales(config, nil, false)
+}
+func normalizeTemplateLocales(config notificationTemplateConfig, repair *notificationTemplateConfig, delivery bool) error {
+	for i, t := range config.Templates {
+		keys := make([]string, 0, len(t.Translations))
+		for key := range t.Translations {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		locales := make(map[string]localizedNotificationTemplate, len(keys))
+		for _, key := range keys {
+			locale := normalizeContentLocale(key)
+			if _, exists := locales[locale]; exists {
+				// Delivery preserves the former canonical value until a versioned
+				// edit explicitly resolves the collision. Never let an unrelated
+				// patch silently discard an administrator's alternative translation.
+				if delivery {
+					if selected, ok := t.Translations[locale]; ok {
+						locales[locale] = selected
+					}
+					continue
+				}
+				resolved := false
+				if repair != nil {
+					for _, change := range repair.Templates {
+						if strings.TrimSpace(change.Code) == t.Code && change.Version == max(1, t.Version) {
+							if _, ok := change.Translations[locale]; ok {
+								resolved = true
+								break
+							}
+						}
+					}
+				}
+				if !resolved {
+					return &localeCollision{t.Code, locale, max(1, t.Version), t.Translations}
+				}
+				// An empty prior value ensures the corrected template advances once.
+				config.Templates[i].repaired = true
+				locales[locale] = localizedNotificationTemplate{}
+				continue
+			}
+			locales[locale] = t.Translations[key]
+		}
+		config.Templates[i].Translations = locales
+	}
+	return nil
 }

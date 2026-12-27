@@ -86,7 +86,7 @@ func TestFavoriteExportDependencyGraphTraversesCyclesAndReportsLimitsIntegration
 	}
 	counter.queries.Store(0)
 	server := &Server{db: pool}
-	graph, err := server.loadFavoriteExportDependencyGraph(ctx, []int64{seedRouteID}, favoriteModpackExportRequest{MinecraftVersion: "1.21.1", Loader: "neoforge"})
+	graph, err := server.loadFavoriteExportDependencyGraph(ctx, []int64{seedRouteID}, favoriteModpackExportRequest{MinecraftVersion: "1.21.1", Loader: "neoforge"}, dependencyBatch{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,15 @@ func TestFavoriteExportDependencyGraphTraversesCyclesAndReportsLimitsIntegration
 			}
 		}
 	}
+	// The unselected release alone exceeds the entire edge allowance.
+	if _, err = pool.Exec(ctx, `insert into mod_relationships(mod_id,relation_type,group_id,related_mod_name,display_order)
+ select g.mod_id,'dependency',g.id,'unselected-'||i,i from mod_relationship_groups g cross join generate_series(1,4001)i where g.mod_id=$1 and g.mod_version='other'`, seedModID); err != nil {
+		t.Fatal(err)
+	}
 	checkMissing(false)
+	if _, err = pool.Exec(ctx, `delete from mod_relationships where mod_id=$1 and related_mod_name like 'unselected-%'`, seedModID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = pool.Exec(ctx, `update mod_relationship_groups set mod_version=$1 where mod_id=$2`, preview.Items[0].SelectedVersionName, seedModID); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +298,7 @@ func TestFavoriteExportDependencyGraphTraversesCyclesAndReportsLimitsIntegration
 		t.Fatal(err)
 	}
 	counter.queries.Store(0)
-	_, err = server.loadFavoriteExportDependencyGraph(ctx, []int64{seedRouteID}, favoriteModpackExportRequest{MinecraftVersion: "1.21.1", Loader: "neoforge"})
+	_, err = server.loadFavoriteExportDependencyGraph(ctx, []int64{seedRouteID}, favoriteModpackExportRequest{MinecraftVersion: "1.21.1", Loader: "neoforge"}, dependencyBatch{})
 	if !errors.Is(err, errFavoriteExportDependencyLimit) {
 		t.Fatalf("1001-node graph error = %v", err)
 	}
@@ -348,7 +356,7 @@ func TestFavoriteExportDependencyGraphStaysIndexedAtMillionRelationshipsIntegrat
 	}
 	request := favoriteModpackExportRequest{MinecraftVersion: "1.21.1", Loader: "neoforge"}
 	planRows, err := pool.Query(ctx, "explain (analyze,buffers,format text) "+favoriteExportDependencyGraphSQL,
-		[]int64{1}, request.MinecraftVersion, request.Loader, maxFavoriteExportDependencyNodes+1, maxFavoriteExportDependencyEdges+1)
+		[]int64{1}, request.MinecraftVersion, request.Loader, maxFavoriteExportDependencyNodes+1, maxFavoriteExportDependencyEdges+1, map[int64]string{}, []int64{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +381,7 @@ func TestFavoriteExportDependencyGraphStaysIndexedAtMillionRelationshipsIntegrat
 		t.Fatalf("million-relationship graph did not stay on route/relationship indexes:\n%s", plan)
 	}
 	started := time.Now()
-	graph, err := (&Server{db: pool}).loadFavoriteExportDependencyGraph(ctx, []int64{1}, request)
+	graph, err := (&Server{db: pool}).loadFavoriteExportDependencyGraph(ctx, []int64{1}, request, dependencyBatch{})
 	if err != nil {
 		t.Fatal(err)
 	}

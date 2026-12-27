@@ -148,8 +148,8 @@ func TestCommunityCoverApprovalAndDraftCompletionReplayIntegration(t *testing.T)
 	owner := f.userIDs[f.editor]
 	grantTEST044Permissions(t, f.ctx, f.db, owner, "user.draft.retention_seconds.3600")
 	snapshot := f.snapshot("tutorial", "Review this cover")
-	if err := f.db.QueryRow(f.ctx, `insert into oss_files(object_key,category,source,original_name,content_type,size_bytes,uploader_id,status,scan_status)
-		values('covers/approved.png','profile','upload','approved.png','image/png',128,$1,'active','clean') returning public_id`, owner).Scan(&snapshot.CoverFileID); err != nil {
+	if err := f.db.QueryRow(f.ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,uploader_id,status,scan_status,stored_sha256,raster_digest)
+		values($2,$3,$4,'covers/approved.png','profile','upload','approved.png','image/png',128,$1,'active','clean',repeat('a',64),repeat('a',64)) returning public_id`, owner, f.cfg.Bucket, f.cfg.Endpoint, f.cfg.Region).Scan(&snapshot.CoverFileID); err != nil {
 		t.Fatal(err)
 	}
 	post := f.create(t, f.editor, snapshot)
@@ -459,6 +459,10 @@ func TestTEST042FullHTTPEditCASLanguageAndPendingReviewConflictPreservePublicati
 	f.require(t, f.editor, http.MethodPut, "/api/v1/community/posts/"+item.ID, communityPostMutationRequest{communityPostSnapshot: edit, BaseRevisionID: &current.PublishedRevisionID}, 409)
 	f.unchanged(t, before)
 	f.review(t, pending, "approved")
+	var labelled bool
+	if err := f.db.QueryRow(f.ctx, `select exists(select from nats_outbox where payload->'data'->>'communityPostId'=$1 and payload->'data'->>'targetLabel'=$2 and payload->'templateValues'->>'name'=$2)`, item.ID, edit.Title).Scan(&labelled); err != nil || !labelled {
+		t.Fatalf("approval label=%v err=%v", labelled, err)
+	}
 	public = f.detail(t, "", item.ID)
 	if public.Title != edit.Title || public.SourceLocale != "zh-CN" || public.PublishedRevisionID != pending.RevisionID {
 		t.Fatal("approved edit lost author-selected source language")

@@ -106,8 +106,8 @@ type minecraftServerListItem struct {
 	MinecraftVersions []string   `json:"minecraftVersions"`
 	Online            bool       `json:"online"`
 	LatencyMS         *int       `json:"latencyMs,omitempty"`
-	PlayersOnline     int        `json:"playersOnline"`
-	PlayersMax        int        `json:"playersMax"`
+	PlayersOnline     *int       `json:"playersOnline"`
+	PlayersMax        *int       `json:"playersMax"`
 	LastCheckedAt     *time.Time `json:"lastCheckedAt,omitempty"`
 }
 
@@ -131,6 +131,7 @@ type minecraftServerMod struct {
 }
 
 type minecraftServerDetail struct {
+	ModPage        collectionWindow         `json:"modPage"`
 	DetectedMods   []minecraftServerMod     `json:"detectedMods"`
 	ProfileVersion int64                    `json:"profileVersion"`
 	LastCompleteAt *time.Time               `json:"lastCompleteAt,omitempty"`
@@ -377,6 +378,7 @@ func (s *Server) createMinecraftServer(w http.ResponseWriter, r *http.Request) {
 	slug := "server-" + hex.EncodeToString(hash[:6]) + "-" + suffix
 	var serverID int64
 	var publicID string
+	playersOnline, playersMax := probe.PlayerSample()
 	err = tx.QueryRow(r.Context(), `insert into minecraft_servers(
 		slug,address,normalized_address,handshake_host,connect_host,connect_port,
 		name,short_description,body_markdown,minecraft_versions,dedicated_client,languages,
@@ -394,7 +396,7 @@ func (s *Server) createMinecraftServer(w http.ResponseWriter, r *http.Request) {
 		request.Languages, request.PrimaryTag, request.HasWhitelist, request.OnlineMode,
 		icon, probe.Modded || len(request.Mods) > 0 || len(probe.Mods) > 0,
 		probe.Loader, probe.ModListComplete, reviewStatus, request.ProofText, claims.Subject,
-		probe.LatencyMS, probe.PlayersOnline, probe.PlayersMax, probe.MOTD,
+		probe.LatencyMS, playersOnline, playersMax, probe.MOTD,
 		probe.MinecraftVersion, probe.Protocol, probe.Modded || len(probe.Mods) > 0,
 	).Scan(&serverID, &publicID)
 	if err != nil {
@@ -428,7 +430,7 @@ func (s *Server) createMinecraftServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "保存服务器修订失败")
 		return
 	}
-	playersOnline, playersMax := probe.PlayerSample()
+
 	if _, err = tx.Exec(r.Context(), `insert into minecraft_server_status_samples(
 		server_id,online,latency_ms,players_online,players_max,minecraft_version,protocol
 	) values($1,true,$2,$3,$4,$5,$6)`, serverID, probe.LatencyMS, playersOnline, playersMax, probe.MinecraftVersion, probe.Protocol); err != nil {
@@ -833,7 +835,7 @@ func insertMinecraftServerMods(ctx context.Context, tx pgx.Tx, serverID int64, m
 		on server_mod.server_id=$1 and server_mod.raw_mod_id=input.raw_mod_id
 	on conflict(server_mod_id,source) do update set
 		version=excluded.version,confidence=excluded.confidence,observed_at=excluded.observed_at
- where (minecraft_server_mod_evidence.version,minecraft_server_mod_evidence.confidence) is distinct from (excluded.version,excluded.confidence)`,
+ where (excluded.source<>'manual' and minecraft_server_mod_evidence.observed_at<excluded.observed_at-interval '1 minute') or (minecraft_server_mod_evidence.version,minecraft_server_mod_evidence.confidence) is distinct from (excluded.version,excluded.confidence)`,
 		serverID, evidenceModIDs, versions, sources, confidences)
 	if err != nil {
 		return err
@@ -883,8 +885,16 @@ func reconcileServerEvidence(ctx context.Context, tx pgx.Tx, serverID int64, ite
 	if err := insertMinecraftServerMods(ctx, tx, serverID, items); err != nil {
 		return err
 	}
-	if !complete {
-		return nil
+	if !manual && !complete {
+		// Keep recent observations across partial replies, but never evict a declaration.
+		if _, err := tx.Exec(ctx, `with ranked as (
+ select e.server_mod_id,e.source,e.observed_at,row_number() over(order by e.observed_at desc,e.server_mod_id desc,e.source) pos
+ from minecraft_server_mod_evidence e join minecraft_server_mods m on m.id=e.server_mod_id
+ where m.server_id=$1 and e.source<>'manual')
+ delete from minecraft_server_mod_evidence e using ranked r where (e.server_mod_id,e.source)=(r.server_mod_id,r.source)
+ and (r.pos>8192 or r.observed_at<now()-interval '24 hours')`, serverID); err != nil {
+			return err
+		}
 	}
 	return deleteMinecraftServerModsWithoutEvidence(ctx, tx, serverID)
 }
@@ -990,23 +1000,24 @@ func (s *Server) publicMinecraftServerDetail(w http.ResponseWriter, r *http.Requ
 	if protocol >= 0 {
 		detail.Protocol = &protocol
 	}
-	detail.Mods, err = s.minecraftServerMods(r.Context(), publicID)
+	page, ok := readWindow(w, r, "mod", 50)
+	if !ok {
+		return
+	}
+	detail.Mods, err = readMinecraftServerMods(r.Context(), s.db, publicID, page)
+	if err == nil {
+		detail.Mods, err = s.decorateServerModIcons(r.Context(), finishWindow(detail.Mods, &page))
+	}
+	detail.ModPage = page
 	if err != nil {
 		log.Printf("read minecraft server associations failed: public_id=%s: %v", publicID, err)
 		writeError(w, http.StatusInternalServerError, "读取服务器关联资料失败")
 		return
 	}
 	detail.DetectedMods = detectedServerMods(detail.Mods)
-	writeJSON(w, http.StatusOK, detail)
+	writeLimitedPage(w, detail, collectionResponseBytes)
 }
 
-func (s *Server) minecraftServerMods(ctx context.Context, publicID string) ([]minecraftServerMod, error) {
-	items, err := readMinecraftServerMods(ctx, s.db, publicID)
-	if err != nil {
-		return nil, err
-	}
-	return s.decorateServerModIcons(ctx, items)
-}
 func (s *Server) decorateServerModIcons(ctx context.Context, items []minecraftServerMod) ([]minecraftServerMod, error) {
 	var err error
 	ossCfg := s.ossConfigFromSettings(ctx)
@@ -1028,13 +1039,15 @@ type minecraftServerModQuerier interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
-func readMinecraftServerMods(ctx context.Context, query minecraftServerModQuerier, publicID string) ([]minecraftServerMod, error) {
-	rows, err := query.Query(ctx, `select server_mod.raw_mod_id,selected_evidence.version,selected_evidence.source,
+func readMinecraftServerMods(ctx context.Context, query minecraftServerModQuerier, publicID string, page collectionWindow) ([]minecraftServerMod, error) {
+	rows, err := query.Query(ctx, `with page as materialized (
+ select m.* from minecraft_server_mods m join minecraft_servers s on s.id=m.server_id
+ where s.public_id=$1 order by m.id limit $2 offset $3)
+ select server_mod.raw_mod_id,selected_evidence.version,selected_evidence.source,
 		selected_evidence.confidence,mod.id is not null,coalesce(mod.project_code,''),coalesce(primary_identifier.identifier,''),
 		coalesce(mod.primary_name,''),coalesce(mod.slug,''),coalesce(mod.icon_url,'')
-		from minecraft_server_mods server_mod
-		join minecraft_servers server on server.id=server_mod.server_id
-		join lateral (
+		from page server_mod
+ join lateral (
  select evidence.version,evidence.source,evidence.confidence
 			from minecraft_server_mod_evidence evidence
 			where evidence.server_mod_id=server_mod.id
@@ -1047,7 +1060,7 @@ func readMinecraftServerMods(ctx context.Context, query minecraftServerModQuerie
 		left join mods mod on mod.id=server_mod.mod_id and mod.review_status='approved'
 		left join lateral (select identifier.identifier from mod_identifiers identifier where identifier.mod_id=mod.id
 			order by identifier.is_primary desc,identifier.display_order,identifier.id limit 1) primary_identifier on true
-		where server.public_id=$1 order by lower(coalesce(mod.primary_name,server_mod.raw_mod_id)),server_mod.id`, publicID)
+		order by server_mod.id`, publicID, page.Limit+1, page.Offset)
 	if err != nil {
 		return nil, err
 	}

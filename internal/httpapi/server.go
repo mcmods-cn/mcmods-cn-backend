@@ -49,9 +49,11 @@ type Server struct {
 	serverProbe                    minecraftServerProbeFunc
 	realtime                       *realtimeHub
 	realtimeAdmission              realtimeLeaseCoordinator
+	sessionChecks                  sessionBatcher
 	realtimeOriginOnce             sync.Once
 	realtimeOrigin                 string
 	accessLogs                     *accessLogIngestor
+	coverFailures                  atomic.Uint64
 	appLogFailures                 atomic.Uint64
 	liveRequests                   atomic.Uint64
 	readyRequests                  atomic.Uint64

@@ -189,7 +189,7 @@ func serverOrderKeys(r serverCatalogPageRequest, row *serverCatalogDatabaseRow, 
 	case catalogSortName:
 		return []serverOrderKey{{"lower(server.name)", "name", &row.SortName, c.Name, 0}}
 	case catalogSortPublished:
-		main = serverOrderKey{"server.created_at", "created_at", &row.CreatedAt, c.CreatedAt, h.CreatedAt}
+		main = serverOrderKey{"coalesce(server.published_at,server.created_at)", "created_at", &row.CreatedAt, c.CreatedAt, h.CreatedAt}
 	case catalogSortUpdated, catalogSortCollected:
 		return []serverOrderKey{updated}
 	case catalogSortRating:

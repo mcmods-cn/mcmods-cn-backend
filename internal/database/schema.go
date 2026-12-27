@@ -22,7 +22,7 @@ func schemaInstallationStatements() []string {
 	for _, i := range serverModIndexes181 {
 		statements = append(statements, "create index "+i.name+" on "+i.definition)
 	}
-	return append(append(statements, generation181DDL()...), currentForeignKeyIndexes(), storage182, runtime183)
+	return append(append(statements, generation181DDL()...), currentForeignKeyIndexes(), storage182, runtime183, community184)
 }
 
 // Released source for the last generation before the populated-data repairs.

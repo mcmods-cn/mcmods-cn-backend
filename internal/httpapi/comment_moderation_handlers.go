@@ -26,6 +26,8 @@ const restorableCommentSQL = `(exists(select 1 from audit_events where aggregate
  and not exists(select 1 from audit_events where aggregate_type='comment_moderation' and aggregate_key=comment.public_id and action='comment.review.approved'))`
 
 type pendingCommentResponse struct {
+	ApprovalReason    string `json:"approvalReason,omitempty"`
+	parentUnavailable bool
 	TargetUnavailable bool              `json:"targetUnavailable"`
 	CanRestore        bool              `json:"canRestore"`
 	CanApprove        bool              `json:"canApprove"`
@@ -85,6 +87,7 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.db.Query(r.Context(), `select comment.public_id,comment.body,comment.status,author.public_id,comment.created_at,
  comment.target_type,comment.target_id,comment.target_version_id,comment.author_id,
+ comment.parent_id is not null and not exists(select from comments parent where parent.id=comment.parent_id and parent.status='published'),
  case when comment.status='hidden' then `+restorableCommentSQL+` else false end
  from comments comment join users author on author.id=comment.author_id where comment.status=$1`+after+`
  order by comment.created_at,comment.public_id limit $2`, args...)
@@ -95,7 +98,7 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 	candidates := make([]pendingCommentResponse, 0)
 	for rows.Next() {
 		var item pendingCommentResponse
-		err = rows.Scan(&item.ID, &item.Body, &item.Status, &item.AuthorID, &item.CreatedAt, &item.targetType, &item.targetID, &item.targetVersionID, &item.authorID, &item.CanRestore)
+		err = rows.Scan(&item.ID, &item.Body, &item.Status, &item.AuthorID, &item.CreatedAt, &item.targetType, &item.targetID, &item.targetVersionID, &item.authorID, &item.parentUnavailable, &item.CanRestore)
 		if err != nil {
 			break
 		}
@@ -110,12 +113,8 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hasMore := len(candidates) > limit
-	nextCursor := ""
 	if hasMore {
 		candidates = candidates[:limit]
-		last := candidates[len(candidates)-1]
-		raw, _ := json.Marshal(pendingCommentCursor{Status: status, CreatedAt: last.CreatedAt, PublicID: last.ID})
-		nextCursor = base64.RawURLEncoding.EncodeToString(raw)
 	}
 	keys := make([]commentTargetIdentity, len(candidates))
 	for i, item := range candidates {
@@ -130,9 +129,15 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 	for i, item := range candidates {
 		target, ok := targets[keys[i]]
 		item.CanReject = item.Status == "pending"
-		item.CanApprove = ok && item.CanReject
+		item.CanApprove = ok && item.CanReject && !item.parentUnavailable
+		if item.CanReject && item.parentUnavailable {
+			item.ApprovalReason = "PARENT_UNAVAILABLE"
+		}
 		if !ok {
 			item.TargetUnavailable = true
+			if item.CanReject {
+				item.ApprovalReason = "TARGET_UNAVAILABLE"
+			}
 			item.Body, item.AuthorID = "", ""
 			item.CanRestore = false
 			item.RestoreReason = "TARGET_UNAVAILABLE"
@@ -144,7 +149,11 @@ func (s *Server) pendingComments(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, item)
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "hasMore": hasMore, "nextCursor": nextCursor})
+	writeCommentWindow(w, items, hasMore, func(i int) string {
+		last := items[i]
+		raw, _ := json.Marshal(pendingCommentCursor{Status: status, CreatedAt: last.CreatedAt, PublicID: last.ID})
+		return base64.RawURLEncoding.EncodeToString(raw)
+	})
 }
 
 func (s *Server) reviewPendingComment(w http.ResponseWriter, r *http.Request) {

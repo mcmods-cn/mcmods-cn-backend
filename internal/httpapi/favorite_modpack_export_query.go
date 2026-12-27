@@ -150,7 +150,7 @@ func (s *Server) favoriteModpackExportDetail(w http.ResponseWriter, r *http.Requ
 	var internalID int64
 	var activeFile bool
 	err := s.db.QueryRow(r.Context(), `select task.id,task.public_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,
-		loader_version,allow_compatible_only,report_version,status,collection_item_count,exported_mod_count,auto_dependency_count,skipped_item_count,
+		loader_version,allow_compatible_only,report_version,`+exportHistoryStatusSQL+`,collection_item_count,exported_mod_count,auto_dependency_count,skipped_item_count,
 		failed_item_count,final_file_count,result_file_size,result_sha256,error_code,task.created_at,finished_at,expires_at,
 		exists(select 1 from oss_files file where file.id=task.result_file_id and file.status='active')
 		from favorite_modpack_export_tasks task
@@ -167,7 +167,7 @@ func (s *Server) favoriteModpackExportDetail(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
-	downloadAvailable := activeFile && task.Status == "ready" && task.ExpiresAt != nil && task.ExpiresAt.After(time.Now())
+	downloadAvailable := activeFile && task.Status == "ready"
 	w.Header().Set("Cache-Control", "private, no-store")
 	if statusOnly {
 		writeJSON(w, 200, map[string]any{"status": task.Status, "reportVersion": task.ReportVersion, "downloadAvailable": downloadAvailable, "errorCode": task.ErrorCode})
@@ -214,7 +214,7 @@ func (s *Server) downloadFavoriteModpackExport(w http.ResponseWriter, r *http.Re
 	taskID := strings.ToLower(strings.TrimSpace(r.PathValue("taskId")))
 	var objectKey, name, minecraftVersion, loader, status string
 	var expires *time.Time
-	err := s.db.QueryRow(r.Context(), `select coalesce(file.object_key,''),task.pack_name,task.minecraft_version,task.loader_type,task.status,task.expires_at
+	err := s.db.QueryRow(r.Context(), `select coalesce(file.object_key,''),task.pack_name,task.minecraft_version,task.loader_type,`+exportHistoryStatusSQL+`,task.expires_at
 		from favorite_modpack_export_tasks task left join oss_files file on file.id=task.result_file_id and file.status='active'
 		where task.public_id=$1 and task.owner_user_id=$2`, taskID, currentClaims(r).Subject).Scan(&objectKey, &name, &minecraftVersion, &loader, &status, &expires)
 	if err != nil {
@@ -236,7 +236,7 @@ func (s *Server) downloadFavoriteModpackExport(w http.ResponseWriter, r *http.Re
 		writeAPIError(w, 409, "MODPACK_EXPORT_CANCELLED", "export was cancelled", 0, nil)
 		return
 	}
-	if status != "ready" || objectKey == "" || expires == nil || !expires.After(time.Now()) {
+	if status != "ready" || objectKey == "" || expires == nil {
 		writeAPIError(w, http.StatusGone, "MODPACK_EXPORT_DOWNLOAD_EXPIRED", "the temporary download is unavailable", 0, nil)
 		return
 	}

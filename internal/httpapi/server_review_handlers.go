@@ -17,6 +17,7 @@ type minecraftServerProofFile struct {
 }
 
 type minecraftServerReviewItem struct {
+	ModPage           collectionWindow           `json:"modPage"`
 	ProfileVersion    int64                      `json:"profileVersion"`
 	DetectedMods      []minecraftServerMod       `json:"detectedMods"`
 	DeclaredMods      []createServerModRequest   `json:"declaredMods"`
@@ -152,7 +153,7 @@ func (s *Server) adminMinecraftServerReviewDetail(w http.ResponseWriter, r *http
 		server.short_description,server.body_markdown,server.minecraft_versions,
 		server.dedicated_client,server.languages,server.primary_tag,server.has_whitelist,
 		server.online_mode,server.modded,server.loader,server.proof_text,server.review_status,
-		server.review_note,submitter.public_id,submitter.username,server.created_at,server.reviewed_at,server.profile_version,`+serverDeclaredModsSQL+`,`+serverLinksSQL+`,
+		server.review_note,submitter.public_id,submitter.username,server.created_at,server.reviewed_at,server.profile_version,(select count(*) from minecraft_server_mods m where m.server_id=server.id),`+serverDeclaredModsSQL+`,`+serverLinksSQL+`,
  coalesce((select jsonb_agg(jsonb_build_object('id',file.public_id,'originalName',file.original_name,'sizeBytes',greatest(file.size_bytes,file.source_size_bytes)) order by proof.display_order,file.id)
  from minecraft_server_proof_files proof join oss_files file on file.id=proof.oss_file_id
  where proof.server_id=server.id and `+safeReviewAttachmentPredicate+`),'[]')
@@ -162,7 +163,7 @@ func (s *Server) adminMinecraftServerReviewDetail(w http.ResponseWriter, r *http
 		&item.MinecraftVersions, &item.DedicatedClient, &item.Languages, &item.PrimaryTag,
 		&item.HasWhitelist, &item.OnlineMode, &item.Modded, &item.Loader, &item.ProofText,
 		&item.ReviewStatus, &item.ReviewNote, &item.SubmitterID, &item.SubmitterUsername,
-		&item.CreatedAt, &item.ReviewedAt, &item.ProfileVersion, &item.DeclaredMods, &item.Links, &item.ProofFiles,
+		&item.CreatedAt, &item.ReviewedAt, &item.ProfileVersion, &item.ModCount, &item.DeclaredMods, &item.Links, &item.ProofFiles,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "服务器不存在")
@@ -173,7 +174,13 @@ func (s *Server) adminMinecraftServerReviewDetail(w http.ResponseWriter, r *http
 		writeError(w, http.StatusInternalServerError, "读取服务器审核资料失败")
 		return
 	}
-	item.Mods, err = readMinecraftServerMods(r.Context(), tx, publicID)
+	page, ok := readWindow(w, r, "mod", 50)
+	if !ok {
+		return
+	}
+	item.Mods, err = readMinecraftServerMods(r.Context(), tx, publicID, page)
+	item.Mods = finishWindow(item.Mods, &page)
+	item.ModPage = page
 	if err == nil {
 		err = tx.Commit(r.Context())
 	}
@@ -187,9 +194,9 @@ func (s *Server) adminMinecraftServerReviewDetail(w http.ResponseWriter, r *http
 	}
 	item.ProofFileCount = len(item.ProofFiles)
 	item.LinkCount = len(item.Links)
-	item.ModCount = len(item.Mods)
+
 	item.DetectedMods = detectedServerMods(item.Mods)
-	writeJSON(w, http.StatusOK, item)
+	writeLimitedPage(w, item, collectionResponseBytes)
 }
 
 func (s *Server) reviewMinecraftServer(w http.ResponseWriter, r *http.Request) {

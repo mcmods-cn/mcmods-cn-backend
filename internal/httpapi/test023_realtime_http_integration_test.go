@@ -244,7 +244,7 @@ func openTEST023Stream(t *testing.T, ctx context.Context, origin *httptest.Serve
 				close(ready)
 			}
 			switch {
-			case line == "" && frame.id != "":
+			case line == "" && (frame.id != "" || frame.kind == "sync.required"):
 				select {
 				case stream.frames <- frame:
 				case <-streamCtx.Done():

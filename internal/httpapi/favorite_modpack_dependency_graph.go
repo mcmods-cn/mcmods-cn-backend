@@ -47,14 +47,16 @@ const favoriteExportDependencyGraphSQL = `with recursive reachable(node_ids,fron
 			left join public_routes dependent_route on dependent_route.entity_type='mod' and dependent_route.internal_id=dependent.id
 			left join mod_relationship_groups relation_group on relation_group.id=relationship.group_id
 			where (relation_group.id is null or cardinality(relation_group.minecraft_versions)=0 or $2=any(relation_group.minecraft_versions))
-			and (relation_group.id is null or relation_group.loader='' or lower(relation_group.loader)=lower($3))
+			and ((coalesce(btrim(relation_group.mod_version),'')='' and not source_route.id=any($7::bigint[]))
+ or (nullif(btrim(relation_group.mod_version),'')=($6::jsonb->>source_route.id::text)))
+ and (relation_group.id is null or relation_group.loader='' or lower(relation_group.loader)=lower($3))
 			limit greatest($5-cardinality(current.edge_ids),1)
 		) candidate
 	) batch
 	cross join lateral (
 		select coalesce(array_agg(distinct target_route_id),array[]::bigint[]) node_ids
 		from unnest(batch.target_route_ids) candidate(target_route_id)
-		where target_route_id is not null and not target_route_id=any(current.node_ids)
+		where target_route_id is not null and not target_route_id=any(current.node_ids) and not target_route_id=any($7::bigint[])
 	) discovered
 	where not current.over_limit and cardinality(current.frontier)>0
 ), completed as materialized (
@@ -62,7 +64,9 @@ const favoriteExportDependencyGraphSQL = `with recursive reachable(node_ids,fron
 	where over_limit or cardinality(frontier)=0
 ), graph_nodes as (
 	select route.id route_id,route.public_id,mod.primary_name,mod.environment,
-		coalesce(external.external_project_id,'') modrinth_project_id
+		coalesce(external.external_project_id,'') modrinth_project_id,
+ exists(select from mod_relationships r join mod_relationship_groups g on g.id=r.group_id
+ where r.mod_id=mod.id and r.relation_type='dependency' and btrim(g.mod_version)<>'') versioned
 	from completed
 	cross join lateral unnest(completed.node_ids) bounded(route_id)
 	join public_routes route on route.id=bounded.route_id and route.entity_type='mod'
@@ -82,18 +86,19 @@ const favoriteExportDependencyGraphSQL = `with recursive reachable(node_ids,fron
 	where not completed.over_limit
 )
 select 0::smallint kind,route_id,public_id,primary_name,modrinth_project_id,
-	0::bigint source_route_id,0::bigint target_route_id,0::integer display_order,0::bigint relationship_id,environment,''::text mod_version
+	0::bigint source_route_id,0::bigint target_route_id,0::integer display_order,0::bigint relationship_id,environment,''::text mod_version,versioned
 from graph_nodes
 union all
 select 1::smallint,0::bigint,''::text,''::text,''::text,
-	source_route_id,target_route_id,display_order,relationship_id,''::text,mod_version
+	source_route_id,target_route_id,display_order,relationship_id,''::text,mod_version,false
 from graph_edges
 union all
-select 2::smallint,0::bigint,''::text,''::text,''::text,0::bigint,0::bigint,0::integer,0::bigint,''::text,''::text
+select 2::smallint,0::bigint,''::text,''::text,''::text,0::bigint,0::bigint,0::integer,0::bigint,''::text,''::text,false
 from completed where over_limit
 order by 1,2,6,8,9`
 
 type favoriteExportDependencyNode struct {
+	Versioned         bool
 	RouteID           int64
 	PublicID          string
 	Name              string
@@ -114,7 +119,13 @@ type favoriteExportDependencyGraph struct {
 	Edges map[int64][]favoriteExportDependencyEdge
 }
 
-func (s *Server) loadFavoriteExportDependencyGraph(ctx context.Context, seedRouteIDs []int64, request favoriteModpackExportRequest) (favoriteExportDependencyGraph, error) {
+type dependencyBatch struct {
+	selected map[int64]string
+	visited  []int64
+	edges    int
+}
+
+func (s *Server) loadFavoriteExportDependencyGraph(ctx context.Context, seedRouteIDs []int64, request favoriteModpackExportRequest, batch dependencyBatch) (favoriteExportDependencyGraph, error) {
 	graph := favoriteExportDependencyGraph{
 		Nodes: make(map[int64]favoriteExportDependencyNode),
 		Edges: make(map[int64][]favoriteExportDependencyEdge),
@@ -122,10 +133,17 @@ func (s *Server) loadFavoriteExportDependencyGraph(ctx context.Context, seedRout
 	if len(seedRouteIDs) == 0 {
 		return graph, nil
 	}
+	if batch.visited == nil {
+		batch.visited = []int64{}
+	}
+	nodeLimit := maxFavoriteExportDependencyNodes - len(batch.visited)
+	if len(batch.visited) > 0 {
+		nodeLimit += len(seedRouteIDs)
+	}
 	queryContext, cancel := context.WithTimeout(ctx, maxFavoriteExportGraphDuration)
 	defer cancel()
 	rows, err := s.db.Query(queryContext, favoriteExportDependencyGraphSQL, seedRouteIDs, request.MinecraftVersion, request.Loader,
-		maxFavoriteExportDependencyNodes+1, maxFavoriteExportDependencyEdges+1)
+		nodeLimit+1, maxFavoriteExportDependencyEdges-batch.edges+1, batch.selected, batch.visited)
 	if err != nil {
 		return graph, fmt.Errorf("query favorite export dependency graph: %w", err)
 	}
@@ -136,7 +154,7 @@ func (s *Server) loadFavoriteExportDependencyGraph(ctx context.Context, seedRout
 		var node favoriteExportDependencyNode
 		var edge favoriteExportDependencyEdge
 		if err = rows.Scan(&kind, &node.RouteID, &node.PublicID, &node.Name, &node.ModrinthProjectID,
-			&edge.SourceRouteID, &edge.TargetRouteID, &edge.DisplayOrder, &edge.RelationshipID, &node.Environment, &edge.ModVersion); err != nil {
+			&edge.SourceRouteID, &edge.TargetRouteID, &edge.DisplayOrder, &edge.RelationshipID, &node.Environment, &edge.ModVersion, &node.Versioned); err != nil {
 			return graph, fmt.Errorf("scan favorite export dependency graph: %w", err)
 		}
 		switch kind {
@@ -166,15 +184,7 @@ func (s *Server) loadFavoriteExportDependencyGraph(ctx context.Context, seedRout
 			return graph, errors.New("favorite export dependency seed disappeared during preflight")
 		}
 	}
-	for routeID := range graph.Edges {
-		sort.SliceStable(graph.Edges[routeID], func(left, right int) bool {
-			leftEdge, rightEdge := graph.Edges[routeID][left], graph.Edges[routeID][right]
-			if leftEdge.DisplayOrder != rightEdge.DisplayOrder {
-				return leftEdge.DisplayOrder < rightEdge.DisplayOrder
-			}
-			return leftEdge.RelationshipID < rightEdge.RelationshipID
-		})
-	}
+
 	return graph, nil
 }
 
@@ -242,32 +252,68 @@ func (s *Server) appendFavoriteExportDependencies(ctx context.Context, items []f
 		knownRoutes[routeID] = index
 		seedRouteIDs = append(seedRouteIDs, routeID)
 	}
-	graph, err := s.loadFavoriteExportDependencyGraph(ctx, seedRouteIDs, request)
-	if err != nil {
-		return items, err
+	ctx, cancel := context.WithTimeout(ctx, maxFavoriteExportGraphDuration)
+	defer cancel()
+	graph := favoriteExportDependencyGraph{Nodes: map[int64]favoriteExportDependencyNode{}, Edges: map[int64][]favoriteExportDependencyEdge{}}
+	resolved := make(map[int64]favoriteExportFileResolution)
+	batch := dependencyBatch{selected: map[int64]string{}}
+	frontier := seedRouteIDs
+	for id, i := range knownRoutes {
+		batch.selected[id] = strings.TrimSpace(items[i].SelectedVersionName)
 	}
-	// Resolve the bounded reachable set concurrently, including long chains.
-	// Only the stable walk below may admit a result to the report.
-	candidates := make([]favoriteExportFileCandidate, 0, len(graph.Nodes))
-	for route, node := range graph.Nodes {
-		if _, seed := knownRoutes[route]; !seed {
-			candidates = append(candidates, favoriteExportFileCandidate{RouteID: route, ProjectID: node.ModrinthProjectID})
+	// Neutral chains can be expanded in the same recursive statement. Only
+	// re-open a node with release-specific edges after selecting its file.
+	for len(frontier) > 0 {
+		part, err := s.loadFavoriteExportDependencyGraph(ctx, frontier, request, batch)
+		if err != nil {
+			return items, err
+		}
+		for id, edges := range part.Edges {
+			batch.edges += len(edges)
+			graph.Edges[id] = append(graph.Edges[id], edges...)
+		}
+		candidates := make([]favoriteExportFileCandidate, 0, len(part.Nodes))
+		for route, node := range part.Nodes {
+			if _, seen := graph.Nodes[route]; seen {
+				continue
+			}
+			graph.Nodes[route] = node
+			batch.visited = append(batch.visited, route)
+			if _, seed := knownRoutes[route]; !seed {
+				candidates = append(candidates, favoriteExportFileCandidate{RouteID: route, ProjectID: node.ModrinthProjectID})
+			}
+		}
+		if batch.edges > maxFavoriteExportDependencyEdges || len(graph.Nodes) > maxFavoriteExportDependencyNodes {
+			return items, errFavoriteExportDependencyLimit
+		}
+		sort.Slice(candidates, func(i, j int) bool { return candidates[i].RouteID < candidates[j].RouteID })
+		results, err := resolveFavoriteExportFileCandidates(ctx, candidates, func(ctx context.Context, c favoriteExportFileCandidate) favoriteExportFileResolution {
+			if c.ProjectID == "" {
+				return favoriteExportFileResolution{Reason: exportReasonNoModrinthSource}
+			}
+			file, reason, detail := s.resolveFavoriteModrinthProjectFile(ctx, c.ProjectID, request.MinecraftVersion, request.Loader, cfg)
+			return favoriteExportFileResolution{File: file, Reason: reason, Detail: detail}
+		})
+		if err != nil {
+			return items, err
+		}
+		frontier = nil
+		batch.selected = map[int64]string{}
+		for i, c := range candidates {
+			resolved[c.RouteID] = results[i]
+			if version := strings.TrimSpace(results[i].File.VersionName); version != "" && results[i].Reason == "" && graph.Nodes[c.RouteID].Versioned {
+				frontier = append(frontier, c.RouteID)
+				batch.selected[c.RouteID] = version
+			}
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].RouteID < candidates[j].RouteID })
-	results, err := resolveFavoriteExportFileCandidates(ctx, candidates, func(ctx context.Context, c favoriteExportFileCandidate) favoriteExportFileResolution {
-		if c.ProjectID == "" {
-			return favoriteExportFileResolution{Reason: exportReasonNoModrinthSource}
-		}
-		file, reason, detail := s.resolveFavoriteModrinthProjectFile(ctx, c.ProjectID, request.MinecraftVersion, request.Loader, cfg)
-		return favoriteExportFileResolution{File: file, Reason: reason, Detail: detail}
-	})
-	if err != nil {
-		return items, err
-	}
-	resolved := make(map[int64]favoriteExportFileResolution, len(results))
-	for i, c := range candidates {
-		resolved[c.RouteID] = results[i]
+	for _, edges := range graph.Edges {
+		sort.SliceStable(edges, func(i, j int) bool {
+			if edges[i].DisplayOrder != edges[j].DisplayOrder {
+				return edges[i].DisplayOrder < edges[j].DisplayOrder
+			}
+			return edges[i].RelationshipID < edges[j].RelationshipID
+		})
 	}
 	return assembleFavoriteDependencies(items, request, graph, knownRoutes, seedRouteIDs, resolved)
 }

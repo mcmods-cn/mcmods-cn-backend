@@ -52,7 +52,7 @@ func TestPublicLogShareResponsesStayBoundedForSingleAndZipScaleIntegration(t *te
 	firstChunk, firstChunkElapsed := loadLogShareScaleResponse(t, server.publicLogShareEntryContent,
 		"/api/v1/log-shares/s/single-scale-code/entries/0/content", "single-scale-code", "0", "")
 	assertLogShareChunkBudget(t, firstChunk, true)
-	deepCursor := encodeLogShareChunkCursor(logShareChunkCursorScope("single-scale-code", 0), (20<<20)-maxLogShareChunkRunes)
+	deepCursor := encodeLogShareChunkCursor(logShareChunkCursorScope("single-scale-code", 0, "single-checksum"), (20<<20)-maxLogShareChunkRunes)
 	deepChunk, deepChunkElapsed := loadLogShareScaleResponse(t, server.publicLogShareEntryContent,
 		"/api/v1/log-shares/s/single-scale-code/entries/0/content?cursor="+deepCursor, "single-scale-code", "0", deepCursor)
 	assertLogShareChunkBudget(t, deepChunk, false)

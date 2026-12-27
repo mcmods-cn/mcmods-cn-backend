@@ -184,7 +184,7 @@ func (s *Server) confirmEmailAccepted(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(ctx)
 	actor, err := resolveNATSWriter(ctx, tx, currentClaims(r))
 	if err != nil {
-		writeError(w, 403, "permission denied")
+		writeMailConfirmationActorError(w, err)
 		return
 	}
 	var matched string
@@ -219,4 +219,11 @@ func (s *Server) confirmEmailAccepted(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]string{"state": "smtp.accepted", "operationId": matched})
+}
+
+func writeMailConfirmationActorError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errNATSConfigWriteForbidden) {
+		err = errWritePermissionDenied
+	}
+	writeCurrentWriteActorFailure(w, err)
 }

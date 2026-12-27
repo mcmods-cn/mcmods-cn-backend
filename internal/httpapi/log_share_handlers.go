@@ -693,8 +693,9 @@ func (s *Server) myLogShares(w http.ResponseWriter, r *http.Request) {
 	v.Del("cursor")
 	v.Del("includeTotal")
 	scope := sha256Hex([]byte(fmt.Sprint(claims.Subject) + ":" + v.Encode()))
-	args := []any{claims.Subject, sourceType, status, query}
-	where := ` from log_shares where owner_user_id=$1 and deleted_at is null and ($2='' or source_type=$2) and ($3='' or status=$3)
+	args := []any{claims.Subject, sourceType, status, query, time.Now()}
+	const effectiveStatus = `case when status='ready' and expires_at<=$5 then 'expired' else status end`
+	where := ` from log_shares where owner_user_id=$1 and deleted_at is null and ($2='' or source_type=$2) and ($3='' or ` + effectiveStatus + `=$3)
  and ($4='' or title ilike '%'||$4||'%' or original_name ilike '%'||$4||'%')`
 	order, op := "desc", "<"
 	if (direction == "asc") != backward {
@@ -716,10 +717,10 @@ func (s *Server) myLogShares(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		args = append(args, c.CreatedAt, c.ID)
-		where += " and (created_at,id)" + op + "($5,$6)"
+		where += " and (created_at,id)" + op + "($6,$7)"
 	}
 	args = append(args, limit+1)
-	items, err := s.querySimpleRows(r, `select id,public_code,source_type,title,original_name,status,greatest(redaction_version,redaction_applied_version) as redaction_version,created_at,expires_at`+where+" order by created_at "+order+",id "+order+" limit $"+strconv.Itoa(len(args)), args...)
+	items, err := s.querySimpleRows(r, `select id,public_code,source_type,title,original_name,`+effectiveStatus+` as status,greatest(redaction_version,redaction_applied_version) as redaction_version,created_at,expires_at`+where+" order by created_at "+order+",id "+order+" limit $"+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		writeError(w, 500, "读取日志历史失败")
 		return

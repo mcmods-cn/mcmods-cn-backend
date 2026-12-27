@@ -152,11 +152,17 @@ func (s *Server) deleteSystemNotification(w http.ResponseWriter, r *http.Request
  from broadcast_mail_operations o join processed_events p on p.consumer='notification.email' and p.event_id=o.operation_id where o.notification_id=$1`, id).Scan(&liveAccepted, &unknown)
 		accepted += liveAccepted
 	}
+	var revision int64
+	if err == nil {
+		err = tx.QueryRow(ctx, globalInboxRevisionSQL).Scan(&revision)
+	}
 	if err != nil || tx.Commit(ctx) != nil {
 		writeError(w, 500, "删除系统通知失败")
 		return
 	}
 	s.cache.BumpUnreadEpoch(ctx)
+	s.realtime.notifyAll(revision)
+	publishUserBroadcast(s.queue, 0, globalInboxHint(revision))
 	writeJSON(w, 200, map[string]any{"deleted": true, "emailCancelled": true, "enqueued": queued, "accepted": accepted, "inFlightOrUnknown": unknown, "notAcceptedOrSkipped": queued - accepted - unknown})
 }
 
@@ -224,7 +230,7 @@ func (s *Server) markAllNotificationsRead(w http.ResponseWriter, r *http.Request
 func (s *Server) unreadSummary(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	load := s.cache.LoadUnread
-	if s.cfg.SharedMode() {
+	if s.cfg.SharedMode() || s.cfg.NATS.Enabled {
 		var version string
 		if err := s.db.QueryRow(r.Context(), `select coalesce((select revision from unread_epochs where user_id=0),0)::text||'-'||coalesce((select revision from unread_epochs where user_id=$1),0)::text`, claims.Subject).Scan(&version); err != nil {
 			writeError(w, 503, "failed to validate unread version")

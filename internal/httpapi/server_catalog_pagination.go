@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	serverCatalogCursorVersion     = 1
+	serverCatalogCursorVersion     = 2
 	serverCatalogCursorIndexKeyset = "index_keyset"
 	serverCatalogCursorSQL         = "sql"
 )

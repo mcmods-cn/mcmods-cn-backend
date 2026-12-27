@@ -1232,10 +1232,11 @@ func (s *Server) loadCommunityPost(ctx context.Context, publicID string, claims 
 	}
 	if coverKey != "" {
 		access, accessErr := s.resolveOSSObjectAccess(ctx, coverKey, ossObjectAccessOptions{})
-		if accessErr != nil {
-			return item, accessErr
+		if accessErr != nil || access.URL == "" {
+			s.coverFailures.Add(1)
+		} else {
+			item.CoverURL = access.URL
 		}
-		item.CoverURL = access.URL
 	}
 	item.CanEdit = canEditCommunityPost(claims, authorInternalID)
 	item.CanResolve = item.Kind == "discussion" && item.ResolutionStatus == "open" && item.ReviewStatus == "approved" && claims.Subject == authorInternalID
@@ -1377,7 +1378,7 @@ func loadCommunityPostResourceReferencesWithQueryer(ctx context.Context, queryer
 		ref.Unavailable = resolvedReference && ref.PublicID == ""
 		ref.Unresolved = !resolvedReference
 		if iconFileID > 0 && ref.PublicID != "" && ref.VersionID != "" {
-			ref.IconURL = "/api/v1/catalog/resources/" + ref.PublicID + "/versions/" + ref.VersionID + "/assets/icon-small"
+			ref.IconURL = catalogResourceAssetURL(ref.PublicID, "icon-small", ref.VersionID)
 		}
 		resources[postID] = append(resources[postID], ref)
 	}

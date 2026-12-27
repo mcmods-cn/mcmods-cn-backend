@@ -72,6 +72,8 @@ type contentMetricReference struct {
 }
 
 type contentMetricsResponse struct {
+	EditorPage       collectionWindow         `json:"editorPage"`
+	DeveloperPage    collectionWindow         `json:"developerPage"`
 	ReferenceHasMore map[string]bool          `json:"referenceHasMore"`
 	ID               string                   `json:"id"`
 	Type             string                   `json:"type"`
@@ -109,7 +111,15 @@ func (s *Server) contentMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to resolve content statistics target")
 		return
 	}
-	response := contentMetricsResponse{
+	ep, ok := readWindow(w, r, "editor", 25)
+	if !ok {
+		return
+	}
+	dp, ok := readWindow(w, r, "developer", 25)
+	if !ok {
+		return
+	}
+	response := contentMetricsResponse{EditorPage: ep, DeveloperPage: dp,
 		ID: target.PublicID, Type: target.Type, RecentEditors: []contentMetricActor{},
 		Editors: []contentMetricEditor{}, Developers: []contentMetricDeveloper{}, Tutorials: []contentMetricReference{}, Issues: []contentMetricReference{},
 		News: []contentMetricReference{}, Discussions: []contentMetricReference{}, IncludesChildren: target.Type == "mod",
@@ -140,14 +150,20 @@ func (s *Server) contentMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if metricProjectTypes[target.Type] {
-		if response.Editors, err = s.loadMetricProjectEditors(r.Context(), target); err != nil {
+		if response.Editors, err = s.metricProjectEditorRows(r.Context(), target, ep); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load content editors")
 			return
 		}
-		if response.Developers, err = s.loadMetricDevelopers(r.Context(), target); err != nil {
+		if response.Developers, err = s.metricDeveloperRows(r.Context(), target, dp); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load content developers")
 			return
 		}
+	}
+	response.Editors = finishWindow(response.Editors, &response.EditorPage)
+	response.Developers = finishWindow(response.Developers, &response.DeveloperPage)
+	if err = s.resolveMetricImages(r.Context(), &response); err != nil {
+		writeError(w, 500, "failed to resolve contributor images")
+		return
 	}
 	locale := normalizeContentLocale(strings.TrimSpace(r.URL.Query().Get("locale")))
 	if locale == "" {
@@ -178,10 +194,10 @@ func (s *Server) contentMetrics(w http.ResponseWriter, r *http.Request) {
 	if !hasMetrics || response.StatisticsAsOf.Before(time.Now().Add(-5*time.Minute)) {
 		_, _ = s.db.Exec(r.Context(), `select enqueue_content_stats_refresh($1,true,$2)`, target.RouteID, metricProjectTypes[target.Type])
 	}
-	writeJSON(w, http.StatusOK, response)
+	writeLimitedPage(w, response, collectionResponseBytes)
 }
 
-func (s *Server) loadMetricProjectEditors(ctx context.Context, target metricTarget) ([]contentMetricEditor, error) {
+func (s *Server) metricProjectEditorRows(ctx context.Context, target metricTarget, page collectionWindow) ([]contentMetricEditor, error) {
 	rows, err := s.db.Query(ctx, `with candidates as (
 		select access.user_id,access.access_level role_code,
 			case when access.access_level='developer' then 0 else 1 end priority
@@ -193,7 +209,7 @@ func (s *Server) loadMetricProjectEditors(ctx context.Context, target metricTarg
 	)
 	select account.public_id,account.username,account.avatar_url,selected.role_code
 	from selected join users account on account.id=selected.user_id and account.status='active'
-	order by selected.role_code,lower(account.username),account.id`, target.Type, target.InternalID)
+	order by selected.role_code,lower(account.username),account.id limit $3 offset $4`, target.Type, target.InternalID, page.Limit+1, page.Offset)
 	if err != nil {
 		return nil, err
 	}
@@ -208,14 +224,6 @@ func (s *Server) loadMetricProjectEditors(ctx context.Context, target metricTarg
 		items = append(items, item)
 	}
 	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	fields := make([]*string, len(items))
-	for i := range items {
-		fields[i] = &items[i].AvatarURL
-	}
-	if err := s.resolveProjectImageFields(ctx, s.ossConfigFromSettings(ctx), fields); err != nil {
 		return nil, err
 	}
 	return items, nil
@@ -408,19 +416,10 @@ func resolveMetricPageKey(ctx context.Context, queryer metricPageQueryer, target
 // The same visible edits supply the counts and the author list. Source withdrawal
 // therefore applies immediately even when the statistics worker has not run yet.
 func (s *Server) loadMetricEditHistory(ctx context.Context, target metricTarget, response *contentMetricsResponse) error {
-	rows, err := s.db.Query(ctx, `with actor_summary as (
-		select actor_id,max(created_at) occurred_at,count(*) count
-		from public_content_metric_edits where entity_type=$1 and entity_id=$2 group by actor_id
-	), totals as (
-		select coalesce(sum(count),0)::bigint edit_count,max(occurred_at) last_edited_at from actor_summary
-	), recent as (
-		select account.public_id,account.username,account.avatar_url,summary.occurred_at,summary.count,summary.actor_id
-		from actor_summary summary join users account on account.id=summary.actor_id
-		order by summary.occurred_at desc,summary.actor_id desc limit 8
-	)
-	select totals.edit_count,totals.last_edited_at,coalesce(recent.public_id,''),coalesce(recent.username,''),
-		coalesce(recent.avatar_url,''),recent.occurred_at,coalesce(recent.count,0)
-	from totals left join recent on true order by recent.occurred_at desc,recent.actor_id desc`, target.Type, target.InternalID)
+	rows, err := s.db.Query(ctx, `select m.edit_count,m.last_edit,coalesce(u.public_id,''),coalesce(u.username,''),coalesce(u.avatar_url,''),a.occurred_at,coalesce(a.n,0)
+ from metric_editor_summary($1) m
+ left join lateral jsonb_to_recordset(m.recent) a(actor_id bigint,occurred_at timestamptz,n bigint) on true
+ left join users u on u.id=a.actor_id order by a.occurred_at desc,a.actor_id desc`, target.RouteID)
 	if err != nil {
 		return err
 	}
@@ -432,7 +431,7 @@ func (s *Server) loadMetricEditHistory(ctx context.Context, target metricTarget,
 		if err = rows.Scan(&response.EditCount, &response.LastEditedAt, &item.ID, &item.Name, &item.AvatarURL, &occurredAt, &item.Count); err != nil {
 			return err
 		}
-		if occurredAt != nil {
+		if occurredAt != nil && item.ID != "" {
 			item.OccurredAt = *occurredAt
 			item.URL = "/" + item.ID
 			items = append(items, item)
@@ -442,29 +441,18 @@ func (s *Server) loadMetricEditHistory(ctx context.Context, target metricTarget,
 		return err
 	}
 	rows.Close()
-	response.RecentEditors, err = s.resolveMetricActorAvatars(ctx, items)
-	return err
+	response.RecentEditors = items
+	return nil
 }
 
-func (s *Server) resolveMetricActorAvatars(ctx context.Context, items []contentMetricActor) ([]contentMetricActor, error) {
-	fields := make([]*string, len(items))
-	for i := range items {
-		fields[i] = &items[i].AvatarURL
-	}
-	if err := s.resolveProjectImageFields(ctx, s.ossConfigFromSettings(ctx), fields); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-func (s *Server) loadMetricDevelopers(ctx context.Context, target metricTarget) ([]contentMetricDeveloper, error) {
+func (s *Server) metricDeveloperRows(ctx context.Context, target metricTarget, page collectionWindow) ([]contentMetricDeveloper, error) {
 	rows, err := s.db.Query(ctx, `select creator.public_id,creator.kind,creator.name,creator.avatar_url,
 		coalesce(nullif(binding.role_snapshot,''),role.name,role.code,'')
 		from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
 		left join creator_role_definitions role on role.id=binding.role_id
 		where binding.subject_type=$1 and binding.subject_id=$2 and binding.status='approved'
 		  and creator.review_status='approved'
-		order by binding.display_order,binding.id`, target.Type, target.InternalID)
+		order by binding.display_order,binding.id limit $3 offset $4`, target.Type, target.InternalID, page.Limit+1, page.Offset)
 	if err != nil {
 		return nil, err
 	}
@@ -482,14 +470,6 @@ func (s *Server) loadMetricDevelopers(ctx context.Context, target metricTarget) 
 		items = append(items, item)
 	}
 	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	fields := make([]*string, len(items))
-	for i := range items {
-		fields[i] = &items[i].AvatarURL
-	}
-	if err := s.resolveProjectImageFields(ctx, s.ossConfigFromSettings(ctx), fields); err != nil {
 		return nil, err
 	}
 	return items, nil
@@ -525,4 +505,21 @@ func (s *Server) loadMetricReferences(ctx context.Context, target metricTarget, 
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+func (s *Server) resolveMetricImages(ctx context.Context, response *contentMetricsResponse) error {
+	fields := make([]*string, 0, len(response.Editors)+len(response.RecentEditors)+len(response.Developers))
+	for i := range response.Editors {
+		fields = append(fields, &response.Editors[i].AvatarURL)
+	}
+	for i := range response.RecentEditors {
+		fields = append(fields, &response.RecentEditors[i].AvatarURL)
+	}
+	for i := range response.Developers {
+		fields = append(fields, &response.Developers[i].AvatarURL)
+	}
+	if len(fields) > 0 {
+		return s.resolveProjectImageFields(ctx, s.ossConfigFromSettings(ctx), fields)
+	}
+	return nil
 }

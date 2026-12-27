@@ -56,7 +56,7 @@ func TestFavoriteExportPageSQLUsesStableFilteredKeyset(t *testing.T) {
 		if strings.Contains(strings.ToLower(query), "offset") || strings.Contains(strings.ToLower(query), "count(") {
 			t.Errorf("status %s SQL contains offset/count:\n%s", status, query)
 		}
-		if status != "all" && !strings.Contains(query, "task.status=$2") {
+		if status != "all" && !strings.Contains(query, exportHistoryStatusSQL+"=$2") {
 			t.Errorf("status %s SQL is not status-leading: %s", status, query)
 		}
 		if len(arguments) < 4 || arguments[len(arguments)-1] != request.Limit+1 {

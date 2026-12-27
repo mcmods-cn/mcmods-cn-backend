@@ -332,7 +332,7 @@ func (s *Server) adminReportDetail(w http.ResponseWriter, r *http.Request) {
 		"targetActorId": targetActorID, "targetActorName": targetActorName, "targetActorRole": targetActorRole, "createdAt": created, "snapshot": result,
 		"claimedById": claimedByID, "claimedByName": claimedByName, "claimedByCurrentUser": claimedByCurrentUser,
 		"canTakeover": claimsAllow(currentClaims(r), "report.action.takeover"),
-		"lockVersion": lockVersion, "evidence": history.evidence, "reviews": history.reviews, "actions": history.actions, "relatedReports": history.related, "history": history.timeline, "historyNextCursor": history.next})
+		"lockVersion": lockVersion, "evidence": history.evidence, "reviews": history.reviews, "actions": history.actions, "relatedReports": history.related, "relatedIncluded": history.relatedIncluded, "relatedNextCursor": history.relatedNext, "relatedHasMore": history.relatedNext != "", "history": history.timeline, "historyNextCursor": history.next})
 }
 
 func decodeReportSnapshot(raw []byte) (map[string]any, error) {

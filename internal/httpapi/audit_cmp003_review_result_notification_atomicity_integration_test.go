@@ -84,6 +84,9 @@ func TestAuditCMP003ReviewResultNotificationSharesPublicationDecisionHTTPPostgre
     create trigger audit_cmp003_review_notify_fault before insert on nats_outbox for each row execute function audit_cmp003_review_notify_fault()`); err != nil {
 					t.Fatal(err)
 				}
+				if kind == "modpack" && decision == "approved" {
+					f.execProject(t, `update modpacks set primary_name='Previous title' where public_id=$1`, public)
+				}
 				body := map[string]string{"status": decision, "note": "Independent notification decision fixture"}
 				path := "/api/v1/content-revisions/" + revision
 				before := auditReviewResultNotificationFacts(t, f.test013Fixture)
@@ -118,6 +121,12 @@ func TestAuditCMP003ReviewResultNotificationSharesPublicationDecisionHTTPPostgre
 				stable := auditReviewResultNotificationFacts(t, f.test013Fixture)
 				f.require(t, f.reviewer, http.MethodPatch, path, body, 409)
 				auditFixRequireProjectFactsUnchanged(t, stable, auditReviewResultNotificationFacts(t, f.test013Fixture))
+				if kind == "modpack" && decision == "approved" {
+					var labelled bool
+					if err := f.db.QueryRow(f.ctx, `select exists(select from nats_outbox n join modpacks p on p.public_id=n.payload->'data'->>'modpackId' where p.public_id=$1 and p.primary_name<>'Previous title' and n.payload->'data'->>'targetLabel'=p.primary_name and n.payload->'templateValues'->>'name'=p.primary_name)`, public).Scan(&labelled); err != nil || !labelled {
+						t.Fatalf("published title not reflected: %v", err)
+					}
+				}
 				template := "review_" + decision
 				var intents, events int
 				if err := f.db.QueryRow(f.ctx, `select

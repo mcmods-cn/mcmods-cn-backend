@@ -9,7 +9,8 @@ import (
 // The worker will build new collections and switch aliases without downtime.
 // Version 7 removes unapproved project authors and orders bounded terms.
 // Version 8 binds live imports and reserves internal_id <= 0 for a restore watermark.
-const projectionSchemaVersion = 8
+// Version 9 orders server publication by its effective approval timestamp.
+const projectionSchemaVersion = 9
 
 type searchDocumentLoader func(context.Context, *Worker, []int64) ([]map[string]any, error)
 
