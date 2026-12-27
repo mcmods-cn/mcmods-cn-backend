@@ -90,23 +90,34 @@ class ReviewSnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.evaluate([proof(read_ranges=[[1, 7]])])
 
+    def test_pinned_archives_keep_their_categories_across_the_docs_move(self):
+        for name, expected in (
+            ("audit/20261002/FILE_REVIEW.md", "generated-evidence"),
+            ("audit/20261002/ISSUES.md", "historical-candidate"),
+            ("history/README.md", "historical-candidate"),
+            ("remediation/full-audit-remediation/01_FINDING_STATUS.md", "historical-candidate"),
+        ):
+            for prefix in ("docs/", "docs/developer/archive/"):
+                with self.subTest(path=prefix + name):
+                    self.assertEqual(file_category(prefix + name)[0], expected)
+
     def test_archived_inventory_inspection_does_not_replace_source_review(self):
         declared = [proof(semantic_review="", inspection="Checked the producer, archive digest and structure.")]
         for path, expected_inspection in (
-            ("docs/audit/20261002/LEGACY_REVIEW.json", True),
-            ("docs/audit/full-project-audit/database/SCHEMA_CATALOG.md", True),
-            ("docs/audit/full-project-audit/modules/API_ROUTE_INVENTORY.md", True),
-            ("docs/audit/full-project-audit/modules/FILE_COVERAGE_INVENTORY.md", True),
+            ("docs/developer/archive/audit/20261002/LEGACY_REVIEW.json", True),
+            ("docs/developer/archive/audit/full-project-audit/database/SCHEMA_CATALOG.md", True),
+            ("docs/developer/archive/audit/full-project-audit/modules/API_ROUTE_INVENTORY.md", True),
+            ("docs/developer/archive/audit/full-project-audit/modules/FILE_COVERAGE_INVENTORY.md", True),
             ("load-results/anti-abuse-comment-aggregated.json", True),
             ("test-results/load/redis-nats-db-observer.json", True),
             ("load-results/unclassified-run.json", False),
             ("test-results/load/shared-integration.json", False),
-            ("docs/audit/20261002/ISSUES.md", False),
-            ("docs/audit/20261002/findings.json", True),
-            ("docs/audit/20261002/verification-results.json", False),
-            ("docs/audit/20261003/acceptance-results.json", False),
-            ("docs/audit/full-project-audit/API_ROUTE_INVENTORY.md", False),
-            ("docs/audit/full-project-audit/modules/handler.go", False),
+            ("docs/developer/archive/audit/20261002/ISSUES.md", False),
+            ("docs/developer/archive/audit/20261002/findings.json", True),
+            ("docs/developer/archive/audit/20261002/verification-results.json", False),
+            ("docs/developer/archive/audit/20261003/acceptance-results.json", False),
+            ("docs/developer/archive/audit/full-project-audit/API_ROUTE_INVENTORY.md", False),
+            ("docs/developer/archive/audit/full-project-audit/modules/handler.go", False),
             ("internal/httpapi/server.go", False),
         ):
             with self.subTest(path=path):

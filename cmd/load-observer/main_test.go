@@ -159,7 +159,7 @@ func TestLoadObserverConfigurationAndFailureExitAreDocumented(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	documentation, err := os.ReadFile("../../docs/load-observer.md")
+	documentation, err := os.ReadFile("../../docs/developer/design-notes/load-observer.md")
 	if err != nil {
 		t.Fatal(err)
 	}

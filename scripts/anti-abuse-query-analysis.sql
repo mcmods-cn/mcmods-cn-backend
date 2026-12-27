@@ -1,4 +1,4 @@
--- See docs/load-testing.md for the isolated dataset and required psql arguments.
+-- See docs/developer/design-notes/load-testing.md for the isolated dataset and required psql arguments.
 \set ON_ERROR_STOP on
 \if :{?expected_database}
 \else

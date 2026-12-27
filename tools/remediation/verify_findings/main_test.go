@@ -14,7 +14,7 @@ import (
 )
 
 func TestOriginalSeverityEvidenceKeepsImmutableTotalsAndExplicitGrades(t *testing.T) {
-	counts, grades, errs := scanOriginalSeverities(filepath.FromSlash("../../../docs/audit/full-project-audit"))
+	counts, grades, errs := scanOriginalSeverities(filepath.FromSlash("../../../docs/developer/archive/audit/full-project-audit"))
 	want := map[string]int{"Critical": 0, "High": 176, "Medium": 214, "Low": 59, "Info": 0, "Total": 449}
 	if len(errs) != 0 || !reflect.DeepEqual(counts, want) || len(grades) != 277 || grades["TEST-042"] != "Medium" || grades["STYLE-003"] != "" {
 		t.Fatalf("original evidence changed: counts=%v grades=%d errors=%v", counts, len(grades), errs)
@@ -34,7 +34,7 @@ func TestOriginalSeveritySourceCannotDisappearOrHaveTotalsRewritten(t *testing.T
 	if _, _, errs := scanOriginalSeverities(t.TempDir()); len(errs) == 0 {
 		t.Fatal("missing original source accepted")
 	}
-	raw, err := os.ReadFile(filepath.FromSlash("../../../docs/audit/full-project-audit/11_FINDINGS_REGISTER.md"))
+	raw, err := os.ReadFile(filepath.FromSlash("../../../docs/developer/archive/audit/full-project-audit/11_FINDINGS_REGISTER.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,11 +161,11 @@ func TestFinalValidatorCLIRetainsAllInventoryClosureAndEvidenceGuards(t *testing
 	if output, err := exec.CommandContext(ctx, goBinary, "build", "-o", executable, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build real CLI: %v\n%s", err, output)
 	}
-	ledger, err := os.ReadFile(filepath.Join(root, "docs/remediation/full-audit-remediation/01_FINDING_STATUS.md"))
+	ledger, err := os.ReadFile(filepath.Join(root, "docs/developer/archive/remediation/full-audit-remediation/01_FINDING_STATUS.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	auditRoot := filepath.Join(root, "docs/audit/full-project-audit")
+	auditRoot := filepath.Join(root, "docs/developer/archive/audit/full-project-audit")
 	run := func(contents string, wantFailure bool) {
 		t.Helper()
 		path := filepath.Join(directory, "ledger.md")

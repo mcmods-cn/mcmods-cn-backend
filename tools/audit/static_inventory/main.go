@@ -35,7 +35,7 @@ var excludedExtensions = map[string]bool{
 
 func main() {
 	frontend := flag.String("frontend", `D:\Project\WebStorm\mcmods-cn-frontend`, "frontend repository")
-	output := flag.String("output", "docs/audit/full-project-audit/modules", "output directory")
+	output := flag.String("output", "docs/developer/archive/audit/full-project-audit/modules", "output directory")
 	reviewLog := flag.String("review-log", "tools/audit/static_inventory/reviewed_files.tsv", "manually maintained review log")
 	flag.Parse()
 

@@ -35,7 +35,7 @@ func beginInventory(ctx context.Context, db *pgxpool.Pool) (pgx.Tx, error) {
 }
 
 func main() {
-	output := flag.String("output", "docs/audit/full-project-audit/database/SCHEMA_CATALOG.md", "output path")
+	output := flag.String("output", "docs/developer/archive/audit/full-project-audit/database/SCHEMA_CATALOG.md", "output path")
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

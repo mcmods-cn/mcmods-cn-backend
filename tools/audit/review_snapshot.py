@@ -22,14 +22,14 @@ SOURCE_SUFFIXES = {".go", ".java", ".ts", ".tsx", ".mts", ".mjs", ".js", ".cjs",
 REVIEW_FIELDS = ("responsibility", "focus_symbols", "call_chain", "callers", "callees", "side_effects", "invariants", "findings", "decision", "validation")
 INSPECTION_CATEGORIES = {"dependency-lock", "build-tool-distribution", "image", "archive-or-binary", "vendored", "generated-evidence", "structured-fixture-data"}
 GENERATED_EVIDENCE_PATHS = {
-    "docs/audit/20261002/findings.json",
-    "docs/audit/20261002/FILE_REVIEW.md",
-    "docs/audit/20261002/LEGACY_REVIEW.json",
-    "docs/audit/20261002/file-review.json",
-    "docs/audit/20261002/review-records.json",
-    "docs/audit/full-project-audit/database/SCHEMA_CATALOG.md",
-    "docs/audit/full-project-audit/modules/API_ROUTE_INVENTORY.md",
-    "docs/audit/full-project-audit/modules/FILE_COVERAGE_INVENTORY.md",
+    "docs/developer/archive/audit/20261002/findings.json",
+    "docs/developer/archive/audit/20261002/FILE_REVIEW.md",
+    "docs/developer/archive/audit/20261002/LEGACY_REVIEW.json",
+    "docs/developer/archive/audit/20261002/file-review.json",
+    "docs/developer/archive/audit/20261002/review-records.json",
+    "docs/developer/archive/audit/full-project-audit/database/SCHEMA_CATALOG.md",
+    "docs/developer/archive/audit/full-project-audit/modules/API_ROUTE_INVENTORY.md",
+    "docs/developer/archive/audit/full-project-audit/modules/FILE_COVERAGE_INVENTORY.md",
     "load-results/anti-abuse-comment-aggregated.json",
     "load-results/anti-abuse-comment-load.json",
     "load-results/anti-abuse-comment-optimized.json",
@@ -65,6 +65,9 @@ GENERATED_EVIDENCE_PATHS = {
 
 def file_category(path):
     """Suggest an inspection method; categorization is not review evidence."""
+    # Replay pinned pre-move trees without changing their recorded paths or hashes.
+    if path.startswith(("docs/audit/", "docs/history/", "docs/remediation/")):
+        path = "docs/developer/archive/" + path[len("docs/"):]
     name = PurePosixPath(path)
     suffix = name.suffix.lower()
     if name.name in {"package-lock.json", "go.sum", "gradle.lockfile"}:
@@ -79,7 +82,7 @@ def file_category(path):
         return "vendored", "Upstream dependency, license and vendoring integrity"
     if path in GENERATED_EVIDENCE_PATHS:
         return "generated-evidence", "Trace the generator, input records and digest"
-    if path.startswith(("docs/audit/", "docs/history/", "docs/remediation/")):
+    if path.startswith("docs/developer/archive/"):
         return "historical-candidate", "Determine current authority before reviewing or archiving"
     if suffix == ".md":
         return "documentation", "Read; confirm current setup, safety and cited entry points"
