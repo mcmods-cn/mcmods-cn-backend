@@ -58,6 +58,7 @@ func (worker *OSSMultipartCleanupWorker) Start(ctx context.Context) error {
 		return err
 	}
 	lifecycle.Go(ctx, func() { worker.run(ctx) })
+	lifecycle.Go(ctx, func() { worker.run(ctx, true) })
 	return nil
 }
 
@@ -83,6 +84,7 @@ func (worker *OSSMultipartCleanupWorker) checkBucketLifecycle(ctx context.Contex
 		gate.Publish(OSSFailureState(err), cfg.revision)
 		return err
 	}
+	cfg.environment = s.cfg.Env
 	if prior := gate.Health(); reuse && !prior.Blocked() && !prior.CheckedAt.IsZero() && time.Since(prior.CheckedAt) < 15*time.Second && prior.Revision == cfg.revision {
 		return nil
 	}
@@ -93,8 +95,8 @@ func (worker *OSSMultipartCleanupWorker) checkBucketLifecycle(ctx context.Contex
 			state = "unconfigured"
 		}
 	} else if err = checkOSSLifecycleOnce(check, cfg); err != nil {
-		gate.Publish("lifecycle_policy_error", cfg.revision)
-		return &OSSConfigError{"lifecycle_policy_error", err}
+		gate.Publish(storagePolicyError(err), cfg.revision)
+		return &OSSConfigError{storagePolicyError(err), err}
 	}
 	gate.Publish(state, cfg.revision)
 	return nil
@@ -106,9 +108,21 @@ func verifyOSSLifecycle(ctx context.Context, cfg ossConfigPayload) error {
 	if cfg.AccessKeyID == "" || cfg.AccessKeySecret == "" || cfg.Bucket == "" || cfg.Endpoint == "" || cfg.Region == "" {
 		return errOSSConfigurationUnavailable
 	}
-	checkContext, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := validateStoredOrigin(cfg, cfg.environment); err != nil {
+		return err
+	}
+	if err := checkPrivateDelivery(cfg); err != nil {
+		return err
+	}
+	checkContext, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	client := newOSSClient(cfg, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint))
+	if view := inspectBucketAccess(checkContext, cfg, cfg.environment); view["state"] != "private" {
+		return lifecycleViolation(view["state"].(string))
+	}
+	if err := requireUnversioned(checkContext, client, cfg.Bucket); err != nil {
+		return err
+	}
 	result, err := client.GetBucketLifecycle(checkContext, &aliyunoss.GetBucketLifecycleRequest{Bucket: aliyunoss.Ptr(cfg.Bucket)})
 	if err != nil {
 		return fmt.Errorf("verify OSS multipart lifecycle: %w", err)
@@ -127,7 +141,11 @@ func hasBoundedOSSMultipartLifecycle(rules []aliyunoss.LifecycleRule, objectPref
 func checkMultipartRules(rules []aliyunoss.LifecycleRule, objectPrefix string) error {
 	prefix := ossRoot(objectPrefix) + "/"
 	best := 0
+	covered := false
 	for _, rule := range rules {
+		if rule.Expiration != nil && (rule.Status == nil || !strings.EqualFold(*rule.Status, "Disabled")) && (rule.Prefix == nil || strings.HasPrefix(prefix, *rule.Prefix) || strings.HasPrefix(*rule.Prefix, prefix)) {
+			return lifecycleViolation("expiration")
+		}
 		if rule.AbortMultipartUpload == nil {
 			continue
 		}
@@ -146,68 +164,74 @@ func checkMultipartRules(rules []aliyunoss.LifecycleRule, objectPrefix string) e
 		best = max(best, 4)
 		days := rule.AbortMultipartUpload.Days
 		if days != nil && *days >= 1 && *days <= 7 {
-			return nil
+			covered = true
 		}
+	}
+	if covered {
+		return nil
 	}
 	return [...]lifecycleViolation{"missing", "disabled", "prefix", "filtered", "days"}[best]
 }
 
-func (worker *OSSMultipartCleanupWorker) run(ctx context.Context) {
+func (worker *OSSMultipartCleanupWorker) run(ctx context.Context, reconcile ...bool) {
 	ticker := time.NewTicker(ossMultipartCleanupPollInterval)
 	defer ticker.Stop()
-	lifecycle.Run(ctx, func() { worker.drain(ctx) })
+	lifecycle.Run(ctx, func() { worker.drain(ctx, reconcile...) })
 	for {
 		select {
 		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			lifecycle.Run(ctx, func() { worker.drain(ctx) })
+			lifecycle.Run(ctx, func() { worker.drain(ctx, reconcile...) })
 		}
 	}
 }
 
-func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
+func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context, reconcile ...bool) {
 	if worker.server.cfg.OSSGate.Blocked() || worker.providerWorker && !worker.server.ossWorkReady(ctx) {
 		return
 	}
-	for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
-		more, err := worker.server.retireExpiredUpload(ctx)
-		if err != nil {
-			log.Printf("expire OSS ticket: %v", err)
-			break
-		}
-		if !more {
-			break
-		}
-	}
-	for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
-		more, err := worker.server.recoverOSSByteBindingAttempt(ctx)
-		if err != nil {
-			log.Printf("recover OSS upload byte binding: %v", err)
-			if more {
-				continue
+	if len(reconcile) > 0 {
+		for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
+			more, err := worker.server.retireExpiredUpload(ctx)
+			if err != nil {
+				log.Printf("expire OSS ticket: %v", classifyOSSDeletionFailure(err).class)
+				break
 			}
-			break
-		}
-		if !more {
-			break
-		}
-	}
-	for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
-		more, err := worker.server.reconcileOSSByteBindingCleanup(ctx, i%2 == 0)
-		if err != nil {
-			log.Printf("reconcile OSS upload candidate cleanup: %v", err)
-			if more {
-				continue
+			if !more {
+				break
 			}
-			break
 		}
-		if !more {
-			break
+		for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
+			more, err := worker.server.recoverOSSByteBindingAttempt(ctx)
+			if err != nil {
+				log.Printf("recover OSS upload byte binding: %v", classifyOSSDeletionFailure(err).class)
+				if more {
+					continue
+				}
+				break
+			}
+			if !more {
+				break
+			}
 		}
+		for i := 0; i < ossMultipartCleanupBatchSize && lifecycle.CanClaim(ctx); i++ {
+			more, err := worker.server.reconcileOSSByteBindingCleanup(ctx, i%2 == 0)
+			if err != nil {
+				log.Printf("reconcile OSS upload candidate cleanup: %v", classifyOSSDeletionFailure(err).class)
+				if more {
+					continue
+				}
+				break
+			}
+			if !more {
+				break
+			}
+		}
+		return
 	}
 	if _, err := worker.deadLetterExhausted(ctx); err != nil {
-		log.Printf("dead-letter exhausted OSS multipart sessions: %v", err)
+		log.Printf("dead-letter exhausted OSS multipart sessions: %v", classifyOSSDeletionFailure(err).class)
 		return
 	}
 	for processed := 0; processed < ossMultipartCleanupBatchSize; processed++ {
@@ -219,7 +243,7 @@ func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
 			return
 		}
 		if err != nil {
-			log.Printf("claim OSS multipart cleanup: %v", err)
+			log.Printf("claim OSS multipart cleanup: %v", classifyOSSDeletionFailure(err).class)
 			return
 		}
 		if job.Uncertain {
@@ -241,12 +265,12 @@ func (worker *OSSMultipartCleanupWorker) drain(ctx context.Context) {
 		}
 		if err != nil {
 			if _, persistErr := worker.recordFailure(ctx, job, err); persistErr != nil {
-				log.Printf("persist OSS multipart cleanup failure %d: %v", job.ID, persistErr)
+				log.Printf("persist OSS multipart cleanup failure %d: %v", job.ID, classifyOSSDeletionFailure(persistErr).class)
 			}
 			continue
 		}
 		if err = worker.complete(ctx, job); err != nil {
-			log.Printf("complete OSS multipart cleanup %d: %v", job.ID, err)
+			log.Printf("complete OSS multipart cleanup %d: %v", job.ID, classifyOSSDeletionFailure(err).class)
 		}
 	}
 }
@@ -290,7 +314,7 @@ func (worker *OSSMultipartCleanupWorker) recordFailure(ctx context.Context, job 
 	decision := classifyOSSDeletionFailure(abortErr)
 	if decision.class == "configuration" {
 		var state string
-		err := worker.server.db.QueryRow(ctx, `update oss_multipart_sessions set status='cleanup_pending',attempts=greatest(0,attempts-1),failure_class='configuration',locked_by='',lease_expires_at=null,next_attempt_at=now()+interval '1 minute',updated_at=now() where id=$1 and locked_by=$2 and status='aborting' and lease_expires_at>clock_timestamp() returning status`, job.ID, job.LockToken).Scan(&state)
+		err := worker.server.db.QueryRow(ctx, lockedMultipartLeaseSQL+`update oss_multipart_sessions set status='cleanup_pending',attempts=greatest(0,attempts-1),failure_class='configuration',locked_by='',lease_expires_at=null,next_attempt_at=now()+interval '1 minute',updated_at=now() where id=(select id from locked_session where lease_expires_at>clock_timestamp()) and locked_by=$2 and status='aborting' returning status`, job.ID, job.LockToken).Scan(&state)
 		return state, err
 	}
 	dead := !decision.retryable || job.Attempts >= job.MaxAttempts
@@ -304,10 +328,10 @@ func (worker *OSSMultipartCleanupWorker) recordFailure(ctx context.Context, job 
 	}
 	defer tx.Rollback(ctx)
 	var persisted string
-	err = tx.QueryRow(ctx, `update oss_multipart_sessions set status=$3,next_attempt_at=$4,
+	err = tx.QueryRow(ctx, lockedMultipartLeaseSQL+`update oss_multipart_sessions set status=$3,next_attempt_at=$4,
 		locked_by='',lease_expires_at=null,last_error=$5,failure_class=$6,
 		dead_at=case when $3='dead' then now() else null end,updated_at=now()
-		where id=$1 and status='aborting' and locked_by=$2 and lease_expires_at>clock_timestamp() returning status`,
+		where id=(select id from locked_session where lease_expires_at>clock_timestamp()) and status='aborting' and locked_by=$2 returning status`,
 		job.ID, job.LockToken, state, time.Now().Add(ossDeletionRetryDelay(job.Attempts)),
 		truncateOSSDeletionError(abortErr), decision.class).Scan(&persisted)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -403,8 +427,7 @@ func (w *OSSMultipartCleanupWorker) recoverMergedUpload(ctx context.Context, j o
 	defer stop()
 	head, err := client.HeadObject(check, &aliyunoss.HeadObjectRequest{Bucket: &j.Bucket, Key: &j.ObjectKey})
 	if err != nil {
-		var service *aliyunoss.ServiceError
-		if isOSSRawObjectAbsent(err) || errors.As(err, &service) && service.StatusCode == 404 && service.Code == "BadErrorResponse" {
+		if confirmOSSAbsent(check, client, j.Bucket, j.ObjectKey) == nil {
 			return false, nil
 		}
 		return false, err
@@ -412,7 +435,7 @@ func (w *OSSMultipartCleanupWorker) recoverMergedUpload(ctx context.Context, j o
 	valid := completedOSSMultipartObjectMatches(head, j.Size, j.SHA)
 	if valid {
 		err = withOSSLeaseRenewal(check, ossMultipartCleanupLease/4, func(c context.Context) error {
-			tag, e := w.server.db.Exec(c, `update oss_multipart_sessions set lease_expires_at=clock_timestamp()+interval '2 minutes' where id=$1 and locked_by=$2 and status='aborting' and lease_expires_at>clock_timestamp()`, j.ID, j.LockToken)
+			tag, e := w.server.db.Exec(c, lockedMultipartLeaseSQL+`update oss_multipart_sessions set lease_expires_at=clock_timestamp()+interval '2 minutes' where id=(select id from locked_session where lease_expires_at>clock_timestamp()) and locked_by=$2 and status='aborting'`, j.ID, j.LockToken)
 			if e == nil && tag.RowsAffected() != 1 {
 				return errOSSMultipartSessionLeaseLost
 			}
@@ -437,7 +460,7 @@ func (w *OSSMultipartCleanupWorker) recoverMergedUpload(ctx context.Context, j o
 	if !valid {
 		state, reason = "quarantined", "merged object byte conflict"
 	}
-	tag, err := tx.Exec(ctx, `update oss_multipart_sessions set status='completed',merge_uncertain=false,completed_at=now(),locked_by='',lease_expires_at=null,updated_at=now(),last_error=$3 where id=$1 and locked_by=$2 and status='aborting' and lease_expires_at>clock_timestamp()`, j.ID, j.LockToken, reason)
+	tag, err := tx.Exec(ctx, lockedMultipartLeaseSQL+`update oss_multipart_sessions set status='completed',merge_uncertain=false,completed_at=now(),locked_by='',lease_expires_at=null,updated_at=now(),last_error=$3 where id=(select id from locked_session where lease_expires_at>clock_timestamp()) and locked_by=$2 and status='aborting'`, j.ID, j.LockToken, reason)
 	if err != nil {
 		return false, err
 	}
@@ -463,8 +486,19 @@ var multipartClaimHeads = [...]string{
 }
 
 func multipartClaimSQL(head string) string {
-	return `update oss_multipart_sessions set merge_uncertain=merge_uncertain or status='completing',status='aborting',attempts=attempts+1,
+	return `update oss_multipart_sessions set status='aborting',attempts=attempts+1,
 		locked_by=$2,lease_expires_at=now()+make_interval(secs => $1),updated_at=now()
 		where id=(select id from oss_multipart_sessions where attempts<max_attempts and ` + head + ` for update skip locked limit 1)
  returning id,bucket,endpoint,region,use_cname,object_key,upload_id,attempts,max_attempts,merge_uncertain,size_bytes,sha256`
+}
+
+func requireUnversioned(ctx context.Context, client *aliyunoss.Client, bucket string) error {
+	result, err := client.GetBucketVersioning(ctx, &aliyunoss.GetBucketVersioningRequest{Bucket: &bucket})
+	if err != nil || result == nil {
+		return lifecycleViolation("unknown")
+	}
+	if result.VersionStatus != nil && *result.VersionStatus != "" {
+		return lifecycleViolation("versioned")
+	}
+	return nil
 }

@@ -497,7 +497,7 @@ func (s *Server) presignProjectEditorApplicationAttachment(w http.ResponseWriter
 		writeError(w, http.StatusInternalServerError, "failed to load editor application attachment")
 		return
 	}
-	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: file.ObjectKey})
+	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: file.ObjectKey}, reviewTicketCheck(r, "project.editor.review", reviewAttachmentLookup{Kind: reviewAttachmentForProjectEditorApplication, SubjectPublicID: applicationID}, file))
 }
 
 func queryProjectEditorApplications(ctx context.Context, db rowsQuery, applicationID, targetRouteID, userID int64, status string) ([]projectEditorApplicationResponse, error) {

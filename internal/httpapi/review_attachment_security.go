@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -69,7 +70,7 @@ func lookupReviewAttachment(
 			from creator_claim_attachments attachment
 			join creator_claims claim on claim.id=attachment.claim_id
 			join oss_files file on file.id=attachment.oss_file_id
-			where claim.public_id=$1 and file.public_id=$2 and `+safeReviewAttachmentPredicate,
+			where claim.public_id=$1 and file.public_id=$2 and `+safeReviewAttachmentPredicate+" for share",
 			lookup.SubjectPublicID, filePublicID)
 	case reviewAttachmentForMinecraftServer:
 		row = query.QueryRow(ctx, `select file.id,file.public_id,file.object_key,file.original_name,
@@ -77,7 +78,7 @@ func lookupReviewAttachment(
 			from minecraft_server_proof_files proof
 			join minecraft_servers server on server.id=proof.server_id
 			join oss_files file on file.id=proof.oss_file_id
-			where server.public_id=$1 and file.public_id=$2 and `+safeReviewAttachmentPredicate,
+			where server.public_id=$1 and file.public_id=$2 and `+safeReviewAttachmentPredicate+" for share",
 			lookup.SubjectPublicID, filePublicID)
 	case reviewAttachmentForProjectEditorApplication:
 		row = query.QueryRow(ctx, `select file.id,file.public_id,file.object_key,file.original_name,
@@ -85,7 +86,7 @@ func lookupReviewAttachment(
 			from project_editor_application_attachments attachment
 			join project_editor_applications application on application.id=attachment.application_id
 			join oss_files file on file.id=attachment.oss_file_id
-			where application.public_id=$1 and file.public_id=$2 and `+safeReviewAttachmentPredicate,
+			where application.public_id=$1 and file.public_id=$2 and `+safeReviewAttachmentPredicate+" for share",
 			lookup.SubjectPublicID, filePublicID)
 	default:
 		return reviewAttachmentFile{}, fmt.Errorf("unsupported review attachment lookup kind %d", lookup.Kind)
@@ -94,4 +95,24 @@ func lookupReviewAttachment(
 	var file reviewAttachmentFile
 	err := row.Scan(&file.InternalID, &file.PublicID, &file.ObjectKey, &file.OriginalName, &file.SizeBytes)
 	return file, err
+}
+
+func reviewTicketCheck(r *http.Request, permission string, lookup reviewAttachmentLookup, expected reviewAttachmentFile) ossDownloadTransactionHook {
+	return func(ctx context.Context, tx pgx.Tx) error {
+		actor, err := resolveCurrentWriteActorTx(ctx, tx, currentClaims(r))
+		if err != nil {
+			return err
+		}
+		if !claimsAllow(actor, permission) {
+			return errWritePermissionDenied
+		}
+		current, err := lookupReviewAttachment(ctx, tx, lookup, expected.PublicID)
+		if err != nil {
+			return err
+		}
+		if current != expected {
+			return errOSSCompletedIdentityConflict
+		}
+		return nil
+	}
 }

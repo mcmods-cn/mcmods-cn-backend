@@ -53,10 +53,17 @@ func (s *Server) setPlayerProfileTexture(w http.ResponseWriter, r *http.Request)
 		if update.AssetPublicID == "" {
 			continue
 		}
+		cfg, e := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
+		if e != nil || !cfg.Enabled || s.lockOSSSettingsRevision(r.Context(), tx, cfg) != nil {
+			writeError(w, 503, "texture storage unavailable")
+			return
+		}
 		var assetID, assetOwnerID int64
 		var assetKind, assetModel, status, reviewStatus, visibility string
 		err = tx.QueryRow(r.Context(), `select asset.id,asset.owner_id,asset.kind,asset.model,asset.status,asset.review_status,asset.visibility
-			from skin_assets asset where asset.public_id=$1 for update`, update.AssetPublicID).
+			from skin_assets asset join skin_texture_blobs blob on blob.hash=asset.blob_hash join oss_files file on file.id=blob.oss_file_id
+ join skin_texture_locations loc on loc.blob_hash=blob.hash and loc.file_id=file.id
+ where asset.public_id=$1 and file.bucket=$2 and file.api_endpoint=$3 and file.region=$4 and file.use_cname=$5 and `+trustedTextureSQL+` for update of asset for share of file,blob,loc`, update.AssetPublicID, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName).
 			Scan(&assetID, &assetOwnerID, &assetKind, &assetModel, &status, &reviewStatus, &visibility)
 		if err != nil || status != "active" || reviewStatus != "approved" || assetKind != update.Kind ||
 			(visibility == "private" && assetOwnerID != claims.Subject) {
@@ -437,7 +444,7 @@ const skinAssetSelectColumnsSQL = skinAssetCoreSelectColumnsSQL +
 	`exists(select 1 from skin_wardrobe viewer_wardrobe where viewer_wardrobe.user_id=$1 and viewer_wardrobe.asset_id=asset.id)`
 
 const skinAssetFromSQL = ` from skin_assets asset join users owner on owner.id=asset.owner_id
-	join skin_texture_blobs blob on blob.hash=asset.blob_hash `
+	join skin_texture_blobs blob on blob.hash=asset.blob_hash join oss_files file on file.id=blob.oss_file_id and ` + trustedTextureSQL + ` and file.api_endpoint<>'' and exists(select from skin_texture_locations l where l.file_id=file.id and l.blob_hash=blob.hash) `
 
 const skinAssetSelectSQL = `select ` + skinAssetSelectColumnsSQL + skinAssetFromSQL
 
@@ -537,7 +544,7 @@ func skinTexturePath(hash string) string {
 func skinAssetJSON(record skinAssetRecord, claims security.Claims) map[string]any {
 	isOwner := claims.Subject > 0 && claims.Subject == record.OwnerID
 	canEdit := isOwner || isSkinAdmin(claims)
-	canUse := record.Status == "active" && (isOwner || (record.ReviewStatus == "approved" && record.Visibility != "private"))
+	canUse := record.Status == "active" && record.ReviewStatus == "approved" && (isOwner || record.Visibility != "private")
 	return map[string]any{
 		"publicId":    record.PublicID,
 		"owner":       map[string]any{"id": record.OwnerPublicID, "username": record.OwnerName},
@@ -913,8 +920,10 @@ func loadPlayerTexturesForProfiles(ctx context.Context, queryer skinMetadataQuer
 		from player_profile_textures texture join player_profiles profile on profile.id=texture.profile_id
 		join skin_assets asset on asset.id=texture.asset_id
 		join users owner on owner.id=asset.owner_id
+ join skin_texture_blobs blob on blob.hash=asset.blob_hash join oss_files file on file.id=blob.oss_file_id and `+trustedTextureSQL+`
+ join skin_texture_locations loc on loc.file_id=file.id and loc.blob_hash=blob.hash
 		where profile.public_id=any($1::text[]) and asset.status='active'
-		and (asset.owner_id=$2 or (asset.review_status='approved' and asset.visibility<>'private'))
+		and asset.review_status='approved' and (asset.visibility<>'private' or (asset.owner_id=$2 and profile.user_id=asset.owner_id and profile.visibility='private'))
 		order by profile.public_id,texture.kind`, profileIDs, viewerID)
 	if err != nil {
 		return err

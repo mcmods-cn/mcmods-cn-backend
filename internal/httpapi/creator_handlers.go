@@ -1003,7 +1003,7 @@ func (s *Server) presignCreatorClaimAttachment(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "failed to load claim attachment")
 		return
 	}
-	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: file.ObjectKey})
+	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: file.ObjectKey}, reviewTicketCheck(r, "creator.claim.review", reviewAttachmentLookup{Kind: reviewAttachmentForCreatorClaim, SubjectPublicID: claimID}, file))
 }
 
 // The current binding is already part of this editable creator. Retaining it

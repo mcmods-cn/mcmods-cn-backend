@@ -56,8 +56,18 @@ func (s *Server) finishCatalogImport(ctx context.Context, jobID, runToken, packa
 	err := s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
 		// Creation and consumption take this same lock before touching the package and job.
 		var locked int64
+		cfg, e := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)
+		if e != nil {
+			return e
+		}
+		if e = s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
+			return e
+		}
 		if err := tx.QueryRow(ctx, `select id from oss_files where id=$1 and status='active' for update`, sourceFileID).Scan(&locked); err != nil {
 			return err
+		}
+		if e = checkCatalogLocation(ctx, tx, cfg, sourceFileID, createdBy, ""); e != nil {
+			return e
 		}
 		canActivate, policyErr := catalogImportEligibilityTx(ctx, tx, jobID, runToken)
 		if policyErr != nil {
@@ -131,4 +141,9 @@ func allocateImportRevisions(ctx context.Context, tx pgx.Tx, modID, version int6
 		revisions[ns] = id
 	}
 	return nil
+}
+
+func checkCatalogLocation(ctx context.Context, q ossConfigQueryRower, cfg ossConfigPayload, id, owner int64, key string) error {
+	var ok bool
+	return q.QueryRow(ctx, `select true from oss_files file where id=$1 and uploader_id=$2 and ($3='' or object_key=$3) and bucket=$4 and api_endpoint=$5 and region=$6 and use_cname=$7 and status='active' and scan_status in ('pending','clean','trusted_generated') and source in ('mcmods_exporter','iconrenderer','letmeseesee','irr') and `+ossCommittedSourceHashProofSQL, id, owner, key, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName).Scan(&ok)
 }

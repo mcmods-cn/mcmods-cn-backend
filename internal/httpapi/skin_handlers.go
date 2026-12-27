@@ -197,13 +197,15 @@ func (s *Server) skinService(w http.ResponseWriter, r *http.Request) {
 	accountUUID := ""
 	profileCount := int64(0)
 	assetCount := int64(0)
+	var recent int64
 	var wardrobeCount int
 	if claims.Subject > 0 {
 		err = s.db.QueryRow(r.Context(), `select coalesce(a.enabled,false),coalesce(a.account_uuid::text,''),
  (select count(*) from player_profiles where user_id=$1 and status='active'),
  (select count(*) from skin_assets where owner_id=$1 and status='active'),
- (select count(*) from skin_wardrobe where user_id=$1)
- from (values(1)) u(n) left join yggdrasil_accounts a on a.user_id=$1`, claims.Subject).Scan(&launcherEnabled, &accountUUID, &profileCount, &assetCount, &wardrobeCount)
+ (select count(*) from skin_wardrobe where user_id=$1),
+ (select count(*) from skin_assets where owner_id=$1 and created_at>=now()-interval '24 hours')
+ from (values(1)) u(n) left join yggdrasil_accounts a on a.user_id=$1`, claims.Subject).Scan(&launcherEnabled, &accountUUID, &profileCount, &assetCount, &wardrobeCount, &recent)
 		if err != nil {
 			writeError(w, 503, "skin usage unavailable")
 			return
@@ -216,21 +218,24 @@ func (s *Server) skinService(w http.ResponseWriter, r *http.Request) {
 		launcherEnabled = launcherEnabled && launcherRulesAllow(claims.PermissionRules)
 	}
 	assetLimit := skinAssetLimit(claims.PermissionRules)
+	storage, storageErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	available := serviceEnabled && claims.Subject > 0 && claimsAllow(claims, "skin.library.upload") && !claimsExplicitlyAllow(claims, "account.banned") &&
+		storageErr == nil && storage.Enabled && assetCount < int64(assetLimit) && recent < maximumSkinAssetCreatesPerDay
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled":              serviceEnabled,
 		"name":                 serverName,
 		"yggdrasilApiRoot":     apiRoot,
 		"textureBaseUrl":       textureBaseURL,
-		"textureUploadEnabled": true,
-		"registrationEnabled":  true,
-		"textureKinds":         []string{"skin", "cape"},
-		"skinModels":           []string{"default", "slim"},
-		"maxUploadBytes":       maxMinecraftTextureUploadBytes,
-		"maxPixels":            maxMinecraftTexturePixels,
-		"profileNamePattern":   minecraftProfileNamePattern.String(),
-		"profileLimit":         playerProfileLimit(claims.PermissionRules),
-		"profileCount":         profileCount,
-		"wardrobeCount":        wardrobeCount, "wardrobeLimit": maximumSkinWardrobeItems,
+		"textureUploadEnabled": available, "textureUploadSupported": true,
+		"registrationEnabled": true,
+		"textureKinds":        []string{"skin", "cape"},
+		"skinModels":          []string{"default", "slim"},
+		"maxUploadBytes":      maxMinecraftTextureUploadBytes,
+		"maxPixels":           maxMinecraftTexturePixels,
+		"profileNamePattern":  minecraftProfileNamePattern.String(),
+		"profileLimit":        playerProfileLimit(claims.PermissionRules),
+		"profileCount":        profileCount,
+		"wardrobeCount":       wardrobeCount, "wardrobeLimit": maximumSkinWardrobeItems,
 		"assetLimit": assetLimit,
 		"assetCount": assetCount,
 		"launcher":   map[string]any{"enabled": launcherEnabled, "accountUuid": accountUUID},

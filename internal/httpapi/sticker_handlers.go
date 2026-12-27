@@ -978,7 +978,7 @@ func (s *Server) persistSanitizedStickerImage(ctx context.Context, image sticker
 	if err != nil {
 		return err
 	}
-	key := buildOSSObjectKeyForFile(cfg.Prefix, path.Join("stickers", "derived", packCode, code), code+extension)
+	key := buildOSSObjectKeyForFile(ossRoleRoot(cfg, ossPrivate), path.Join("stickers", "derived", packCode, code), code+extension)
 	_, err = s.storeGeneratedObject(ctx, client, cfg, key, code+extension, image.ContentType, image.SanitizedData, uploaderID, "sticker_derived", bind)
 	return err
 }
@@ -1004,6 +1004,11 @@ func sanitizeStickerImage(data []byte, declaredContentType string, limits config
 		if width <= 0 || height <= 0 || width > limits.MaxEdge || height > limits.MaxEdge || int64(width)*int64(height) > limits.MaxPixels {
 			return nil, 0, 0, errors.New("sticker dimensions exceed the safety limit")
 		}
+		release, e := reserveRaster(context.Background(), header.Width, header.Height, 0)
+		if e != nil {
+			return nil, 0, 0, e
+		}
+		defer release()
 		decoded, err := png.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, 0, 0, errors.New("PNG image is invalid or truncated")

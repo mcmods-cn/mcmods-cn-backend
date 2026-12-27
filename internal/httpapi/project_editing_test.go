@@ -207,17 +207,17 @@ func TestW10MirrorVersionVerification(t *testing.T) {
 	verify()
 	record.pending = false
 	verify()
-	if gets.Load() != 1 || heads.Load() != 1 || record.version != "1" {
-		t.Fatal("immutable version was fetched twice", record.version, gets.Load(), heads.Load())
+	if gets.Load() != 2 || heads.Load() != 0 || record.version != "1" {
+		t.Fatal("reuse did not independently verify stored bytes", record.version, gets.Load(), heads.Load())
 	}
 	version.Store(2)
 	verify()
-	if gets.Load() != 2 || record.version != "2" {
+	if gets.Load() != 3 || record.version != "2" {
 		t.Fatal("version change skipped digest verification")
 	}
 	record.version = "null"
 	verify()
-	if gets.Load() != 3 {
+	if gets.Load() != 4 {
 		t.Fatal("unversioned object was trusted")
 	}
 }

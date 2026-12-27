@@ -59,7 +59,7 @@ func (s *Server) initiateOSSMultipartUpload(
 	if partCount <= 0 || partCount > ossMultipartMaxParts {
 		return ticket, errors.New("invalid OSS multipart upload size")
 	}
-	result, err := client.InitiateMultipartUpload(ctx, &aliyunoss.InitiateMultipartUploadRequest{
+	result, err := client.InitiateMultipartUpload(ctx, &aliyunoss.InitiateMultipartUploadRequest{CacheControl: aliyunoss.Ptr("private, no-store"),
 		Bucket:          aliyunoss.Ptr(cfg.Bucket),
 		Key:             aliyunoss.Ptr(objectKey),
 		ContentType:     aliyunoss.Ptr(contentType),
@@ -129,7 +129,7 @@ func presignExistingOSSMultipartUpload(
 	return ossMultipartUploadTicket{UploadID: uploadID, PartSize: ossMultipartPartSize, Parts: parts, ExpiresAt: earliest, LatestExpiry: latestExpiry}, nil
 }
 
-func completeOSSMultipartUpload(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey, uploadID string, size int64) error {
+func completeOSSMultipartUpload(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey, uploadID string, size int64, beforeMerge ...func() error) error {
 	if !validOSSMultipartUploadID(uploadID) {
 		return errors.New("invalid OSS multipart upload ID")
 	}
@@ -144,6 +144,11 @@ func completeOSSMultipartUpload(ctx context.Context, client *aliyunoss.Client, c
 	parts, err := checkedOSSParts(listed, size)
 	if err != nil {
 		return err
+	}
+	for _, mark := range beforeMerge {
+		if err = mark(); err != nil {
+			return err
+		}
 	}
 	_, err = client.CompleteMultipartUpload(ctx, &aliyunoss.CompleteMultipartUploadRequest{
 		Bucket:                  aliyunoss.Ptr(cfg.Bucket),

@@ -309,5 +309,5 @@ func (s *Server) presignMinecraftServerProof(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "读取证明附件失败")
 		return
 	}
-	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: file.ObjectKey})
+	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: file.ObjectKey}, reviewTicketCheck(r, "server.review", reviewAttachmentLookup{Kind: reviewAttachmentForMinecraftServer, SubjectPublicID: serverID}, file))
 }

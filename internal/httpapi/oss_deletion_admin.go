@@ -92,7 +92,7 @@ func (s *Server) adminReplayOSSDeletion(w http.ResponseWriter, r *http.Request) 
 	}
 	ctx := r.Context()
 	fail := func(err error) {
-		slog.Error("replay OSS deletion job", "job", publicID, "error", err)
+		slog.Error("replay OSS deletion job", "job", publicID, "class", classifyOSSDeletionFailure(err).class)
 		writeError(w, http.StatusInternalServerError, "failed to replay OSS deletion job")
 	}
 	tx, err := s.db.Begin(ctx)

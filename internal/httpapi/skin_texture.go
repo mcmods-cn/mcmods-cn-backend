@@ -63,6 +63,7 @@ type minecraftTextureBlob struct {
 // A PUT can succeed at the provider even when its receipt is lost. Both web
 // and launcher uploads retain the unique key until the business transaction commits.
 type pendingTextureUpload struct {
+	MissingID int64
 	ExpiryID  int64
 	Verified  bool
 	Hash      string
@@ -118,6 +119,11 @@ func sanitizeMinecraftTexture(reader io.Reader, kind string, maxBytes int64) (sa
 		return result, fmt.Errorf("sanitized texture dimensions exceed the image limit")
 	}
 
+	release, e := reserveMedia(context.Background(), 32<<20)
+	if e != nil {
+		return result, e
+	}
+	defer release()
 	decoded, err := png.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return result, fmt.Errorf("decode texture PNG: %w", err)
@@ -235,7 +241,7 @@ const textureLocationSQL = ` from skin_texture_blobs blob
  join skin_texture_locations loc on loc.blob_hash=blob.hash
  join oss_files file on file.id=loc.file_id
  where blob.hash=$1 and ` + trustedTextureSQL + `
- and file.bucket=$2 and coalesce(nullif(file.api_endpoint,''),file.endpoint)=$3 and file.region=$4`
+ and file.bucket=$2 and file.api_endpoint=$3 and file.region=$4 and file.use_cname=$5`
 
 var textureUploads = make(chan struct{}, 4)
 
@@ -243,8 +249,23 @@ var textureUploads = make(chan struct{}, 4)
 // blob lock or pool connection is held during PutObject.
 func stageMinecraftTexture(ctx context.Context, db databaseQuery, client *aliyunoss.Client, cfg ossConfigPayload, texture sanitizedMinecraftTexture) (*pendingTextureUpload, error) {
 	computedHash, kind := texture.Hash, texture.Kind
-	var active bool
-	if err := db.QueryRow(ctx, `select exists(select 1`+textureLocationSQL+`)`, computedHash, cfg.Bucket, cfg.Endpoint, cfg.Region).Scan(&active); err != nil || active {
+	var missing int64
+	var oldKey string
+	err := db.QueryRow(ctx, `select file.id,file.object_key`+textureLocationSQL+` order by file.id desc limit 1`, computedHash, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&missing, &oldKey)
+	if err == nil {
+		if client == nil {
+			return nil, errOSSConfigurationUnavailable
+		}
+		check, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		err = verifyOSSUploadedSourceBytes(check, client, cfg, oldKey, texture.SizeBytes, computedHash)
+		if err == nil {
+			return nil, nil
+		}
+		if !isOSSRawObjectAbsent(err) {
+			return nil, err
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 	select {
@@ -263,13 +284,13 @@ func stageMinecraftTexture(ctx context.Context, db databaseQuery, client *aliyun
 	if err != nil {
 		return nil, err
 	}
-	objectKey := path.Join(ossObjectPrefix(cfg.Prefix, textureCategory), computedHash+"-"+strings.ReplaceAll(lifecycleID, "-", "")+".png")
-	expiry, err := scheduleOSSUploadExpiry(ctx, db, cfg, objectKey, "texture-candidate", nil)
+	objectKey := path.Join(ossObjectPrefix(ossRoleRoot(cfg, "private/shared"), textureCategory), computedHash+"-"+strings.ReplaceAll(lifecycleID, "-", "")+".png")
+	expiry, err := scheduleOSSUploadExpiry(ctx, db, cfg, objectKey, "texture-candidate", nil, int64(len(texture.Data)))
 	if err != nil {
 		return nil, err
 	}
-	pendingUpload := &pendingTextureUpload{ExpiryID: expiry, Hash: computedHash, Config: cfg, ObjectKey: objectKey}
-	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{
+	pendingUpload := &pendingTextureUpload{MissingID: missing, ExpiryID: expiry, Hash: computedHash, Config: cfg, ObjectKey: objectKey}
+	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{ForbidOverwrite: aliyunoss.Ptr("true"), CacheControl: aliyunoss.Ptr("private, no-store"),
 		Bucket:        aliyunoss.Ptr(cfg.Bucket),
 		Key:           aliyunoss.Ptr(objectKey),
 		ContentType:   aliyunoss.Ptr("image/png"),
@@ -321,7 +342,19 @@ func persistSanitizedMinecraftTextureTx(ctx context.Context, tx pgx.Tx, pendingU
 	if hasExisting && fileStatus == "active" {
 		var key string
 		var id int64
-		err = tx.QueryRow(ctx, `select file.id,file.object_key`+textureLocationSQL+` order by file.id desc limit 1 for share of file`, computedHash, cfg.Bucket, cfg.Endpoint, cfg.Region).Scan(&id, &key)
+		err = tx.QueryRow(ctx, `select file.id,file.object_key`+textureLocationSQL+` order by file.id desc limit 1 for share of file`, computedHash, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&id, &key)
+		if err == nil && pendingUpload != nil && pendingUpload.MissingID == id && pendingUpload.Verified {
+			if _, err = tx.Exec(ctx, `delete from skin_texture_locations where file_id=$1 and blob_hash=$2`, id, computedHash); err != nil {
+				return result, nil, err
+			}
+			if _, err = tx.Exec(ctx, `update oss_files set status='deleted',updated_at=now() where id=$1`, id); err != nil {
+				return result, nil, err
+			}
+			if err = enqueueOSSObjectDeletionTx(ctx, tx, ossDeletionTarget{FileID: &id, Bucket: cfg.Bucket, Endpoint: cfg.Endpoint, Region: cfg.Region, UseCName: cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), ObjectKey: key, Reason: "missing-texture-replaced"}); err != nil {
+				return result, nil, err
+			}
+			err = pgx.ErrNoRows
+		}
 		if err == nil {
 			existing.OSSFileID = id
 			existing.ObjectKey = key

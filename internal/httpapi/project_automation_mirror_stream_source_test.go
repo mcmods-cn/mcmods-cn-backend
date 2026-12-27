@@ -23,7 +23,7 @@ func TestProjectAutomationMirrorStreamsThroughBoundedGlobalSlots(t *testing.T) {
 	}
 	for _, required := range []string{
 		"spoolProviderFile", "os.CreateTemp", "io.CopyBuffer", "projectAutomationMirrorBufferBytes",
-		"acquireProjectAutomationMirrorSlot", "pg_try_advisory_lock", "projectAutomationMirrorGlobalConcurrency",
+		"acquireProjectAutomationMirrorSlot", "oss_mirror_slots", "put_token", "for update skip locked", "projectAutomationMirrorGlobalConcurrency",
 		"errors.Is(err, pgx.ErrNoRows)",
 	} {
 		if !strings.Contains(source, required) {

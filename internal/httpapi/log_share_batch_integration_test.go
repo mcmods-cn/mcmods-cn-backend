@@ -57,4 +57,12 @@ func TestFileLogShareBatchReturnsEveryItemAndReusesCompletedSourcesIntegration(t
 	if err := f.db.QueryRow(f.ctx, `select count(*) from log_shares where comment_scope_id is null`).Scan(&shares); err != nil || shares != 2 {
 		t.Fatalf("standalone file shares=%d err=%v", shares, err)
 	}
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "oss.write")
+	public := "/api/v1/log-shares/s/" + initial[0].PublicCode
+	f.require(t, "", http.MethodGet, public, nil, 200)
+	f.require(t, f.editor, http.MethodPatch, "/api/v1/admin/oss/files/"+first+"/scan", map[string]string{"status": "rejected"}, 200)
+	for _, path := range []string{public, public + "/entries/0/content", public + "/download"} {
+		f.require(t, "", http.MethodGet, path, nil, 404)
+	}
+	f.require(t, "", http.MethodGet, "/api/v1/log-shares/s/"+initial[1].PublicCode, nil, 200)
 }

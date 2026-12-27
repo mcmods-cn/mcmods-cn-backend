@@ -69,6 +69,7 @@ func main() {
 	apply := flag.Bool("apply", false, "apply the reviewed plan; default is dry-run")
 	databaseName := flag.String("database", "", "exact database confirmation required for apply")
 	backupReference := flag.String("backup-reference", "", "existing operator-owned backup reference required for apply")
+	strict := flag.Bool("strict", false, "exit 2 for any inspection hold")
 	flag.Parse()
 	if flag.NArg() != 0 || *planPath == "" || *reportPath == "" || (*apply && (*databaseName == "" || *backupReference == "")) {
 		fmt.Fprintln(os.Stderr, "provide private --plan and new --report; apply also requires exact --database and --backup-reference")
@@ -108,10 +109,19 @@ func main() {
 	}
 	// The private report holds observed hashes. Console output contains only
 	// status counts; no object keys, preimages, credentials or signed URLs.
-	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": report.DryRun, "readBytes": report.ReadBytes, "counts": report.Counts, "privateReportWritten": true}); err != nil {
+	ready, held := 0, 0
+	for status, count := range report.Counts {
+		switch status {
+		case "READY_TYPED_ENDPOINT_RESTORE", "READY_PINNED_PROMOTION", "READY_RAW_RETENTION_CLEANUP", "ALREADY_VERIFIED", "ALREADY_ABSENT", "ALREADY_COMPLETED":
+			ready += count
+		default:
+			held += count
+		}
+	}
+	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"readyCount": ready, "dryRun": report.DryRun, "readBytes": report.ReadBytes, "counts": report.Counts, "privateReportWritten": true}); err != nil {
 		os.Exit(1)
 	}
-	if reportHasHolds(report, *apply) {
+	if reportHasHolds(report, *apply) || (*strict && !*apply && held > 0) {
 		fmt.Fprintln(os.Stderr, "one or more entries remain held; inspect the private report")
 		os.Exit(2)
 	}

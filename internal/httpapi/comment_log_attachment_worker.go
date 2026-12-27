@@ -107,6 +107,13 @@ func (worker *CommentLogAttachmentWorker) processClaimedJob(ctx context.Context,
 	}
 	var prepared preparedFileLogShare
 	if workErr == nil {
+		var release func()
+		release, workErr = reserveMedia(ctx, 384<<20)
+		if workErr == nil {
+			defer release()
+		}
+	}
+	if workErr == nil {
 		prepared, workErr = prepareFileLogShare(ctx, worker.db, worker.readSource, job.requestedBy, publicFileID, &job.commentID)
 	}
 	if workErr == nil {

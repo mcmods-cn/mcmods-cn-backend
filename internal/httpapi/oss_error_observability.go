@@ -80,7 +80,7 @@ func (s *Server) observeOSSWriteFailure(kind, objectKey string, err error) {
 	case "deletion_enqueue":
 		s.ossWrites.deletionEnqueue.Add(1)
 	}
-	slog.Error("persist OSS operational fact", "module", "oss", "kind", kind, "object_key", objectKey, "error", err)
+	slog.Error("persist OSS operational fact", "module", "oss", "kind", kind, "object_ref", sha256Hex([]byte(ossLogSalt + objectKey))[:16], "class", classifyOSSDeletionFailure(err).class)
 }
 
 func (s *Server) recordOSSScanLog(ctx context.Context, fileID int64, objectKey, result, message string) {
@@ -108,3 +108,5 @@ func persistOSSDownloadStat(ctx context.Context, writer ossDownloadStatWriter, o
 		set downloads = oss_download_stats.downloads + 1, last_download_at = now()`, objectKey)
 	return err
 }
+
+var ossLogSalt = newExportID()

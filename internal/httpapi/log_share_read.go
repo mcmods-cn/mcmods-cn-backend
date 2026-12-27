@@ -138,7 +138,7 @@ func (s *Server) loadLogShareRecord(ctx context.Context, code string, viewer sec
 	var record logShareRecord
 	var counts []byte
 	err := s.db.QueryRow(ctx, `select id,owner_user_id,source_file_id,comment_scope_id,public_code,source_type,left(title,200),left(original_name,512),status,
-		greatest(redaction_version,redaction_applied_version),redaction_counts,created_at,expires_at from log_shares where public_code=$1 and deleted_at is null`, code).
+		greatest(redaction_version,redaction_applied_version),redaction_counts,created_at,expires_at from log_shares where public_code=$1 and deleted_at is null and (source_file_id is null or exists(select from oss_files f where f.id=source_file_id and f.status='active' and f.scan_status<>'rejected'))`, code).
 		Scan(&record.ID, &record.OwnerID, &record.SourceFileID, &record.CommentScopeID, &record.PublicCode, &record.SourceType, &record.Title, &record.OriginalName,
 			&record.Status, &record.RedactionVersion, &counts, &record.CreatedAt, &record.ExpiresAt)
 	if err != nil {
@@ -275,7 +275,7 @@ func (s *Server) publicLogShareEntryContent(w http.ResponseWriter, r *http.Reque
  from log_shares share join log_share_entries entry on entry.log_share_id=share.id
  join log_share_chunks part on (part.log_share_id,part.entry_index,part.part)=(entry.log_share_id,entry.entry_index,$3)
  left join log_share_chunks following on (following.log_share_id,following.entry_index,following.part)=(part.log_share_id,part.entry_index,part.part+1)
-		where share.public_code=$1 and share.status='ready' and share.deleted_at is null and share.expires_at>now()
+		where (share.source_file_id is null or exists(select from oss_files f where f.id=share.source_file_id and f.status='active' and f.scan_status<>'rejected')) and share.public_code=$1 and share.status='ready' and share.deleted_at is null and share.expires_at>now()
 		 and greatest(share.redaction_version,share.redaction_applied_version)>=$4 and entry.entry_index=$2 and entry.status='ready' and entry.sanitized_text is not null`,
 		code, entryIndex, offset/maxLogShareChunkRunes, logRedactionVersion).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {

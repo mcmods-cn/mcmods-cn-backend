@@ -45,7 +45,14 @@ func (run *ossMaintenanceRun) observe(ctx context.Context, client *aliyunoss.Cli
 	var out ossMaintenanceObject
 	head, err := client.HeadObject(ctx, &aliyunoss.HeadObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(key)})
 	if err != nil {
-		return out, err
+		res, probe := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: &cfg.Bucket, Key: &key})
+		if res != nil && res.Body != nil {
+			res.Body.Close()
+		}
+		if isOSSRawObjectAbsent(probe) {
+			return out, probe
+		}
+		return out, errors.New("object identity or absence not verified")
 	}
 	if head.ContentLength < 1 || head.ContentLength > maxOSSUploadBytes || head.ContentLength+1 > run.plan.MaxReadBytes-run.read {
 		return out, errOSSMaintenanceBudget

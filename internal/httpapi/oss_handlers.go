@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -51,6 +50,8 @@ var defaultOSSAllowedExtensions = []string{
 }
 
 type ossConfigPayload struct {
+	DeliveryAliases          []string `json:"deliveryAliases,omitempty"`
+	environment              string
 	EditRevision             string `json:"revision,omitempty"`
 	revision                 [32]byte
 	failure                  error
@@ -158,7 +159,7 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "举报附件类型不支持或超过 25MB")
 		return
 	}
-	if (isModExport && ext != ".zip") || (isModCatalog && ext != ".json") || (isProjectDownload && !projectFileExtensionAllowed(projectDownloadType, ext)) || (!isReportEvidence && !isModExport && !isModCatalog && !isProjectDownload && !allowedUploadExtension(ext, cfg.AllowedExtensions)) {
+	if (isModCatalog && req.SizeBytes > embeddedIconImportMaxBytes) || (isModExport && ext != ".zip") || (isModCatalog && ext != ".json") || (isProjectDownload && !projectFileExtensionAllowed(projectDownloadType, ext)) || (!isReportEvidence && !isModExport && !isModCatalog && !isProjectDownload && !allowedUploadExtension(ext, cfg.AllowedExtensions)) {
 		writeError(w, http.StatusBadRequest, "当前文件类型不允许上传")
 		return
 	}
@@ -207,6 +208,10 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 		source = "report_evidence"
 	}
 	objectPrefix := ossRoot(cfg.Prefix)
+	if scope == "" && !validOSSRoot(req.Prefix) {
+		writeError(w, 400, "invalid OSS prefix")
+		return
+	}
 	if requestedPrefix := normalizeObjectPrefix(req.Prefix); requestedPrefix != "" {
 		objectPrefix = requestedPrefix
 	}
@@ -214,7 +219,7 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 	if scope == "user" {
 		category, err = s.resolveUserOSSUploadCategory(r, category, source)
 		if err != nil {
-			writeError(w, http.StatusForbidden, err.Error())
+			writeUploadCategoryError(w, err)
 			return
 		}
 		objectPrefix = ossRoot(cfg.Prefix)
@@ -260,20 +265,32 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
+	if (scope == "user" && articleRaster(source, contentType) || shouldPersistMarkdownImageAsWebP(req.OriginalName, contentType, source, category)) && req.SizeBytes > maximumSynchronousRasterBytes {
+		writeAPIError(w, 413, "OSS_RASTER_LIMIT", "image exceeds processing limit", 0, nil)
+		return
+	}
 	if blueprintUpload {
-		blueprint, reuseErr := s.reusableBlueprintByHash(r.Context(), req.SHA256, req.SizeBytes, currentClaims(r).Subject, cfg)
+		var blueprint map[string]any
+		reuseErr := pgx.BeginFunc(r.Context(), s.db, func(tx pgx.Tx) error {
+			ctx := r.Context()
+			if e := s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
+				return e
+			}
+			actor, e := resolveCurrentWriteActorTx(ctx, tx, currentClaims(r))
+			if e != nil {
+				return e
+			}
+			blueprint, e = reusableBlueprintLocked(ctx, tx, req.SHA256, req.SizeBytes, actor.Subject, cfg)
+			if e != nil || blueprint == nil {
+				return e
+			}
+			return enqueueRequestActivityTx(r, tx)
+		})
 		if reuseErr != nil {
-			writeError(w, http.StatusInternalServerError, "读取可复用蓝图失败")
+			writeError(w, 503, "cannot recheck blueprint")
 			return
 		}
 		if blueprint != nil {
-			if _, activityErr := s.commitOSSReuseTicket(r, cfg, 0, 0, "", "", "", false); activityErr != nil {
-				if writeOSSLocationChange(w, activityErr) {
-					return
-				}
-				writeError(w, http.StatusInternalServerError, "failed to persist reused OSS upload ticket")
-				return
-			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"uploadRequired": false,
 				"blueprint":      blueprint,
@@ -289,7 +306,7 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 		// project happens to upload the same JAR.
 		exists = false
 	} else {
-		lookup := ossFileHashLookup{Location: &cfg,
+		lookup := ossFileHashLookup{Location: &cfg, OriginalName: req.OriginalName, DeclaredType: contentType, Scope: scope,
 			Category:       category,
 			Source:         source,
 			ScanStatuses:   []string{"pending", "clean", "trusted_generated"},
@@ -299,7 +316,7 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 			// its old immutable source for audit, but do not deduplicate back to it.
 			ExcludePolicyCancelledSources: isModExport || isModCatalog,
 		}
-		if scope == "user" || isModExport || isModCatalog || isReportEvidence {
+		{
 			uploaderID := currentClaims(r).Subject
 			lookup.UploaderID = &uploaderID
 		}
@@ -351,8 +368,17 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 			delete(response, "accessUrl")
 			delete(response, "storageUrl")
 		}
-		blueprint, commitErr := s.commitOSSReuseTicket(r, cfg, existingInternalID, coverBlueprintID, fmt.Sprint(existing["id"]), objectKey, fmt.Sprint(existing["scanStatus"]), blueprintUpload)
+		blueprint, commitErr := s.commitOSSReuseTicket(r, cfg, existingInternalID, coverBlueprintID, fmt.Sprint(existing["id"]), objectKey, fmt.Sprint(existing["scanStatus"]), blueprintUpload, scope, category, source, contentType, req)
 		if commitErr != nil {
+			if errors.Is(commitErr, errWritePermissionDenied) || errors.Is(commitErr, errWriteAccountBanned) {
+				writeCurrentWriteActorFailure(w, commitErr)
+				return
+			}
+			var quota *ossUserQuotaError
+			if errors.As(commitErr, &quota) {
+				writeOSSUserQuotaError(w, commitErr)
+				return
+			}
 			if writeOSSLocationChange(w, commitErr) {
 				return
 			}
@@ -376,7 +402,10 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 			response["blueprintId"] = blueprint["id"]
 		}
 		if coverPublicID != "" {
-			response["blueprintId"] = coverPublicID
+			if err = s.attachCompletedOSSUploadAssociations(r.Context(), response, existingInternalID, currentClaims(r).Subject, source); err != nil {
+				writeError(w, 503, "cannot verify cover")
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, response)
 		return
@@ -465,6 +494,10 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 			return
 		}
 	}
+	if strings.HasPrefix(scope, ossModCatalogScopePrefix) && req.SizeBytes > embeddedIconImportMaxBytes {
+		writeError(w, 413, "catalog input exceeds limit")
+		return
+	}
 	if err = verifyUploadIntent(r.Context(), s.db, cfg, req, currentClaims(r).Subject, false); err != nil {
 		writeOSSByteBindingMutationError(w, err, "cannot verify OSS upload ticket")
 		return
@@ -500,9 +533,24 @@ func (s *Server) completeOSSDirectUploadWithScope(w http.ResponseWriter, r *http
 			return
 		}
 	}
+	if inspectUploadImage(req) || isReportEvidence {
+		release, e := reserveMedia(r.Context(), 80<<20)
+		if e != nil {
+			writeAPIError(w, 429, "OSS_MEDIA_BUSY", "media processing busy", 2, nil)
+			return
+		}
+		defer release()
+	}
 	issued := req
 	byteBinding, bindingErr := s.sealOSSUploadedSource(r.Context(), client, cfg, req, currentClaims(r).Subject, head)
 	if bindingErr != nil {
+		if writePhysicalCapacityError(w, bindingErr) {
+			return
+		}
+		if errors.Is(bindingErr, errOSSPreparationBusy) {
+			writeAPIError(w, 409, "OSS_PREPARING", "upload confirmation in progress", 2, nil)
+			return
+		}
 		if errors.Is(bindingErr, errOSSReadFailed) {
 			writeOSSVerificationError(w, bindingErr)
 		} else if errors.Is(bindingErr, errOSSByteMismatch) {
@@ -568,6 +616,17 @@ func (s *Server) prepareStoredUpload(w http.ResponseWriter, r *http.Request, cli
 			return preparedOSSUpload{}, false
 		}
 	}
+	article := req.scope == "user" && articleRaster(req.Source, req.ContentType)
+	if inspectUploadImage(req) && normalizeRasterContentType(req.ContentType) != normalizeRasterContentType(contentType) {
+		writeAPIError(w, 422, "OSS_RASTER_INVALID", "stored image type changed", 0, nil)
+		return preparedOSSUpload{}, false
+	}
+	if shouldPersistMarkdownImageAsWebP(req.OriginalName, contentType, req.Source, req.Category) {
+		if _, e := validateRasterImageBytes(byteBinding.raster, contentType); e != nil {
+			writeAPIError(w, 422, "OSS_RASTER_INVALID", "invalid source image", 0, nil)
+			return preparedOSSUpload{}, false
+		}
+	}
 	converted := false
 	imageProcessLog := ""
 	if isModResourceRenderUploadSource(req.Source) {
@@ -613,7 +672,7 @@ func (s *Server) prepareStoredUpload(w http.ResponseWriter, r *http.Request, cli
 	}
 	scanStatus := "pending"
 	storedSHA256 := req.SHA256
-	if requiresSynchronousCatalogImageValidation(req.Source) {
+	if requiresSynchronousCatalogImageValidation(req.Source) || article {
 		data := byteBinding.raster
 		if converted {
 			data, err = readOSSUploadedRaster(r.Context(), client, cfg, req.ObjectKey, size, "")
@@ -654,13 +713,15 @@ func (s *Server) prepareStoredUpload(w http.ResponseWriter, r *http.Request, cli
 			static := false
 			byteBinding.pngAnimated = &static
 		}
-		scanStatus = "clean"
+		if !article {
+			scanStatus = "clean"
+		}
 	}
 	if err = s.planOSSByteBindingStoredKey(byteBinding, req.ObjectKey); err != nil {
 		writeOSSByteBindingMutationError(w, err, "暂时无法确认上传，请重试")
 		return preparedOSSUpload{}, false
 	}
-	if converted && scanStatus != "clean" {
+	if converted && scanStatus != "clean" && !article {
 		storedSHA256, err = hashOSSObjectBytes(r.Context(), client, cfg, req.ObjectKey, size, &byteBinding.pngAnimated)
 		if err != nil {
 			writeOSSVerificationError(w, err)
@@ -715,6 +776,11 @@ func (s *Server) adoptPreparedUpload(w http.ResponseWriter, r *http.Request, cfg
 		writeOSSByteBindingMutationError(w, err, "cannot recheck OSS upload ticket")
 		return
 	}
+	var draftOK bool
+	if err = registrationTx.QueryRow(r.Context(), `select draft_public_id='' or exists(select from blueprints where public_id=draft_public_id and owner_id=$2 and original_object_key=$1 and status='uploading' for update) from oss_upload_intents where object_key=$1`, uploadObjectKey, currentClaims(r).Subject).Scan(&draftOK); err != nil || !draftOK {
+		writeError(w, 409, "upload draft no longer available")
+		return
+	}
 	if _, err = registrationTx.Exec(r.Context(), `update oss_upload_intents set state='adopted' where object_key=$1`, uploadObjectKey); err != nil {
 		writeError(w, 500, "cannot adopt upload ticket")
 		return
@@ -730,6 +796,16 @@ func (s *Server) adoptPreparedUpload(w http.ResponseWriter, r *http.Request, cfg
 	}
 	if err = s.lockOSSCompletionAssociationsTx(r.Context(), registrationTx, currentClaims(r).Subject, uploadObjectKey, req.Source, wasRegistered); err != nil {
 		writeError(w, http.StatusInternalServerError, "锁定上传关联对象失败")
+		return
+	}
+	quotaLimits, err = currentUploadLimits(r, registrationTx, scope, req.Category, sourceSize)
+	if err != nil {
+		var q *ossUserQuotaError
+		if errors.As(err, &q) {
+			writeOSSUserQuotaError(w, err)
+		} else {
+			writeCurrentWriteActorFailure(w, err)
+		}
 		return
 	}
 	if usesUserUploadQuota(scope) {
@@ -759,8 +835,8 @@ func (s *Server) adoptPreparedUpload(w http.ResponseWriter, r *http.Request, cfg
 
 	err = registrationTx.QueryRow(
 		r.Context(),
-		`insert into oss_files (bucket, endpoint, region, object_key, category, source, original_name, source_original_name, content_type, size_bytes, source_size_bytes, sha256, uploader_id, status, scan_status, source_hash_verified, stored_sha256,png_animated,png_checked_digest,api_endpoint,use_cname)
-		 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active', $14, true, $15,$16,case when $16::boolean is not null then $15 end,$17,$18)
+		`insert into oss_files (bucket, endpoint, region, object_key, category, source, original_name, source_original_name, content_type, size_bytes, source_size_bytes, sha256, uploader_id, status, scan_status, source_hash_verified, stored_sha256,png_animated,png_checked_digest,api_endpoint,use_cname,raster_digest,quota_owner,admitted_at,candidate_after)
+		 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active', $14, true, $15,$16,case when $16::boolean is not null then $15 end,$17,$18,case when $19 then $15 else '' end,case when $20 then $13::bigint end,clock_timestamp(),case when $21 then now()+interval '7 days' end)
 		 on conflict (object_key) do update set source_hash_verified=true,stored_sha256=excluded.stored_sha256,png_animated=excluded.png_animated,png_checked_digest=excluded.png_checked_digest
         where oss_files.uploader_id=excluded.uploader_id and oss_files.status='active'
         and oss_files.bucket=excluded.bucket and oss_files.endpoint=excluded.endpoint
@@ -782,6 +858,8 @@ func (s *Server) adoptPreparedUpload(w http.ResponseWriter, r *http.Request, cfg
 		currentClaims(r).Subject,
 		scanStatus,
 		storedSHA256, byteBinding.pngAnimated, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint),
+		scope == "user" && (scanStatus == "clean" && requiresSynchronousCatalogImageValidation(req.Source) || articleRaster(issued.Source, issued.ContentType)),
+		usesUserUploadQuota(scope), isExpiringUpload(scope, req.Category, req.Source),
 	).Scan(&fileID, &filePublicID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		_ = registrationTx.Rollback(r.Context())
@@ -815,6 +893,10 @@ func (s *Server) adoptPreparedUpload(w http.ResponseWriter, r *http.Request, cfg
 		}
 	}
 	blueprint, blueprintErr := s.completeBlueprintUploadTx(r.Context(), registrationTx, fileID, currentClaims(r).Subject, req.ObjectKey, sourceOriginalName, contentType, size, req.SHA256, uploadObjectKey)
+	if blueprint == nil && blueprintErr == nil && scope == "user" && isBlueprintExtension(filepath.Ext(sourceOriginalName)) {
+		writeError(w, 409, "blueprint draft expired")
+		return
+	}
 	if blueprintErr != nil {
 		writeBlueprintUploadAssociationError(w, blueprintErr, "failed to register blueprint processing task")
 		return
@@ -889,7 +971,10 @@ func (s *Server) adoptPreparedUpload(w http.ResponseWriter, r *http.Request, cfg
 		response["blueprintId"] = blueprint["id"]
 	}
 	if isCover {
-		response["blueprintId"] = coverPublicID
+		if err = s.attachCompletedOSSUploadAssociations(r.Context(), response, fileID, currentClaims(r).Subject, req.Source); err != nil {
+			writeError(w, 503, "cannot verify cover")
+			return
+		}
 	}
 
 	if wasCompleted || (isReportEvidence && wasRegistered) {
@@ -959,7 +1044,7 @@ func validateReportEvidenceZIP(raw []byte) error {
 func validateReportEvidenceZIPContext(parent context.Context, raw []byte) error {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	archive, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	archive, err := boundedZIP(ctx, bytes.NewReader(raw), int64(len(raw)), 100)
 	if err != nil || len(archive.File) == 0 || len(archive.File) > 100 {
 		return errors.New("ZIP 无效或文件数量过多")
 	}
@@ -1039,7 +1124,7 @@ func imageProcessErrorMessage(err error) string {
 		case "ImageDamage":
 			return "OSS 无法解析源图片，文件可能损坏或格式不受支持"
 		default:
-			return "OSS 图片处理失败: " + serviceError.Code
+			return "OSS 图片处理失败"
 		}
 	}
 	return "OSS 图片处理失败"
@@ -1114,7 +1199,16 @@ func (s *Server) prepareUploadHead(w http.ResponseWriter, r *http.Request, clien
 		}
 		var completeErr error
 		if !settlement.Already {
-			completeErr = completeOSSMultipartUpload(r.Context(), client, cfg, req.ObjectKey, req.MultipartUploadID, req.SizeBytes)
+			completeErr = completeOSSMultipartUpload(r.Context(), client, cfg, req.ObjectKey, req.MultipartUploadID, req.SizeBytes, func() error {
+				tag, e := s.db.Exec(r.Context(), lockedMultipartLeaseSQL+`update oss_multipart_sessions set merge_uncertain=true where id=(select id from locked_session where lease_expires_at>clock_timestamp()) and status='completing' and locked_by=$2`, settlement.ID, settlement.Token)
+				if e != nil {
+					return e
+				}
+				if tag.RowsAffected() != 1 {
+					return errOSSMultipartSessionLeaseLost
+				}
+				return nil
+			})
 			if completeErr == nil {
 				head, completeErr = verifyCompletedOSSMultipartObject(
 					r.Context(), client, cfg, req.ObjectKey, req.SizeBytes, req.SHA256,
@@ -1161,12 +1255,7 @@ func (s *Server) prepareUploadHead(w http.ResponseWriter, r *http.Request, clien
 		writeError(w, http.StatusBadRequest, "OSS 文件哈希与上传记录不一致")
 		return nil, false
 	}
-	if !pinnedOSSCopy(head) {
-		if err = verifyOSSUploadedSourceBytes(r.Context(), client, cfg, req.ObjectKey, head.ContentLength, req.SHA256); err != nil {
-			writeOSSVerificationError(w, err)
-			return nil, false
-		}
-	}
+	// The adopted copy is independently streamed and verified under the preparation lease.
 	return head, true
 }
 
@@ -1236,17 +1325,18 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "举报附件类型不支持或超过 25MB")
 		return req, false
 	}
-	if (isModExport && ext != ".zip") || (isModCatalog && ext != ".json") || (isProjectDownload && !projectFileExtensionAllowed(projectDownloadType, ext)) || (!isReportEvidence && !isModExport && !isModCatalog && !isProjectDownload && !allowedUploadExtension(ext, cfg.AllowedExtensions)) {
+	if (isModCatalog && req.SizeBytes > embeddedIconImportMaxBytes) || (isModExport && ext != ".zip") || (isModCatalog && ext != ".json") || (isProjectDownload && !projectFileExtensionAllowed(projectDownloadType, ext)) || (!isReportEvidence && !isModExport && !isModCatalog && !isProjectDownload && !allowedUploadExtension(ext, cfg.AllowedExtensions)) {
 		writeError(w, http.StatusBadRequest, "当前文件类型不允许上传")
 		return req, false
 	}
 	if req.Category == "" {
 		req.Category = "misc"
 	}
+	businessKey := ossBusinessKey(cfg, req.ObjectKey)
 	if scope == "user" {
 		blueprintPrefix := path.Join(ossRoot(cfg.Prefix), ossProjectDirectory, normalizeOSSProjectKind("blueprint"))
 		isBlueprintObject := false
-		if isAllowedObjectKey(req.ObjectKey, blueprintPrefix) {
+		if isAllowedObjectKey(businessKey, blueprintPrefix) {
 			owned, lookupErr := s.userOwnsBlueprintObject(r.Context(), currentClaims(r).Subject, req.ObjectKey, cfg)
 			if lookupErr != nil {
 				writeAPIError(w, 503, "BLUEPRINT_LOOKUP_RETRY", "blueprint ownership unavailable", 1, nil)
@@ -1256,7 +1346,7 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 		}
 		// A successful cancellation removes its pending blueprint. The immutable
 		// uploader-bound session still authorizes an idempotent abort response.
-		if !isBlueprintObject && isAllowedObjectKey(req.ObjectKey, blueprintPrefix) && req.MultipartAction == "abort" && req.MultipartUploadID != "" {
+		if !isBlueprintObject && isAllowedObjectKey(businessKey, blueprintPrefix) && req.MultipartAction == "abort" && req.MultipartUploadID != "" {
 			isBlueprintObject, err = s.ownsMultipartBlueprintAbort(r.Context(), currentClaims(r).Subject, cfg, req)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "读取 OSS 分片取消权限失败")
@@ -1267,19 +1357,19 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 		if !isBlueprintObject {
 			expectedCategory, err = s.resolveUserOSSUploadCategory(r, rawCategory, req.Source)
 			if err != nil {
-				writeError(w, http.StatusForbidden, err.Error())
+				writeUploadCategoryError(w, err)
 				return req, false
 			}
 		}
-		if !isBlueprintObject && !isAllowedObjectKey(req.ObjectKey, ossObjectPrefix(cfg.Prefix, expectedCategory)) {
+		if !isBlueprintObject && !isAllowedObjectKey(businessKey, ossObjectPrefix(cfg.Prefix, expectedCategory)) {
 			writeError(w, http.StatusBadRequest, "OSS ObjectKey 不属于用户文件目录")
 			return req, false
 		}
-		req.Category = ossCategoryFromObjectKey(req.ObjectKey, cfg.Prefix)
+		req.Category = ossCategoryFromObjectKey(businessKey, cfg.Prefix)
 	} else if isModExport {
 		exportCategory, uploaderCategory := ossModExportUploadCategories(modExportUniqueID, currentClaims(r).Subject)
 		exportPrefix := ossObjectPrefix(cfg.Prefix, uploaderCategory)
-		if !isAllowedObjectKey(req.ObjectKey, exportPrefix) {
+		if !isAllowedObjectKey(businessKey, exportPrefix) {
 			writeError(w, http.StatusBadRequest, "OSS ObjectKey 不属于模组导入临时目录")
 			return req, false
 		}
@@ -1287,7 +1377,7 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 	} else if isModCatalog {
 		catalogCategory := ossModImportCategory(modCatalogUniqueID, req.Source, "catalog")
 		catalogPrefix := ossObjectPrefix(cfg.Prefix, catalogCategory)
-		if !isAllowedObjectKey(req.ObjectKey, catalogPrefix) {
+		if !isAllowedObjectKey(businessKey, catalogPrefix) {
 			writeError(w, http.StatusBadRequest, "OSS ObjectKey does not belong to this mod catalog import directory")
 			return req, false
 		}
@@ -1295,7 +1385,7 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 	} else if isProjectDownload {
 		downloadCategory := ossProjectReleaseCategory(projectDownloadType, projectDownloadID)
 		downloadPrefix := ossObjectPrefix(cfg.Prefix, ossOwnerObjectCategory(downloadCategory, currentClaims(r).Subject))
-		if !isAllowedObjectKey(req.ObjectKey, downloadPrefix) {
+		if !isAllowedObjectKey(businessKey, downloadPrefix) {
 			writeError(w, http.StatusBadRequest, "OSS ObjectKey does not belong to this project download directory")
 			return req, false
 		}
@@ -1303,17 +1393,20 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 	} else if isReportEvidence {
 		evidenceCategory := path.Join("moderation", "report-evidence", strconv.FormatInt(currentClaims(r).Subject, 10))
 		evidencePrefix := ossObjectPrefix(cfg.Prefix, evidenceCategory)
-		if !isAllowedObjectKey(req.ObjectKey, evidencePrefix) {
+		if !isAllowedObjectKey(businessKey, evidencePrefix) {
 			writeError(w, http.StatusBadRequest, "OSS ObjectKey 不属于举报附件目录")
 			return req, false
 		}
 		req.Category = evidenceCategory
-	} else if strings.HasPrefix(req.ObjectKey, path.Join(ossRoot(cfg.Prefix), ossProjectDirectory)+"/") {
+	} else if strings.HasPrefix(businessKey, path.Join(ossRoot(cfg.Prefix), ossProjectDirectory)+"/") {
+		if rawCategory == ossCategoryFromObjectKey(businessKey, cfg.Prefix) {
+			req.Category = rawCategory
+		}
 		if rawCategory == ossProjectIntroCategory || req.Category == "project_intro" || req.Category == "projectintro" {
-			req.Category = ossCategoryFromObjectKey(req.ObjectKey, cfg.Prefix)
+			req.Category = ossCategoryFromObjectKey(businessKey, cfg.Prefix)
 		}
 		if rawCategory == ossProjectDownloadCategory || req.Category == "project_download" || req.Category == "projectdownload" {
-			req.Category = ossCategoryFromObjectKey(req.ObjectKey, cfg.Prefix)
+			req.Category = ossCategoryFromObjectKey(businessKey, cfg.Prefix)
 		}
 	}
 	return req, true
@@ -1349,4 +1442,24 @@ func checkEvidenceEntry(ctx context.Context, r io.Reader, expected int64) (int64
 		return count, errors.New("nested TAR")
 	}
 	return count, nil
+}
+
+var errGalleryLookup = errors.New("gallery storage unavailable")
+
+func galleryLookupFailure(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pgx.ErrNoRows
+	}
+	return errGalleryLookup
+}
+func writeUploadCategoryError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errGalleryLookup) {
+		writeAPIError(w, 503, "OSS_CATEGORY_RETRY", "gallery lookup unavailable", 1, nil)
+		return
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "project not found")
+		return
+	}
+	writeError(w, 403, err.Error())
 }

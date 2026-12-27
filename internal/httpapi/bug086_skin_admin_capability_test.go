@@ -22,7 +22,7 @@ func TestSkinAssetJSONMatchesSkinAdministrationAuthorization(t *testing.T) {
 		"owner": {
 			claims:  security.Claims{Subject: 86},
 			canEdit: true,
-			canUse:  true,
+			canUse:  false,
 		},
 		"ordinary viewer": {
 			claims: security.Claims{Subject: 862},

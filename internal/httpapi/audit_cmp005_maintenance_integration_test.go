@@ -123,7 +123,7 @@ func auditOSSByteLegacyFile(t *testing.T, f test037Fixture, converted bool, with
 		sourceMetaSHA = strings.Repeat("f", 64)
 	}
 	var publicID string
-	if err := f.db.QueryRow(f.ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,source_hash_verified,uploader_id,status,scan_status) values($1,$2,$3,$4,$5,'legacy-fixture',$6,$7,$8,$9,$10,$11,$12,false,$13,'active','pending') returning public_id`, f.cfg.Bucket, f.cfg.displayEndpoint(), f.cfg.Region, key, ossCategoryFromObjectKey(key, f.cfg.Prefix), original, sourceName, contentType, len(stored), len(source), sourceMetaSHA, strings.Repeat("e", 64), f.userIDs[f.editor]).Scan(&publicID); err != nil {
+	if err := f.db.QueryRow(f.ctx, `insert into oss_files(api_endpoint,use_cname,bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,source_hash_verified,uploader_id,status,scan_status) values($14,$15,$1,$2,$3,$4,$5,'legacy-fixture',$6,$7,$8,$9,$10,$11,$12,false,$13,'active','pending') returning public_id`, f.cfg.Bucket, f.cfg.displayEndpoint(), f.cfg.Region, key, ossCategoryFromObjectKey(key, f.cfg.Prefix), original, sourceName, contentType, len(stored), len(source), sourceMetaSHA, strings.Repeat("e", 64), f.userIDs[f.editor], f.cfg.Endpoint, f.cfg.UseCName).Scan(&publicID); err != nil {
 		t.Fatal(err)
 	}
 	return publicID, key, sourceKey, source, stored

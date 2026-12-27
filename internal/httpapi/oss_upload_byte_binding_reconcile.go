@@ -35,7 +35,7 @@ func holdCandidate(ctx context.Context, tx pgx.Tx, id, reason string) (bool, err
 	if err != nil {
 		return false, err
 	}
-	_, err = tx.Exec(ctx, `update oss_upload_byte_bindings set reconcile_hold=$2,lease_expires_at=clock_timestamp()+interval '1 day',updated_at=clock_timestamp() where id=$1::uuid`, id, reason)
+	_, err = tx.Exec(ctx, `update oss_upload_byte_bindings set reconcile_hold=$2,lease_expires_at='infinity',updated_at=clock_timestamp() where id=$1::uuid`, id, reason)
 	if err != nil {
 		return false, err
 	}
@@ -104,6 +104,13 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context, preferFresh
 		return false, err
 	}
 	if !completed {
+		var held bool
+		if err = tx.QueryRow(ctx, `select count(*)<>$4 or bool_or(status='dead') from oss_object_deletion_outbox where bucket=$1 and endpoint=$2 and object_key=any($3::text[])`, b.cfg.Bucket, b.cfg.Endpoint, keys, len(keys)).Scan(&held); err != nil {
+			return false, err
+		}
+		if held {
+			return holdCandidate(ctx, tx, b.ID, "missing_or_dead_cleanup")
+		}
 		// Leave pending/dead deletion jobs observable. Never call an arbitrary
 		// provider failure or a missing deletion row a completed compensation.
 		if _, err = tx.Exec(ctx, `update oss_upload_byte_bindings set lease_expires_at=clock_timestamp()+make_interval(secs=>$2),updated_at=clock_timestamp() where id=$1::uuid`, b.ID, int(ossByteBindingCleanupRetry/time.Second)); err != nil {
@@ -138,8 +145,7 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context, preferFresh
 				present = true
 				continue
 			}
-			var serviceErr *aliyunoss.ServiceError
-			if errors.As(headErr, &serviceErr) && (serviceErr.Code == "NoSuchKey" || (serviceErr.StatusCode == 404 && serviceErr.Code == "BadErrorResponse")) {
+			if confirmOSSAbsent(inspectCtx, client, cfg.Bucket, key) == nil {
 				continue
 			}
 			cfgErr = headErr
@@ -178,7 +184,7 @@ func (s *Server) reconcileOSSByteBindingCleanup(ctx context.Context, preferFresh
 			return true, err
 		}
 	}
-	if _, err = finish.Exec(ctx, `update oss_upload_byte_bindings set status=$2,reconcile_hold='',absent_checks=case when $2='discarded' then least(11,absent_checks+1) else 0 end,lease_expires_at=clock_timestamp()+make_interval(secs=>$3),updated_at=clock_timestamp() where id=$1::uuid`, b.ID, nextStatus, int(next/time.Second)); err != nil {
+	if _, err = finish.Exec(ctx, `update oss_upload_byte_bindings set status=$2,reconcile_hold='',absent_checks=case when $2='discarded' then least(11,absent_checks+1) else 0 end,lease_expires_at=case when $2='discarded' and absent_checks>=10 then 'infinity'::timestamptz else clock_timestamp()+make_interval(secs=>$3) end,updated_at=clock_timestamp() where id=$1::uuid`, b.ID, nextStatus, int(next/time.Second)); err != nil {
 		return true, err
 	}
 	if err = finish.Commit(ctx); err != nil {

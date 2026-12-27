@@ -75,6 +75,8 @@ type OSSByteMaintenanceReport struct {
 }
 
 type ossMaintenanceFile struct {
+	APIEndpoint        string `json:"api_endpoint"`
+	UseCName           bool   `json:"use_cname"`
 	ID                 int64  `json:"id"`
 	PublicID           string `json:"public_id"`
 	Bucket             string `json:"bucket"`

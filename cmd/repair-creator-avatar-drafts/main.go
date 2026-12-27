@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -72,12 +73,16 @@ func writePrivate(path string, value any) error {
 	if !ok || stat.Uid != uint32(os.Geteuid()) {
 		return errors.New("private output directory owner mismatch")
 	}
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw)+1 > 2<<20 {
+		return errors.New("private plan exceeds 2 MiB, split the batch")
+	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return errors.New("private output must be a new exclusive file")
 	}
 	defer file.Close()
-	if err = json.NewEncoder(file).Encode(value); err != nil {
+	if _, err = file.Write(append(raw, 10)); err != nil {
 		return err
 	}
 	if err = file.Sync(); err != nil {
@@ -99,9 +104,13 @@ func readPrivate(path string, target any) error {
 	defer file.Close()
 	stat, err := file.Stat()
 	if err != nil || stat.Size() > 2<<20 {
-		return errors.New("private plan exceeds2MiB budget")
+		return errors.New("private plan exceeds 2 MiB budget")
 	}
-	decoder := json.NewDecoder(file)
+	raw, err := io.ReadAll(io.LimitReader(file, (2<<20)+1))
+	if err != nil || len(raw) > 2<<20 {
+		return errors.New("private plan exceeds 2 MiB")
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(target); err != nil {
 		return errors.New("private plan format invalid")

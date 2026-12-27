@@ -48,7 +48,7 @@ func (s *Server) uploadSiteLogo(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "SITE_LOGO_STORAGE_UNAVAILABLE", "shared logo storage is unavailable", 0, nil)
 		return
 	}
-	objectKey := buildOSSObjectKeyForFile(cfg.Prefix, "site/logo", "logo.png")
+	objectKey := buildOSSObjectKeyForFile(ossRoleRoot(cfg, ossPrivate), "site/logo", "logo.png")
 	actor := currentClaims(r).Subject
 	receipt, err := s.storeGeneratedObject(r.Context(), client, cfg, objectKey, "site-logo.png", "image/png", data, actor, siteLogoPendingSource, func(tx pgx.Tx, receipt generatedOSSReceipt) error {
 		if e := s.lockOSSSettingsRevision(r.Context(), tx, cfg); e != nil {

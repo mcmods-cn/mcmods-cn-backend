@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestUnacknowledgedProjectMirrorRetainsOnlyItsOwnDelayedCleanupIntegration(t *testing.T) {
@@ -24,6 +23,11 @@ func TestUnacknowledgedProjectMirrorRetainsOnlyItsOwnDelayedCleanupIntegration(t
 	var denyDelete atomic.Bool
 	denyDelete.Store(true)
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("versioning") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte("<VersioningConfiguration/>"))
+			return
+		}
 		if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, oldKey) && denyDelete.Swap(false) {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(http.StatusForbidden)
@@ -52,20 +56,22 @@ func TestUnacknowledgedProjectMirrorRetainsOnlyItsOwnDelayedCleanupIntegration(t
 	if _, err = f.db.Exec(ctx, `update system_settings set value=$1::jsonb where key='oss.aliyun'`, sealed); err != nil {
 		t.Fatal(err)
 	}
+	if _, stale := scheduleOSSUploadExpiry(ctx, f.db, cfg, oldKey, projectMirrorUploadExpiryReason, nil, 1); !errors.Is(stale, errOSSDeletionCredentialsUnavailable) {
+		t.Fatal("stale configuration staged a PUT", stale)
+	}
+	cfg, err = f.server.ossConfigFromSettingsStrictWithQueryer(ctx, f.db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := newOSSClient(cfg, local.URL, true)
 	body := []byte("normal mirror bytes")
 	put := func(requestCtx context.Context, key string) error {
-		conn, err := f.db.Acquire(requestCtx)
-		if err != nil {
-			return err
-		}
-		defer conn.Release()
 		spooled, err := spoolProviderFile(bytes.NewReader(body), providerProjectFile{SizeBytes: int64(len(body))}, int64(len(body)))
 		if err != nil {
 			return err
 		}
 		defer spooled.Close()
-		return putSpooledProjectMirror(requestCtx, conn, client, cfg, key, spooled)
+		return putSpooledProjectMirror(requestCtx, f.db, client, cfg, key, spooled)
 	}
 	requestCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
@@ -86,9 +92,8 @@ func TestUnacknowledgedProjectMirrorRetainsOnlyItsOwnDelayedCleanupIntegration(t
 	}
 	var lockedID int64
 	err = f.db.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 for update nowait`, expiryID).Scan(&lockedID)
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
-		t.Fatalf("in-flight upload did not hold its cleanup receipt: %v", err)
+	if err != nil || lockedID != expiryID {
+		t.Fatalf("in-flight upload held a database lock: %v", err)
 	}
 	stop()
 	if err = <-done; err == nil {
@@ -101,7 +106,7 @@ func TestUnacknowledgedProjectMirrorRetainsOnlyItsOwnDelayedCleanupIntegration(t
 	if _, err = cleanup.claim(ctx); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("an uncertain or active transfer was selected too early: %v", err)
 	}
-	if _, err = f.db.Exec(ctx, `update oss_object_deletion_outbox set next_attempt_at=now() where id=$1`, expiryID); err != nil {
+	if _, err = f.db.Exec(ctx, `update oss_object_deletion_outbox set next_attempt_at=now(),put_until=now()-interval '1 hour' where id=$1`, expiryID); err != nil {
 		t.Fatal(err)
 	}
 	job, err := cleanup.claim(ctx)

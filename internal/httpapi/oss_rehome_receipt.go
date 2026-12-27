@@ -20,6 +20,9 @@ func (s *Server) restoreGalleryReceipt(ctx context.Context, cfg ossConfigPayload
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `select id from oss_files where id=$1 for update`, fileID); err != nil {
+		return err
+	}
 	original := cfg
 	var b ossUploadByteBinding
 	var category, sourceSHA, storedSHA, fileData string
@@ -104,20 +107,26 @@ func (s *Server) restoreGalleryReceipt(ctx context.Context, cfg ossConfigPayload
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if job, ok := ctx.Value(rehomeClaimKey{}).(ossRehomeJob); ok {
-		if err = checkRehomeGeneration(ctx, tx, job.ModID); err != nil {
-			return err
-		}
-	}
 	if err = s.lockOSSSettingsRevision(ctx, tx, original); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `select id from oss_files where id=$1 for update`, fileID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `select id from oss_upload_byte_bindings where id=$1::uuid for update`, b.ID); err != nil {
 		return err
 	}
 	var live bool
 	if err = tx.QueryRow(ctx, `select true from oss_upload_byte_bindings b join oss_files f on f.id=b.file_id where b.id=$1::uuid and b.repair_token=$2 and b.repair_until>clock_timestamp() and to_jsonb(f)=$3::jsonb and to_jsonb(b)-array['repair_token','repair_until']::text[]=$4::jsonb for update of b,f`, b.ID, token, fileData, bindingData).Scan(&live); err != nil {
 		return err
 	}
+	if job, ok := ctx.Value(rehomeClaimKey{}).(ossRehomeJob); ok {
+		if err = checkRehomeGeneration(ctx, tx, job.ModID); err != nil {
+			return err
+		}
+	}
 	// Only this verified reconstruction can re-open a retired sealed key.
-	if _, err = tx.Exec(ctx, `update oss_object_deletion_outbox set remote_started_at=null
+	if _, err = tx.Exec(ctx, `update oss_object_deletion_outbox set remote_started_at=null,outcome='restored',deleted_at=null,restored_at=clock_timestamp(),restoration_generation=restoration_generation+1
 	where bucket=$1 and endpoint=$2 and object_key=$3 and reason='mod-gallery-rehome' and status='completed'`, cfg.Bucket, cfg.Endpoint, b.StoredKey); err != nil {
 		return err
 	}
@@ -177,14 +186,7 @@ func (worker *OSSDeletionWorker) restoreDeletedGalleryReceipt(ctx context.Contex
 	}
 	defer tx.Rollback(ctx)
 	var leaseID int64
-	err = tx.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 and status='processing'
-		and locked_by=$2 and oss_file_id=$3 and object_key=$4 and bucket=$5 and endpoint=$6
-		and coalesce(raw_upload_binding_id,legacy_source_binding_id) is not distinct from $7::uuid for update`,
-		job.ID, job.LockToken, *job.FileID, job.ObjectKey, job.Bucket, job.Endpoint, job.RawUploadBindingID).Scan(&leaseID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return errOSSDeletionLeaseLost
-	}
-	if err != nil {
+	if err = tx.QueryRow(ctx, `select id from oss_files where id=$1 for update`, *job.FileID).Scan(&leaseID); err != nil {
 		return err
 	}
 	original := cfg
@@ -213,6 +215,16 @@ func (worker *OSSDeletionWorker) restoreDeletedGalleryReceipt(ctx context.Contex
 	if err != nil {
 		return err
 	}
+	err = tx.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 and status='processing'
+		and locked_by=$2 and oss_file_id=$3 and object_key=$4 and bucket=$5 and endpoint=$6
+		and coalesce(raw_upload_binding_id,legacy_source_binding_id) is not distinct from $7::uuid for update`,
+		job.ID, job.LockToken, *job.FileID, job.ObjectKey, job.Bucket, job.Endpoint, job.RawUploadBindingID).Scan(&leaseID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errOSSDeletionLeaseLost
+	}
+	if err != nil {
+		return err
+	}
 	if !historicalGalleryObject(moved, category, publicID) || !ownedOSSByteBindingCandidate(&b, b.SourceKey) || !ownedOSSByteBindingCandidate(&b, b.StoredKey) {
 		return nil
 	}
@@ -236,15 +248,19 @@ func (worker *OSSDeletionWorker) restoreDeletedGalleryReceipt(ctx context.Contex
 		err = verifyOSSUploadedSourceBytes(ctx, client, cfg, b.StoredKey, storedSize, storedSHA)
 	}
 	if err != nil {
-		// Leave the existing tombstone untouched. Without matching provider
-		// bytes the raw worker will retain its typed terminal-proof HOLD.
-		return nil
+		return fmt.Errorf("hold gallery deletion until verified repair: %w", err)
 	}
 	tx, err = worker.server.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = tx.QueryRow(ctx, `select id from oss_files where id=$1 for update`, *job.FileID).Scan(&leaseID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `select id from oss_upload_byte_bindings where id=$1::uuid for update`, b.ID); err != nil {
+		return err
+	}
 	if err = tx.QueryRow(ctx, `select q.id from oss_object_deletion_outbox q join oss_files f on f.id=q.oss_file_id join oss_upload_byte_bindings b on b.file_id=f.id where q.id=$1 and b.id=$2::uuid and jsonb_build_array(to_jsonb(f),to_jsonb(b))=$3::jsonb for update of q,b,f`, job.ID, b.ID, snapshot).Scan(&leaseID); err != nil {
 		return err
 	}

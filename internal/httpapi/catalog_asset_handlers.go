@@ -33,7 +33,8 @@ func (s *Server) catalogResourceAsset(w http.ResponseWriter, r *http.Request) {
 	if assetKind == "icon-small" {
 		versionColumn += ",detail.icon_file_id"
 	}
-	err := s.db.QueryRow(r.Context(), `with visible as materialized(
+	lookup := func(q ossConfigQueryRower) error {
+		return q.QueryRow(r.Context(), `with visible as materialized(
  select entity.id from catalog_entities entity where entity.public_id=$1 and entity.entity_type='resource' and `+visibleResourceSQL("entity")+`)
  select f.object_key,f.content_type from (
  select choice.id,choice.rank,detail.updated_at,version.id tie from visible e
@@ -45,6 +46,8 @@ func (s *Server) catalogResourceAsset(w http.ResponseWriter, r *http.Request) {
  union all select `+definitionColumn+`,3,null,0 from visible e join catalog_resource_definitions definition on definition.resource_id=e.id
  ) pick join oss_files f on f.id=pick.id and f.status='active' and f.scan_status in ('clean','trusted_generated')
  order by pick.rank,pick.updated_at desc,pick.tie desc limit 1`, publicID, versionPublicID).Scan(&objectKey, &contentType)
+	}
+	err := lookup(s.db)
 	if errors.Is(err, pgx.ErrNoRows) {
 		snapshotColumn := "snapshot.icon_path"
 		if assetKind == "render" {
@@ -73,7 +76,16 @@ func (s *Server) catalogResourceAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load catalog resource asset")
 		return
 	}
-	s.redirectCatalogOSSAsset(anonymousPublicRasterRedirect(w, true), r, objectKey, contentType)
+	s.redirectCatalogOSSAsset(anonymousPublicRasterRedirect(w, true), r, objectKey, contentType, func(tx pgx.Tx) error {
+		previous := objectKey
+		if e := lookup(tx); e != nil {
+			return e
+		}
+		if previous != objectKey {
+			return errOSSCompletedIdentityConflict
+		}
+		return nil
+	})
 }
 
 func (s *Server) catalogRecipeTemplateBackground(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +95,8 @@ func (s *Server) catalogRecipeTemplateBackground(w http.ResponseWriter, r *http.
 		return
 	}
 	var objectKey, contentType string
-	err := s.db.QueryRow(r.Context(), `select file.object_key,file.content_type
+	lookup := func(q ossConfigQueryRower) error {
+		return q.QueryRow(r.Context(), `select file.object_key,file.content_type
 		from catalog_entities entity
 		join recipe_layout_templates template on template.entity_id=entity.id
 		join catalog_entities type_entity on type_entity.id=template.recipe_type_id
@@ -91,6 +104,8 @@ func (s *Server) catalogRecipeTemplateBackground(w http.ResponseWriter, r *http.
 		where entity.public_id=$1 and entity.entity_type='recipe_template' and entity.status='active'
 		  and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "recipe_template")+` and type_entity.status='active' and type_entity.archived_at is null
 		  and file.status='active' and file.scan_status in ('clean','trusted_generated')`, publicID).Scan(&objectKey, &contentType)
+	}
+	err := lookup(s.db)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var revisionID, assetPath string
 		err = s.db.QueryRow(r.Context(), `select snapshot.revision_id,snapshot.background_path
@@ -117,18 +132,56 @@ func (s *Server) catalogRecipeTemplateBackground(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusInternalServerError, "failed to load recipe template background")
 		return
 	}
-	s.redirectCatalogOSSAsset(anonymousPublicRasterRedirect(w, true), r, objectKey, contentType)
+	s.redirectCatalogOSSAsset(anonymousPublicRasterRedirect(w, true), r, objectKey, contentType, func(tx pgx.Tx) error {
+		previous := objectKey
+		if e := lookup(tx); e != nil {
+			return e
+		}
+		if previous != objectKey {
+			return errOSSCompletedIdentityConflict
+		}
+		return nil
+	})
 }
 
-func (s *Server) redirectCatalogOSSAsset(w http.ResponseWriter, r *http.Request, objectKey, contentType string) {
+func (s *Server) redirectCatalogOSSAsset(w http.ResponseWriter, r *http.Request, objectKey, contentType string, recheck func(pgx.Tx) error) {
 	if !safeRasterContentType(contentType) {
 		writeError(w, http.StatusUnsupportedMediaType, "catalog asset is not an image")
 		return
 	}
-	cfg := s.ossConfigFromSettings(r.Context())
+	ctx := r.Context()
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(ctx, s.db)
+	if err != nil || !cfg.Enabled {
+		writeError(w, 503, "storage unavailable")
+		return
+	}
 	ttl := time.Duration(cfg.DownloadURLTTLMinutes) * time.Minute
 	if ttl <= 0 || ttl > time.Hour {
 		ttl = 15 * time.Minute
 	}
-	s.redirectOSSObjectAccess(w, r, objectKey, ossObjectAccessOptions{Expires: ttl})
+	access, e := s.resolveOSSObjectAccessWithConfig(ctx, cfg, objectKey, ossObjectAccessOptions{Expires: ttl})
+	if e != nil {
+		writeError(w, 503, "storage unavailable")
+		return
+	}
+	e = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if e := s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
+			return e
+		}
+		var id int64
+		if e := tx.QueryRow(ctx, `select id from oss_files file where object_key=$1 and content_type=$2 and bucket=$3 and region=$4 and api_endpoint=$5 and use_cname=$6 and `+trustedRasterFileSQL+` for share`, objectKey, contentType, cfg.Bucket, cfg.Region, cfg.Endpoint, cfg.UseCName).Scan(&id); e != nil {
+			return e
+		}
+		return recheck(tx)
+	})
+	if e != nil {
+		if errors.Is(e, pgx.ErrNoRows) || errors.Is(e, errOSSCompletedIdentityConflict) {
+			writeError(w, 404, "asset unavailable")
+		} else {
+			writeError(w, 503, "storage unavailable")
+		}
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.Redirect(w, r, access.URL, http.StatusTemporaryRedirect)
 }

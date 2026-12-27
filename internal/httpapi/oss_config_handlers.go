@@ -63,7 +63,7 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if e = checkOSSLifecycleOnce(ctx, payload); e != nil {
 			reason, message := lifecycleDiagnostic(e)
-			writeOSSConfigFailure(w, 503, "lifecycle_policy_error", "lifecycle", reason, message)
+			writeOSSConfigFailure(w, 503, storagePolicyError(e), "lifecycle", reason, message)
 			return
 		}
 	}
@@ -90,6 +90,11 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 		writeOSSConfigFailure(w, 503, "OSS_CONFIG_UNAVAILABLE", "transaction", "lock", "请稍后重试或检查设置数据库")
 		return
 	}
+	// Exclude issuance for the entire dependency check and storage swap.
+	if _, err = tx.Exec(ctx, `select 1 from system_settings where key='oss.aliyun' for update`); err != nil {
+		writeOSSConfigFailure(w, 503, "OSS_CONFIG_UNAVAILABLE", "transaction", "lock", "配置暂不可用")
+		return
+	}
 	current, err := readOSSConfig(r.Context(), tx, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		writeOSSConfigFailure(w, 503, "OSS_CONFIG_UNAVAILABLE", "reread", OSSFailureState(err), "请稍后重试或检查设置数据库")
@@ -104,6 +109,20 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 	if before.revision != current.revision || payload.Prefix != checkedPrefix {
 		writeOSSConfigFailure(w, 409, "OSS_CONFIG_CHANGED", "revision", "changed", "OSS 配置或根目录已变化，请刷新后重试")
 		return
+	}
+	if _, ok := requireCurrentWritePermission(w, r, tx, "oss.write"); !ok {
+		return
+	}
+	if current.Bucket != "" && (storageLocation(current.Bucket, current.Endpoint) != storageLocation(payload.Bucket, payload.Endpoint) || current.Region != payload.Region || current.UseCName != payload.UseCName || ossRoot(current.Prefix) != ossRoot(payload.Prefix)) {
+		var busy bool
+		err = tx.QueryRow(ctx, `select exists(select from oss_files where status<>'deleted') or exists(select from oss_upload_intents where state in ('issued','quarantined')) or exists(select from oss_object_inventory)
+ or exists(select from oss_multipart_sessions where status not in ('completed','aborted'))
+ or exists(select from oss_upload_byte_bindings where status in ('preparing','cleanup_pending') or (status='discarded' and (isfinite(lease_expires_at) or reconcile_hold<>'')))
+ or exists(select from oss_object_deletion_outbox where status<>'completed') or exists(select from oss_rehome_jobs where status in ('queued','processing','dead'))`).Scan(&busy)
+		if err != nil || busy {
+			writeOSSConfigFailure(w, 409, "OSS_DRAIN_REQUIRED", "namespace", "dependencies", "请先迁移存储并清空待处理任务")
+			return
+		}
 	}
 	var persisted []byte
 	err = tx.QueryRow(

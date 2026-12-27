@@ -85,6 +85,25 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 			w.WriteHeader(status)
 			_, _ = fmt.Fprintf(w, "<Error><Code>%s</Code><Message>owned TEST037 provider result</Message></Error>", code)
 		}
+		if q.Has("versioning") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprint(w, "<VersioningConfiguration/>")
+			return
+		}
+		if q.Has("acl") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprint(w, "<AccessControlPolicy><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>")
+			return
+		}
+		if q.Has("publicAccessBlock") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprint(w, "<PublicAccessBlockConfiguration><BlockPublicAccess>true</BlockPublicAccess></PublicAccessBlockConfiguration>")
+			return
+		}
+		if r.Method == http.MethodHead && strings.HasSuffix(key, "/.access-check") {
+			w.WriteHeader(403)
+			return
+		}
 		if q.Has("lifecycle") {
 			if cb := f.store.lifecycleBarrier.Load(); cb != nil {
 				(*cb)()
@@ -116,6 +135,17 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 		if r.Method == http.MethodGet && q.Has("lifecycle") {
 			w.Header().Set("Content-Type", "application/xml")
 			_, _ = fmt.Fprint(w, `<LifecycleConfiguration><Rule><ID>owned-abort</ID><Prefix></Prefix><Status>Enabled</Status><AbortMultipartUpload><Days>7</Days></AbortMultipartUpload></Rule></LifecycleConfiguration>`)
+			return
+		}
+		if r.Method == http.MethodGet && q.Get("list-type") == "2" {
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated>")
+			for k, item := range f.store.objects {
+				if strings.HasPrefix(k, q.Get("prefix")) {
+					fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", k, len(item.data))
+				}
+			}
+			fmt.Fprint(w, "</ListBucketResult>")
 			return
 		}
 		if r.Method == http.MethodGet && q.Has("uploads") {
@@ -649,6 +679,11 @@ func TestTEST037ReportUploadRegistrationAndBindingFaultsRollbackFullHTTPIntegrat
 	if _, err := f.db.Exec(f.ctx, "update report_evidence set scan_status='clean' where public_id=$1", first.ID); err != nil {
 		t.Fatal(err)
 	}
+	// An evidence-only clearance cannot override the backing file scan.
+	f.require(t, f.editor, http.MethodPost, "/api/v1/reports/evidence/"+first.ID+"/access", nil, 403)
+	if _, err := f.db.Exec(f.ctx, `update oss_files f set scan_status='clean' from report_evidence e where e.object_key=f.object_key and e.public_id=$1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
 	before = f.facts(t)
 	f.require(t, f.otherEditor, http.MethodPost, "/api/v1/reports/evidence/"+first.ID+"/access", nil, 403)
 	f.unchanged(t, before)
@@ -817,7 +852,7 @@ func TestTEST037ConcurrentReservationAndUnreservedSettlementRespectRealHTTPQuota
 	var daily int64
 	if err := f.db.QueryRow(f.ctx, `select usage.active_source_bytes,usage.active_stored_bytes,usage.reserved_source_bytes,usage.reserved_stored_bytes,
 		(select count(*) from oss_files where uploader_id=$1 and status='active'),
-		(select active_source_bytes from oss_user_daily_quota_usage where user_id=$1 and usage_date=current_date)
+		(select source_bytes from oss_daily_ingress where owner_id=$1 and day=(now() at time zone 'UTC')::date)
 		from oss_user_quota_usage usage where user_id=$1`, f.userIDs[f.otherEditor]).Scan(&active, &stored, &reservedSource, &reservedStored, &files, &daily); err != nil {
 		t.Fatal(err)
 	}
@@ -1176,7 +1211,7 @@ func TestTEST037EveryGIFBudgetHasValidBoundaryAndInvalidLaterFrames(t *testing.T
 	}{
 		{"frame_limit", 1, 1, 120, nil, true}, {"frame_overflow", 1, 1, 121, nil, false},
 		{"duration_limit", 2, 2, 2, []int{1500, 1500}, true}, {"duration_overflow", 2, 2, 2, []int{1500, 1501}, false},
-		{"pixel_limit", 1000, 1000, 64, nil, true}, {"pixel_overflow", 1000, 1000, 65, nil, false},
+		{"pixel_limit", 1000, 1000, 24, nil, true}, {"pixel_overflow", 1000, 1000, 25, nil, false},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			raw := encodeSEC030GIF(t, fixture.width, fixture.height, fixture.frames, fixture.delays)

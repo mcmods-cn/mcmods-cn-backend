@@ -159,7 +159,15 @@ func (s *Server) reportEvidenceAccess(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "无权查看举报附件")
 		return
 	}
-	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: objectKey, ExpiresMinutes: 10})
+	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: objectKey, ExpiresMinutes: 10}, func(ctx context.Context, tx pgx.Tx) error {
+		actor, e := resolveCurrentWriteActorTx(ctx, tx, claims)
+		if e != nil {
+			return e
+		}
+		var ok bool
+		return tx.QueryRow(ctx, `select true from report_evidence ev where ev.public_id=$1 and ev.object_key=$2 and ev.scan_status='clean' and ev.status in ('temporary','bound')
+ and (ev.uploader_id=$3 or $4 or exists(select from reports where id=ev.report_id and reporter_id=$3)) for share`, publicID, objectKey, actor.Subject, claimsAllow(actor, "report.evidence.view")).Scan(&ok)
+	})
 }
 
 // submitUnifiedReport is the single persistence path for the current report endpoint.

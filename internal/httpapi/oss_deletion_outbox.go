@@ -73,55 +73,65 @@ func (worker *OSSDeletionWorker) Start(ctx context.Context) {
 	if worker == nil || worker.server == nil || worker.server.db == nil {
 		return
 	}
-	lifecycle.Go(ctx, func() { worker.run(ctx) })
+	lifecycle.Go(ctx, func() { worker.run(ctx, false) })
+	lifecycle.Go(ctx, func() { worker.run(ctx, true) })
+	lifecycle.Go(ctx, func() { worker.runInventory(ctx) })
 }
 
-func (worker *OSSDeletionWorker) run(ctx context.Context) {
+func (worker *OSSDeletionWorker) run(ctx context.Context, raw ...bool) {
 	ticker := time.NewTicker(ossDeletionPollInterval)
 	defer ticker.Stop()
-	lifecycle.Run(ctx, func() { worker.drain(ctx) })
+	lifecycle.Run(ctx, func() { worker.drain(ctx, raw...) })
 	for {
 		select {
 		case <-lifecycle.Stopping(ctx):
 			return
 		case <-ticker.C:
-			lifecycle.Run(ctx, func() { worker.drain(ctx) })
+			lifecycle.Run(ctx, func() { worker.drain(ctx, raw...) })
 		}
 	}
 }
 
-func (worker *OSSDeletionWorker) drain(ctx context.Context) {
+func (worker *OSSDeletionWorker) drain(ctx context.Context, raw ...bool) {
+	if len(raw) > 0 && !raw[0] {
+		if e := worker.server.drainSkinInvalidations(ctx); e != nil {
+			log.Print("texture invalidation deferred")
+		}
+	}
 	if worker.server.cfg.OSSGate.Blocked() || !worker.server.ossWorkReady(ctx) {
 		return
 	}
-	if lifecycle.CanClaim(ctx) {
+	if lifecycle.CanClaim(ctx) && (len(raw) == 0 || !raw[0]) {
+		if err := worker.server.releaseOSSCandidates(ctx); err != nil {
+			log.Print("OSS candidate release deferred")
+		}
 		if err := worker.server.releaseExpiredProjectFiles(ctx); err != nil {
-			log.Printf("retire project files: %v", err)
+			log.Printf("retire project files: %v", classifyOSSDeletionFailure(err).class)
 		}
 		if err := worker.scheduleActiveRawRetirements(ctx); err != nil {
-			log.Printf("schedule retained OSS originals: %v", err)
+			log.Printf("schedule retained OSS originals: %v", classifyOSSDeletionFailure(err).class)
 		}
 	}
 	if _, err := worker.deadLetterExhaustedLeases(ctx); err != nil {
-		log.Printf("dead-letter exhausted OSS deletion leases: %v", err)
+		log.Printf("dead-letter exhausted OSS deletion leases: %v", classifyOSSDeletionFailure(err).class)
 		return
 	}
 	for processed := 0; processed < ossDeletionBatchSize; processed++ {
 		if !lifecycle.CanClaim(ctx) {
 			return
 		}
-		job, err := worker.claim(ctx)
+		job, err := worker.claim(ctx, raw...)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			log.Printf("claim OSS deletion outbox job: %v", err)
+			log.Printf("claim OSS deletion outbox job: %v", classifyOSSDeletionFailure(err).class)
 			return
 		}
 		if err = worker.deleteObject(ctx, job); err != nil {
 			if errors.Is(err, errOSSDeleteAdopted) {
-				if _, e := worker.server.db.Exec(ctx, `update oss_object_deletion_outbox set status='completed',outcome='adopted',deleted_at=null,locked_at=null,locked_by='',updated_at=now() where id=$1 and locked_by=$2 and status='processing'`, job.ID, job.LockToken); e != nil {
-					log.Printf("record adopted object: %v", e)
+				if e := worker.settleLease(ctx, job, `update oss_object_deletion_outbox set status='completed',outcome='adopted',deleted_at=null,locked_at=null,locked_by='',updated_at=now() where id=$1 and locked_by=$2 and status='processing'`, job.ID, job.LockToken); e != nil {
+					log.Printf("record adopted object: %v", classifyOSSDeletionFailure(e).class)
 				}
 				continue
 			}
@@ -130,8 +140,8 @@ func (worker *OSSDeletionWorker) drain(ctx context.Context) {
 				if errors.Is(err, errOSSDeleteReferenced) {
 					reason = "live_reference"
 				}
-				if _, e := worker.server.db.Exec(ctx, `update oss_object_deletion_outbox set attempts=greatest(0,attempts-1),status='pending',outcome=$3,raw_hold_reason=$3,next_attempt_at=now()+interval '5 minutes',locked_at=null,locked_by='',updated_at=now() where id=$1 and locked_by=$2 and status='processing'`, job.ID, job.LockToken, reason); e != nil {
-					log.Printf("defer OSS deletion: %v", e)
+				if e := worker.settleLease(ctx, job, `update oss_object_deletion_outbox set attempts=greatest(0,attempts-1),status='pending',outcome=$3,raw_hold_reason=$3,next_attempt_at=now()+interval '5 minutes',locked_at=null,locked_by='',updated_at=now() where id=$1 and locked_by=$2 and status='processing'`, job.ID, job.LockToken, reason); e != nil {
+					log.Printf("defer OSS deletion: %v", classifyOSSDeletionFailure(e).class)
 				}
 				continue
 			}
@@ -146,28 +156,32 @@ func (worker *OSSDeletionWorker) drain(ctx context.Context) {
 			}
 			dead, persistErr := worker.recordFailure(ctx, job, err)
 			if persistErr != nil {
-				log.Printf("persist OSS deletion failure for job %d: %v", job.ID, persistErr)
+				log.Printf("persist OSS deletion failure for job %d: %v", job.ID, classifyOSSDeletionFailure(persistErr).class)
 			} else if dead {
-				log.Printf("OSS deletion job %d entered dead state after attempt %d/%d: %v", job.ID, job.Attempts, job.MaxAttempts, err)
+				log.Printf("OSS deletion job %d entered dead state after attempt %d/%d: %v", job.ID, job.Attempts, job.MaxAttempts, classifyOSSDeletionFailure(err).class)
 			}
 			continue
 		}
 		if err = worker.complete(ctx, job); err != nil {
-			log.Printf("complete OSS deletion outbox job %d: %v", job.ID, err)
+			log.Printf("complete OSS deletion outbox job %d: %v", job.ID, classifyOSSDeletionFailure(err).class)
 		}
 	}
 }
 
-func (worker *OSSDeletionWorker) claim(ctx context.Context) (ossDeletionJob, error) {
+func (worker *OSSDeletionWorker) claim(ctx context.Context, raw ...bool) (ossDeletionJob, error) {
+	var class *bool
+	if len(raw) > 0 {
+		class = &raw[0]
+	}
 	job := ossDeletionJob{LockToken: worker.workerID + ":" + newExportID()}
 	err := worker.server.db.QueryRow(ctx, `update oss_object_deletion_outbox set
 		status='processing',attempts=attempts+1,locked_at=now(),locked_by=$2,updated_at=now()
 		where id=(select id from oss_object_deletion_outbox
-			where attempts<max_attempts and ((status='pending' and next_attempt_at<=now())
+			where (put_until is null or put_until<statement_timestamp()) and ($3::boolean is null or (coalesce(raw_upload_binding_id,legacy_source_binding_id) is not null)=$3) and attempts<max_attempts and ((status='pending' and next_attempt_at<=now())
 			   or (status='processing' and locked_at<now()-make_interval(secs => $1)))
 			order by next_attempt_at,id for update skip locked limit 1)
 		returning id,oss_file_id,bucket,endpoint,region,use_cname,object_key,attempts,max_attempts,coalesce(raw_upload_binding_id,legacy_source_binding_id)::text,reason`,
-		int(ossDeletionLeaseTimeout/time.Second), job.LockToken).
+		int(ossDeletionLeaseTimeout/time.Second), job.LockToken, class).
 		Scan(&job.ID, &job.FileID, &job.Bucket, &job.Endpoint, &job.Region, &job.UseCName, &job.ObjectKey, &job.Attempts, &job.MaxAttempts, &job.RawUploadBindingID, &job.Reason)
 	return job, err
 }
@@ -176,16 +190,25 @@ func (worker *OSSDeletionWorker) complete(ctx context.Context, job ossDeletionJo
 	if job.RawUploadBindingID != nil {
 		return worker.completeOriginalUpload(ctx, job)
 	}
-	tag, err := worker.server.db.Exec(ctx, `update oss_object_deletion_outbox set
-		status='completed',deleted_at=now(),outcome='removed',raw_hold_reason='',dead_at=null,locked_at=null,locked_by='',last_error='',failure_class='',updated_at=now()
-		where id=$1 and status='processing' and locked_by=$2 and locked_at+make_interval(secs=>$3)>clock_timestamp()`, job.ID, job.LockToken, int(ossDeletionLeaseTimeout/time.Second))
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() != 1 {
-		return errOSSDeletionLeaseLost
-	}
-	return nil
+	return worker.settleLease(ctx, job, `update oss_object_deletion_outbox set status='completed',deleted_at=now(),outcome='removed',raw_hold_reason='',dead_at=null,locked_at=null,locked_by='',last_error='',failure_class='',updated_at=now() where id=$1 and status='processing' and locked_by=$2`, job.ID, job.LockToken)
+}
+func (worker *OSSDeletionWorker) settleLease(ctx context.Context, job ossDeletionJob, query string, args ...any) error {
+	return pgx.BeginFunc(ctx, worker.server.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `select id from oss_object_deletion_outbox where id=$1 for update`, job.ID); err != nil {
+			return err
+		}
+		if _, err := requireOSSRawDeletionLeaseTx(ctx, tx, job); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errOSSDeletionLeaseLost
+		}
+		return nil
+	})
 }
 
 func (worker *OSSDeletionWorker) deleteObject(ctx context.Context, job ossDeletionJob) error {
@@ -265,11 +288,10 @@ func (worker *OSSDeletionWorker) deleteObject(ctx context.Context, job ossDeleti
 		return err
 	}
 	client := newOSSClient(cfg, cfg.Endpoint, job.UseCName || isCustomOSSEndpoint(cfg.Endpoint))
-	_, err = client.DeleteObject(remote, &aliyunoss.DeleteObjectRequest{
-		Bucket: aliyunoss.Ptr(cfg.Bucket),
-		Key:    aliyunoss.Ptr(job.ObjectKey),
-	})
-	return err
+	if err = requireUnversioned(remote, client, cfg.Bucket); err != nil {
+		return err
+	}
+	return deleteVerifiedOSSObject(remote, client, cfg.Bucket, job.ObjectKey)
 }
 
 // Retire the key durably before the provider call. A delete can succeed remotely
@@ -293,10 +315,18 @@ func (worker *OSSDeletionWorker) retireExternalImage(ctx context.Context, job os
 	if err != nil {
 		return false, err
 	}
+	if _, err = requireOSSRawDeletionLeaseTx(ctx, tx, job); err != nil {
+		return false, err
+	}
 	if leased {
 		return false, errOSSDeleteReferenced
 	}
 	if job.Reason == externalAdoptionExpiry && status == "active" {
+		if used, e := hasOSSOwner(ctx, tx, *job.FileID); e != nil {
+			return false, e
+		} else if used {
+			return false, errOSSDeleteReferenced
+		}
 		var used bool
 		err = tx.QueryRow(ctx, `select exists(select from creators where avatar_file_id=$1)
  or exists(select from mods where right(icon_url,length($2)+1)='/'||$2)
@@ -338,6 +368,11 @@ type ossDeletionFailureDecision struct {
 }
 
 func classifyOSSDeletionFailure(err error) ossDeletionFailureDecision {
+	var policy lifecycleViolation
+	var cfg *OSSConfigError
+	if errors.As(err, &policy) || errors.As(err, &cfg) {
+		return ossDeletionFailureDecision{class: "configuration"}
+	}
 	if errors.Is(err, errOSSDeletionCredentialsUnavailable) || errors.Is(err, errOSSConfigurationUnavailable) {
 		return ossDeletionFailureDecision{class: "configuration"}
 	}
@@ -384,7 +419,7 @@ func (worker *OSSDeletionWorker) recordFailure(ctx context.Context, job ossDelet
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	if job.RawUploadBindingID != nil {
+	{
 		var id int64
 		if err = tx.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 and status='processing' and locked_by=$2 for update`, job.ID, job.LockToken).Scan(&id); errors.Is(err, pgx.ErrNoRows) {
 			return false, errOSSDeletionLeaseLost
@@ -576,12 +611,29 @@ func (s *Server) enqueueUnregisteredOSSObjectDeletion(ctx context.Context, cfg o
 // Commit this receipt before sending bytes whose presence would otherwise be
 // unknown after a provider timeout or process exit. Random mirror keys have
 // no oss_files row until registration; imported images already have one.
-func scheduleOSSUploadExpiry(ctx context.Context, db databaseQuery, cfg ossConfigPayload, objectKey, reason string, fileID *int64) (int64, error) {
+func scheduleOSSUploadExpiry(ctx context.Context, db databaseQuery, cfg ossConfigPayload, objectKey, reason string, fileID *int64, planned ...int64) (int64, error) {
+	var n int64
+	if len(planned) > 0 {
+		n = planned[0]
+	}
+	if !validOSSKey(objectKey) {
+		return 0, errInvalidCandidateKey
+	}
 	var id int64
+	var revision []byte
+	if cfg.revision != [32]byte{} {
+		revision = cfg.revision[:]
+	}
+	// No provider write precedes the durable claim. The shared lock orders
+	// staging against a settings switch, including the empty-bucket check.
 	err := db.QueryRow(ctx, `insert into oss_object_deletion_outbox(
-		oss_file_id,bucket,endpoint,region,use_cname,object_key,reason,next_attempt_at)
-		values($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '1 day') returning id`,
-		fileID, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), objectKey, reason).Scan(&id)
+		oss_file_id,bucket,endpoint,region,use_cname,object_key,reason,next_attempt_at,planned_bytes)
+		select $1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '1 day',$8
+ where $9::bytea is null or exists(select from system_settings where key='oss.aliyun' and sha256(convert_to(value::text,'UTF8'))=$9 for share) returning id`,
+		fileID, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), objectKey, reason, n, revision).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, errOSSDeletionCredentialsUnavailable
+	}
 	return id, err
 }
 
@@ -590,7 +642,7 @@ func enqueueOSSObjectDeletionTx(ctx context.Context, tx pgx.Tx, target ossDeleti
 	target.Endpoint = strings.TrimSpace(target.Endpoint)
 	target.Region = strings.TrimSpace(target.Region)
 	target.ObjectKey = strings.TrimSpace(target.ObjectKey)
-	if target.Bucket == "" || target.Endpoint == "" || target.Region == "" || target.ObjectKey == "" {
+	if target.Bucket == "" || target.Endpoint == "" || target.Region == "" || !validOSSKey(target.ObjectKey) {
 		return fmt.Errorf("OSS deletion target is incomplete")
 	}
 	_, err := tx.Exec(ctx, `insert into oss_object_deletion_outbox(

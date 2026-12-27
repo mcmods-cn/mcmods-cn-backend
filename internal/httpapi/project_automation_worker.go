@@ -24,7 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/database"
+
 	"mcmods-cn-backend/internal/lifecycle"
 )
 
@@ -1101,7 +1101,7 @@ func (worker *ProjectAutomationWorker) mirrorFiles(ctx context.Context, job proj
 			}
 			continue
 		}
-		objectKey := buildOSSObjectKeyForFile(ossCfg.Prefix, "project/download/automated/"+job.ProjectPublicID, file.FileName)
+		objectKey := buildOSSObjectKeyForFile(ossRoleRoot(ossCfg, ossPrivate), "project/download/automated/"+job.ProjectPublicID, file.FileName)
 		size, digest, downloadErr := worker.uploadProviderFile(ctx, job, client, ossCfg, objectKey, file, cfg)
 		if downloadErr != nil {
 			return result(), downloadErr
@@ -1129,11 +1129,16 @@ func (worker *ProjectAutomationWorker) registerDownloadedProjectMirror(ctx conte
 	if err != nil {
 		return err
 	}
+	if cfg.revision != [32]byte{} {
+		if err = worker.server.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+	}
 	return registerProjectMirrorTx(ctx, tx, job, cfg, file, objectKey, size, digest)
 }
 
-// The mirror capacity slot pins a connection. Use that same connection for
-// the pre-upload check so saturated pools cannot deadlock waiting on themselves.
+// Register the verified copy and consume its staging receipt atomically.
 func registerProjectMirrorTx(ctx context.Context, tx pgx.Tx, job projectAutomationJob, cfg ossConfigPayload, file providerProjectFile, objectKey string, size int64, digest string) error {
 	defer tx.Rollback(ctx)
 	if err := lockProjectAutomationRunTx(ctx, tx, job); err != nil {
@@ -1180,8 +1185,8 @@ func registerProjectMirrorTx(ctx context.Context, tx pgx.Tx, job projectAutomati
 		}
 	} else {
 		err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-        content_type,size_bytes,source_size_bytes,sha256,status,scan_status,api_endpoint,use_cname) values($1,$2,$3,$4,$5,'project_auto_update',$6,$6,
-        'application/octet-stream',$7,$7,$8,'active','pending',$9,$10) returning id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), file.FileName, size, digest, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&ossFileID)
+        content_type,size_bytes,source_size_bytes,sha256,status,scan_status,api_endpoint,use_cname,stored_sha256) values($1,$2,$3,$4,$5,'project_auto_update',$6,$6,
+        'application/octet-stream',$7,$7,$8,'active','pending',$9,$10,$8) returning id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(ossBusinessKey(cfg, objectKey), cfg.Prefix), file.FileName, size, digest, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&ossFileID)
 		if err != nil {
 			return err
 		}
@@ -1198,7 +1203,7 @@ func registerProjectMirrorTx(ctx context.Context, tx pgx.Tx, job projectAutomati
 	}
 	tag, err := tx.Exec(ctx, `delete from oss_object_deletion_outbox
 		where bucket=$1 and endpoint=$2 and object_key=$3 and oss_file_id is null and reason=$4
-		  and status='pending' and attempts=0 and replay_count=0`, cfg.Bucket, cfg.Endpoint, objectKey, projectMirrorUploadExpiryReason)
+		  and status='pending' and attempts=0 and replay_count=0 and put_until is null and put_token is null`, cfg.Bucket, cfg.Endpoint, objectKey, projectMirrorUploadExpiryReason)
 	if err != nil {
 		return err
 	}
@@ -1250,6 +1255,8 @@ func (worker *ProjectAutomationWorker) uploadProviderFile(ctx context.Context, j
 		return 0, "", fmt.Errorf("acquire global project mirror capacity: %w", err)
 	}
 	defer slot.Release()
+	ctx, endTransfer := context.WithTimeout(ctx, 25*time.Minute)
+	defer endTransfer()
 
 	spooled, err := downloadProviderFile(ctx, file, cfg)
 	if err != nil {
@@ -1257,7 +1264,7 @@ func (worker *ProjectAutomationWorker) uploadProviderFile(ctx context.Context, j
 	}
 	defer spooled.Close()
 	// Empty key requests a locked lookup only. Only a miss can start a PUT.
-	tx, err := slot.connection.Begin(ctx)
+	tx, err := worker.server.db.Begin(ctx)
 	if err != nil {
 		return 0, "", err
 	}
@@ -1268,7 +1275,7 @@ func (worker *ProjectAutomationWorker) uploadProviderFile(ctx context.Context, j
 	}
 	ioCtx, stop := context.WithTimeout(ctx, time.Duration(cfg.RequestTimeoutSeconds)*time.Second)
 	defer stop()
-	if err = putSpooledProjectMirror(ioCtx, slot.connection, client, ossCfg, objectKey, spooled); err != nil {
+	if err = putSpooledProjectMirror(ioCtx, worker.server.db, client, ossCfg, objectKey, spooled); err != nil {
 		return 0, "", err
 	}
 	return spooled.Size, spooled.SHA256, nil
@@ -1276,27 +1283,24 @@ func (worker *ProjectAutomationWorker) uploadProviderFile(ctx context.Context, j
 
 const projectMirrorUploadExpiryReason = "abandoned_project_mirror_upload"
 
-func putSpooledProjectMirror(ctx context.Context, conn *pgxpool.Conn, client *aliyunoss.Client, cfg ossConfigPayload, key string, file *spooledProviderFile) error {
-	// This insert commits on the single connection already reserved by the global
-	// transfer slot. A lost acknowledgement leaves a durable, delayed cleanup.
-	id, err := scheduleOSSUploadExpiry(ctx, conn, cfg, key, projectMirrorUploadExpiryReason, nil)
+func putSpooledProjectMirror(ctx context.Context, conn databaseQuery, client *aliyunoss.Client, cfg ossConfigPayload, key string, file *spooledProviderFile) error {
+	// A committed expiry survives a timeout or lost acknowledgement.
+	id, err := scheduleOSSUploadExpiry(ctx, conn, cfg, key, projectMirrorUploadExpiryReason, nil, file.Size)
 	if err != nil {
 		return err
 	}
-	guard, err := conn.Begin(ctx)
+	token := newExportID()
+	if err = conn.QueryRow(ctx, `update oss_object_deletion_outbox set put_token=$2,put_until=clock_timestamp()+interval '30 minutes' where id=$1 and status='pending' and attempts=0 and replay_count=0 returning id`, id, token).Scan(&id); err != nil {
+		return err
+	}
+	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{Bucket: &cfg.Bucket, Key: &key, ForbidOverwrite: aliyunoss.Ptr("true"), CacheControl: aliyunoss.Ptr("private, no-store"), ContentType: aliyunoss.Ptr("application/octet-stream"), ContentLength: &file.Size, Body: file.File, Metadata: map[string]string{"sha256": file.SHA256}})
 	if err != nil {
 		return err
 	}
-	defer guard.Rollback(ctx)
-	if err = guard.QueryRow(ctx, `select id from oss_object_deletion_outbox
-		where id=$1 and status='pending' and attempts=0 and replay_count=0 for update`, id).Scan(&id); err != nil {
+	if err = verifyOSSUploadedSourceBytes(ctx, client, cfg, key, file.Size, file.SHA256); err != nil {
 		return err
 	}
-	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{
-		Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(key), ContentType: aliyunoss.Ptr("application/octet-stream"),
-		ContentLength: aliyunoss.Ptr(file.Size), Body: file.File, Metadata: map[string]string{"sha256": file.SHA256},
-	})
-	return err
+	return conn.QueryRow(ctx, `update oss_object_deletion_outbox set put_token=null,put_until=null where id=$1 and put_token=$2 and put_until>clock_timestamp() and status='pending' and attempts=0 returning id`, id, token).Scan(&id)
 }
 
 func downloadProviderFile(ctx context.Context, file providerProjectFile, cfg modImportConfig) (*spooledProviderFile, error) {
@@ -1395,37 +1399,27 @@ func spoolProviderFile(source io.Reader, file providerProjectFile, maximumBytes 
 }
 
 type projectAutomationMirrorSlot struct {
-	connection *pgxpool.Conn
-	unlock     func() error
+	db    *pgxpool.Pool
+	id    int
+	token string
 }
 
 func acquireProjectAutomationMirrorSlot(ctx context.Context, db *pgxpool.Pool) (*projectAutomationMirrorSlot, error) {
 	if db == nil {
-		return nil, errors.New("project automation database is required")
+		return nil, errOSSConfigurationUnavailable
 	}
+	slot := &projectAutomationMirrorSlot{db: db, token: newExportID()}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		connection, err := db.Acquire(ctx)
-		if err != nil {
+		err := db.QueryRow(ctx, `update oss_mirror_slots set token=$1,deadline=clock_timestamp()+interval '30 minutes'
+ where id=(select id from oss_mirror_slots where id<=$2 and (deadline is null or deadline<=statement_timestamp()) order by id limit 1 for update skip locked) returning id`, slot.token, projectAutomationMirrorGlobalConcurrency).Scan(&slot.id)
+		if err == nil {
+			return slot, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
-		for index := 1; index <= projectAutomationMirrorGlobalConcurrency; index++ {
-			var acquired bool
-			err = connection.QueryRow(ctx, `select pg_try_advisory_lock(hashtext('mcmods.project_auto_update.mirror'),$1::integer)`, index).Scan(&acquired)
-			if err != nil {
-				return nil, errors.Join(err, database.DiscardSession(connection))
-			}
-			if err = ctx.Err(); err != nil {
-				return nil, errors.Join(err, database.DiscardSession(connection))
-			}
-			if acquired {
-				return &projectAutomationMirrorSlot{connection: connection, unlock: func() error {
-					return database.ReleaseAdvisoryLock(ctx, connection, `select pg_advisory_unlock(hashtext('mcmods.project_auto_update.mirror'),$1::integer)`, index)
-				}}, nil
-			}
-		}
-		connection.Release()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -1433,20 +1427,16 @@ func acquireProjectAutomationMirrorSlot(ctx context.Context, db *pgxpool.Pool) (
 		}
 	}
 }
-
 func (slot *projectAutomationMirrorSlot) Release() {
-	if slot == nil || slot.connection == nil {
+	if slot == nil || slot.db == nil {
 		return
 	}
-	slot.connection = nil
-	// The upload may already be durable. Report a discarded lease without
-	// telling the caller to repeat an otherwise successful upload.
-	if err := slot.unlock(); err != nil {
-		log.Printf("release project mirror slot: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := slot.db.Exec(ctx, `update oss_mirror_slots set token=null,deadline=null where id=$1 and token=$2`, slot.id, slot.token); err != nil {
+		log.Print("mirror slot deferred to lease expiry")
 	}
-	slot.unlock = nil
 }
-
 func (worker *ProjectAutomationWorker) promoteCleanMirrors(ctx context.Context) error {
 	rows, err := worker.server.db.Query(ctx, `select mirror.id,mirror.project_route_id,route.entity_type,route.internal_id,route.public_id,mirror.source_type,
 		coalesce(mirror.oss_file_id,0),mirror.file_sha256,mirror.byte_size,mirror.metadata,mirror.status,

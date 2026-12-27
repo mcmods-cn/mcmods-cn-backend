@@ -257,7 +257,7 @@ func (s *Server) userOwnsBlueprintObject(ctx context.Context, ownerID int64, obj
 	var exists bool
 	root := path.Join(ossRoot(cfg.Prefix), ossProjectDirectory, normalizeOSSProjectKind("blueprint")) + "/"
 	err := s.db.QueryRow(ctx, `select exists(select 1 from blueprints where owner_id=$1 and status<>'deleted'
- and ((status='uploading' and original_object_key=$2) or starts_with($2,$3||public_id||'/')))`, ownerID, objectKey, root).Scan(&exists)
+ and ((status='uploading' and original_object_key=$2) or starts_with($4,$3||public_id||'/')))`, ownerID, objectKey, root, ossBusinessKey(cfg, objectKey)).Scan(&exists)
 	return exists, err
 }
 
@@ -304,20 +304,23 @@ func (s *Server) reusableBlueprintByHash(ctx context.Context, sha string, size, 
 	if sha == "" || size <= 0 {
 		return nil, nil
 	}
-	var publicID, status string
 	var cfg ossConfigPayload
 	if len(loc) > 0 {
 		cfg = loc[0]
 	}
+	return reusableBlueprintLocked(ctx, s.db, sha, size, requesterID, cfg)
+}
+func reusableBlueprintLocked(ctx context.Context, q ossConfigQueryRower, sha string, size, requesterID int64, cfg ossConfigPayload) (map[string]any, error) {
+	var publicID, status string
 	var owned bool
-	err := s.db.QueryRow(ctx, `select blueprint.public_id,blueprint.status,blueprint.owner_id=$3
+	err := q.QueryRow(ctx, `select blueprint.public_id,blueprint.status,blueprint.owner_id=$3
         from blueprints blueprint
 		join oss_files file on file.id=blueprint.original_file_id and file.status='active'
 		where file.sha256=$1 and file.source_hash_verified and coalesce(nullif(file.source_size_bytes,0),file.size_bytes)=$2
 		  and ($4::text='' or (file.bucket=$4 and file.region=$5 and `+userFileStorageEndpoint+`=$6)) and `+ossCommittedSourceHashProofSQL+`
 		  and blueprint.status<>'deleted'
 		  and (blueprint.owner_id=$3 or (file.scan_status in ('clean','trusted_generated') and blueprint.status in ('ready','partial') and blueprint.review_status in ('not_required','approved')))
-		order by (blueprint.owner_id=$3) desc,blueprint.created_at asc limit 1`, sha, size, requesterID, cfg.Bucket, cfg.Region, cfg.Endpoint).Scan(&publicID, &status, &owned)
+		order by (blueprint.owner_id=$3) desc,blueprint.created_at asc limit 1 for share of blueprint,file`, sha, size, requesterID, cfg.Bucket, cfg.Region, cfg.Endpoint).Scan(&publicID, &status, &owned)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

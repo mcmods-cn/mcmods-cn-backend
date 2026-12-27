@@ -22,6 +22,14 @@ func TestOCT02OSSConfigReadFailureCannotEraseSavedCredentialsIntegration(t *test
 	if err := pool.QueryRow(ctx, `insert into users(username,email,password_hash) values('oss-config-reader','oss-config-reader@example.invalid','unused') returning id`).Scan(&actor); err != nil {
 		t.Fatal(err)
 	}
+	grantTEST044Permissions(t, ctx, pool, actor, "oss.write")
+	claims := security.Claims{Subject: actor, SessionID: newExportID(), ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	if err := pool.QueryRow(ctx, `select public_id,auth_version from users where id=$1`, actor).Scan(&claims.PublicSubject, &claims.AuthVersion); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `insert into auth_sessions(session_hash,user_id,auth_version,expires_at) values($1,$2,$3,now()+interval '1 hour')`, security.SessionFingerprint(claims.SessionID), actor, claims.AuthVersion); err != nil {
+		t.Fatal(err)
+	}
 	server := &Server{db: pool, cfg: config.Config{SettingsEncryptionKey: "synthetic-good-settings-key-32-characters"}}
 	stored := ossConfigPayload{Enabled: true, Region: "cn-test", Endpoint: "https://oss.example.invalid", Bucket: "synthetic", AccessKeyID: "synthetic-access-id", AccessKeySecret: "synthetic-saved-secret", SecurityToken: "synthetic-saved-token"}
 	raw, err := server.sealSystemSetting(stored)
@@ -46,7 +54,7 @@ func TestOCT02OSSConfigReadFailureCannotEraseSavedCredentialsIntegration(t *test
 		t.Errorf("unreadable stored configuration GET status=%d want503", response.Code)
 	}
 	payload, _ := json.Marshal(ossConfigPayload{EditRevision: ossEditRevision(current), Enabled: false, Region: stored.Region, Endpoint: stored.Endpoint, Bucket: stored.Bucket, AccessKeyID: stored.AccessKeyID})
-	request := httptest.NewRequest(http.MethodPut, "/api/v1/admin/oss/config", bytes.NewReader(payload)).WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: actor}))
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/admin/oss/config", bytes.NewReader(payload)).WithContext(context.WithValue(ctx, claimsContextKey, claims))
 	response = httptest.NewRecorder()
 	server.updateOSSConfig(response, request)
 	if response.Code != http.StatusServiceUnavailable {
@@ -63,7 +71,7 @@ func TestOCT02OSSConfigReadFailureCannotEraseSavedCredentialsIntegration(t *test
 		t.Fatal("failed configuration read overwrote saved credentials")
 	}
 	server.cfg.SettingsEncryptionKey = "synthetic-good-settings-key-32-characters"
-	request = httptest.NewRequest(http.MethodPut, "/api/v1/admin/oss/config", bytes.NewReader(payload)).WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: actor}))
+	request = httptest.NewRequest(http.MethodPut, "/api/v1/admin/oss/config", bytes.NewReader(payload)).WithContext(context.WithValue(ctx, claimsContextKey, claims))
 	response = httptest.NewRecorder()
 	server.updateOSSConfig(response, request)
 	if response.Code != http.StatusOK {

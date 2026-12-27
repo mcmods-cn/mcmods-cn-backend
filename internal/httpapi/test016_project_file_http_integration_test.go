@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -56,6 +57,11 @@ func newTEST016FileFixture(t *testing.T) test016FileFixture {
 		return result
 	}
 	f.provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("versioning") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprint(w, "<VersioningConfiguration/>")
+			return
+		}
 		f.requests.Add(1)
 		mu.Lock()
 		defer mu.Unlock()

@@ -295,7 +295,15 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 	}
 	var inLocation bool
 	if reusable {
-		if err = s.db.QueryRow(r.Context(), `select exists(select 1`+textureLocationSQL+`)`, texture.Hash, storageConfig.Bucket, storageConfig.Endpoint, storageConfig.Region).Scan(&inLocation); err != nil {
+		var key string
+		err = s.db.QueryRow(r.Context(), `select file.object_key`+textureLocationSQL+` order by file.id desc limit 1`, texture.Hash, storageConfig.Bucket, storageConfig.Endpoint, storageConfig.Region, storageConfig.UseCName).Scan(&key)
+		if err == nil {
+			check, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			err = verifyOSSUploadedSourceBytes(check, storageClient, storageConfig, key, texture.SizeBytes, texture.Hash)
+			cancel()
+			inLocation = err == nil
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) && !isOSSRawObjectAbsent(err) {
 			writeYggdrasilInternalError(w)
 			return
 		}
@@ -398,7 +406,7 @@ func (s *Server) yggdrasilSetTexture(w http.ResponseWriter, r *http.Request) {
 	blob, uploadedTexture, persistErr := persistSanitizedMinecraftTextureTx(r.Context(), tx, pendingTextureUpload, texture, storageConfig)
 	adopted = uploadedTexture != nil
 	if persistErr != nil {
-		log.Printf("persist launcher skin texture for user %d: %v", userID, persistErr)
+		log.Printf("persist launcher skin texture for user %d: %v", userID, classifyOSSDeletionFailure(persistErr).class)
 		writeYggdrasilInternalError(w)
 		return
 	}
@@ -626,8 +634,8 @@ func (s *Server) yggdrasilTextureContent(w http.ResponseWriter, r *http.Request)
 	}
 	err = s.db.QueryRow(r.Context(), `select file.object_key,file.size_bytes`+textureLocationSQL+` and exists (
  select 1 from skin_assets asset where asset.blob_hash=blob.hash and asset.status='active'
- and ((asset.review_status='approved' and asset.visibility<>'private') or asset.owner_id=$5 or $6::boolean)
- ) order by file.id desc limit 1`, hash, cfg.Bucket, cfg.Endpoint, cfg.Region, currentClaims(r).Subject, isSkinAdmin(currentClaims(r))).Scan(&objectKey, &sizeBytes)
+ and ((asset.review_status='approved' and asset.visibility<>'private') or asset.owner_id=$6 or $7::boolean)
+ ) order by file.id desc limit 1`, hash, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName, currentClaims(r).Subject, isSkinAdmin(currentClaims(r))).Scan(&objectKey, &sizeBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeYggdrasilError(w, http.StatusNotFound, "NotFoundException", "Texture not found.", "")
 		return
@@ -665,15 +673,28 @@ func (s *Server) yggdrasilTextureContent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer result.Body.Close()
+	ctx := context.WithValue(r.Context(), ossReadMetricsKey{}, &s.ossWrites)
+	if result.ContentLength != sizeBytes || sizeBytes > maxMinecraftTextureUploadBytes {
+		recordOSSRead(ctx, sizeBytes, 0, true)
+		writeYggdrasilError(w, 502, "ServiceUnavailableException", "Invalid texture length.", "")
+		return
+	}
+	data, e := io.ReadAll(io.LimitReader(result.Body, sizeBytes+1))
+	n := int64(len(data))
+	failed := e != nil || n != sizeBytes || sha256Hex(data) != hash
+	recordOSSRead(ctx, sizeBytes, n, failed)
+	if failed {
+		writeYggdrasilError(w, 502, "ServiceUnavailableException", "Invalid texture bytes.", "")
+		return
+	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Length", strconv.FormatInt(sizeBytes, 10))
 	w.WriteHeader(http.StatusOK)
-	written, copyErr := io.Copy(w, io.LimitReader(result.Body, sizeBytes))
-	if copyErr != nil || written != sizeBytes {
-		log.Printf("stream Yggdrasil texture %s: wrote %d of %d bytes: %v", hash, written, sizeBytes, copyErr)
+	if written, e := w.Write(data); e != nil || int64(written) != sizeBytes {
+		panic(http.ErrAbortHandler)
 	}
 }
 

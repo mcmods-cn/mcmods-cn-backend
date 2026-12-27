@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
@@ -22,8 +23,9 @@ func (s *Server) issueOSSUploadTicket(w http.ResponseWriter, r *http.Request, cl
 		objectCategory = category
 		objectPrefix = ossRoot(cfg.Prefix)
 	}
-	objectKey := buildOSSObjectKeyForFile(objectPrefix, objectCategory, req.OriginalName)
-	if isOSSSealedObjectKey(objectKey) {
+	suffix := strings.TrimPrefix(objectPrefix, ossRoot(cfg.Prefix))
+	objectKey := buildOSSObjectKeyForFile(ossRoleRoot(cfg, "raw")+suffix, objectCategory, req.OriginalName)
+	if !validOSSTicketKey(cfg, objectKey) {
 		writeError(w, http.StatusBadRequest, "reserved OSS upload namespace")
 		return
 	}
@@ -53,7 +55,7 @@ func (s *Server) issueOSSUploadTicket(w http.ResponseWriter, r *http.Request, cl
 		response["expiresAt"] = multipart.ExpiresAt
 		response["method"], response["multipart"] = "MULTIPART", multipart
 	} else {
-		result, err := client.Presign(r.Context(), &aliyunoss.PutObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey), ContentType: aliyunoss.Ptr(contentType), ContentLength: aliyunoss.Ptr(req.SizeBytes), ForbidOverwrite: aliyunoss.Ptr("true"), Metadata: map[string]string{"sha256": req.SHA256}}, aliyunoss.PresignExpires(expires))
+		result, err := client.Presign(r.Context(), &aliyunoss.PutObjectRequest{CacheControl: aliyunoss.Ptr("private, no-store"), Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey), ContentType: aliyunoss.Ptr(contentType), ContentLength: aliyunoss.Ptr(req.SizeBytes), ForbidOverwrite: aliyunoss.Ptr("true"), Metadata: map[string]string{"sha256": req.SHA256}}, aliyunoss.PresignExpires(expires))
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "生成 OSS 上传链接失败")
 			return
@@ -68,7 +70,11 @@ func (s *Server) issueOSSUploadTicket(w http.ResponseWriter, r *http.Request, cl
 		if uploadID != "" {
 			s.cleanupUnissuedOSSMultipart(r, cfg, req, objectKey, uploadID, expiresAt, client)
 		}
-		if writeOSSLocationChange(w, err) {
+		if writePhysicalCapacityError(w, err) || writeOSSLocationChange(w, err) {
+			return
+		}
+		if errors.Is(err, errWritePermissionDenied) || errors.Is(err, errWriteAccountBanned) {
+			writeCurrentWriteActorFailure(w, err)
 			return
 		}
 		if errors.Is(err, errOSSUploadTicketActivity) {
@@ -96,6 +102,10 @@ func (s *Server) persistOSSUploadTicket(r *http.Request, cfg ossConfigPayload, r
 	if err = s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
 		return err
 	}
+	limits, err = currentUploadLimits(r, tx, scope, req.Category, req.SizeBytes)
+	if err != nil {
+		return err
+	}
 	kind := "put"
 	if uploadID != "" {
 		kind = "multipart"
@@ -103,9 +113,9 @@ func (s *Server) persistOSSUploadTicket(r *http.Request, cfg ossConfigPayload, r
 	if err := recordOSSUploadCapabilityTx(ctx, tx, cfg, objectKey, currentClaims(r).Subject, ossUploadCapability{Kind: kind, UploadID: uploadID, ExpiresAt: expiresAt}); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `insert into oss_upload_intents(object_key,owner_id,bucket,endpoint,region,use_cname,upload_id,scope,category,source,original_name,content_type,sha256,size_bytes,cleanup_after)
-        values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::timestamptz+interval '24 hours')`,
-		objectKey, currentClaims(r).Subject, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), uploadID, scope, req.Category, req.Source, req.OriginalName, req.ContentType, req.SHA256, req.SizeBytes, expiresAt); err != nil {
+	if _, err = tx.Exec(ctx, `insert into oss_upload_intents(object_key,owner_id,bucket,endpoint,region,use_cname,upload_id,scope,category,source,original_name,content_type,sha256,size_bytes,cleanup_after,draft_public_id,transform_version)
+        values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::timestamptz+interval '24 hours',$16,2)`,
+		objectKey, currentClaims(r).Subject, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), uploadID, scope, req.Category, req.Source, req.OriginalName, req.ContentType, req.SHA256, req.SizeBytes, expiresAt, blueprintPublicID); err != nil {
 		return err
 	}
 	if blueprintPublicID != "" {
@@ -167,7 +177,7 @@ func (s *Server) cleanupUnissuedOSSMultipart(r *http.Request, cfg ossConfigPaylo
 
 var errOSSReuseCoverBinding = errors.New("bind reused OSS cover")
 
-func (s *Server) commitOSSReuseTicket(r *http.Request, cfg ossConfigPayload, fileID, coverID int64, filePublicID, objectKey, scanStatus string, blueprint bool) (map[string]any, error) {
+func (s *Server) commitOSSReuseTicket(r *http.Request, cfg ossConfigPayload, fileID, coverID int64, filePublicID, objectKey, scanStatus string, blueprint bool, scope, category, source, contentType string, req ossDirectUploadRequest) (map[string]any, error) {
 	ctx := r.Context()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -177,12 +187,17 @@ func (s *Server) commitOSSReuseTicket(r *http.Request, cfg ossConfigPayload, fil
 	if err = s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
 		return nil, err
 	}
+	if _, err = currentUploadLimits(r, tx, scope, category, req.SizeBytes); err != nil {
+		return nil, err
+	}
 	if filePublicID != "" {
 		// Never release the precomputed signature if a scan, replacement or
 		// storage switch changed its authorization during the lookup.
 		tag, checkErr := tx.Exec(ctx, `select 1 from oss_files file where file.public_id=$1 and file.object_key=$2
 		 and file.bucket=$3 and file.region=$4 and `+userFileStorageEndpoint+`=$5 and file.scan_status=$6
-		 and file.status='active' and file.source_hash_verified and `+ossCommittedSourceHashProofSQL+` for share of file`, filePublicID, objectKey, cfg.Bucket, cfg.Region, cfg.Endpoint, scanStatus)
+		 and file.status='active' and file.source_hash_verified and file.uploader_id=$7 and file.category=$8 and file.source=$9 and file.sha256=$10 and file.source_size_bytes=$11
+ and exists(select from oss_upload_byte_bindings binding join oss_upload_intents i on i.object_key=binding.upload_object_key where binding.file_id=file.id
+ and i.state='adopted' and i.original_name=$12 and i.content_type=$13 and i.scope=$14 and i.transform_version=2 and `+ossByteBindingCurrentFileProofSQL+`) for share of file`, filePublicID, objectKey, cfg.Bucket, cfg.Region, cfg.Endpoint, scanStatus, currentClaims(r).Subject, category, source, req.SHA256, req.SizeBytes, req.OriginalName, contentType, scope)
 		if checkErr != nil {
 			return nil, checkErr
 		}

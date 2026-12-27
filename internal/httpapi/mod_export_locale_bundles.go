@@ -130,7 +130,7 @@ func prepareExportLocaleBundles(
 	for _, revisionID := range revisionIDs {
 		result = append(result, modExportLocaleBundleMedia{
 			RevisionID: revisionID, Locale: translation.Locale, TranslationCount: len(translation.Values),
-			AssetPath: assetPath, ObjectKey: path.Join(ossObjectPrefix(cfg.Prefix, category), digest+"-"+original),
+			AssetPath: assetPath, ObjectKey: path.Join(ossObjectPrefix(ossRoleRoot(cfg, ossPrivate), category), digest+"-"+original),
 			Original: original, Digest: digest, ContentType: exportLocaleBundleContentType,
 			ByteLength: int64(len(payload)),
 		})
@@ -204,9 +204,10 @@ func (s *Server) loadExportLocaleBundle(ctx context.Context, revisionID, locale 
 	if !valid {
 		return map[string]string{}, nil
 	}
-	var bucket, objectKey, digest, endpoint string
+	var bucket, objectKey, digest, endpoint, region string
+	var cname bool
 	var n int64
-	queryErr := s.db.QueryRow(ctx, `select file.bucket,file.object_key,file.sha256,file.size_bytes,file.endpoint
+	queryErr := s.db.QueryRow(ctx, `select file.bucket,file.object_key,file.sha256,file.size_bytes,file.api_endpoint,file.region,file.use_cname
 			from catalog_import_locales imported_locale
 			join catalog_import_media media on media.revision_id=imported_locale.revision_id
 			 and media.asset_path=('_locales/'||imported_locale.locale||'.json.gz')
@@ -214,24 +215,30 @@ func (s *Server) loadExportLocaleBundle(ctx context.Context, revisionID, locale 
 			join oss_files file on file.id=media.oss_file_id
 			where imported_locale.revision_id=$1
 			  and imported_locale.locale=$2 and file.status='active' and file.scan_status in ('clean','trusted_generated')
- and file.sha256=media.sha256 and file.content_type=media.content_type and file.size_bytes=media.byte_length
+ and file.stored_sha256=media.sha256 and file.sha256=media.sha256 and file.content_type=media.content_type and file.size_bytes=media.byte_length
  and media.content_type='application/gzip' and media.byte_length between 1 and 33554432`,
-		revisionID, locale, exportLocaleBundleKind).Scan(&bucket, &objectKey, &digest, &n, &endpoint)
+		revisionID, locale, exportLocaleBundleKind).Scan(&bucket, &objectKey, &digest, &n, &endpoint, &region, &cname)
 	if errors.Is(queryErr, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if queryErr != nil {
 		return nil, queryErr
 	}
-	cfg := s.ossConfigFromSettings(ctx)
-	if bucket != cfg.Bucket || endpoint != cfg.Endpoint {
+	cfg, e := s.ossConfigFromSettingsStrictWithQueryer(ctx, s.db)
+	if e != nil {
+		return nil, e
+	}
+	if !cfg.Enabled {
+		return nil, errOSSConfigurationUnavailable
+	}
+	if bucket != cfg.Bucket || endpoint != cfg.Endpoint || region != cfg.Region || cname != cfg.UseCName {
 		return nil, nil
 	}
 	if hit := s.localeBundles.get(digest); hit != nil {
 		return hit, nil
 	}
 	raw, err := s.cache.GetOrLoad(ctx, "export-locale-bundle:v3:"+digest, func(loadContext context.Context) ([]byte, error) {
-		client, _, clientErr := s.ossClient(loadContext)
+		client, clientErr := configuredOSSClient(cfg, cfg.UseCName)
 		if clientErr != nil {
 			return nil, clientErr
 		}

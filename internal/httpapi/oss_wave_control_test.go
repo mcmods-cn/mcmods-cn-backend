@@ -31,6 +31,7 @@ func TestWaveSettingsNoGapIntegration(t *testing.T) {
 	candidate := f.cfg
 	candidate.EditRevision = ossEditRevision(current)
 	candidate.PublicEndpoint = "https://cdn.private.test"
+	t.Setenv("MCMODS_OSS_PRIVATE_ORIGINS", candidate.PublicEndpoint)
 	candidate.AccessKeySecret = ""
 	raw, _ := json.Marshal(candidate)
 	done := make(chan int, 1)

@@ -81,6 +81,36 @@ func (s *Server) replayOSSReceipt(w http.ResponseWriter, r *http.Request, cfg os
 		writeBlueprintUploadAssociationError(w, err, "failed to restore completed upload associations")
 		return true
 	}
+	if err = pgx.BeginFunc(r.Context(), s.db, func(tx pgx.Tx) error {
+		ctx := r.Context()
+		if e := s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
+			return e
+		}
+		actor := currentClaims(r)
+		size, _ := file["sourceSizeBytes"].(int64)
+		if size <= 0 {
+			size = req.SizeBytes
+		}
+		_, e := currentUploadLimits(r, tx, scope, req.Category, size)
+		if e != nil {
+			return e
+		}
+		tag, e := tx.Exec(ctx, `select file.id from oss_files file join oss_upload_byte_bindings binding on binding.file_id=file.id
+ join oss_upload_intents i on i.object_key=binding.upload_object_key
+ where file.id=$1 and file.uploader_id=$2 and file.status='active' and file.scan_status=$3 and file.source=$4
+ and binding.upload_object_key=$5 and binding.bucket=$6 and binding.endpoint=$7 and binding.region=$8
+ and i.scope=$9 and i.state='adopted' and file.stored_sha256=$10 and file.object_key=$11 and `+ossByteBindingCurrentFileProofSQL+` for share of file,binding,i`, fileID, actor.Subject, file["scanStatus"], req.Source, req.ObjectKey, cfg.Bucket, cfg.Endpoint, cfg.Region, scope, file["storedSha256"], file["objectKey"])
+		if e != nil {
+			return e
+		}
+		if tag.RowsAffected() != 1 {
+			return errOSSCompletedIdentityConflict
+		}
+		return nil
+	}); err != nil {
+		writeOSSByteBindingMutationError(w, err, "could not verify upload receipt")
+		return true
+	}
 	skipRequestActivity(r)
 	code := http.StatusOK
 	if reverified {
@@ -91,7 +121,16 @@ func (s *Server) replayOSSReceipt(w http.ResponseWriter, r *http.Request, cfg os
 }
 
 func writeOSSByteBindingMutationError(w http.ResponseWriter, err error, fallback string) {
-	if writeOSSLocationChange(w, err) {
+	if writePhysicalCapacityError(w, err) || writeOSSLocationChange(w, err) {
+		return
+	}
+	if errors.Is(err, errWritePermissionDenied) || errors.Is(err, errWriteAccountBanned) {
+		writeCurrentWriteActorFailure(w, err)
+		return
+	}
+	var quota *ossUserQuotaError
+	if errors.As(err, &quota) {
+		writeOSSUserQuotaError(w, err)
 		return
 	}
 	if errors.Is(err, errOSSRawUploadRetired) {

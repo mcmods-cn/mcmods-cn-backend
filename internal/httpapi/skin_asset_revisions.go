@@ -33,7 +33,7 @@ func (s *Server) createSkin(w http.ResponseWriter, r *http.Request) {
 	if !checkWebSkinCreationCapacity(w, r, s.db, claims.Subject, skinAssetLimit(claims.PermissionRules), request.LibraryOnly) {
 		return
 	}
-	file, err := resolveTrustedRasterOSSFilePublicID(r.Context(), s.db, request.FileID, ossRasterBindingScope{UploaderID: claims.Subject})
+	file, err := resolveTrustedRasterOSSFilePublicID(r.Context(), s.db, request.FileID, ossRasterBindingScope{UploaderID: claims.Subject, TextureInput: true})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errOSSFileNotBindable) {
 			var pending bool
@@ -91,7 +91,7 @@ func (s *Server) createSkin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Source lookup before decoding protects the read. Hold its current record
 	// through publication as the scan decision or object can change during I/O.
-	currentFile, err := resolveTrustedRasterOSSFilePublicID(r.Context(), tx, request.FileID, ossRasterBindingScope{UploaderID: claims.Subject})
+	currentFile, err := resolveTrustedRasterOSSFilePublicID(r.Context(), tx, request.FileID, ossRasterBindingScope{UploaderID: claims.Subject, TextureInput: true})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) && !errors.Is(err, errOSSFileNotBindable) {
 		writeMediaReadFailure(w, err)
 		return
@@ -110,7 +110,7 @@ func (s *Server) createSkin(w http.ResponseWriter, r *http.Request) {
 	}
 	blob, adopted, err := persistSanitizedMinecraftTextureTx(r.Context(), tx, pendingTextureUpload, texture, storageConfig)
 	if err != nil {
-		log.Printf("persist web skin texture for user %d: %v", claims.Subject, err)
+		log.Printf("persist web skin texture for user %d: %v", claims.Subject, classifyOSSDeletionFailure(err).class)
 		writeError(w, http.StatusServiceUnavailable, "texture storage is unavailable")
 		return
 	}
@@ -444,33 +444,8 @@ func applySkinAssetSnapshotTx(ctx context.Context, tx pgx.Tx, assetID, ownerID, 
 		Scan(&oldModel, &oldVisibility, &oldPublishedRevisionID); err != nil {
 		return err
 	}
-	var profileIDs []int64
-	var err error
-	makePrivate := snapshot.Visibility == "private" && oldVisibility != "private"
-	if makePrivate {
-		profileIDs, err = lockSkinAssetProfilesForPrivateVisibility(ctx, tx, assetID, ownerID)
-	} else if oldModel != snapshot.Model {
-		profileIDs, err = lockProfilesUsingAsset(ctx, tx, assetID)
-	}
-	if err != nil {
-		return err
-	}
-	if oldModel != snapshot.Model {
-		if _, err = tx.Exec(ctx, `update player_profile_textures set model=$2 where asset_id=$1`, assetID, snapshot.Model); err != nil {
-			return err
-		}
-	}
-	if makePrivate {
-		if _, err = tx.Exec(ctx, `delete from player_profile_textures texture using player_profiles profile
-			where texture.profile_id=profile.id and texture.asset_id=$1 and profile.user_id<>$2`, assetID, ownerID); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `delete from skin_wardrobe where asset_id=$1 and user_id<>$2`, assetID, ownerID); err != nil {
-			return err
-		}
-	}
-	if len(profileIDs) > 0 {
-		if _, err = tx.Exec(ctx, `update player_profiles set updated_at=now() where id=any($1::bigint[])`, profileIDs); err != nil {
+	if snapshot.Visibility == "private" && oldVisibility != "private" {
+		if _, err := lockSkinAssetProfilesForPrivateVisibility(ctx, tx, assetID, ownerID); err != nil {
 			return err
 		}
 	}
@@ -496,10 +471,7 @@ func applySkinAssetSnapshotTx(ctx context.Context, tx pgx.Tx, assetID, ownerID, 
 }
 
 func lockSkinAssetProfilesForPrivateVisibility(ctx context.Context, tx pgx.Tx, assetID, ownerID int64) ([]int64, error) {
-	profileIDs, err := lockProfilesUsingAsset(ctx, tx, assetID)
-	if err != nil || len(profileIDs) == 0 {
-		return profileIDs, err
-	}
+	var err error
 	var conflict bool
 	if err = tx.QueryRow(ctx, `select exists(select 1 from player_profile_textures texture
 		join player_profiles profile on profile.id=texture.profile_id
@@ -510,7 +482,7 @@ func lockSkinAssetProfilesForPrivateVisibility(ctx context.Context, tx pgx.Tx, a
 	if conflict {
 		return nil, errPrivateSkinProfileConflict
 	}
-	return profileIDs, nil
+	return nil, nil
 }
 
 func rejectSkinRevisionTx(ctx context.Context, tx pgx.Tx, assetID int64, initialSubmission bool) error {
@@ -593,21 +565,6 @@ func (s *Server) deleteSkin(w http.ResponseWriter, r *http.Request, publicID str
 func (s *Server) softDeleteSkinAssetTx(ctx context.Context, tx pgx.Tx, assetID int64, blobHash, reason string) error {
 	if err := lockMinecraftTextureLifecycleStore(ctx, tx, blobHash); err != nil {
 		return fmt.Errorf("lock skin texture lifecycle: %w", err)
-	}
-	profileIDs, err := lockProfilesUsingAsset(ctx, tx, assetID)
-	if err != nil {
-		return fmt.Errorf("lock equipped player profiles: %w", err)
-	}
-	if _, err = tx.Exec(ctx, `delete from player_profile_textures where asset_id=$1`, assetID); err != nil {
-		return fmt.Errorf("unlink equipped skin asset: %w", err)
-	}
-	if len(profileIDs) > 0 {
-		if _, err = tx.Exec(ctx, `update player_profiles set updated_at=now() where id=any($1::bigint[])`, profileIDs); err != nil {
-			return fmt.Errorf("update affected player profiles: %w", err)
-		}
-	}
-	if _, err = tx.Exec(ctx, `delete from skin_wardrobe where asset_id=$1`, assetID); err != nil {
-		return fmt.Errorf("update skin wardrobes: %w", err)
 	}
 	command, err := tx.Exec(ctx, `update skin_assets set status='deleted',updated_at=now() where id=$1 and status='active'`, assetID)
 	if err != nil {

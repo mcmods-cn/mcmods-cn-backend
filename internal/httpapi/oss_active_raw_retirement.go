@@ -3,6 +3,8 @@ package httpapi
 import (
 	"context"
 	"github.com/jackc/pgx/v5"
+	"path"
+	"strings"
 	"time"
 )
 
@@ -67,15 +69,32 @@ func (worker *OSSDeletionWorker) scheduleActiveRawRetirements(ctx context.Contex
 	if err = rows.Err(); err != nil || len(ids) == 0 {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `update oss_upload_intents set cleanup_after=now()+interval '1 day' where object_key=any($1)`, keys); err != nil {
-		return err
-	}
-	refs, err := inspectOSSReferenceBatch(ctx, tx, ids, keys, OSSByteMaintenancePlan{MaxReferenceRows: 100000, MaxReferenceCols: 2048, MaxReferenceBytes: 4 << 20}, false)
-	if err != nil {
+	if _, err = tx.Exec(ctx, `update oss_upload_intents set retirement_hold='incomplete_or_busy',cleanup_after=now()+interval '1 day' where object_key=any($1)`, keys); err != nil {
 		return err
 	}
 	for i, b := range batch {
-		if !refs[i].Complete || refs[i].Rows != 0 || !ownedOSSByteBindingCandidate(b, b.SourceKey) || !ownedOSSByteBindingCandidate(b, b.StoredKey) || isOSSSealedObjectKey(b.UploadKey) || !isAllowedObjectKey(b.UploadKey, cfg.Prefix) {
+		leaf := strings.Split(path.Base(b.UploadKey), ".")[0]
+		hold := "legacy_reference_review"
+		if ossMaintenanceUUIDPattern.MatchString(leaf) {
+			if strings.HasPrefix(b.UploadKey, ossRoleRoot(cfg, "raw")+"/") {
+				leaf = "raw:" + leaf
+			}
+			var used bool
+			if err = tx.QueryRow(ctx, `select exists(select from oss_literal_refs where token=$1 and uses>0)`, leaf).Scan(&used); err != nil {
+				return err
+			}
+			hold = ""
+			if used {
+				hold = "literal_reference"
+			}
+		}
+		if hold != "" {
+			if _, err = tx.Exec(ctx, `update oss_upload_intents set retirement_hold=$2 where object_key=$1`, b.UploadKey, hold); err != nil {
+				return err
+			}
+			continue
+		}
+		if !ownedOSSByteBindingCandidate(b, b.SourceKey) || !ownedOSSByteBindingCandidate(b, b.StoredKey) || isOSSSealedObjectKey(b.UploadKey) || !isAllowedObjectKey(b.UploadKey, cfg.Prefix) {
 			continue
 		}
 		var ready bool
@@ -102,7 +121,7 @@ func (worker *OSSDeletionWorker) scheduleActiveRawRetirements(ctx context.Contex
 		if err = enqueueOSSObjectDeletionTx(ctx, tx, ossDeletionTarget{FileID: &ids[i], RawUploadBindingID: &b.ID, Bucket: cfg.Bucket, Endpoint: cfg.Endpoint, Region: cfg.Region, UseCName: cfg.UseCName, ObjectKey: b.UploadKey, Reason: "retained-upload-original-input"}); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `update oss_upload_intents set cleanup_after='infinity' where object_key=$1`, b.UploadKey); err != nil {
+		if _, err = tx.Exec(ctx, `update oss_upload_intents set retirement_hold='',cleanup_after='infinity' where object_key=$1`, b.UploadKey); err != nil {
 			return err
 		}
 	}

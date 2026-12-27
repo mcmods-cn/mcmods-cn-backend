@@ -286,9 +286,9 @@ func webPDimensions(data []byte) (int, int, bool) {
 }
 
 const (
-	maxValidatedRasterPixels   = int64(16_777_216)
+	maxValidatedRasterPixels   = int64(8_388_608)
 	maxValidatedGIFFrames      = 120
-	maxValidatedGIFTotalPixels = int64(64_000_000)
+	maxValidatedGIFTotalPixels = int64(24_000_000)
 	maxValidatedGIFDuration    = 30 * time.Second
 	gifGraphicControlExtension = 0xf9
 	gifExtensionIntroducer     = 0x21
@@ -308,6 +308,11 @@ func decodeGIFAnimationWithBudget(data []byte, maxFrames int, maxTotalPixels int
 	if err != nil {
 		return nil, err
 	}
+	release, e := reserveRaster(context.Background(), facts.width, facts.height, facts.totalPixels)
+	if e != nil {
+		return nil, e
+	}
+	defer release()
 	animation, err := gif.DecodeAll(bytes.NewReader(data))
 	if err != nil || len(animation.Image) != facts.frames || len(animation.Delay) != facts.frames ||
 		animation.Config.Width != facts.width || animation.Config.Height != facts.height {
@@ -471,6 +476,11 @@ func decodeBoundedStaticRaster(data []byte, contentType string, edge int) (image
 			return nil, errors.New("invalid WebP dimensions")
 		}
 	}
+	release, e := reserveRaster(context.Background(), cfg.Width, cfg.Height, 0)
+	if e != nil {
+		return nil, e
+	}
+	defer release()
 	decoded, err := decode(bytes.NewReader(data))
 	if err != nil || decoded.Bounds().Dx() != cfg.Width || decoded.Bounds().Dy() != cfg.Height {
 		return nil, errors.New("invalid or truncated static image")
@@ -506,6 +516,14 @@ func validateRasterImageBytes(data []byte, declaredContentType string) (string, 
 	}
 	switch declared {
 	case "image/jpeg":
+		if !exactJPEG(data) {
+			return "", errors.New("invalid JPEG trailer")
+		}
+		release, e := reserveRaster(context.Background(), config.Width, config.Height, 0)
+		if e != nil {
+			return "", e
+		}
+		defer release()
 		reader := bytes.NewReader(data)
 		_, err = jpeg.Decode(reader)
 		if reader.Len() != 0 {
@@ -563,4 +581,21 @@ func validateStaticPNG(data []byte) error {
 		i = next
 	}
 	return errors.New("invalid PNG container")
+}
+
+// Article uploads require the normal moderation decision even when their
+// raster decoder succeeds. Non-image attachments do not get publication proof.
+func articleRaster(source, contentType string) bool {
+	if !safeRasterContentType(contentType) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "markdown", "comment", "project_intro", "projectintro", "community", "community_post", "community_image", "community_post_image":
+		return true
+	}
+	_, _, ok := parseModTextUploadSource(source)
+	return ok
+}
+func inspectUploadImage(req ossCompleteUploadRequest) bool {
+	return requiresSynchronousCatalogImageValidation(req.Source) || req.scope == "user" && articleRaster(req.Source, req.ContentType) || shouldPersistMarkdownImageAsWebP(req.OriginalName, req.ContentType, req.Source, req.Category)
 }

@@ -703,7 +703,7 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 				where public_id=$1 and mod_id=$3 returning id`, snapshot.PublicID, revisionID, snapshot.ModID).Scan(&versionID); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `update catalog_import_revisions set is_active=false,status='superseded'
+			if _, err := tx.Exec(ctx, `update catalog_import_revisions set is_active=false,status='superseded',retired_at=coalesce(retired_at,now())
 				where target_version_id=$1 and is_active`, versionID); err != nil {
 				return err
 			}

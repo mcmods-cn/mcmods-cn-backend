@@ -10,7 +10,9 @@ import (
 var errOSSFileNotBindable = errors.New("OSS raster file is not bindable")
 
 // Read-side counterpart of the raster binding check, for queries that alias oss_files as file.
-const trustedRasterFileSQL = `file.status='active' and file.scan_status in ('clean','trusted_generated')
+const verifiedRasterSQL = `file.raster_digest<>'' and file.raster_digest=file.stored_sha256 and file.source not in ('report_evidence','project_download','log_share')`
+const rasterReceiptSQL = verifiedRasterSQL + ` and file.source not in ('minecraft_skin','minecraft-skin','minecraft_cape','minecraft-cape')`
+const trustedRasterFileSQL = rasterReceiptSQL + ` and file.status='active' and file.scan_status in ('clean','trusted_generated')
 	and lower(trim(split_part(file.content_type,';',1))) in ('image/png','image/apng','image/jpeg','image/jpg','image/gif','image/webp')`
 
 var safeRasterContentTypes = []string{
@@ -24,6 +26,7 @@ var safeRasterContentTypes = []string{
 
 type ossRasterBindingScope struct {
 	UploaderID       int64
+	TextureInput     bool
 	AllowAnyUploader bool
 }
 
@@ -59,10 +62,14 @@ func resolveTrustedRasterOSSFilePublicID(
 	if !scope.AllowAnyUploader && scope.UploaderID <= 0 {
 		return file, fmt.Errorf("%w: uploader is required", errOSSFileNotBindable)
 	}
+	receipt := rasterReceiptSQL
+	if scope.TextureInput {
+		receipt = verifiedRasterSQL
+	}
 	err := query.QueryRow(ctx, `select id,public_id,coalesce(uploader_id,0),object_key,original_name,
 		content_type,size_bytes,status,scan_status,bucket,`+userFileStorageEndpoint+`,region,stored_sha256
 		from oss_files file
-		where public_id=$1 and status='active'
+		where public_id=$1 and `+receipt+` and status='active'
 		  and scan_status in ('clean','trusted_generated')
 		  and lower(trim(split_part(content_type,';',1)))=any($4::text[])
 		  and ($2 or uploader_id=$3) for share`,

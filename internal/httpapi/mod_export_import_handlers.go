@@ -167,7 +167,7 @@ func exportMemberLimit(name string) int64 {
 		return 16 << 20
 	}
 	if exportPurposeRetainsText(registeredExportAssetPurpose(name)) {
-		return 32 << 20
+		return 16 << 20
 	}
 	return maxExportReadBatchBytes
 }
@@ -742,7 +742,7 @@ var exportPNGDecodeSlots = make(chan struct{}, 1)
 
 func inspectExportPNG(ctx context.Context, cfg ossConfigPayload, revisionID, uniqueID, name string, data []byte, resolver catalogResourceIdentityResolver) (modExportPNGMedia, error) {
 	imageConfig, err := png.DecodeConfig(bytes.NewReader(data))
-	if err != nil || imageConfig.Width <= 0 || imageConfig.Height <= 0 || int64(imageConfig.Width)*int64(imageConfig.Height) > 100_000_000 {
+	if err != nil || imageConfig.Width <= 0 || imageConfig.Height <= 0 || int64(imageConfig.Width)*int64(imageConfig.Height) > maxValidatedRasterPixels {
 		return modExportPNGMedia{}, fmt.Errorf("invalid or oversized PNG: %s", name)
 	}
 	if err = context.Cause(ctx); err != nil {
@@ -757,6 +757,14 @@ func inspectExportPNG(ctx context.Context, cfg ossConfigPayload, revisionID, uni
 	if err = context.Cause(ctx); err != nil {
 		return modExportPNGMedia{}, err
 	}
+	release, e := reserveRaster(ctx, imageConfig.Width, imageConfig.Height, 0)
+	if e != nil {
+		return modExportPNGMedia{}, e
+	}
+	defer release()
+	if e = validateStaticPNG(data); e != nil {
+		return modExportPNGMedia{}, e
+	}
 	if _, err = png.Decode(bytes.NewReader(data)); err != nil {
 		return modExportPNGMedia{}, fmt.Errorf("invalid or truncated PNG: %s", name)
 	}
@@ -764,7 +772,7 @@ func inspectExportPNG(ctx context.Context, cfg ossConfigPayload, revisionID, uni
 		return modExportPNGMedia{}, err
 	}
 	digest := sha256Hex(data)
-	return modExportPNGMedia{RevisionID: revisionID, AssetPath: name, ObjectKey: path.Join(path.Dir(modExportResolvedMediaObjectKey(cfg.Prefix, uniqueID, revisionID, name, resolver)), digest+".png"), HasAlpha: pngHasAlpha(data), Digest: digest, ByteLength: int64(len(data)), Width: imageConfig.Width, Height: imageConfig.Height, Original: path.Base(name)}, nil
+	return modExportPNGMedia{RevisionID: revisionID, AssetPath: name, ObjectKey: path.Join(path.Dir(modExportResolvedMediaObjectKey(ossRoleRoot(cfg, ossPrivate), uniqueID, revisionID, name, resolver)), digest+".png"), HasAlpha: pngHasAlpha(data), Digest: digest, ByteLength: int64(len(data)), Width: imageConfig.Width, Height: imageConfig.Height, Original: path.Base(name)}, nil
 }
 
 func modExportMediaObjectKey(prefix, projectUniqueID, revisionID, assetPath string) string {
@@ -812,8 +820,17 @@ func (pool *modExportPNGUploadPool) submitAsset(objectKey, name, digest, content
 		defer pool.waitGroup.Done()
 		defer func() { <-pool.semaphore }()
 		upload := func(ctx context.Context) error {
-			_, err := pool.client.PutObject(ctx, &aliyunoss.PutObjectRequest{Bucket: aliyunoss.Ptr(pool.bucket), Key: aliyunoss.Ptr(objectKey), ContentType: aliyunoss.Ptr(contentType), ContentLength: aliyunoss.Ptr(int64(len(data))), Body: bytes.NewReader(data), Metadata: map[string]string{"sha256": digest}})
-			return err
+			if !validOSSKey(objectKey) {
+				return errInvalidCandidateKey
+			}
+			_, err := pool.client.PutObject(ctx, &aliyunoss.PutObjectRequest{ForbidOverwrite: aliyunoss.Ptr("true"), CacheControl: aliyunoss.Ptr("private, no-store"), Bucket: aliyunoss.Ptr(pool.bucket), Key: aliyunoss.Ptr(objectKey), ContentType: aliyunoss.Ptr(contentType), ContentLength: aliyunoss.Ptr(int64(len(data))), Body: bytes.NewReader(data), Metadata: map[string]string{"sha256": digest}})
+			if err != nil {
+				var svc *aliyunoss.ServiceError
+				if !errors.As(err, &svc) || svc.Code != "FileAlreadyExists" {
+					return err
+				}
+			}
+			return verifyOSSUploadedSourceBytes(ctx, pool.client, ossConfigPayload{Bucket: pool.bucket}, objectKey, int64(len(data)), digest)
 		}
 		var err error
 		if pool.uploadGuard != nil {

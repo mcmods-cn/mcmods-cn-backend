@@ -42,6 +42,7 @@ const (
 )
 
 type logShareEntryWrite struct {
+	stagePath                         string
 	Name, ContentType, Text, Checksum string
 	Size, Lines                       int64
 }
@@ -302,7 +303,7 @@ func sanitizeLogZip(raw []byte) ([]logShareEntryWrite, map[string]int, error) {
 }
 
 func (b *logExpansionBudget) sanitizeLogZip(raw []byte) ([]logShareEntryWrite, map[string]int, error) {
-	archive, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	archive, err := boundedZIP(context.Background(), bytes.NewReader(raw), int64(len(raw)), maxLogArchiveFiles)
 	if err != nil || len(archive.File) > maxLogArchiveFiles {
 		return nil, nil, errors.New("ZIP 无效或文件数量过多")
 	}
@@ -348,7 +349,7 @@ func (b *logExpansionBudget) sanitizeLogZip(raw []byte) ([]logShareEntryWrite, m
 		}
 		uncompressed := int64(file.UncompressedSize64)
 		compressed := max(int64(file.CompressedSize64), 1)
-		if uncompressed > maxLogSourceBytes || uncompressed/compressed > maxLogCompressionRatio {
+		if uncompressed > maxLogSourceBytes || uncompressed > compressed*maxLogCompressionRatio {
 			return nil, nil, errors.New("ZIP 文件大小或压缩比超过安全限制")
 		}
 		total += uncompressed
@@ -450,7 +451,7 @@ func persistReadyLogShareTx(ctx context.Context, tx pgx.Tx, ownerID int64, sourc
 	var total int64
 	for i, e := range entries {
 		total += e.Size
-		if e.Size > maxLogSanitizedBytes || total > maxLogSanitizedBatch || e.Size != int64(len(e.Text)) {
+		if e.Size > maxLogSanitizedBytes || total > maxLogSanitizedBatch || (e.stagePath == "" && e.Size != int64(len(e.Text))) {
 			return publishedLogShare{}, errors.New("sanitized log size invalid")
 		}
 		metadata.Entries = append(metadata.Entries, e.metadata(i))
@@ -458,15 +459,21 @@ func persistReadyLogShareTx(ctx context.Context, tx pgx.Tx, ownerID int64, sourc
 	if _, err = encodeLogMetadata(metadata); err != nil {
 		return publishedLogShare{}, err
 	}
-	_, err = tx.CopyFrom(ctx, pgx.Identifier{"log_share_entries"}, []string{"log_share_id", "entry_index", "original_name", "safe_display_name", "content_type", "sanitized_text", "byte_size", "line_count", "checksum", "applied_version"}, pgx.CopyFromSlice(len(entries), func(i int) ([]any, error) {
-		e := entries[i]
-		return []any{shareID, i, e.Name, e.Name, e.ContentType, e.Text, e.Size, e.Lines, e.Checksum, logRedactionVersion}, nil
-	}))
-	if err != nil {
-		return publishedLogShare{}, err
-	}
-	if err = copyLogChunks(ctx, tx, shareID, 0, entries); err != nil {
-		return publishedLogShare{}, err
+	for i, entry := range entries {
+		if entry.stagePath != "" {
+			staged := preparedFileLogShare{Entries: []logShareEntryWrite{entry}, TextPaths: []string{entry.stagePath}}
+			loaded, e := staged.loadEntries(ctx)
+			if e != nil {
+				return publishedLogShare{}, e
+			}
+			entry = loaded[0]
+		}
+		if _, err = tx.Exec(ctx, `insert into log_share_entries(log_share_id,entry_index,original_name,safe_display_name,content_type,sanitized_text,byte_size,line_count,checksum,applied_version) values($1,$2,$3,$3,$4,$5,$6,$7,$8,$9)`, shareID, i, entry.Name, entry.ContentType, entry.Text, entry.Size, entry.Lines, entry.Checksum, logRedactionVersion); err != nil {
+			return publishedLogShare{}, err
+		}
+		if err = copyLogChunks(ctx, tx, shareID, i, []logShareEntryWrite{entry}); err != nil {
+			return publishedLogShare{}, err
+		}
 	}
 	return publishedLogShare{id: shareID, created: true, response: map[string]any{"publicCode": code, "url": "/log/s/" + code, "status": "ready", "expiresAt": expiresAt, "createdAt": createdAt,
 		"redactionVersion": logRedactionVersion, "redactionCounts": counts, "entryCount": len(entries), "skippedCount": len(skipped), "skippedEntries": append([]skippedLogEntry{}, skipped...), "partial": len(skipped) > 0}}, nil
