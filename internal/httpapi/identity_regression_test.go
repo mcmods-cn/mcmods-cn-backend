@@ -166,9 +166,9 @@ func TestIdentityWeChatAliasesAndParallelFlows(t *testing.T) {
 	s := f.origin.Config.Handler.(*Server)
 	profile := oauthProviderProfile{Provider: "wechat", ProviderUserID: "app:open_identity"}
 	bind := func(p oauthProviderProfile) (loginAccount, error) {
-		return s.bindOAuth(f.ctx, p, clientLocation{}, 0, 0, true)
+		return s.bindOAuth(f.ctx, p, clientLocation{}, nil, true)
 	}
-	if _, err := s.bindOAuth(f.ctx, profile, clientLocation{}, 0, 0, false); !errors.Is(err, errOAuthChoice) {
+	if _, err := s.bindOAuth(f.ctx, profile, clientLocation{}, nil, false); !errors.Is(err, errOAuthChoice) {
 		t.Fatal("unexpected implicit creation", err)
 	}
 	var wg sync.WaitGroup
@@ -207,15 +207,18 @@ func TestIdentityWeChatAliasesAndParallelFlows(t *testing.T) {
 	browser := httptest.NewRequest("GET", "/", nil).WithContext(f.ctx)
 	for i, state := range states {
 		out := httptest.NewRecorder()
-		if !s.saveOAuthFlow(out, browser, "wechat", cfg, state, fmt.Sprintf("/tab%d", i), nil) {
+		if !s.saveOAuthFlow(out, browser, "wechat", cfg, state, oauthFlow{next: fmt.Sprintf("/tab%d", i)}) {
 			t.Fatal("save flow", out.Body)
 		}
 		browser.AddCookie(out.Result().Cookies()[0])
 	}
 	for i := 1; i >= 0; i-- {
 		take := func(r *http.Request) (string, error) {
-			next, _, e := s.takeOAuthFlow(httptest.NewRecorder(), r, "wechat", cfg, states[i], false)
-			return next, e
+			flow, e := s.takeOAuthFlow(httptest.NewRecorder(), r, "wechat", cfg, states[i], false)
+			if flow.bind != nil || flow.choice != nil {
+				t.Fatal("login flow returned a different intent")
+			}
+			return flow.next, e
 		}
 		if _, e := take(httptest.NewRequest("GET", "/", nil)); e == nil {
 			t.Fatal("missing browser secret accepted")

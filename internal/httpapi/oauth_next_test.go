@@ -40,11 +40,11 @@ func TestOAuthNextFromRequest(t *testing.T) {
 	}
 	cfg := oauthProviderConfig{ClientID: "first"}
 	out := httptest.NewRecorder()
-	if !s.saveOAuthFlow(out, request, "github", cfg, state, next, nil) {
+	if !s.saveOAuthFlow(out, request, "github", cfg, state, oauthFlow{next: next}) {
 		t.Fatal(out.Body)
 	}
 	request.AddCookie(out.Result().Cookies()[0])
-	if got, _, e := s.takeOAuthFlow(httptest.NewRecorder(), request, "github", cfg, state, false); e != nil || got != next {
-		t.Fatalf("next=%q err=%v", got, e)
+	if got, e := s.takeOAuthFlow(httptest.NewRecorder(), request, "github", cfg, state, false); e != nil || got.next != next || got.bind != nil || got.choice != nil {
+		t.Fatalf("next=%q err=%v", got.next, e)
 	}
 }

@@ -215,6 +215,8 @@ func (s *Server) authenticationRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/email-login", s.emailLogin)
 	s.mux.HandleFunc("GET /api/v1/auth/oauth/providers", s.publicOAuthProviders)
 	s.mux.HandleFunc("GET /api/v1/auth/oauth/bindings", s.requireAuth(s.oauthBindings))
+	s.mux.HandleFunc("GET /api/v1/users/me/oauth-identities", s.requireAuth(s.myOAuthIdentities))
+	s.mux.HandleFunc("DELETE /api/v1/users/me/oauth-identities/{provider}", s.requireAuth(s.unbindOAuthIdentity))
 	s.mux.HandleFunc("POST /api/v1/auth/oauth/{provider}/create", s.finishOAuthChoice)
 	s.mux.HandleFunc("POST /api/v1/auth/oauth/{provider}/link", s.requireAuth(s.finishOAuthChoice))
 	s.mux.HandleFunc("GET /api/v1/auth/oauth/{provider}/start", s.oauthStart)
