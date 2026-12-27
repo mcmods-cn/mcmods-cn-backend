@@ -48,11 +48,11 @@ PREFERRED = {
     (REPOS[1], "app/_lib/blueprint-csv.mts"): "frontend_shared",
     (REPOS[1], "app/_lib/blueprint-csv.test.mts"): "frontend_shared",
 }
-for _path in ("docs/oss-object-layout.md", "REPORT_AND_MODERATION_DESIGN.md",
+for _name in ("oss-object-layout.md", "REPORT_AND_MODERATION_DESIGN.md",
               "LOG_SHARE_SECURITY.md", "FAVORITE_MODPACK_EXPORT.md",
               "SYSTEM_NOTIFICATION_LOCALIZATION.md", "PROJECT_FOLLOW_NOTIFICATIONS.md",
               "PROJECT_AUTO_UPDATE_DESIGN.md"):
-    PREFERRED[(REPOS[0], _path)] = "database_docs"
+    PREFERRED[(REPOS[0], f"docs/developer/design-notes/{_name}")] = "database_docs"
 
 
 def read_json(path):
@@ -360,7 +360,8 @@ def inventory(roots, evidence, generated):
                           "behavior_boundary": "This tool does not execute tests or validate inherited behavior claims",
                           "behavior_claim": any(r.get("behavior_claim", False) for r in current_reads),
                           "behavior_evidence": behavior_evidence,
-                          "validation_documents": ["docs/audit/20261002/VERIFICATION.md", "docs/audit/20261002/ISSUES.md"],
+                          "validation_documents": ["docs/developer/archive/audit/20261002/VERIFICATION.md",
+                                                   "docs/developer/archive/audit/20261002/ISSUES.md"],
                           "focus": details.get("focus", ""),
                           "focus_symbols": details.get("focus_symbols") or row.get("focus_symbols", []),
                           "responsibility": details.get("responsibility") or row.get("responsibility", ""),
@@ -393,7 +394,7 @@ def markdown(report):
     output += ["", "复现（Python 标准库，无网络或生产服务）：", "", "```sh",
                "python3 -m unittest discover -s tools/audit -p 'test_review_ledger.py' -v",
                "python3 tools/audit/review_ledger.py --backend-root . --frontend-root ../mcmods-cn-frontend \\",
-               "  --review-records docs/audit/20261002/review-records.json --output-dir docs/audit/20261002",
+               "  --review-records docs/developer/archive/audit/20261002/review-records.json --output-dir docs/developer/archive/audit/20261002",
                "```", "", "也可用 `--evidence-dir <人工证据目录>` 收集原始台账，使用重复 `--additional-proof <JSON>` 加入新增独立证据。",
                "默认退出0表示生成成功，不表示全部完成；`--require-complete` 会对部分/未审项返回1。", "",
                "## 待处理", ""]

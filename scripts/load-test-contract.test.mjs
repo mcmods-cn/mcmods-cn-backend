@@ -91,7 +91,7 @@ test("request pools are built once and SQL plans require explicit representative
   assert.equal((antiAbuseAnalysis.match(/explain \(analyze, buffers/gi) ?? []).length, 3);
   assert.match(antiAbuseAnalysis, /representative_user_id/);
 
-  const documentation = await readFile(new URL("../docs/load-testing.md", import.meta.url), "utf8");
+  const documentation = await readFile(new URL("../docs/developer/design-notes/load-testing.md", import.meta.url), "utf8");
   for (const required of [
     "MCMODS_LOAD_MIN_SUCCESSFUL_RESPONSES",
     "MCMODS_LOAD_MIN_RISK_REJECTS",

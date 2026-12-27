@@ -1,4 +1,4 @@
--- See docs/load-testing.md for the isolated dataset and required psql arguments.
+-- See docs/developer/design-notes/load-testing.md for the isolated dataset and required psql arguments.
 -- Enable write probes only on an exclusive fixture, never alongside a benchmark.
 \if :{?write_probes}
 \else

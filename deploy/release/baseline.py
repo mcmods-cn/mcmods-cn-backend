@@ -10,8 +10,16 @@ GENERATION = int(re.search(r"(?m)^const schemaGeneration = (\d+)$",
 switch = (DB / "p1_upgrade.go").read_text(encoding="utf8").split("switch generation {", 1)[1].split("default:", 1)[0]
 SOURCES = sorted(map(int, re.findall(r"case (\d+):", switch)))
 BASELINE = f"generation {GENERATION} (upgrade from {', '.join(map(str, SOURCES))})"
-DOCS = ["README.md", "COMPATIBILITY_BOUNDARIES.md", "tools/testing/db_suite/README.md",
-        "deploy/README.md", "docs/governance.md", "local-lab/README.md", "docs/testing-isolated-environment.md"]
+DOCS = [
+    "README.md",
+    "deploy/README.md",
+    "docs/developer/configuration-and-deployment.md",
+    "docs/developer/design-notes/COMPATIBILITY_BOUNDARIES.md",
+    "docs/developer/design-notes/db-suite.md",
+    "docs/developer/design-notes/governance.md",
+    "docs/developer/design-notes/local-lab.md",
+    "docs/developer/design-notes/testing-isolated-environment.md",
+]
 
 
 def check(update=False):

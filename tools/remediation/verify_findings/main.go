@@ -49,8 +49,8 @@ type ledgerEntry struct {
 }
 
 func main() {
-	auditDir := flag.String("audit", filepath.FromSlash("docs/audit/full-project-audit"), "audit report directory")
-	ledgerPath := flag.String("ledger", filepath.FromSlash("docs/remediation/full-audit-remediation/01_FINDING_STATUS.md"), "remediation ledger")
+	auditDir := flag.String("audit", filepath.FromSlash("docs/developer/archive/audit/full-project-audit"), "audit report directory")
+	ledgerPath := flag.String("ledger", filepath.FromSlash("docs/developer/archive/remediation/full-audit-remediation/01_FINDING_STATUS.md"), "remediation ledger")
 	allowOpen := flag.Bool("allow-open", false, "validate inventory while allowing non-final statuses and unresolved severities")
 	flag.Parse()
 
