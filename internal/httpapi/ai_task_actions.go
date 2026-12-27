@@ -106,6 +106,13 @@ func (s *Server) changeAITaskExecutionTx(ctx context.Context, tx pgx.Tx, uid str
 		if !ok {
 			return "", errAIExecutionPolicy
 		}
+		var retryPayload map[string]any
+		if err = decodeExactJSON(raw, &retryPayload); err != nil || retryPayload == nil {
+			return "", errAIExecutionPolicy
+		}
+		freezeAIBinding(retryPayload, binding)
+		freezeTranslationGlossary(retryPayload, cfg.config.Translation.Glossary)
+		raw = catalogJSON(retryPayload)
 		var match []byte
 		if userTranslation {
 			key, err = userAIKey(kind, raw, actorID)

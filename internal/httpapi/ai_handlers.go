@@ -488,6 +488,8 @@ func (s *Server) createAITask(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Provider = provider.Code
 	req.Model = model.Model
+
+	freezeAIBinding(req.Payload, binding)
 	freezeTranslationGlossary(req.Payload, cfg.Translation.Glossary)
 	rawPayload, err := json.Marshal(req.Payload)
 	if err != nil {

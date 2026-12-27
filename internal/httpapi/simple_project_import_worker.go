@@ -192,8 +192,19 @@ func curseForgeClassID(ctx context.Context, client *http.Client, cfg modImportCo
 		}
 		forgeClassCache.Unlock()
 		if load {
-			entry.classes, entry.err = loadForgeClasses(ctx, client, cfg, headers)
-			close(entry.ready)
+			shared, stop := context.WithTimeout(context.WithoutCancel(ctx), min(max(client.Timeout, 10*time.Second), 2*time.Minute))
+			hdr := headers.Clone()
+			go func() {
+				defer stop()
+				classes, err := loadForgeClasses(shared, client, cfg, hdr)
+				forgeClassCache.Lock()
+				entry.classes, entry.err = classes, err
+				if err != nil && forgeClassCache.entries[key] == entry {
+					delete(forgeClassCache.entries, key)
+				}
+				close(entry.ready)
+				forgeClassCache.Unlock()
+			}()
 		}
 		select {
 		case <-ctx.Done():

@@ -50,6 +50,19 @@ func TestAIProviderAdmissionUsesCurrentSettingsIntegration(t *testing.T) {
 	}
 	save()
 	old := prepare()
+	binding, ok := findAITaskModel(cfg.TaskModels, aiTaskI18nTranslation)
+	if !ok {
+		t.Fatal("missing fixture binding")
+	}
+	queued := map[string]any{"sourceLocale": "en-US", "targetLocale": "zh-CN", "items": []map[string]string{{"key": "title", "text": "Example"}}}
+	freezeAIBinding(queued, binding)
+	cfg.TaskModels[1].Prompt = "different prompt"
+	cfg.TaskModels[1].TimeoutSeconds = 120
+	save()
+	if _, err := worker.prepareTask(ctx, aiTaskI18nTranslation, "openai", cfg.Models[0].Model, catalogJSON(queued)); !errors.Is(err, errAIStaleBinding) {
+		t.Fatalf("unexpected queued binding outcome: %v", err)
+	}
+	cfg.TaskModels[1] = binding
 	cfg.Quotas[0].RequestLimit = 1
 	save()
 	if _, _, err := worker.executePreparedTask(ctx, old); !errors.Is(err, errAIExecutionPolicy) {

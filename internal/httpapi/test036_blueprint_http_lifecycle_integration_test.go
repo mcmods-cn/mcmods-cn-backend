@@ -152,8 +152,10 @@ func newTEST036Fixture(t *testing.T) test036Fixture {
 				}
 				sourcePath := "/" + strings.TrimPrefix(source, "/test036-owned/")
 				attempt := path.Base(path.Dir(objectPath))
-				exactPrivateTarget := path.Join(path.Dir(sourcePath), ossSealedUploadComponent, attempt, path.Base(sourcePath))
-				if sourcePath == objectPath || len(attempt) != 36 || objectPath != exactPrivateTarget {
+				// Generation 182 separates the issued raw and sealed private namespaces.
+				privateSource := strings.Replace(sourcePath, "/raw/", "/private/source/", 1)
+				exactPrivateTarget := path.Join(path.Dir(privateSource), ossSealedUploadComponent, attempt, path.Base(sourcePath))
+				if sourcePath == privateSource || sourcePath == objectPath || len(attempt) != 36 || objectPath != exactPrivateTarget {
 					providerError(400, "InvalidArgument")
 					return
 				}
@@ -763,7 +765,7 @@ func TestTEST036AdministratorMetadataEditRetainsOwnersBoundCoverFullHTTPIntegrat
 	f.unchanged(t, before)
 	// An actual DB permission binding and live session, not injected admin claims.
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.denied], "admin.*")
-	response := f.require(t, f.denied, http.MethodPut, "/api/v1/blueprints/"+upload.publicID, blueprintUpdateRequest{Title: "Administrator retained owner cover", Description: "metadata only"}, 200)
+	response := f.require(t, f.denied, http.MethodPut, "/api/v1/blueprints/"+upload.publicID, blueprintUpdateRequest{BaseRevisionID: blueprintFormBase(t, f.test013Fixture, f.denied, "/api/v1/blueprints/"+upload.publicID), Title: "Administrator retained owner cover", Description: "metadata only"}, 200)
 	result := decodeTEST022Data[struct {
 		Updated        bool   `json:"updated"`
 		ReviewRequired bool   `json:"reviewRequired"`
@@ -1237,4 +1239,14 @@ func TestTEST036TerminalFailureNotificationIsAtomicAndRecoverableIntegration(t *
 		t.Fatal("terminal notice recovery changed the published source")
 	}
 	f.require(t, "", http.MethodGet, "/api/v1/blueprints/"+upload.publicID, nil, 200)
+}
+
+func blueprintFormBase(t *testing.T, f test013Fixture, user, path string) *string {
+	t.Helper()
+	detail := decodeTEST022Data[map[string]any](t, f.require(t, user, http.MethodGet, path, nil, 200))
+	v, ok := detail["publishedRevisionId"].(string)
+	if !ok {
+		t.Fatal("missing blueprint metadata revision")
+	}
+	return &v
 }

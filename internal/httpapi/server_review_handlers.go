@@ -229,8 +229,9 @@ func (s *Server) reviewMinecraftServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	err = tx.QueryRow(r.Context(), `select id,submitted_by,name,profile_version from minecraft_servers
-		where public_id=$1 and review_status='pending' for update`, publicID).Scan(&serverID, &submitterID, &name, &profileVersion)
+	var versions []string
+	err = tx.QueryRow(r.Context(), `select id,submitted_by,name,profile_version,minecraft_versions from minecraft_servers
+		where public_id=$1 and review_status='pending' for update`, publicID).Scan(&serverID, &submitterID, &name, &profileVersion, &versions)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "服务器不存在或已经审核")
 		return
@@ -253,6 +254,9 @@ func (s *Server) reviewMinecraftServer(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.ProfileVersion != profileVersion {
 		writeAPIError(w, 409, "SERVER_PROFILE_CHANGED", "服务器资料已变更，请重新审核", 0, map[string]any{"profileVersion": profileVersion})
+		return
+	}
+	if request.Status == "approved" && !validateSimpleVersions(w, r, tx, versions, 409) {
 		return
 	}
 	if _, err = tx.Exec(r.Context(), `update minecraft_servers set

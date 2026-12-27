@@ -65,7 +65,7 @@ type Server struct {
 }
 
 const corsAllowedHeaders = "Authorization, Content-Type, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token"
-const corsExposedHeaders = "X-Request-ID, Retry-After, Link, X-Texture-Visibility, X-Has-More, X-Next-Cursor, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
+const corsExposedHeaders = "X-Request-ID, Retry-After, Link, X-Texture-Visibility, X-Has-More, X-Next-Cursor, X-Recipe-Layout-Version, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
 
 // NewWorkerServices provides business operations without HTTP middleware,
 // permission registration, realtime subscriptions or request log queues.
@@ -829,7 +829,7 @@ func SetCORSHeaders(header http.Header, origin, frontendOrigin string) {
 	}
 	header.Set("Access-Control-Allow-Headers", corsAllowedHeaders)
 	header.Set("Access-Control-Expose-Headers", corsExposedHeaders)
-	header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+	header.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 }
 
 func (s *Server) cors(next http.Handler) http.Handler {
@@ -848,8 +848,8 @@ func (s *Server) cookieRequestOrigin(next http.Handler) http.Handler {
 		switch r.Method {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 			if _, err := r.Cookie(authSessionCookieName); err == nil && requestUsesCookieAuth(r) {
-				origin := r.Header.Get("Origin")
-				if origin != s.cfg.FrontendOrigin {
+				origins := r.Header.Values("Origin")
+				if len(origins) != 1 || origins[0] == "" || origins[0] == "null" || origins[0] != s.cfg.FrontendOrigin {
 					writeError(w, http.StatusForbidden, "request origin is not allowed")
 					return
 				}
@@ -889,4 +889,10 @@ func (s *Server) requiresStorage(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// Go's ServeMux dispatches HEAD through GET patterns. Keep shared handlers
+// on their read branch even when a different method updates the same URL.
+func isHTTPRead(r *http.Request) bool {
+	return r.Method == http.MethodGet || r.Method == http.MethodHead
 }

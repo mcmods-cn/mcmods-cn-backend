@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -34,9 +35,11 @@ func (a *catalogSource) close() {
 		a.timer = nil
 	}
 	if a.file != nil {
-		a.file.Close()
-		os.Remove(a.file.Name())
-		a.release()
+		name := a.file.Name()
+		if err := a.file.Close(); err != nil {
+			log.Printf("catalog source close: %T", err)
+		}
+		removeCatalogTemp(name, a.release, time.Second)
 		a.file = nil
 	}
 }
@@ -50,13 +53,18 @@ func (a *catalogSource) hold(job string) {
 		old.close()
 		delete(waitingSources.files, job)
 	}
-	if len(waitingSources.files) >= 16 {
+	weight := a.size
+	for _, f := range waitingSources.files {
+		weight += f.size
+	}
+	if weight > maxWaitingSourceBytes || len(waitingSources.files) >= 4 {
 		return
 	}
 	held := *a
+	held.checked = nil
 	a.file = nil
 	waitingSources.files[job] = &held
-	held.timer = time.AfterFunc(24*time.Hour, func() {
+	held.timer = time.AfterFunc(2*time.Minute, func() {
 		waitingSources.Lock()
 		defer waitingSources.Unlock()
 		if waitingSources.files[job] == &held {
@@ -134,4 +142,34 @@ func (a *catalogSource) inventory(ctx context.Context, m modExportManifest, file
 		a.checked = v
 	}
 	return a.checked, nil
+}
+
+const maxWaitingSourceBytes = 128 << 20
+
+func removeCatalogTemp(name string, release func(), delay time.Duration) {
+	err := os.Remove(name)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		release()
+		return
+	}
+	log.Printf("catalog source removal deferred, reservation retained: %T", err)
+	time.AfterFunc(delay, func() { removeCatalogTemp(name, release, min(2*delay, time.Minute)) })
+}
+
+func evictWaitingSource() bool {
+	waitingSources.Lock()
+	var victim *catalogSource
+	var key string
+	for k, v := range waitingSources.files {
+		if victim == nil || v.size > victim.size {
+			victim, key = v, k
+		}
+	}
+	delete(waitingSources.files, key)
+	waitingSources.Unlock()
+	if victim == nil {
+		return false
+	}
+	victim.close()
+	return true
 }

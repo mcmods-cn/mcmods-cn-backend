@@ -24,7 +24,7 @@ func logContentLanguageSettingsFailure(stage string, userID int64, err error) {
 
 func (s *Server) contentLanguageSettings(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		var response contentLanguageSettingsPayload
 		if err := s.db.QueryRow(r.Context(), `
 			select preferred_content_language,secondary_content_language from users where id=$1`, claims.Subject).

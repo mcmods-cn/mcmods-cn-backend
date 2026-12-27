@@ -353,7 +353,7 @@ func (s *Server) launcherCredential(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) launcherSessions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	if r.Method != http.MethodGet {
+	if !isHTTPRead(r) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}

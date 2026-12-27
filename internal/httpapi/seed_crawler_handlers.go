@@ -136,6 +136,16 @@ func (s *Server) adminSeedCrawler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "保存爬虫配置失败")
 		return
 	}
+	if !slices.Equal(q.TargetLocales, prior.Config.TargetLocales) {
+		// Re-evaluate pinned drafts. Per-language payment confirmations remain
+		// untouched and still gate every attempted paid retry.
+		if _, err = tx.Exec(ctx, `update seed_crawler_candidates set translation_retry_at=now()
+ where translation_source is not null and drafted_at is null and status in ('candidate','failed')
+ and translation_retry_at='infinity'`); err != nil {
+			writeError(w, 503, "could not reschedule translations")
+			return
+		}
+	}
 	after, err := loadSeedConfig(ctx, tx, "")
 	if err == nil {
 		err = recordAdminOperation(r, tx, "seed_crawler.config.update", "seed_crawler", 200, map[string]any{"before": prior.Config, "after": after.Config})

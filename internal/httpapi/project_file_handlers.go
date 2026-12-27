@@ -192,7 +192,7 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 	var restorable bool
 	var job projectAutomationJob
 	var sourceMatches bool
-	if restoring || r.Method == http.MethodGet {
+	if restoring || isHTTPRead(r) {
 		job, sourceMatches, err = loadRestorationPolicy(r.Context(), tx, project, publicID)
 		if err != nil {
 			writeError(w, 500, "failed to verify file policy")
@@ -224,7 +224,7 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 	clean := storage == "active" && (scan == "clean" || scan == "trusted_generated")
 	canRestore := previousStatus == "deleted" && restorable && clean && approved
 	var hold string
-	if canRestore && mirrorID != nil && (restoring || r.Method == http.MethodGet) {
+	if canRestore && mirrorID != nil && (restoring || isHTTPRead(r)) {
 		hold, err = firstMirrorPublicationHold(r.Context(), tx, job, sourceMatches)
 		if err != nil {
 			reviewReadError(w, err, "redistribution policy")
@@ -232,7 +232,7 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 		}
 		canRestore = hold == ""
 	}
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		switch {
 		case released != nil:
 			hold = "released"

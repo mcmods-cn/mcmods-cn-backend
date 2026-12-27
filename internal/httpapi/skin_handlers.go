@@ -244,7 +244,7 @@ func (s *Server) skinService(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) skins(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		s.listPublicSkins(w, r)
 	case http.MethodPost:
 		s.createSkin(w, r)

@@ -1131,7 +1131,7 @@ func (s *Server) commentWatch(w http.ResponseWriter, r *http.Request) {
 	}
 	commentID := visible.ID
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		state, err := s.queryCommentWatch(r.Context(), claims.Subject, commentID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeJSON(w, http.StatusOK, commentWatchState{})

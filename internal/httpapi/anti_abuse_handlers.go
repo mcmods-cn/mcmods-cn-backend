@@ -34,7 +34,7 @@ func (s *Server) antiAbuseFormToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminAntiAbuseConfig(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		settings, err := s.antiAbuse.Settings(r.Context())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load anti-abuse configuration")
@@ -60,7 +60,7 @@ func (s *Server) adminAntiAbuseConfig(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) adminResetAntiAbuseConfig(w http.ResponseWriter, r *http.Request) {
 	defaults := antiabuse.DefaultSettings()
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		writeJSON(w, 200, defaults)
 		return
 	}
@@ -238,7 +238,7 @@ func (s *Server) adminUpdateAntiAbuseUserState(w http.ResponseWriter, r *http.Re
 		RiskScore       *int    `json:"riskScore"`
 		ManuallyTrusted *bool   `json:"manuallyTrusted"`
 	}
-	read := r.Method == http.MethodGet
+	read := isHTTPRead(r)
 	if !read && (decodeJSON(r, &request) != nil || request.Expected == nil || *request.Expected < 0 ||
 		request.TrustLevel == nil && request.RiskScore == nil && request.ManuallyTrusted == nil ||
 		request.TrustLevel != nil && !stringSet("new", "normal", "trusted", "high_risk", "restricted")[*request.TrustLevel] ||
@@ -320,7 +320,7 @@ type antiAbuseRestrictionRequest struct {
 }
 
 func (s *Server) adminAntiAbuseRestrictions(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		page, ok := riskPageRequest(w, r, "status", "mode", "id")
 		if !ok {
 			return
@@ -434,7 +434,7 @@ type antiAbuseBotRuleRequest struct {
 }
 
 func (s *Server) adminAntiAbuseBotRules(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		items, err := s.querySimpleRows(r, `select public_id,kind,label,matcher,read_only,enabled,expires_at,created_at,updated_at from anti_abuse_bot_rules order by updated_at desc`)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load anti-abuse bot rules")

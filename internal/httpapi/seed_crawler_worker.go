@@ -436,10 +436,14 @@ func (worker *SeedCrawlerWorker) failRun(ctx context.Context, runID int64, lease
 }
 
 func (worker *SeedCrawlerWorker) failRunWithStats(ctx context.Context, runID int64, leaseOwner string, runErr error, stats []byte) error {
-	command, err := worker.server.db.Exec(ctx, `update seed_crawler_runs set status=case when attempts>=5 then 'failed' else 'pending' end,
-		stats=$2::jsonb,last_error=$3,lease_owner='',lease_expires_at=null,next_attempt_at=now()+make_interval(secs=>least(3600,(30*power(2,least(attempts,6)))::integer)),
-		finished_at=case when attempts>=5 then now() else null end
-		where id=$1 and status='running' and lease_owner=$4 and lease_expires_at>clock_timestamp()`, runID, stats, truncateRunes(runErr.Error(), 2000), leaseOwner)
+	command, err := worker.server.db.Exec(ctx, `with retry as (
+ select id,case when coalesce(($2::jsonb->>'providerDeferred')::int,0)>0 and ($2::jsonb->>'providerDeferred')=($2::jsonb->>'providerFailed')
+ then greatest(0,attempts-1) else attempts end charged,
+ (select max((value->>'nextRetryAt')::timestamptz) from jsonb_each(type_results)) deadline from seed_crawler_runs where id=$1)
+ update seed_crawler_runs r set attempts=retry.charged,status=case when retry.charged>=5 then 'failed' else 'pending' end,
+ stats=$2::jsonb,last_error=$3,lease_owner='',lease_expires_at=null,next_attempt_at=greatest(retry.deadline,now()+make_interval(secs=>least(3600,(30*power(2,least(retry.charged,6)))::integer))),
+ finished_at=case when retry.charged>=5 then now() else null end
+ from retry where r.id=retry.id and r.status='running' and r.lease_owner=$4 and r.lease_expires_at>clock_timestamp()`, runID, stats, truncateRunes(runErr.Error(), 2000), leaseOwner)
 	if err == nil && command.RowsAffected() != 1 {
 		return errSeedCrawlerLeaseOwnershipLost
 	}
@@ -535,6 +539,9 @@ func (worker *SeedCrawlerWorker) executeRun(ctx context.Context, runID int64, ac
 			stats["failed"]++
 			stats["providerFailed"]++
 			result := seedFailureResult(fetchErr)
+			if result.Failure == "local_cooldown" {
+				stats["providerDeferred"]++
+			}
 			report.Types[projectType] = result
 			fetchErrors = append(fetchErrors, fmt.Errorf("%s: %s", projectType, result.Failure))
 		} else {
@@ -1382,7 +1389,7 @@ func (worker *SeedCrawlerWorker) settleSeedTranslationBudget(
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	remainingReservation := int64(0)
-	if actualTokens == 0 {
+	if !usage.complete() {
 		// A response can omit usage, and a transport failure can occur after the
 		// provider accepted and billed the request. Retaining the full bound is
 		// the only settlement that keeps the configured daily limit hard.

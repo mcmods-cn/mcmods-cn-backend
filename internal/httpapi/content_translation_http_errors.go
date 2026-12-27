@@ -15,6 +15,8 @@ var (
 
 func writeContentTranslationEnqueueError(w http.ResponseWriter, subjectID string, err error) {
 	switch {
+	case errors.Is(err, errTranslationSourceChanged):
+		writeError(w, 409, errTranslationSourceChanged.Error())
 	case errors.Is(err, errAIQuotaExceeded):
 		writeError(w, http.StatusTooManyRequests, "daily AI token allowance is insufficient")
 	case errors.Is(err, errContentTranslationModel):

@@ -33,16 +33,21 @@ func parseProjectCatalogPage(w http.ResponseWriter, r *http.Request, kind string
 	statuses, validStatuses := parseCatalogList(r.URL.Query().Get("status"), 10)
 	sources, validSources := parseCatalogList(r.URL.Query().Get("source"), 10)
 	licenses, validLicenses := parseCatalogList(r.URL.Query().Get("license"), 20)
-	features, validFeatures := parseCatalogList(r.URL.Query().Get("feature"), 20)
+	features, validFeatures := parseCatalogList(strings.Join(r.URL.Query()["feature"], ","), 20)
 	categories, allowedTags, allowedEnvironments := allowedModCategories, allowedModTags, allowedModEnvironments
 	var modFilters []string
 	if kind == "modpack" {
 		categories, allowedTags, allowedEnvironments = allowedModpackCategories, allowedModpackCategories, stringSet("clientOnly", "serverOnly", "bothRequired")
-		modFilters = parseCatalogModFilters(r.URL.Query().Get("mods"))
+		var ok bool
+		modFilters, ok = parseCatalogModFilters(strings.Join(r.URL.Query()["mods"], ","))
+		if !ok {
+			writeAPIError(w, 400, "INVALID_MOD_FILTER", "expected at most 32 distinct valid mod identifiers", 0, map[string]string{"field": "mods"})
+			return nil
+		}
 	}
 	updatedDays, validUpdated := parseCatalogUpdatedRange(r.URL.Query().Get("updated"))
 	if !validQuery || exclusionErr != nil || !validVersions || !validLoaders || !validPrimary || !validTags || !validEnvironments ||
-		!validStatuses || !validSources || !validLicenses || !validFeatures || !validCatalogFeatures(features) || !validUpdated ||
+		!validStatuses || !validSources || !validLicenses || !validFeatures || !validCatalogFeatures(features, kind) || !validUpdated ||
 		!everyCatalogValueAllowed(primaryCategories, categories) || !everyCatalogValueAllowed(tags, allowedTags) ||
 		!everyCatalogValueAllowed(environments, allowedEnvironments) ||
 		!everyCatalogValueAllowed(statuses, allowedModStatuses) || !everyCatalogValueAllowed(sources, allowedModSourceStatuses) ||

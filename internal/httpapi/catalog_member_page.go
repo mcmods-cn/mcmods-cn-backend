@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
@@ -97,14 +98,30 @@ func (s *Server) tagMembersPage(ctx context.Context, id int64, primary, secondar
 	return page, err
 }
 
+// Reserve half the envelope for localizations and other fields and allow up
+// to 32 bytes per compact, quoted public ID including its separator.
+const maxEditableTagMembers = int(maxJSONRequestBodyBytes / 2 / 32)
+
+var errTagEditLimit = fmt.Errorf("%w: tag exceeds editable membership limit", errCatalogEditorInvalid)
+
 func tagEditIDs(ctx context.Context, db interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }, id int64, fallback bool) ([]string, error) {
-	rows, err := db.Query(ctx, tagMemberKeysSQL()+`select e.public_id from members m join catalog_entities e on e.id=m.resource_id order by m.ordinal,m.resource_id`, id, fallback)
+	rows, err := db.Query(ctx, tagMemberKeysSQL()+`select e.public_id from members m join catalog_entities e on e.id=m.resource_id order by m.ordinal,m.resource_id limit $3`, id, fallback, maxEditableTagMembers+1)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) > maxEditableTagMembers {
+		return nil, errTagEditLimit
+	}
+	if ids == nil {
+		ids = []string{}
+	}
+	return ids, nil
 }
 
 func tagMembersBaseline(public string, ids []string) string {
@@ -125,11 +142,15 @@ func (s *Server) catalogTagEditMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ids, err := tagEditIDs(r.Context(), s.db, e.ID, e.PublishedRevisionID == nil)
+	if errors.Is(err, errTagEditLimit) {
+		writeAPIError(w, 422, "TAG_EDIT_LIMIT", "tag is too large for whole-set editing", 0, map[string]any{"maxMembers": maxEditableTagMembers})
+		return
+	}
 	if err != nil {
 		writeError(w, 500, "failed to read tag members")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"memberResourcePublicIds": ids, "membersBaseline": tagMembersBaseline(e.PublicID, ids)})
+	writeJSON(w, 200, map[string]any{"maxMembers": maxEditableTagMembers, "memberResourcePublicIds": ids, "membersBaseline": tagMembersBaseline(e.PublicID, ids)})
 }
 
 func (s *Server) catalogResourceVersions(w http.ResponseWriter, r *http.Request) {

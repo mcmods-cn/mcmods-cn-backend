@@ -266,7 +266,7 @@ func (s *Server) skinDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		s.getSkinDetail(w, r, publicID)
 	case http.MethodPut:
 		s.updateSkinDetail(w, r, publicID)

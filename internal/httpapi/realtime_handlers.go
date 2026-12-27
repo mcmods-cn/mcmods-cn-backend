@@ -156,6 +156,11 @@ func (s *Server) admitStream() bool {
 }
 
 func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead {
+		setStreamHeaders(w)
+		w.WriteHeader(200)
+		return
+	}
 	if !supportsRealtimeFlush(w) {
 		writeError(w, http.StatusNotImplemented, "streaming is unavailable")
 		return
@@ -241,10 +246,7 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "streaming requires per-frame write deadlines")
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
+	setStreamHeaders(w)
 	channel, overflow, unsubscribe := s.realtime.subscribeStream(claims.Subject)
 	defer unsubscribe()
 	// The ordinary HTTP server limits an entire response to 30 seconds.
@@ -462,4 +464,11 @@ func (s *Server) realtimeHealth(status queue.Status) realtimeHealthStatus {
 		LocalReady: s.realtime != nil && !s.Draining(), BroadcastEnabled: status.Enabled && status.Realtime,
 		BroadcastReady: status.RealtimeReady, BroadcastRecovering: status.Recovering && status.Realtime,
 	}
+}
+
+func setStreamHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 }

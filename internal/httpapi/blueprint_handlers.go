@@ -523,6 +523,8 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	admin := claimsAllow(claims, "admin.*")
 	var blueprintID, ownerID int64
+	var publishedRevision string
+	var materialCount int
 	var coverPublicID, title, description, format, status, reviewStatus, normalizedKey, coverKey, coverSource, lastError, uploaderPublicID, username, avatar string
 	var sizeX, sizeY, sizeZ, paletteCount, entityCount, dataVersion int
 	var blockCount int64
@@ -532,10 +534,11 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
   and file.source='blueprint_normalized' and `+trustedBlueprintFileSQL+`)
   and exists(select from oss_files original where `+liveBlueprintOriginalSQL+`)
   then b.normalized_object_key else '' end,b.cover_object_key,coalesce(cover.source,''),coalesce(cover.public_id,''),b.size_x,b.size_y,b.size_z,b.block_count,b.palette_count,b.entity_count,b.data_version,case when b.owner_id=$2 or $3 then b.last_error else '' end,b.created_at,b.updated_at,
-		u.public_id,u.username,u.avatar_url from blueprints b join users u on u.id=b.owner_id
+		u.public_id,u.username,u.avatar_url,coalesce((select public_id from content_revisions where id=b.published_revision_id),''),
+ (select count(*) from blueprint_materials where blueprint_id=b.id) from blueprints b join users u on u.id=b.owner_id
 		left join oss_files cover on cover.id=b.cover_file_id where b.public_id=$1 and b.status<>'deleted'
 		and (b.review_status in ('not_required','approved') or b.owner_id=$2 or $3)`, publicID, claims.Subject, admin).
-		Scan(&blueprintID, &ownerID, &title, &description, &format, &status, &reviewStatus, &normalizedKey, &coverKey, &coverSource, &coverPublicID, &sizeX, &sizeY, &sizeZ, &blockCount, &paletteCount, &entityCount, &dataVersion, &lastError, &createdAt, &updatedAt, &uploaderPublicID, &username, &avatar)
+		Scan(&blueprintID, &ownerID, &title, &description, &format, &status, &reviewStatus, &normalizedKey, &coverKey, &coverSource, &coverPublicID, &sizeX, &sizeY, &sizeZ, &blockCount, &paletteCount, &entityCount, &dataVersion, &lastError, &createdAt, &updatedAt, &uploaderPublicID, &username, &avatar, &publishedRevision, &materialCount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "蓝图不存在")
 		return
@@ -556,7 +559,13 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取蓝图格式失败")
 		return
 	}
-	materials, err := s.blueprintMaterialRows(r.Context(), blueprintID, normalizeExportContentLocale(r.URL.Query().Get("locale")))
+	limit, valid := parsePageLimit(r.URL.Query().Get("materialLimit"), 50, 100)
+	offset, ok := parseBoundedOffset(r.URL.Query().Get("materialOffset"), 8192)
+	if !ok || !valid {
+		writeError(w, 400, "invalid material pagination")
+		return
+	}
+	materials, err := s.blueprintMaterialPage(r.Context(), blueprintID, normalizeExportContentLocale(r.URL.Query().Get("locale")), limit, offset)
 	if err != nil {
 		logBlueprintReadFailure(publicID, "materials", err)
 		writeError(w, http.StatusInternalServerError, "读取蓝图方块统计失败")
@@ -574,14 +583,15 @@ func (s *Server) blueprintDetail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取蓝图所需模组失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeLimitedPage(w, map[string]any{
+		"publishedRevisionId": publishedRevision, "materialCount": materialCount, "materialOffset": offset, "materialLimit": limit, "materialsHasMore": offset+len(materials) < materialCount,
 		"id": publicID, "title": title, "description": description, "sourceFormat": format, "status": status, "reviewStatus": reviewStatus, "lastError": lastError,
 		"size": []int{sizeX, sizeY, sizeZ}, "blockCount": blockCount, "paletteCount": paletteCount, "entityCount": entityCount, "dataVersion": dataVersion,
 		"createdAt": createdAt, "updatedAt": updatedAt, "canEdit": claims.Subject == ownerID || admin,
 		"uploader": map[string]any{"id": uploaderPublicID, "username": username, "avatarUrl": avatar},
 		"variants": variants, "materials": materials, "requiredMods": requiredModsByID[blueprintID], "assetRevisions": assetRevisions, "renderAvailable": normalizedKey != "",
 		"coverUrl": blueprintCoverPath(publicID, coverPublicID), "coverFileId": coverPublicID, "coverGenerated": isGeneratedBlueprintCover(coverSource, coverKey),
-	})
+	}, maxCatalogResponseBytes)
 }
 
 func isGeneratedBlueprintCover(source, key string) bool {
@@ -651,7 +661,10 @@ order by v.original desc,v.recommended desc,v.created_at`, blueprintID)
 }
 
 func (s *Server) blueprintMaterialRows(ctx context.Context, blueprintID int64, locale string) ([]map[string]any, error) {
-	rows, err := s.db.Query(ctx, `select block_state,block_id,properties,block_count from blueprint_materials where blueprint_id=$1 order by block_count desc,block_state`, blueprintID)
+	return s.blueprintMaterialPage(ctx, blueprintID, locale, 50, 0)
+}
+func (s *Server) blueprintMaterialPage(ctx context.Context, blueprintID int64, locale string, limit, offset int) ([]map[string]any, error) {
+	rows, err := s.db.Query(ctx, `select block_state,block_id,properties,block_count from blueprint_materials where blueprint_id=$1 order by block_count desc,block_state limit $2 offset $3`, blueprintID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -712,7 +725,7 @@ func (s *Server) blueprintMaterialRows(ctx context.Context, blueprintID int64, l
 			keys = append(keys, exportResourceKey{RevisionID: revisionID, ResourceID: row.blockID, Kind: "block"})
 		}
 	}
-	resolved, err := s.resolveExportResources(ctx, keys)
+	resolved, err := s.resolveExportResourceNames(ctx, keys, []string{locale, "zh_cn", "en_us"})
 	if err != nil {
 		return nil, fmt.Errorf("resolve blueprint material resources: %w", err)
 	}
@@ -732,7 +745,7 @@ func (s *Server) blueprintMaterialRows(ctx context.Context, blueprintID int64, l
 			name = row.blockID
 		}
 		result = append(result, map[string]any{"state": row.state, "blockId": row.blockID, "properties": row.properties, "count": row.count,
-			"name": name, "names": source.Names, "iconPath": source.IconPath, "previewPath": source.PreviewPath,
+			"name": name, "names": map[string]string{locale: source.Names[locale]}, "iconPath": source.IconPath, "previewPath": source.PreviewPath,
 			"sourceRevisionId": source.RevisionID, "sourceModSiteId": source.ModSiteID,
 			"sourceVersionPublicId": source.VersionPublicID, "detailUrl": canonicalResourceDetailURL(source),
 			"publicId": source.PublicID})
@@ -804,6 +817,7 @@ func setBlueprintPreviewCacheControl(w http.ResponseWriter, reviewStatus, public
 }
 
 type blueprintUpdateRequest struct {
+	BaseRevisionID  *string                   `json:"baseRevisionId"`
 	CoverFileID     string                    `json:"coverFileId,omitempty"`
 	ExpectedCoverID *string                   `json:"expectedCoverFileId,omitempty"`
 	Title           string                    `json:"title"`
@@ -873,6 +887,17 @@ func (s *Server) updateBlueprint(w http.ResponseWriter, r *http.Request) {
 	}
 	if uploading {
 		writeAPIError(w, 409, "BLUEPRINT_UPLOAD_INCOMPLETE", "complete the upload before editing metadata", 0, nil)
+		return
+	}
+	var published string
+	if baseRevisionID != nil {
+		if err = tx.QueryRow(r.Context(), `select public_id from content_revisions where id=$1`, *baseRevisionID).Scan(&published); err != nil {
+			reviewReadError(w, err, "blueprint revision")
+			return
+		}
+	}
+	if request.BaseRevisionID == nil || *request.BaseRevisionID != published {
+		writeAPIError(w, 409, "BLUEPRINT_METADATA_CHANGED", "reload blueprint metadata before saving", 0, map[string]string{"publishedRevisionId": published})
 		return
 	}
 	if request.CoverFileID == "" {
@@ -1039,8 +1064,9 @@ func (s *Server) convertBlueprint(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(ctx)
 	var blueprintID, ownerID int64
 	var reviewStatus string
-	err = tx.QueryRow(ctx, `select id,owner_id,review_status from blueprints
-		where public_id=$1 and status in ('ready','partial') for no key update`, publicID).Scan(&blueprintID, &ownerID, &reviewStatus)
+	var sourceFormat string
+	err = tx.QueryRow(ctx, `select id,owner_id,review_status,source_format from blueprints
+		where public_id=$1 and status in ('ready','partial') for no key update`, publicID).Scan(&blueprintID, &ownerID, &reviewStatus, &sourceFormat)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "蓝图尚未准备完成")
 		return
@@ -1056,6 +1082,10 @@ func (s *Server) convertBlueprint(w http.ResponseWriter, r *http.Request) {
 	}
 	if reviewStatus != "approved" && reviewStatus != "not_required" && ownerID != actor.Subject && !claimsAllow(actor, "admin.*") {
 		writeError(w, http.StatusConflict, "蓝图尚未准备完成")
+		return
+	}
+	if sourceFormat == "schematic" {
+		writeAPIError(w, 422, "BLUEPRINT_LEGACY_UNMAPPED", "legacy block states have no verified modern mapping", 0, nil)
 		return
 	}
 	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(ctx, tx)

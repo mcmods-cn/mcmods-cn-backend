@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -72,8 +73,8 @@ func TestMetadataImportLateWorkerCannotOverwriteReplacementAttemptIntegration(t 
 				on conflict(public_id) do update set status='queued',progress=0,started_at=null,result=null,error=''`); err != nil {
 				t.Fatal(err)
 			}
-			if err = server.runModMetadataImport(ctx, "lease0001"); err != nil {
-				t.Fatal(err)
+			if err = server.runModMetadataImport(ctx, "lease0001"); !errors.Is(err, errMetadataAttemptLost) {
+				t.Fatalf("missing superseded outcome: %v", err)
 			}
 			var status, result string
 			var progress int

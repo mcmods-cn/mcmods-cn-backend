@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgconn"
 	"io"
 	"log"
 	"net/http"
@@ -226,6 +227,13 @@ func (worker *ProjectAutomationWorker) processOne(ctx context.Context) (bool, er
 	if leaseErr := stopHeartbeat(); leaseErr != nil {
 		return true, leaseErr
 	}
+	if job.Kind == "changelog" && runErr != nil && result["created"] == nil {
+		var receipts map[string]string
+		if err = worker.server.db.QueryRow(ctx, `select coalesce(checkpoint->'receipts','{}') from project_auto_update_runs where id=$1`, job.RunID).Scan(&receipts); err != nil {
+			return true, err
+		}
+		result = releaseReceiptCounts(receipts)
+	}
 	result = accumulateAutomationResult(job.Checkpoint.Summary, result)
 	if runErr == nil && job.Next.more() {
 		job.Next.Summary = result
@@ -263,7 +271,8 @@ func (worker *ProjectAutomationWorker) fail(ctx context.Context, job projectAuto
 	if code == "" {
 		code = "external_service_unavailable"
 	}
-	message := truncateRunes(runErr.Error(), 2000)
+	log.Printf("automation run %d failed (%s): %T", job.RunID, code, runErr)
+	message := "project update failed (" + code + ")"
 	tx, err := worker.server.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -276,12 +285,13 @@ func (worker *ProjectAutomationWorker) fail(ctx context.Context, job projectAuto
 	if err = tx.QueryRow(ctx, `select attempts from project_auto_update_runs where id=$1 for update`, job.RunID).Scan(&attempts); err != nil {
 		return err
 	}
-	terminal := attempts >= 5 || code == "license_denied" || code == "unsupported_source" || code == automationInvalidSource || code == "github_versions_required"
+	terminal := attempts >= 5 || code == "license_denied" || code == "unsupported_source" || code == automationInvalidSource || code == "github_versions_required" || code == "invalid_release"
 	status := "pending"
 	if terminal {
 		status = "dead_letter"
 	}
 	if _, err = tx.Exec(ctx, `update project_auto_update_runs set status=$2,result=$3::jsonb,last_error_code=$4,last_error=$5,
+ checkpoint=case when $3::jsonb ? 'failedReleaseIds' then jsonb_set(checkpoint,'{failed}',$3::jsonb->'failedReleaseIds') else checkpoint end,
 		lease_owner='',lease_expires_at=null,next_attempt_at=now()+make_interval(secs=>least(7200,(30*power(2,least(attempts,7)))::integer)),
 		finished_at=case when $2='dead_letter' then now() else null end where id=$1`, job.RunID, status, result, code, message); err != nil {
 		return err
@@ -351,18 +361,15 @@ func (worker *ProjectAutomationWorker) execute(ctx context.Context, job projectA
 		if loadErr != nil {
 			return nil, providerFailureCode(loadErr), loadErr
 		}
-		if len(releases) > 0 && (job.Next == nil || !job.Next.more()) {
-			issues := make(map[string]string)
-			for _, release := range releases {
-				if release.Issue != "" {
-					issues[release.ID] = release.Issue
-				}
+		result, updateErr := worker.syncChangelogs(ctx, job, releases)
+		if updateErr == nil {
+			if failed, ok := result["failedReleaseIds"].([]string); ok && len(failed) > 0 {
+				return result, "external_service_unavailable", errors.New("release retrieval incomplete")
 			}
-			if len(issues) == len(releases) {
-				return map[string]any{"partial": true, "releaseIssues": issues}, "external_service_unavailable", errors.New("no releases available for this page")
+			if result["partial"] == true {
+				return result, "invalid_release", errors.New("invalid provider release data")
 			}
 		}
-		result, updateErr := worker.syncChangelogs(ctx, job, releases)
 		if errors.Is(updateErr, errProjectAutomationParentUnavailable) {
 			return result, "update_conflict", updateErr
 		}
@@ -447,7 +454,7 @@ func (worker *ProjectAutomationWorker) loadProviderFiles(ctx context.Context, jo
 	case "curseforge":
 		return forgeFileBatch(ctx, job, cfg)
 	case "github":
-		releases, err := worker.loadGitHubReleases(ctx, job.ExternalID, cfg)
+		releases, err := worker.loadGitHubReleases(ctx, job, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -462,6 +469,7 @@ func (worker *ProjectAutomationWorker) loadProviderFiles(ctx context.Context, jo
 		offset := min(job.Checkpoint.Offset, len(files))
 		end := min(offset+projectAutomationMaxFilesPerRun, len(files))
 		if end < len(files) && job.Next != nil {
+			job.Next.GitHubPage = max(job.Checkpoint.GitHubPage, 1)
 			job.Next.Offset = end
 		}
 		return files[offset:end], nil
@@ -642,7 +650,7 @@ func (worker *ProjectAutomationWorker) loadReleases(ctx context.Context, job pro
 		}
 		return worker.forgeReleases(ctx, job, cfg, files)
 	case "github":
-		return worker.loadGitHubReleases(ctx, job.ExternalID, cfg)
+		return worker.loadGitHubReleases(ctx, job, cfg)
 	default:
 		return nil, errors.New("unsupported provider")
 	}
@@ -657,7 +665,9 @@ func firstNonEmpty(values ...string) string {
 	return "external-release"
 }
 
-func (worker *ProjectAutomationWorker) loadGitHubReleases(ctx context.Context, repository string, cfg modImportConfig) ([]projectAutomationRelease, error) {
+func (worker *ProjectAutomationWorker) loadGitHubReleases(ctx context.Context, job projectAutomationJob, cfg modImportConfig) ([]projectAutomationRelease, error) {
+	repository := job.ExternalID
+	page := max(job.Checkpoint.GitHubPage, 1)
 	client, err := newProviderHTTPClient(time.Duration(cfg.RequestTimeoutSeconds)*time.Second, cfg.GitHub.BaseURL)
 	if err != nil {
 		return nil, err
@@ -680,8 +690,17 @@ func (worker *ProjectAutomationWorker) loadGitHubReleases(ctx context.Context, r
 			ContentType        string `json:"content_type"`
 		} `json:"assets"`
 	}
-	if err = getProviderJSON(ctx, client, cfg.GitHub.BaseURL+"/repos/"+repository+"/releases?per_page=100", publicProviderHeaders(cfg.UserAgent), &raw); err != nil {
+	var hasNext bool
+	body, err := readProviderPage(ctx, client, cfg.GitHub.BaseURL+"/repos/"+repository+fmt.Sprintf("/releases?per_page=100&page=%d", page), publicProviderHeaders(cfg.UserAgent), maxModImportResponseBytes, &hasNext)
+	if err != nil {
 		return nil, err
+	}
+	if err = json.Unmarshal(body, &raw); err != nil || raw == nil || len(raw) > 100 {
+		return nil, errors.New("invalid release page")
+	}
+	// Count raw results, including draft releases.
+	if (len(raw) == 100 || hasNext) && job.Next != nil {
+		job.Next.GitHubPage = page + 1
 	}
 	result := make([]projectAutomationRelease, 0, len(raw))
 	for _, item := range raw {
@@ -706,13 +725,21 @@ func (worker *ProjectAutomationWorker) loadGitHubReleases(ctx context.Context, r
 }
 
 func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job projectAutomationJob, releases []projectAutomationRelease) (map[string]any, error) {
-	created, updated, unchanged, manualConflicts, skippedUnknownVersions := 0, 0, 0, 0, 0
+	skippedUnknownVersions := 0
 	catalog, err := loadMinecraftVersionConfig(ctx, worker.server.db)
 	if err != nil {
 		return nil, fmt.Errorf("load Minecraft version configuration for changelog synchronization: %w", err)
 	}
 	var currentVersions []string
 	issues := map[string]string{}
+	receipts := job.Checkpoint.Receipts
+	if receipts == nil {
+		receipts = map[string]string{}
+	}
+	failed := map[string]bool{}
+	for _, id := range job.Checkpoint.Failed {
+		failed[id] = true
+	}
 	for _, release := range releases {
 		if release.Issue == "" && len(release.GameVersions) == 0 {
 			currentVersions, err = worker.currentProjectVersions(ctx, job)
@@ -723,8 +750,19 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 		}
 	}
 	for _, release := range releases {
+		delete(failed, release.ID)
+		if _, done := receipts[release.ID]; done {
+			continue
+		}
 		if release.Issue != "" {
+			if release.Issue == "changelog fetch failed" {
+				failed[release.ID] = true
+			}
 			issues[release.ID] = release.Issue
+			continue
+		}
+		if release.PublishedAt.IsZero() || release.ID == "" {
+			issues[release.ID] = "missing release ID or invalid publication date"
 			continue
 		}
 		release.PublishedAt = release.PublishedAt.UTC()
@@ -800,7 +838,7 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 				return nil, err
 			}
 			if err == nil && old.ProjectVersion == release.Version && oldURL == release.URL &&
-				(release.PublishedAt.IsZero() || old.EventAt.Equal(release.PublishedAt)) {
+				old.EventAt.Equal(release.PublishedAt) {
 				if _, err = tx.Exec(ctx, `update external_release_bindings set external_body_hash=$4
 					where project_route_id=$1 and source_type=$2 and external_release_id=$3`, job.RouteID, job.SourceType, release.ID, bodyHash); err != nil {
 					_ = tx.Rollback(ctx)
@@ -810,15 +848,7 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 			}
 			err = nil
 		}
-		if release.PublishedAt.IsZero() {
-			release.PublishedAt = time.Now().UTC()
-			if binding.entryID != 0 {
-				if err = tx.QueryRow(ctx, `select event_at from project_changelogs where id=$1`, binding.entryID).Scan(&release.PublishedAt); err != nil {
-					_ = tx.Rollback(ctx)
-					return nil, err
-				}
-			}
-		}
+		outcome := ""
 		if errors.Is(lookupErr, pgx.ErrNoRows) {
 			var internalID int64
 			var publicID string
@@ -844,11 +874,11 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 			metadata, _ := json.Marshal(releaseMetadata)
 			_, err = tx.Exec(ctx, `insert into external_release_bindings(project_route_id,source_type,external_release_id,changelog_public_id,external_body_hash,external_url,metadata)
 				values($1,$2,$3,$4,$5,$6,$7::jsonb)`, job.RouteID, job.SourceType, release.ID, publicID, bodyHash, release.URL, metadata)
-			created++
+			outcome = "created"
 		} else if binding.bodyHash == bodyHash {
-			unchanged++
+			outcome = "unchanged"
 		} else if binding.manual || binding.publicID == nil {
-			manualConflicts++
+			outcome = "manualOverrideConflicts"
 			metadata, _ := json.Marshal(map[string]any{"upstreamChanged": true, "latestHash": bodyHash, "externalURL": release.URL,
 				"minecraftVersions": release.GameVersions, "loaders": release.Loaders, "rawMinecraftVersions": rawMinecraftVersions,
 				"unmappedMinecraftVersions": unmappedVersions})
@@ -876,18 +906,48 @@ func (worker *ProjectAutomationWorker) syncChangelogs(ctx context.Context, job p
 					where project_route_id=$1 and source_type=$2 and external_release_id=$3`,
 					job.RouteID, job.SourceType, release.ID, bodyHash, release.URL, metadata)
 			}
-			updated++
+			outcome = "updated"
 		}
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, err
 		}
+		// The page receipt and the revision/notification commit together.
+		if job.RunID > 0 {
+			var tag pgconn.CommandTag
+			if tag, err = tx.Exec(ctx, `update project_auto_update_runs set checkpoint=jsonb_set(coalesce(checkpoint,'{}'),'{receipts}',coalesce(checkpoint->'receipts','{}')||jsonb_build_object($2::text,$3::text)) where id=$1`, job.RunID, release.ID, outcome); err != nil || tag.RowsAffected() != 1 {
+				if err == nil {
+					err = errProjectAutomationLeaseLost
+				}
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+		}
 		if err = tx.Commit(ctx); err != nil {
 			return nil, err
 		}
+		receipts[release.ID] = outcome
 	}
-	return map[string]any{"created": created, "updated": updated, "unchanged": unchanged, "manualOverrideConflicts": manualConflicts,
-		"partial": len(issues) > 0 || skippedUnknownVersions > 0, "releaseIssues": issues, "skippedUnknownMinecraftVersions": skippedUnknownVersions}, nil
+	ids := mapKeys(failed)
+	for _, id := range ids {
+		issues[id] = "changelog fetch failed"
+	}
+	result := releaseReceiptCounts(receipts)
+	result["partial"] = len(issues) > 0
+	result["failedReleaseIds"] = ids
+	result["releaseIssues"] = issues
+	result["skippedUnknownMinecraftVersions"] = skippedUnknownVersions
+	return result, nil
+}
+
+func releaseReceiptCounts(receipts map[string]string) map[string]any {
+	counts := map[string]any{"created": 0, "updated": 0, "unchanged": 0, "manualOverrideConflicts": 0}
+	for _, kind := range receipts {
+		if v, ok := counts[kind].(int); ok {
+			counts[kind] = v + 1
+		}
+	}
+	return counts
 }
 
 func changelogReleaseHash(release projectAutomationRelease, body string, metadata map[string]any) string {

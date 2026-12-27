@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
+
 	"sort"
 	"strings"
 	"time"
@@ -350,12 +350,12 @@ func storeContentChangesTx(ctx context.Context, tx pgx.Tx, revisionID int64, bas
 		if err := tx.QueryRow(ctx, `select snapshot from content_revisions where id=$1`, *baseRevisionID).Scan(&raw); err != nil {
 			return fmt.Errorf("read base revision: %w", err)
 		}
-		if err := json.Unmarshal(raw, &before); err != nil {
+		if err := decodeExactJSON(raw, &before); err != nil {
 			return fmt.Errorf("decode base revision: %w", err)
 		}
 	}
 	var after any
-	if err := json.Unmarshal(snapshot, &after); err != nil {
+	if err := decodeExactJSON(snapshot, &after); err != nil {
 		return fmt.Errorf("decode proposed revision: %w", err)
 	}
 	changes := boundedContentChanges(before, after)
@@ -397,7 +397,7 @@ func boundedContentChanges(before, after any) []contentChange {
 }
 
 func walkStoredContentChanges(path string, before, after any, depth int, changes *[]contentChange, truncated *bool) {
-	if storedContentValuesEqual(before, after) || (depth >= maximumStoredContentChangeDepth && reflect.DeepEqual(before, after)) {
+	if storedContentValuesEqual(before, after) || (depth >= maximumStoredContentChangeDepth && exactJSONEqual(before, after)) {
 		return
 	}
 	if len(*changes) >= maximumStoredContentChangeItems-1 {
@@ -433,7 +433,7 @@ func walkStoredContentChanges(path string, before, after any, depth int, changes
 			case !afterExists:
 				*changes = append(*changes, contentChange{Path: childPath, Operation: "remove", Before: beforeValue})
 			case pathTruncated:
-				if reflect.DeepEqual(beforeValue, afterValue) {
+				if exactJSONEqual(beforeValue, afterValue) {
 					continue
 				}
 				*changes = append(*changes, storedContentChange(childPath, beforeValue, afterValue))
@@ -465,7 +465,7 @@ func storedContentValuesEqual(before, after any) bool {
 			return false
 		}
 	}
-	return reflect.DeepEqual(before, after)
+	return exactJSONEqual(before, after)
 }
 
 func storedContentChangeChildPath(parent, key string) (string, bool) {
@@ -560,7 +560,7 @@ func storedContentValueKind(value any) string {
 		return "object"
 	case string:
 		return "string"
-	case float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+	case json.Number, float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return "number"
 	case bool:
 		return "boolean"

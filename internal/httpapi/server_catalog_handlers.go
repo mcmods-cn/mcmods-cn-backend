@@ -210,7 +210,7 @@ func (s *Server) publicServerSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminServerSettings(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		settings, err := loadServerCatalogSettings(r.Context(), s.db)
 		if err != nil {
 			writeServerSettingsUnavailable(w)

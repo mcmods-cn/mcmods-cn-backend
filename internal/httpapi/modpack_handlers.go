@@ -168,10 +168,7 @@ var publicModpackCatalogFilter = `where (pack.review_status='approved' or pack.s
 	and (cardinality($12::text[])=0 or pack.source_status=any($12::text[]))
 	and (cardinality($13::text[])=0 or pack.license=any($13::text[]))
 	and (cardinality($14::text[])=0 or not exists(select 1 from unnest($14::text[]) requested(value) where not case requested.value
-		when 'gallery' then exists(select 1 from modpack_gallery_images gallery where gallery.modpack_id=pack.id)
-		when 'downloads' then ` + catalogDownloadSourceSQL("modpack", "pack") + `
-		when 'reviewed' then pack.review_status='approved'
-		else false end))
+		` + projectFeatureSQL("modpack") + ` else false end))
 	and ($15::integer=0 or $15>0 and pack.updated_at>=now()-make_interval(days=>$15)
 		or $15<0 and pack.updated_at<now()-make_interval(days=>abs($15)))
 	and (cardinality($16::text[])=0 or not exists(
@@ -335,6 +332,12 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 	if !allowed {
 		return
 	}
+	if err = validateMemberTargets(r.Context(), tx, snapshot.Mods); err != nil {
+		if !writeProjectBindingConflict(w, err) {
+			writeModpackStorageFailure(w, err, false)
+		}
+		return
+	}
 	var modpackID int64
 	err = tx.QueryRow(r.Context(), `insert into modpacks(public_id,slug,primary_name,secondary_name,abbreviation,summary,
 		default_locale,environment,primary_category,pack_type,packaging_method,official_status,source_status,license,curseforge_project_id,
@@ -346,7 +349,7 @@ func (s *Server) createModpack(w http.ResponseWriter, r *http.Request) {
 		snapshot.CurseForgeProjectID, snapshot.ModrinthProjectID, snapshot.IconURL, snapshot.BodyMarkdown,
 		snapshot.SearchKeywords, snapshot.SubmissionMethod, reviewStatus, claims.Subject).Scan(&modpackID)
 	if err != nil {
-		writeError(w, http.StatusConflict, "failed to save modpack")
+		writeModpackStorageFailure(w, err, false)
 		return
 	}
 	if err = validateModpackGalleryFilesTx(r.Context(), tx, 0, claims.Subject, snapshot.GalleryImages); err != nil {
@@ -479,11 +482,18 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 		var value int64
 		if err = tx.QueryRow(r.Context(), `select id from content_revisions where public_id=$1 and aggregate_type=$2 and aggregate_key=$3`,
 			request.BaseRevisionID, modpackAggregate, current.PublicID).Scan(&value); err != nil {
-			writeError(w, http.StatusConflict, "base revision is invalid")
+			writeModpackStorageFailure(w, err, true)
 			return
 		}
 		baseRevision = &value
 	}
+	if err = validateMemberTargets(r.Context(), tx, snapshot.Mods); err != nil {
+		if !writeProjectBindingConflict(w, err) {
+			writeError(w, 500, "failed to check modpack members")
+		}
+		return
+	}
+
 	raw, _ := json.Marshal(snapshot)
 	created, ok := createManualProjectEdit(w, r, tx, createContentRevisionParams{
 		EntityType: "modpack", EntityID: current.ID, AggregateType: modpackAggregate, AggregateKey: current.PublicID,
@@ -495,14 +505,7 @@ func (s *Server) createModpackRevision(w http.ResponseWriter, r *http.Request, s
 	}
 	claims = created.actor
 	status := created.status
-	if status != "approved" {
-		if err = validateMemberTargets(r.Context(), tx, snapshot.Mods); err != nil {
-			if !writeProjectBindingConflict(w, err) {
-				writeError(w, 500, "failed to check modpack members")
-			}
-			return
-		}
-	}
+
 	if status == "approved" {
 		canManageAuthors, canManageTeams := projectRelationshipPermissionsForClaims(claims)
 		if err = applyModpackSnapshotTx(r.Context(), tx, current.ID, created.RevisionID, claims.Subject,
@@ -1031,7 +1034,7 @@ func writeModpackSiteIDError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errModpackSiteIDTaken) {
 		writeError(w, http.StatusConflict, "modpack site ID is already used")
 	} else {
-		writeError(w, http.StatusInternalServerError, "failed to check modpack site ID")
+		writeModpackStorageFailure(w, err, false)
 	}
 }
 

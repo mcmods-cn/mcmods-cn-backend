@@ -653,6 +653,10 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 	if writeCreatorChoice(w, err) {
 		return
 	}
+	if errors.Is(err, errSimpleProjectSiteIDTaken) {
+		writeAPIError(w, 409, "PROJECT_SLUG_TAKEN", "project site ID is already used", 0, nil)
+		return
+	}
 	if errors.Is(err, errProjectModerationHidden) {
 		writeError(w, http.StatusConflict, errProjectModerationHidden.Error())
 		return
@@ -982,6 +986,9 @@ func applySimpleProjectSnapshotTx(ctx context.Context, tx pgx.Tx, projectID, rev
 		snapshot.Resolution, snapshot.Performance, snapshot.MapSize, snapshot.OfficialStatus, snapshot.SourceStatus,
 		snapshot.License, snapshot.CurseForgeProjectID, snapshot.ModrinthProjectID, snapshot.IconURL,
 		snapshot.SearchKeywords, snapshot.SubmissionMethod, revisionID); err != nil {
+		if uniqueConstraint(err, "simple_projects_project_type_slug_key") {
+			return errSimpleProjectSiteIDTaken
+		}
 		return err
 	}
 	if err := replaceSimpleProjectAssociationsTx(ctx, tx, projectID, snapshot.ProjectType, revisionID, actorID,
@@ -1038,7 +1045,7 @@ func projectReferenceIdentity(value string) (string, bool) {
 }
 
 func validateSimpleVersions(w http.ResponseWriter, r *http.Request, tx pgx.Tx, values []string, status int) bool {
-	_, err := authoritativeMinecraftVersionCodes(r.Context(), tx, values, 500)
+	err := validatePublicationVersions(r.Context(), tx, values, 500)
 	if err == nil {
 		return true
 	}

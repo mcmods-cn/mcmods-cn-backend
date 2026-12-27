@@ -103,6 +103,8 @@ func (s *Server) enqueueCommunityPostTranslation(ctx context.Context, publicID s
 	payload := map[string]any{"scope": "community_post", "postId": publicID, "postInternalId": postID,
 		"sourceRevisionId": revisionID, "sourceLocale": sourceLocale, "targetLocale": targetLocale,
 		"quotaBacked": true, "items": []map[string]string{{"key": "title", "text": title}, {"key": "bodyMarkdown", "text": body}}}
+
+	freezeAIBinding(payload, binding)
 	glossaryKey := freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	raw, _ := json.Marshal(payload)
 	plan, err := planAITranslation(aiTaskContentTranslation, binding, model, raw)

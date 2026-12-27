@@ -350,6 +350,8 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		"targetLocale":   req.TargetLocale,
 		"items":          []map[string]string{{"key": "title", "text": title}, {"key": "body", "text": body}},
 	}
+
+	freezeAIBinding(payload, binding)
 	freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	rawPayload, _ := json.Marshal(payload)
 	plan, err := planAITranslation(aiTaskNotificationTranslation, binding, model, rawPayload)

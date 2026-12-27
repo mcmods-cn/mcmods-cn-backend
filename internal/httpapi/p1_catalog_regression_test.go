@@ -336,6 +336,25 @@ func TestModExportRecipeRoleWindowsIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Regression: a dual-role recipe needs one layout, and neither
+	// lookahead needs a layout until its own page is selected.
+	exec(`insert into recipe_import_binding_candidates(binding_id,alternative_index,resource_id,raw_resource_id,ingredient_kind,ingredient_type)
+ select 'out1',n,$1,'window:item','item','item' from generate_series(1,5)n`, resource)
+	for _, offset := range []int{0, 2, 4} {
+		a, b, err := server.readExportRecipePage(f.ctx, rev, resource, "en-US", exportRecipePage{limit: 1, layouts: true, alternativeLimit: 2, alternativeOffset: offset})
+		if err != nil || len(a) != 2 || len(b) != 2 {
+			t.Fatal(len(a), len(b), err)
+		}
+		for _, list := range [][]any{a, b} {
+			first := list[0].(map[string]any)
+			if first["layout"] == nil || first["jeiLayout"] != nil || list[1].(map[string]any)["layout"] != nil {
+				t.Fatal("layout duplicated or lookahead hydrated")
+			}
+			if strings.Contains(string(catalogJSON(first)), "nextAlternativeOffset") != (offset < 4) {
+				t.Fatal("alternative continuation", offset, first)
+			}
+		}
+	}
 	for _, flipped := range []bool{false, true} {
 		if flipped {
 			exec(`update recipe_template_import_slots set role=case when role='input' then 'output' else 'input' end where template_id='window-template'`)

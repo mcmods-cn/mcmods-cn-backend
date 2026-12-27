@@ -248,7 +248,12 @@ func seedFailureResult(err error) seedTypeResult {
 	var status *providerHTTPStatusError
 	if errors.As(err, &status) {
 		kind = "http_" + strconv.Itoa(status.statusCode)
+		if status.message == "upstream cooldown" {
+			kind = "local_cooldown"
+		}
 		delay = max(delay, status.retryAfter)
+	} else if errors.Is(err, errProviderCoolingDown) {
+		kind = "local_cooldown"
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		kind = "timeout"
 	}
@@ -261,11 +266,15 @@ func seedFailureResult(err error) seedTypeResult {
 func seedSearchProbe(ctx context.Context, db *pgxpool.Pool, client *http.Client, cfg modImportConfig, kind string, h http.Header) (seedModrinthSearchResponse, error) {
 	var probe seedModrinthSearchResponse
 	key := projectFileProviderCacheKey("modrinth", "seed-count", kind, cfg)
+	// A successor can take over only after expiry, so each returned deadline
+	// is a strictly increasing claim generation. Bound slot wait plus HTTP.
+	lease := 2*max(client.Timeout, time.Second) + 10*time.Second
+	var generation time.Time
 	if db != nil {
 		for {
 			var total int
 			err := db.QueryRow(ctx, `insert into seed_probe_cache(cache_key,total,valid_until) values($1,-1,clock_timestamp()+$2::interval)
- on conflict(cache_key) do update set total=-1,valid_until=excluded.valid_until where seed_probe_cache.valid_until<=clock_timestamp() returning total`, key, (client.Timeout + time.Second).String()).Scan(&total)
+ on conflict(cache_key) do update set total=-1,valid_until=excluded.valid_until where seed_probe_cache.valid_until<=clock_timestamp() returning valid_until`, key, lease.String()).Scan(&generation)
 			if err == nil {
 				break
 			}
@@ -287,15 +296,17 @@ func seedSearchProbe(ctx context.Context, db *pgxpool.Pool, client *http.Client,
 			}
 		}
 	}
-	err := seedSearchPage(ctx, db, client, cfg, kind, 1, 0, h, &probe)
+	probeCtx, stop := context.WithTimeout(ctx, lease-3*time.Second)
+	defer stop()
+	err := seedSearchPage(probeCtx, db, client, cfg, kind, 1, 0, h, &probe)
 	if db != nil {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		var save error
 		if err != nil {
-			_, save = db.Exec(finish, `delete from seed_probe_cache where cache_key=$1 and total=-1`, key)
+			_, save = db.Exec(finish, `delete from seed_probe_cache where cache_key=$1 and total=-1 and valid_until=$2`, key, generation)
 		} else {
-			_, save = db.Exec(finish, `update seed_probe_cache set total=$2,valid_until=now()+interval '20 seconds' where cache_key=$1 and total=-1`, key, max(0, probe.TotalHits))
+			_, save = db.Exec(finish, `update seed_probe_cache set total=$2,valid_until=now()+interval '20 seconds' where cache_key=$1 and total=-1 and valid_until=$3`, key, max(0, probe.TotalHits), generation)
 		}
 		err = errors.Join(err, save)
 	}

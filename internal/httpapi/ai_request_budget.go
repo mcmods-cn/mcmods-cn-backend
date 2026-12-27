@@ -300,7 +300,11 @@ func (worker *AIWorker) settleProviderRequestBudget(ctx context.Context, id int6
 		stored.Reported, stored.Anomaly = b.Reported, b.Anomaly
 		b = stored
 		b.State = "usage_unknown"
-		if usage.InputTokens > 0 || usage.OutputTokens > 0 {
+		if usage.Missing != "" {
+			b.Reported = &usage
+			b.Anomaly = "missing_" + usage.Missing
+		}
+		if usage.complete() {
 			b.InputTokens, b.OutputTokens, b.CostMicros = usage.InputTokens, usage.OutputTokens, usage.CostMicros
 			if err := settleAIPeriods(ctx, tx, b, at); err != nil {
 				return err

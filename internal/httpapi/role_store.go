@@ -8,43 +8,45 @@ import (
 	"time"
 )
 
-func (s *Server) roles(ctx context.Context) ([]domain.Role, error) {
-	// The revision and all of its entries must come from the same statement.
-	rows, err := s.db.Query(ctx, `select r.edit_revision,r.code,r.name,r.description,r.translations,r.weight,r.parents,
- p.code,rp.allow,rp.expires_at from roles r
- left join role_permissions rp on rp.role_id=r.id left join permissions p on p.id=rp.permission_id
- order by r.weight desc,r.id,p.code`)
+func readRolePage(ctx context.Context, tx pgx.Tx, cursor catalogKeyCursor, limit int) ([]domain.Role, string, error) {
+	rows, err := tx.Query(ctx, `select r.id,r.edit_revision,r.code,r.name,r.description,r.translations,r.weight,r.parents
+ from roles r where $1::bigint=0 or r.weight<$2::bigint or (r.weight=$2 and r.id>$1)
+ order by r.weight desc,r.id limit $3`, cursor.ID, 2147483647-cursor.First, limit+1)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer rows.Close()
 	roles := []domain.Role{}
+	var codes []string
+	next := ""
 	for rows.Next() {
+		if len(roles) == limit {
+			next = encodeTimeCursor(cursor)
+			break
+		}
 		var role domain.Role
 		var translations []byte
-		var code *string
-		var allow *bool
-		var expiry *time.Time
-		if err := rows.Scan(&role.Version, &role.Code, &role.Name, &role.Description, &translations, &role.Weight, &role.Parents, &code, &allow, &expiry); err != nil {
-			return nil, err
+		if err = rows.Scan(&cursor.ID, &role.Version, &role.Code, &role.Name, &role.Description, &translations, &role.Weight, &role.Parents); err != nil {
+			return nil, "", err
 		}
-		if len(roles) == 0 || roles[len(roles)-1].Code != role.Code {
-			role.Translations = parseLocalizedTexts(translations)
-			role.PermissionEntries = []domain.RolePermissionEntry{}
-			role.Permissions = []string{}
-			roles = append(roles, role)
-		}
-		if code != nil && allow != nil {
-			current := &roles[len(roles)-1]
-			entry := domain.RolePermissionEntry{Code: *code, Allow: *allow}
-			if expiry != nil {
-				entry.ExpiresAt = expiry.UTC().Format(time.RFC3339Nano)
-			}
-			current.PermissionEntries = append(current.PermissionEntries, entry)
-			current.Permissions = append(current.Permissions, *code)
-		}
+		cursor.First = 2147483647 - int64(role.Weight)
+		role.Translations = parseLocalizedTexts(translations)
+		codes = append(codes, role.Code)
+		roles = append(roles, role)
 	}
-	return roles, rows.Err()
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, "", err
+	}
+	grants, err := readRolePermissionEntries(ctx, tx, codes)
+	if err != nil {
+		return nil, "", err
+	}
+	for i := range roles {
+		roles[i].PermissionEntries = grants[roles[i].Code]
+		roles[i].Permissions = rolePermissionCodes(roles[i].PermissionEntries)
+	}
+	return roles, next, nil
 }
 
 func readRole(ctx context.Context, db permissionQuery, code string) (domain.Role, error) {

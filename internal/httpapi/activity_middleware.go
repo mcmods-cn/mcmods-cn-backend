@@ -104,7 +104,7 @@ func skipRequestActivity(r *http.Request) {
 // requestActivityEvent is shared by transactional mutation handlers and the
 // legacy response recorder so action, identity and Markdown accounting agree.
 func requestActivityEvent(r *http.Request, annotation *requestActivity) (activity.Event, bool) {
-	if annotation == nil || isHighFrequencyActivityExcluded(r) {
+	if annotation == nil || r.Method == http.MethodHead || isHighFrequencyActivityExcluded(r) {
 		return activity.Event{}, false
 	}
 	annotation.mu.Lock()

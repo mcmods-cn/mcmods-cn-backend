@@ -65,17 +65,43 @@ var roleCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-zA-Z0-9_*:\[\]<>
 var permissionCodePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(\.[a-zA-Z0-9_*:\[\]<>-]+)+$`)
 
 func (s *Server) permissionCatalog(w http.ResponseWriter, r *http.Request) {
-	roles, err := s.roles(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取角色失败")
+	limit, ok := parsePageLimit(r.URL.Query().Get("limit"), 50, 100)
+	cursor, err := catalogPageKey(r, "permission-catalog", limit)
+	if !ok || err != nil {
+		writeError(w, 400, "invalid role page")
 		return
 	}
-	permissions, err := s.permissions(r.Context())
+	ctx := r.Context()
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取权限失败")
+		reviewReadError(w, err, "permission catalog")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"roles": roles, "permissions": permissions})
+	defer tx.Rollback(ctx)
+	roles, next, err := readRolePage(ctx, tx, cursor, limit)
+	if err != nil {
+		reviewReadError(w, err, "role grants")
+		return
+	}
+	var version string
+	if err = tx.QueryRow(ctx, `select encode(sha256(convert_to(coalesce(string_agg(`+permissionRevisionSQL+` ,'' order by code),''),'UTF8')),'hex') from permissions`).Scan(&version); err != nil {
+		reviewReadError(w, err, "permission revision")
+		return
+	}
+	result := map[string]any{"roles": roles, "nextCursor": next, "hasMore": next != "", "permissionVersion": version}
+	if version != r.URL.Query().Get("permissionVersion") {
+		permissions, err := readPermissions(ctx, tx)
+		if err != nil {
+			reviewReadError(w, err, "permission dictionary")
+			return
+		}
+		result["permissions"] = permissions
+	}
+	if err = tx.Commit(ctx); err != nil {
+		reviewReadError(w, err, "permission catalog")
+		return
+	}
+	writeJSON(w, 200, result)
 }
 
 func (s *Server) createPermission(w http.ResponseWriter, r *http.Request) {

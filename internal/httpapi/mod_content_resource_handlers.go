@@ -402,7 +402,7 @@ func (s *Server) modContentSimilarResources(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 	var identity modIdentityRecord
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		var err error
 		identity, err = s.readableModIdentity(r.Context(), r.PathValue("siteId"), currentClaims(r), "content.review")
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -421,13 +421,27 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	publicID := strings.ToLower(strings.TrimSpace(r.PathValue("resourceId")))
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		var entityID int64
 		var kindCode, canonicalID string
 		var details []byte
 		claims := currentClaims(r)
 		canPreviewInactive := canEditMod(claims, identity) || claimsAllow(claims, "content.review")
-		if err := s.db.QueryRow(r.Context(), `select resource.entity_id,resource.kind_code,resource.canonical_id,
+		limit, ok := parsePageLimit(r.URL.Query().Get("limit"), 50, 100)
+		cursor, err := catalogPageKey(r, "mod-resource", publicID, identity.ID, canPreviewInactive, limit)
+		selected := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("version")))
+		if !ok || err != nil || selected != "" && !validCatalogPublicID(selected) {
+			writeError(w, 400, "invalid version or pagination")
+			return
+		}
+		tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			reviewReadError(w, err, "resource snapshot")
+			return
+		}
+		defer tx.Rollback(r.Context())
+		if err := tx.QueryRow(r.Context(), `with document as (
+ select resource.entity_id,resource.kind_code,resource.canonical_id,
 			coalesce((select jsonb_agg(jsonb_build_object('versionPublicId',version.public_id,'entryTypeCode',detail.entry_type_code,'definitionSchemaVersion',detail.definition_schema_version,'defaultLocale',detail.default_locale,
 			'schemaDefinition',coalesce((with recursive lineage as (
 				select section.id,section.parent_id,section.template_id
@@ -464,8 +478,12 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 			from mod_resource_version_details detail join mod_content_versions version on version.id=detail.version_id
 			join mods source_mod on source_mod.id=version.mod_id
 			where detail.resource_id=resource.entity_id and version.mod_id=$2
+ and version.id=(select v.id from mod_content_versions v join mod_resource_version_details d on d.version_id=v.id
+ where v.mod_id=$2 and d.resource_id=resource.entity_id and ($4='' or v.public_id=$4) and
+ ((v.status='active' and d.status='active' and source_mod.review_status='approved') or ($3 and d.status in ('active','pending')))
+ order by v.updated_at desc,v.id desc limit 1)
 			  and ((detail.status='active' and version.status='active' and source_mod.review_status='approved')
-			    or ($3 and version.mod_id=$2 and detail.status in ('active','pending')))),'[]'::jsonb)
+			    or ($3 and version.mod_id=$2 and detail.status in ('active','pending')))),'[]'::jsonb) body
 			from mod_resource_bindings binding join game_resources resource on resource.entity_id=binding.resource_id
 			join catalog_entities entity on entity.id=resource.entity_id where entity.public_id=$1 and binding.mod_id=$2
 			  and ((entity.status='active' and entity.archived_at is null and exists(
@@ -479,26 +497,62 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 			    join mod_content_versions import_version on import_version.id=import_revision.target_version_id
 			      and import_version.status='active' and import_version.mod_id=binding.mod_id
 			    where imported.resource_id=resource.entity_id and import_revision.status in ('ready','partial')
-			  )) or $3)`, publicID, identity.ID, canPreviewInactive).
+			  )) or $3)) select entity_id,kind_code,canonical_id,case when octet_length(body::text)<=$5 then body end from document`, publicID, identity.ID, canPreviewInactive, selected, maxResourceDetailBytes).
 			Scan(&entityID, &kindCode, &canonicalID, &details); err != nil {
-			writeError(w, http.StatusNotFound, "mod resource detail not found")
+			writeResourceReadFailure(w, err)
+			return
+		}
+		if details == nil {
+			writeAPIError(w, 422, "RESOURCE_DETAIL_TOO_LARGE", "selected version exceeds the detail budget", 0, nil)
+			return
+		}
+		if selected != "" && string(details) == "[]" {
+			writeResourceReadFailure(w, pgx.ErrNoRows)
+			return
+		}
+		rows, err := tx.Query(r.Context(), `select v.id,v.public_id,v.label,v.minecraft_versions,v.loaders,v.mod_version,d.resource_id is not null
+ from mod_content_versions v left join mod_resource_version_details d on d.version_id=v.id and d.resource_id=$1 and (d.status='active' or $3 and d.status='pending')
+ where v.mod_id=$2 and (v.status='active' or $3 and d.resource_id is not null) and ($4::bigint=0 or v.id<$4)
+ order by v.id desc limit $5`, entityID, identity.ID, canPreviewInactive, cursor.ID, limit+1)
+		if err != nil {
+			reviewReadError(w, err, "resource version index")
+			return
+		}
+		defer rows.Close()
+		versions := []map[string]any{}
+		next := ""
+		for rows.Next() {
+			if len(versions) == limit {
+				next = encodeTimeCursor(cursor)
+				break
+			}
+			var id, label, modVersion string
+			var games, loaders []string
+			var present bool
+			if err = rows.Scan(&cursor.ID, &id, &label, &games, &loaders, &modVersion, &present); err != nil {
+				reviewReadError(w, err, "resource version row")
+				return
+			}
+			versions = append(versions, map[string]any{"publicId": id, "label": label, "minecraftVersions": games, "loaders": loaders, "modVersion": modVersion, "hasDetail": present})
+		}
+		rows.Close()
+		if err = rows.Err(); err != nil {
+			reviewReadError(w, err, "resource versions")
+			return
+		}
+		if err = tx.Commit(r.Context()); err != nil {
+			reviewReadError(w, err, "resource snapshot")
 			return
 		}
 		primary, secondary := s.requestContentLocales(r)
 		decoratedDetails, decorationErr := s.decorateModContentResourceDetailReferences(r.Context(), details, primary, secondary)
 		if decorationErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to resolve resource detail references")
-			return
-		}
-		carrier := map[string]any{"entityId": publicID, "publicId": publicID, "versions": []map[string]any{}}
-		if err := s.decorateResourceVersionRows(r.Context(), []map[string]any{carrier}, primary, secondary); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to resolve resource versions")
+			reviewReadError(w, decorationErr, "resource decoration")
 			return
 		}
 		markModContentCapabilityResponse(w)
-		writeJSON(w, http.StatusOK, map[string]any{"entityId": publicID, "publicId": publicID, "kindCode": kindCode,
-			"canonicalId": canonicalID, "details": decoratedDetails, "versions": carrier["versions"],
-			"capabilities": modContentCapabilitiesFor(currentClaims(r), identity)})
+		writeLimitedPage(w, map[string]any{"entityId": publicID, "publicId": publicID, "kindCode": kindCode, "canonicalId": canonicalID, "details": decoratedDetails,
+			"versions": versions, "limit": limit, "hasMore": next != "", "nextCursor": next, "capabilities": modContentCapabilitiesFor(currentClaims(r), identity)}, maxResourceDetailBytes)
 		return
 	}
 	if r.Method == http.MethodDelete {
@@ -701,6 +755,9 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 			var versionID int64
 			if err := tx.QueryRow(ctx, `update mod_content_versions set status='archived',published_revision_id=$2,updated_at=now()
 				where public_id=$1 and mod_id=$3 returning id`, snapshot.PublicID, revisionID, snapshot.ModID).Scan(&versionID); err != nil {
+				return err
+			}
+			if err := lockImportTagsTx(ctx, tx, versionID, nil); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `update catalog_import_revisions set is_active=false,status='superseded',retired_at=coalesce(retired_at,now())
@@ -1210,4 +1267,14 @@ func rejectPendingModContentCreateTx(ctx context.Context, tx pgx.Tx, snapshot mo
 	}
 	_, err := tx.Exec(ctx, `update `+table+` set status='archived',updated_at=now() where public_id=$1 and status='pending'`, snapshot.PublicID)
 	return err
+}
+
+const maxResourceDetailBytes = 8 << 20
+
+func writeResourceReadFailure(w http.ResponseWriter, err error) {
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 404, "mod resource detail not found")
+		return
+	}
+	reviewReadError(w, err, "mod resource document")
 }

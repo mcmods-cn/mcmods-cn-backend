@@ -123,7 +123,7 @@ func (s *Server) projectEditorApplications(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	claims := currentClaims(r)
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		if claims.Subject <= 0 || target.RouteID <= 0 {
 			writeError(w, http.StatusForbidden, "authenticated applicant required")
 			return

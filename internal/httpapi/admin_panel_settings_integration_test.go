@@ -105,7 +105,7 @@ func TestAdminSettingsPanelsReadIndependentlyAndPreserveUnreadableSettingsIntegr
 	for _, panel := range []struct {
 		path string
 		body any
-	}{{"/markdown", defaultMarkdownConfig()}, {"/profile", defaultProfileConfig()}} {
+	}{{"/markdown", defaultMarkdownConfig()}, {"/profile", profileSettingInput(t, f, defaultProfileConfig().SignatureMaxBytes)}} {
 		f.require(t, f.editor, http.MethodGet, root+panel.path, nil, http.StatusServiceUnavailable)
 		f.require(t, f.editor, http.MethodPut, root+panel.path, panel.body, http.StatusServiceUnavailable)
 	}
@@ -135,7 +135,7 @@ func TestAdminSettingsPanelsReadIndependentlyAndPreserveUnreadableSettingsIntegr
 		key, raw, read, write string
 		replacement           any
 	}{
-		{profileConfigSettingKey, `{"signatureMaxBytes":null}`, root + "/profile", root + "/profile", defaultProfileConfig()},
+		{profileConfigSettingKey, `{"signatureMaxBytes":null}`, root + "/profile", root + "/profile", profileSettingInput(t, f, defaultProfileConfig().SignatureMaxBytes)},
 		{markdownConfigSettingKey, `{"core":null}`, root + "/markdown", root + "/markdown", defaultMarkdownConfig()},
 		{siteGeneralSettingKey, `{"siteName":null}`, "/api/v1/site/config", root + "/general", defaultSiteGeneralConfig()},
 	} {
@@ -158,7 +158,7 @@ func TestAdminSettingsPanelsReadIndependentlyAndPreserveUnreadableSettingsIntegr
 		t.Fatal(err)
 	}
 	want := profileConfigPayload{SignatureMaxBytes: 160}
-	f.require(t, f.editor, http.MethodPut, root+"/profile", want, http.StatusOK)
+	f.require(t, f.editor, http.MethodPut, root+"/profile", profileSettingInput(t, f, want.SignatureMaxBytes), http.StatusOK)
 	got := decodeTEST022Data[profileConfigPayload](t, f.require(t, f.editor, http.MethodGet, root+"/profile", nil, http.StatusOK))
 	if got != want {
 		t.Fatalf("recovered profile setting=%v want=%v", got, want)
@@ -269,4 +269,13 @@ func assertUnavailableModules(t *testing.T, raw []byte, modules ...string) {
 			t.Fatalf("unsafe fallback for %s", k)
 		}
 	}
+}
+
+func profileSettingInput(t *testing.T, f test013Fixture, size int) map[string]any {
+	t.Helper()
+	var rev int64
+	if err := f.db.QueryRow(f.ctx, `select coalesce((select revision from system_settings where key=$1),0)`, profileConfigSettingKey).Scan(&rev); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{"expectedRevision": rev, "signatureMaxBytes": size}
 }

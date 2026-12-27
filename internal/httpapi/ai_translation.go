@@ -27,6 +27,8 @@ const (
 )
 
 type aiTaskUsage struct {
+	Missing      string `json:"missing,omitempty"`
+	ExplicitZero bool   `json:"explicitZero,omitempty"`
 	InputTokens  int64
 	OutputTokens int64
 	CostMicros   int64
@@ -40,8 +42,8 @@ type aiCompletionResponse struct {
 		} `json:"message"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens     int64 `json:"prompt_tokens"`
-		CompletionTokens int64 `json:"completion_tokens"`
+		PromptTokens     *int64 `json:"prompt_tokens"`
+		CompletionTokens *int64 `json:"completion_tokens"`
 	} `json:"usage"`
 }
 
@@ -52,8 +54,8 @@ type anthropicCompletionResponse struct {
 		Text string `json:"text"`
 	} `json:"content"`
 	Usage struct {
-		InputTokens  int64 `json:"input_tokens"`
-		OutputTokens int64 `json:"output_tokens"`
+		InputTokens  *int64 `json:"input_tokens"`
+		OutputTokens *int64 `json:"output_tokens"`
 	} `json:"usage"`
 }
 
@@ -107,6 +109,9 @@ func (worker *AIWorker) prepareTask(
 	binding, ok := findAITaskModel(cfg.TaskModels, taskType)
 	if !ok {
 		return preparedAITask{}, errors.New("AI task model binding is missing")
+	}
+	if !matchesQueuedBinding(rawPayload, binding, providerCode+"/"+modelID) {
+		return preparedAITask{}, errAIStaleBinding
 	}
 	timeout := time.Duration(binding.TimeoutSeconds) * time.Second
 	if binding.TimeoutSeconds > 600 {
@@ -171,6 +176,12 @@ func (worker *AIWorker) executePreparedTask(ctx context.Context, prepared prepar
 		budget.Anomaly = "outside_admission"
 		usage = aiTaskUsage{}
 		err = errors.New("AI provider reported token usage beyond the admitted request limits")
+	}
+	if usage.Missing != "" {
+		report := usage
+		budget.Reported = &report
+		budget.Anomaly = "missing_" + usage.Missing
+		usage = aiTaskUsage{}
 	}
 	usage.CostMicros = calculateAICostMicros(prepared.model, usage)
 	if settleErr := worker.settleProviderRequestBudget(ctx, ledgerID, budget, usage); settleErr != nil {
@@ -351,11 +362,8 @@ func requestOpenAICompatibleCompletion(
 	); err != nil {
 		return "", aiTaskUsage{}, err
 	}
-	usage := aiTaskUsage{
-		InputTokens:  response.Usage.PromptTokens,
-		OutputTokens: response.Usage.CompletionTokens,
-	}
-	if response.Usage.PromptTokens < 0 || response.Usage.CompletionTokens < 0 {
+	usage := reportedAIUsage(response.Usage.PromptTokens, response.Usage.CompletionTokens)
+	if usage.InputTokens < 0 || usage.OutputTokens < 0 {
 		return "", usage, errors.New("AI provider returned invalid token usage")
 	}
 	if len(response.Choices) > 0 && response.Choices[0].FinishReason != "" && response.Choices[0].FinishReason != "stop" {
@@ -400,11 +408,8 @@ func requestAnthropicCompletion(
 			parts = append(parts, item.Text)
 		}
 	}
-	usage := aiTaskUsage{
-		InputTokens:  response.Usage.InputTokens,
-		OutputTokens: response.Usage.OutputTokens,
-	}
-	if response.Usage.InputTokens < 0 || response.Usage.OutputTokens < 0 {
+	usage := reportedAIUsage(response.Usage.InputTokens, response.Usage.OutputTokens)
+	if usage.InputTokens < 0 || usage.OutputTokens < 0 {
 		return "", usage, errors.New("AI provider returned invalid token usage")
 	}
 	if response.StopReason != "" && response.StopReason != "end_turn" && response.StopReason != "stop_sequence" {
@@ -428,7 +433,7 @@ func (p *aiProviderPermit) acquire() error {
 		return nil
 	}
 	var err error
-	p.finish, err = providerCircuits.begin(p.origin)
+	p.finish, err = providerCircuits.beginAI(p.origin)
 	return err
 }
 func (p *aiProviderPermit) release() {
@@ -482,7 +487,11 @@ func sendAIJSONRequest(ctx context.Context, endpoint string, headers map[string]
 		defer cancel()
 		response, err = sendWithProviderPermit(client, req.WithContext(admitted), false, permit.finish)
 	} else {
-		response, err = doProviderRequest(client, req)
+		finish, e := providerCircuits.beginAI(strings.ToLower(req.URL.Scheme + "://" + req.URL.Host))
+		if e != nil {
+			return e
+		}
+		response, err = sendWithProviderPermit(client, req, false, finish)
 	}
 	if err != nil {
 		var requestError *url.Error
@@ -650,4 +659,46 @@ func verifyNotificationTranslationSourceTx(ctx context.Context, tx pgx.Tx, userI
 		return errAIExecutionPolicy
 	}
 	return err
+}
+
+var errAIStaleBinding = errors.New("AI task configuration changed since enqueue; retry with the current binding")
+
+// Persist a fingerprint of the complete effective binding, including prompt
+// and deadline. Avoid exposing the administrator's prompt in user task JSON.
+func freezeAIBinding(payload map[string]any, binding aiTaskModelConfig) {
+	payload["bindingRevision"] = sha256Hex(catalogJSON(binding))
+}
+func matchesQueuedBinding(raw []byte, b aiTaskModelConfig, key string) bool {
+	var snap struct {
+		Revision string `json:"bindingRevision"`
+	}
+	if json.Unmarshal(raw, &snap) != nil || b.ModelKey != key {
+		return false
+	}
+	// Pre-upgrade jobs without a fingerprint can be replanned only against
+	// the same model. The live configuration is checked again at admission.
+	return snap.Revision == "" || snap.Revision == sha256Hex(catalogJSON(b))
+}
+func reportedAIUsage(in, out *int64) aiTaskUsage {
+	var u aiTaskUsage
+	if in != nil {
+		u.InputTokens = *in
+	}
+	if out != nil {
+		u.OutputTokens = *out
+	}
+	switch {
+	case in == nil && out == nil:
+		u.Missing = "usage"
+	case in == nil:
+		u.Missing = "input_tokens"
+	case out == nil:
+		u.Missing = "output_tokens"
+	default:
+		u.ExplicitZero = *in == 0 && *out == 0
+	}
+	return u
+}
+func (u aiTaskUsage) complete() bool {
+	return u.Missing == "" && u.InputTokens >= 0 && u.OutputTokens >= 0 && (u.InputTokens > 0 || u.OutputTokens > 0 || u.ExplicitZero)
 }

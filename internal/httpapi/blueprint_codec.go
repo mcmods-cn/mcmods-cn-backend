@@ -262,7 +262,11 @@ func decodeVanillaStructure(root map[string]any) (blueprintDocument, error) {
 	if len(groups) > 1 {
 		document.Warnings = append(document.Warnings, "Multiple palettes: preview and material counts use palette 0. Use the original or JSON to retain all alternatives.")
 	}
-	for i, raw := range anySlice(root["blocks"]) {
+	blocks, ok := root["blocks"].([]any)
+	if !ok {
+		return blueprintDocument{}, errors.New("structure blocks must be a list")
+	}
+	for i, raw := range blocks {
 		block := anyMap(raw)
 		stateIndex, valid := spongePaletteIndex(block["state"])
 		if !valid || stateIndex < 0 || stateIndex >= len(palette) {
@@ -285,7 +289,7 @@ func decodeVanillaStructure(root map[string]any) (blueprintDocument, error) {
 		}
 		if payload, ok := block["nbt"]; ok {
 			entity, valid := payload.(map[string]any)
-			if !valid {
+			if !valid || len(entity) == 0 {
 				return blueprintDocument{}, fmt.Errorf("structure block %d invalid NBT", i)
 			}
 			document.BlockEntities = append(document.BlockEntities, map[string]any{"position": pos, "nbt": entity})
@@ -299,8 +303,19 @@ func decodeVanillaStructure(root map[string]any) (blueprintDocument, error) {
 		}
 		document.Blocks = append(document.Blocks, blueprintBlock{Position: pos, State: state})
 	}
-	for _, raw := range anySlice(root["entities"]) {
-		if entity := anyMap(raw); len(entity) > 0 {
+	if value, present := root["entities"]; present {
+		entities, ok := value.([]any)
+		if !ok {
+			return blueprintDocument{}, errors.New("structure entities must be a list")
+		}
+		for i, raw := range entities {
+			entity := anyMap(raw)
+			data := anyMap(entity["nbt"])
+			id, _ := data["id"].(string)
+			_, err := exactTriplet(entity["blockPos"])
+			if err != nil || strings.TrimSpace(id) == "" || !validEntityPosition(entity["pos"]) {
+				return blueprintDocument{}, fmt.Errorf("invalid structure entity %d", i)
+			}
 			document.Entities = append(document.Entities, entity)
 		}
 	}
@@ -583,6 +598,13 @@ func encodeBlueprint(document blueprintDocument, format string) ([]byte, string,
 		return nil, "", err
 	}
 	format = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), ".")
+	if format != "json" {
+		for _, b := range document.Blocks {
+			if strings.HasPrefix(b.State.ID, "legacy:") {
+				return nil, "", fmt.Errorf("%w: legacy numeric block states require a verified mapping", errBlueprintEntityDataWouldBeLost)
+			}
+		}
+	}
 	if format != "json" && len(document.Palettes) > 1 {
 		return nil, "", fmt.Errorf("%w: multiple palettes require original or JSON", errBlueprintEntityDataWouldBeLost)
 	}
@@ -1177,4 +1199,31 @@ func minInt(left, right int) int {
 		return left
 	}
 	return right
+}
+
+func validEntityPosition(value any) bool {
+	var coords []float64
+	switch v := value.(type) {
+	case []float64:
+		coords = v
+	case []any:
+		if len(v) != 3 {
+			return false
+		}
+		for _, x := range v {
+			n, ok := x.(float64)
+			if !ok {
+				return false
+			}
+			coords = append(coords, n)
+		}
+	default:
+		return false
+	}
+	for _, v := range coords {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return len(coords) == 3
 }

@@ -8,7 +8,7 @@ import (
 
 func (s *Server) skinWardrobe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	if r.Method != http.MethodGet {
+	if !isHTTPRead(r) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}

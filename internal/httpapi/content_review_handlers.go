@@ -428,6 +428,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			}
 			if err = applySimpleProjectSnapshotTx(r.Context(), tx, projectID, revisionID, claims.Subject,
 				canManageAuthors, canManageTeams, snapshot, parents); err != nil {
+				if errors.Is(err, errSimpleProjectSiteIDTaken) {
+					writeAPIError(w, 409, "PROJECT_SLUG_TAKEN", "project site ID is already used", 0, nil)
+					return
+				}
 				if errors.Is(err, errProjectModerationHidden) {
 					writeProjectModerationConflict(w, r, tx, changeRequestID, claims.Subject)
 					return
@@ -494,7 +498,19 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" {
-			if err = publishCatalogEditorSnapshotTx(r.Context(), tx, revisionID, snapshotRaw, claims.Subject); err != nil {
+			// A recorded conflict is committed. Roll back any partial materialization
+			// before writing that outcome.
+			if err = pgx.BeginFunc(r.Context(), tx, func(publication pgx.Tx) error {
+				return publishCatalogEditorSnapshotTx(r.Context(), publication, revisionID, snapshotRaw, claims.Subject)
+			}); err != nil {
+				if errors.Is(err, errCatalogEditorConflict) {
+					if errors.Is(err, errUnknownMinecraftVersionCodes) || errors.Is(err, errInvalidMinecraftVersionCodes) {
+						conflict(err.Error())
+					} else {
+						conflict("catalog content changed after submission, refresh and rebase")
+					}
+					return
+				}
 				writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
 				return
 			}

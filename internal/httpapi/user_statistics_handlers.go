@@ -292,6 +292,8 @@ func (s *Server) queryUserActivityStatistics(r *http.Request, userID int64, star
 		return result, err
 	}
 	result.all.LastEditAt, result.all.LastCommentAt, err = loadUserLatestActivityTimes(r.Context(), s.db, userID)
+	result.selected.LastEditAt = activityTimeInRange(result.all.LastEditAt, start, now)
+	result.selected.LastCommentAt = activityTimeInRange(result.all.LastCommentAt, start, now)
 	return result, err
 }
 func readActivitySummary(ctx context.Context, q userStatisticsTotalsQuerier, userID int64, start *time.Time, now time.Time) (activitySummary, error) {
@@ -338,4 +340,11 @@ func loadUserLatestActivityTimes(ctx context.Context, query userStatisticsTotals
 		return nil, nil, err
 	}
 	return lastEditAt, lastCommentAt, nil
+}
+
+func activityTimeInRange(v, start *time.Time, now time.Time) *time.Time {
+	if v == nil || start != nil && v.Before(*start) || v.After(now) {
+		return nil
+	}
+	return v
 }

@@ -205,13 +205,12 @@ func (s *Server) updateYggdrasilConfig(w http.ResponseWriter, r *http.Request) {
 	var stored []byte
 	if err = tx.QueryRow(ctx, `insert into system_settings(key,value,updated_by,updated_at)
 		values($1,$2::jsonb,$3,now()) on conflict(key) do update set value=excluded.value,
-		updated_by=excluded.updated_by,updated_at=now() returning value`, yggdrasilSettingKey, sealed, currentClaims(r).Subject).Scan(&stored); err != nil || tx.Commit(ctx) != nil {
+		updated_by=excluded.updated_by,updated_at=now() returning value`, yggdrasilSettingKey, sealed, currentClaims(r).Subject).Scan(&stored); err != nil || recordAdminOperation(r, tx, "update_yggdrasil_config", next.ServerName, http.StatusOK, map[string]any{
+		"enabled": next.Enabled, "rotatedSigningKey": replace, "retiredVerificationKey": request.RetirePreviousKey,
+	}) != nil || tx.Commit(ctx) != nil {
 		writeYggdrasilSettingsUnavailable(w)
 		return
 	}
-	s.writeAppLog(ctx, "admin_operation", "info", "update_yggdrasil_config", next.ServerName, currentClaims(r).Subject, r, http.StatusOK, 0, map[string]any{
-		"enabled": next.Enabled, "rotatedSigningKey": replace, "retiredVerificationKey": request.RetirePreviousKey,
-	})
 	receipt := yggdrasilRuntime{config: next, service: nextService, revision: encryptedSettingRevision(stored), deploymentKey: payload.DeploymentKey}
 	writeJSON(w, http.StatusOK, receipt.redacted())
 }
