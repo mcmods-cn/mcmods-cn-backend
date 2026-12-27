@@ -37,7 +37,8 @@ func testImportedContentSyncReconcilesOnlyItsSourceScope(t *testing.T, overwrite
 			summary text not null default '',content_markdown text not null default '',provenance text not null default 'human',
 			primary key(resource_id,version_id,locale));
 		create temp table mod_content_templates(
-			id bigint primary key,code text not null,builtin boolean not null,default_locale text not null,default_display_mode text not null);
+			id bigint primary key,code text not null,builtin boolean not null,default_locale text not null,default_display_mode text not null,
+			status text not null default 'active',definition jsonb not null default '{}');
 		create temp table mod_content_sections(
 			id bigserial primary key,mod_id bigint not null,version_id bigint not null,template_id bigint not null,parent_id bigint,
 			system_key text not null default '',default_locale text not null,display_mode text not null,ordinal integer not null,status text not null,

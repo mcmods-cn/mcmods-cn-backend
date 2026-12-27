@@ -1083,8 +1083,16 @@ func publishModContentLayoutResourcesTx(
 		}
 	}
 	if len(reset) > 0 {
-		result, err := tx.Exec(ctx, `update mod_resource_version_details d set definition=s.data,advancement_override=null,published_revision_id=$3,updated_by=$4,updated_at=now()
- from resource_import_snapshots s,catalog_entities e,game_resources g where e.id=d.resource_id and g.entity_id=e.id and g.kind_code='minecraft.advancement' and e.public_id=any($1) and d.version_id=$2 and d.resource_id=s.resource_id and d.import_revision_id=s.revision_id and d.projection_source='import'`, reset, versionID, revisionID, actorID)
+		result, err := tx.Exec(ctx, `with `+disabledSectionFieldsCTE+`
+			update mod_resource_version_details prior set definition=`+protectedContentDefinition+`,
+				advancement_override=null,published_revision_id=$3,updated_by=$4,updated_at=now()
+			from resource_import_snapshots snapshot
+			join catalog_entities e on e.id=snapshot.resource_id
+			join game_resources g on g.entity_id=e.id and g.kind_code='minecraft.advancement'
+			left join disabled_fields disabled on disabled.entry_type_code=snapshot.entry_type_code
+			where e.public_id=any($5) and prior.version_id=$2 and prior.resource_id=snapshot.resource_id
+				and prior.import_revision_id=snapshot.revision_id and prior.projection_source='import'`,
+			rootSectionID, versionID, revisionID, actorID, reset)
 		if err != nil {
 			return err
 		}
@@ -1193,13 +1201,19 @@ func publishModContentLayoutResourcesTx(
 	if len(advancementResourceIDs) == 0 {
 		return nil
 	}
-	result, err := tx.Exec(ctx, `update mod_resource_version_details detail
-		set definition=input.definition::jsonb,advancement_override=jsonb_strip_nulls(jsonb_build_object(
- 'parentId',input.definition::jsonb->'parentId','layoutGroupId',input.definition::jsonb->'layoutGroupId',
- 'display',jsonb_build_object('x',input.definition::jsonb#>'{display,x}','y',input.definition::jsonb#>'{display,y}'))),published_revision_id=$3,updated_by=$4,updated_at=now()
-		from unnest($1::bigint[],$2::text[]) as input(resource_id,definition)
+	result, err := tx.Exec(ctx, `with `+disabledSectionFieldsCTE+`, protected as (
+		select prior.resource_id,`+protectedContentDefinition+` as definition
+		from unnest($6::bigint[],$2::jsonb[]) as snapshot(resource_id,data)
+		join mod_resource_version_details prior on prior.resource_id=snapshot.resource_id and prior.version_id=$5
+		left join disabled_fields disabled on disabled.entry_type_code=prior.entry_type_code
+	)
+	update mod_resource_version_details detail
+		set definition=input.definition,advancement_override=case when input.definition ? 'display' then jsonb_strip_nulls(jsonb_build_object(
+ 'parentId',input.definition->'parentId','layoutGroupId',input.definition->'layoutGroupId',
+ 'display',jsonb_build_object('x',input.definition#>'{display,x}','y',input.definition#>'{display,y}'))) end,published_revision_id=$3,updated_by=$4,updated_at=now()
+		from protected input
 		where detail.resource_id=input.resource_id and detail.version_id=$5 and detail.status='active'`,
-		advancementResourceIDs, advancementDefinitions, revisionID, actorID, versionID)
+		rootSectionID, advancementDefinitions, revisionID, actorID, versionID, advancementResourceIDs)
 	if err != nil {
 		return err
 	}

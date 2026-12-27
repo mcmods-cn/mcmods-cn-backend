@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -47,36 +48,24 @@ func loadModContentSectionDefinition(
 		sectionPublicID, modID, versionID).Scan(destination)
 }
 
-func normalizeModContentEntryDefinition(
-	ctx context.Context,
-	query modContentImageQuerier,
-	modID, versionID int64,
-	kindCode string,
-	sectionPublicID *string,
-	entryTypeCode string,
-	definition map[string]any,
-	useImportAliases bool,
-	allowDisabled bool,
-) (map[string]any, error) {
-	entryType, err := loadModContentEntryTypeDefinition(
-		ctx, query, modID, versionID, kindCode, sectionPublicID, entryTypeCode, allowDisabled,
-	)
-	if err != nil {
-		return nil, err
-	}
-	normalized, err := canonicalModContentDefinition(*entryType, definition, useImportAliases)
+func normalizeModContentEntryDefinition(entryType modContentEntryTypeDefinition, kindCode string, definition map[string]any) (map[string]any, error) {
+	normalized, err := canonicalModContentDefinition(entryType, definition, false)
 	if err != nil {
 		return nil, err
 	}
 	if strings.EqualFold(strings.TrimSpace(kindCode), "minecraft.loot_table") {
 		normalizeLootTableCanonicalDefinition(normalized)
+		// Derived loot fields must follow the same policy as direct fields.
+		for _, code := range entryType.disabledFieldCodes() {
+			delete(normalized, code)
+		}
 		encoded, encodeErr := json.Marshal(normalized)
 		if encodeErr != nil || len(encoded) > 512*1024 || catalogJSONDepth(normalized, 0) > 20 {
 			return nil, errCatalogEditorInvalid
 		}
 	}
 	if strings.EqualFold(strings.TrimSpace(kindCode), "minecraft.advancement") {
-		if groupID, ok := normalizeAdvancementLayoutGroupID(definition["layoutGroupId"]); ok {
+		if groupID, ok := normalizeAdvancementLayoutGroupID(definition["layoutGroupId"]); ok && !slices.Contains(entryType.disabledFieldCodes(), "layoutGroupId") {
 			normalized["layoutGroupId"] = groupID
 		}
 	}
@@ -138,29 +127,26 @@ func loadModContentEntryTypeDefinition(
 	return selectModContentEntryType(template.EntryTypes, entryTypeCode, kindCode, false, allowDisabled)
 }
 
-func validateModContentEditableDefinitionPatch(
-	ctx context.Context,
-	query modContentImageQuerier,
-	modID, versionID int64,
-	kindCode string,
-	sectionPublicID *string,
-	entryTypeCode string,
-	patch map[string]any,
-	allowDisabled bool,
-) error {
-	entryType, err := loadModContentEntryTypeDefinition(
-		ctx, query, modID, versionID, kindCode, sectionPublicID, entryTypeCode, allowDisabled,
-	)
-	if err != nil {
-		return err
+func (field modContentEntryTypeField) enabled() bool {
+	return field.Enabled == nil || *field.Enabled
+}
+
+func (entryType modContentEntryTypeDefinition) disabledFieldCodes() []string {
+	var codes []string
+	for _, group := range entryType.Groups {
+		for _, field := range group.Fields {
+			if !field.enabled() {
+				codes = append(codes, field.Code)
+			}
+		}
 	}
-	return validateModContentEntryDefinitionPatch(*entryType, patch)
+	return codes
 }
 
 func validateModContentEntryDefinitionPatch(entryType modContentEntryTypeDefinition, patch map[string]any) error {
 	for _, group := range entryType.Groups {
 		for _, field := range group.Fields {
-			if field.Editable == nil || *field.Editable {
+			if field.enabled() && (field.Editable == nil || *field.Editable) {
 				continue
 			}
 			if _, changed := patch[field.Code]; changed {
@@ -226,6 +212,9 @@ func canonicalModContentDefinition(entryType modContentEntryTypeDefinition, sour
 	result := make(map[string]any)
 	for _, group := range entryType.Groups {
 		for _, field := range group.Fields {
+			if !field.enabled() {
+				continue
+			}
 			paths := [][]string{{field.Code}}
 			if useImportAliases {
 				// Exporter documents may use a canonical field code for a different
@@ -392,7 +381,11 @@ func canonicalizeCatalogResourceRows(ctx context.Context, tx pgx.Tx, rows []cata
 			log.Printf("resource document %s matched configured type %s instead of default inference %s", row.CanonicalID, entryTypeCode, inferredEntryTypeCode)
 		}
 		if groupID := advancementGroups[strings.ToLower(strings.TrimSpace(row.CanonicalID))]; strings.EqualFold(row.KindCode, "minecraft.advancement") && groupID != "" {
-			canonical["layoutGroupId"] = groupID
+			template := templates["minecraft.advancement"]
+			entryType, _ := selectModContentEntryType(template.EntryTypes, entryTypeCode, row.KindCode, true, false)
+			if entryType != nil && !slices.Contains(entryType.disabledFieldCodes(), "layoutGroupId") {
+				canonical["layoutGroupId"] = groupID
+			}
 		}
 		encoded, _ := json.Marshal(canonical)
 		row.EntryTypeCode = entryTypeCode
@@ -526,6 +519,9 @@ func matchImportedEntryType(
 		seen := make(map[string]struct{})
 		for _, group := range entryType.Groups {
 			for _, field := range group.Fields {
+				if !field.enabled() {
+					continue
+				}
 				for _, path := range field.Paths {
 					key := strings.Join(path, "\x00")
 					if _, exists := seen[key]; !exists {
@@ -541,6 +537,9 @@ func matchImportedEntryType(
 		score := matchScore{code: entryType.Code}
 		for _, group := range entryType.Groups {
 			for _, field := range group.Fields {
+				if !field.enabled() {
+					continue
+				}
 				matched := false
 				distinctive := false
 				for _, path := range field.Paths {

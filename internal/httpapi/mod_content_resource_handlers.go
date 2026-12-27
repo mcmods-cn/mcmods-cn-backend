@@ -243,15 +243,14 @@ func (s *Server) submitNewModContentResource(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusUnprocessableEntity, "the selected content category cannot contain this resource")
 		return
 	}
-	if err = validateModContentEditableDefinitionPatch(
-		r.Context(), tx, identity.ID, versionID, edit.KindCode, edit.SectionPublicID, edit.EntryTypeCode, edit.Definition, false,
-	); err != nil {
+	entryType, err := loadModContentEntryTypeDefinition(
+		r.Context(), tx, identity.ID, versionID, edit.KindCode, edit.SectionPublicID, edit.EntryTypeCode, false,
+	)
+	if err != nil || validateModContentEntryDefinitionPatch(*entryType, edit.Definition) != nil {
 		writeError(w, http.StatusUnprocessableEntity, "the selected resource subtype or its fields are invalid")
 		return
 	}
-	canonicalDefinition, normalizeErr := normalizeModContentEntryDefinition(
-		r.Context(), tx, identity.ID, versionID, edit.KindCode, edit.SectionPublicID, edit.EntryTypeCode, edit.Definition, false, false,
-	)
+	canonicalDefinition, normalizeErr := normalizeModContentEntryDefinition(*entryType, edit.KindCode, edit.Definition)
 	if normalizeErr != nil {
 		writeError(w, http.StatusUnprocessableEntity, "the selected resource subtype or its fields are invalid")
 		return
@@ -599,9 +598,10 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to read existing resource subtype")
 		return
 	}
-	if err := validateModContentEditableDefinitionPatch(
-		r.Context(), s.db, identity.ID, versionID, edit.KindCode, edit.SectionPublicID, edit.EntryTypeCode, edit.Definition, allowDisabled,
-	); err != nil {
+	entryType, err := loadModContentEntryTypeDefinition(
+		r.Context(), s.db, identity.ID, versionID, edit.KindCode, edit.SectionPublicID, edit.EntryTypeCode, allowDisabled,
+	)
+	if err != nil || validateModContentEntryDefinitionPatch(*entryType, edit.Definition) != nil {
 		writeError(w, http.StatusUnprocessableEntity, "the selected resource subtype or its fields are invalid")
 		return
 	}
@@ -611,12 +611,19 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	effectiveDefinition := mergeModContentDefinitionPatch(storedDefinition, edit.Definition)
-	canonicalDefinition, normalizeErr := normalizeModContentEntryDefinition(
-		r.Context(), s.db, identity.ID, versionID, edit.KindCode, edit.SectionPublicID, edit.EntryTypeCode, effectiveDefinition, false, allowDisabled,
-	)
+	canonicalDefinition, normalizeErr := normalizeModContentEntryDefinition(*entryType, edit.KindCode, effectiveDefinition)
 	if normalizeErr != nil {
 		writeError(w, http.StatusUnprocessableEntity, "the selected resource subtype or its fields are invalid")
 		return
+	}
+	// Keep the baseline in the review snapshot in case an administrator
+	// re-enables a field between submission and publication.
+	if allowDisabled {
+		for _, code := range entryType.disabledFieldCodes() {
+			if value, ok := storedDefinition[code]; ok {
+				canonicalDefinition[code] = value
+			}
+		}
 	}
 	edit.Definition = canonicalDefinition
 	edit.ResourcePublicID = publicID
@@ -638,6 +645,19 @@ func (s *Server) decorateModContentResourceDetailReferences(ctx context.Context,
 		}
 		if err := json.Unmarshal(row["definition"], &definition); err != nil {
 			return nil, err
+		}
+		var schema modContentTemplateDefinition
+		var code string
+		if err := json.Unmarshal(row["schemaDefinition"], &schema); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(row["entryTypeCode"], &code); err != nil {
+			return nil, err
+		}
+		if entryType, err := selectModContentEntryType(schema.EntryTypes, code, "", false, true); err == nil {
+			for _, field := range entryType.disabledFieldCodes() {
+				delete(definition, field)
+			}
 		}
 		items[i] = map[string]any{"data": definition}
 		out[i] = make(map[string]any, len(row))
@@ -818,10 +838,14 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 				return err
 			}
 		}
-		canonicalDefinition, normalizeErr := normalizeModContentEntryDefinition(
+		entryType, err := loadModContentEntryTypeDefinition(
 			ctx, tx, snapshot.ModID, versionID, snapshot.Resource.KindCode, snapshot.Resource.SectionPublicID,
-			snapshot.Resource.EntryTypeCode, snapshot.Resource.Definition, false, allowDisabled,
+			snapshot.Resource.EntryTypeCode, allowDisabled,
 		)
+		if err != nil {
+			return err
+		}
+		canonicalDefinition, normalizeErr := normalizeModContentEntryDefinition(*entryType, snapshot.Resource.KindCode, snapshot.Resource.Definition)
 		if normalizeErr != nil {
 			return normalizeErr
 		}
@@ -839,7 +863,15 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 		if renderErr != nil {
 			return renderErr
 		}
-		if _, err := tx.Exec(ctx, `update mod_resource_version_details detail set entry_type_code=$3,definition_schema_version=$4,default_locale=$5,definition=$6::jsonb,
+		// Only the locked detail may supply disabled values. This also handles
+		// edits submitted before a field was disabled and approved afterwards.
+		var preserved []string
+		if allowDisabled {
+			preserved = entryType.disabledFieldCodes()
+		}
+		if _, err := tx.Exec(ctx, `update mod_resource_version_details detail set entry_type_code=$3,definition_schema_version=$4,default_locale=$5,
+			definition=$6::jsonb || coalesce((select jsonb_object_agg(k,detail.definition->k)
+				from unnest($15::text[]) k where detail.definition ? k),'{}'::jsonb),
 			icon_small_file_id=case when $7 then $8 else detail.icon_small_file_id end,
 			icon_file_id=case when $9 then $10 else detail.icon_file_id end,
 			render_file_id=case when $11 then $12 else detail.render_file_id end,
@@ -850,7 +882,7 @@ func publishModContentSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int6
 			snapshot.Resource.IconSmallFilePublicID != nil, iconSmallFileID,
 			snapshot.Resource.IconFilePublicID != nil, iconFileID,
 			snapshot.Resource.RenderFilePublicID != nil, renderFileID,
-			revisionID, actorID); err != nil {
+			revisionID, actorID, preserved); err != nil {
 			return err
 		}
 		if snapshot.Operation == "create" {
@@ -992,7 +1024,7 @@ func syncModContentResourceUnresolvedReferencesTx(
 	resourceNormalizedIdentifiers := make([]string, 0)
 	for _, group := range entryType.Groups {
 		for _, field := range group.Fields {
-			if field.Type != "reference" && field.Type != "reference-list" {
+			if !field.enabled() || (field.Type != "reference" && field.Type != "reference-list") {
 				continue
 			}
 			identifiers := firstDefinitionStringList(definition, []string{field.Code})

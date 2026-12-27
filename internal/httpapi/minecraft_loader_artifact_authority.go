@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -63,20 +64,13 @@ func minecraftVersionCatalogHash(config minecraftVersionConfig) (string, error) 
 	return fmt.Sprintf("%x", digest), nil
 }
 
-func normalizedMinecraftVersionConfigJSON(config minecraftVersionConfig) (minecraftVersionConfig, string, string, error) {
+func normalizedMinecraftVersionCatalog(config minecraftVersionConfig) (minecraftVersionConfig, string, error) {
 	normalized, err := normalizeMinecraftVersionConfig(config)
 	if err != nil {
-		return minecraftVersionConfig{}, "", "", err
-	}
-	raw, err := json.Marshal(normalized)
-	if err != nil {
-		return minecraftVersionConfig{}, "", "", err
+		return minecraftVersionConfig{}, "", err
 	}
 	hash, err := minecraftVersionCatalogHash(normalized)
-	if err != nil {
-		return minecraftVersionConfig{}, "", "", err
-	}
-	return normalized, string(raw), hash, nil
+	return normalized, hash, err
 }
 
 func saveManualMinecraftVersionConfig(ctx context.Context, db *pgxpool.Pool, config minecraftVersionConfig) (minecraftVersionConfig, error) {
@@ -99,7 +93,7 @@ func saveManualMinecraftVersionConfig(ctx context.Context, db *pgxpool.Pool, con
 		return minecraftVersionConfig{}, err
 	}
 	copyMinecraftSyncMetadata(&config, current)
-	normalized, _, hash, err := normalizedMinecraftVersionConfigJSON(config)
+	normalized, hash, err := normalizedMinecraftVersionCatalog(config)
 	if err != nil {
 		return minecraftVersionConfig{}, err
 	}
@@ -131,32 +125,29 @@ func saveManualMinecraftVersionConfig(ctx context.Context, db *pgxpool.Pool, con
 			return minecraftVersionConfig{}, err
 		}
 	}
-	existing := map[string]minecraftLoaderSyncStatus{}
-	for _, s := range normalized.LoaderSyncs {
-		existing[strings.ToLower(s.Code)] = s
-	}
-	normalized.LoaderSyncs = nil
-	for _, l := range normalized.Loaders {
-		code := strings.ToLower(l.Code)
-		status, found := existing[code]
-		if isMRPackLoader(code) {
-			var count int
-			if err = tx.QueryRow(ctx, `select count(*) from minecraft_loader_artifact_versions where catalog_hash=$1 and loader_type=$2`, hash, code).Scan(&count); err != nil {
+	for i := range normalized.LoaderSyncs {
+		status := &normalized.LoaderSyncs[i]
+		loader := normalized.Loaders[findMinecraftLoader(normalized.Loaders, status.Code)]
+		if !isMRPackLoader(status.Code) {
+			previous := findMinecraftLoader(current.Loaders, status.Code)
+			if previous >= 0 && slices.Equal(current.Loaders[previous].Versions, loader.Versions) {
+				continue
+			}
+			status.VersionCount = 0
+		} else {
+			if err = tx.QueryRow(ctx, `select count(*) from minecraft_loader_artifact_versions where catalog_hash=$1 and loader_type=$2`, hash, strings.ToLower(status.Code)).Scan(&status.VersionCount); err != nil {
 				return minecraftVersionConfig{}, err
 			}
-			status.Code = l.Code
-			status.VersionCount = count
-			if count < len(l.Versions) {
-				status.Status = "pending"
-				status.Error = ""
-				status.LastSyncedAt = ""
-			} else if status.Status == "pending" || !found {
-				status.Status = "synced"
+			if status.VersionCount == len(loader.Versions) {
+				if status.Status == "pending" && status.VersionCount > 0 {
+					status.Status = "synced"
+				}
+				continue
 			}
-		} else if !found {
-			continue
 		}
-		normalized.LoaderSyncs = append(normalized.LoaderSyncs, status)
+		status.Status = "pending"
+		status.Error = ""
+		status.LastSyncedAt = ""
 	}
 	raw, err := json.Marshal(normalized)
 	if err != nil {
@@ -176,11 +167,24 @@ type minecraftVersionTransactionStarter interface {
 }
 
 func saveSynchronizedMinecraftVersionConfig(ctx context.Context, db minecraftVersionTransactionStarter, config minecraftVersionConfig, artifacts []minecraftLoaderArtifactSnapshot) error {
-	normalized, raw, catalogHash, err := normalizedMinecraftVersionConfigJSON(config)
+	normalized, catalogHash, err := normalizedMinecraftVersionCatalog(config)
 	if err != nil {
 		return err
 	}
 	validated, err := validateMinecraftLoaderArtifactSnapshots(normalized, artifacts)
+	if err != nil {
+		return err
+	}
+	// A complete, validated artifact set also verifies catalogs supplied without
+	// discovery metadata. Preserve any actual discovery failures.
+	for i, status := range normalized.LoaderSyncs {
+		if loader, ok := pendingArtifactLoader(normalized, status); ok {
+			normalized.LoaderSyncs[i].Status = "synced"
+			normalized.LoaderSyncs[i].VersionCount = len(loader.Versions)
+			normalized.LoaderSyncs[i].LastSyncedAt = normalized.LastSyncedAt
+		}
+	}
+	raw, err := json.Marshal(normalized)
 	if err != nil {
 		return err
 	}
@@ -189,7 +193,7 @@ func saveSynchronizedMinecraftVersionConfig(ctx context.Context, db minecraftVer
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err = upsertMinecraftVersionConfig(ctx, tx, raw); err != nil {
+	if err = upsertMinecraftVersionConfig(ctx, tx, string(raw)); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `delete from minecraft_loader_artifact_versions where catalog_hash<>$1`, catalogHash); err != nil {
@@ -221,7 +225,18 @@ func storeLoaderArtifacts(ctx context.Context, tx pgx.Tx, hash string, items []m
 	return err
 }
 
-// Pending loader statuses are the durable work queue. Run under the same
+// A pending source with no selected versions needs discovery, not an artifact
+// refresh. In particular a fresh installation has no system_settings row.
+func pendingArtifactLoader(config minecraftVersionConfig, status minecraftLoaderSyncStatus) (minecraftLoaderOption, bool) {
+	if status.Status == "pending" && isMRPackLoader(status.Code) {
+		if i := findMinecraftLoader(config.Loaders, status.Code); i >= 0 && len(config.Loaders[i].Versions) > 0 {
+			return config.Loaders[i], true
+		}
+	}
+	return minecraftLoaderOption{}, false
+}
+
+// Pending artifact statuses are the durable work queue. Run under the same
 // session lease as discovery but never change an administrator's selections.
 func refreshPendingArtifacts(ctx context.Context, db interface {
 	minecraftVersionTransactionStarter
@@ -234,14 +249,10 @@ func refreshPendingArtifacts(ctx context.Context, db interface {
 	var items []minecraftLoaderArtifactSnapshot
 	var failures error
 	for i, status := range config.LoaderSyncs {
-		if status.Status != "pending" {
+		loader, ok := pendingArtifactLoader(config, status)
+		if !ok {
 			continue
 		}
-		n := findMinecraftLoader(config.Loaders, status.Code)
-		if n < 0 {
-			continue
-		}
-		loader := config.Loaders[n]
 		code := strings.ToLower(loader.Code)
 		var missing []string
 		if err = db.QueryRow(ctx, `select array(select game from unnest($3::text[]) game where not exists(

@@ -199,7 +199,7 @@ func runMinecraftCatalogSync(ctx context.Context, db *pgxpool.Pool, scheduled bo
 		window := nextMinecraftVersionSync(time.Now()).AddDate(0, 0, -1)
 		recent := e == nil && !last.Before(window)
 		for _, s := range current.LoaderSyncs {
-			if s.Status != "pending" {
+			if _, ok := pendingArtifactLoader(current, s); !ok {
 				continue
 			}
 			// Preserve a fresh manual selection even before the first discovery.
@@ -319,13 +319,18 @@ func mergeMojangVersions(manifest mojangVersionManifest, current []minecraftVers
 	return versions
 }
 
-func syncConfiguredLoaderVersions(ctx context.Context, config *minecraftVersionConfig) {
-	sources := []minecraftLoaderVersionSource{
+// Discovery also covers loaders without MRPack artifacts (currently LiteLoader).
+func minecraftLoaderVersionSources() []minecraftLoaderVersionSource {
+	return []minecraftLoaderVersionSource{
 		{code: "Forge", primaryURL: forgeMavenMetadataURL, fetch: fetchForgeMinecraftVersions},
 		{code: "NeoForge", primaryURL: neoForgeMavenMetadataURL, fetch: fetchNeoForgeMinecraftVersions},
 		{code: "Fabric", primaryURL: fabricGameVersionsURL, fetch: fetchFabricMinecraftVersions},
 		{code: "LiteLoader", primaryURL: liteLoaderVersionsURL, fetch: fetchLiteLoaderMinecraftVersions},
 	}
+}
+
+func syncConfiguredLoaderVersions(ctx context.Context, config *minecraftVersionConfig) {
+	sources := minecraftLoaderVersionSources()
 	knownVersions := make([]string, 0, len(config.Versions))
 	for _, version := range config.Versions {
 		knownVersions = append(knownVersions, version.Code)

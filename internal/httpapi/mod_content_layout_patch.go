@@ -195,7 +195,7 @@ func loadCurrentModContentLayout(
 	}
 	categoryRows.Close()
 
-	resourceRows, err := db.Query(ctx, `with recursive subtree as (
+	resourceRows, err := db.Query(ctx, `with recursive `+disabledSectionFieldsCTE+`, subtree as (
 		select id,public_id from mod_content_sections where id=$1 and mod_id=$2 and status='active'
 		union all select child.id,child.public_id from mod_content_sections child join subtree parent on child.parent_id=parent.id
 		where child.status='active'
@@ -208,13 +208,11 @@ func loadCurrentModContentLayout(
 	join catalog_entities entity on entity.id=placement.resource_id and entity.status='active' and entity.archived_at is null
 	join game_resources resource on resource.entity_id=placement.resource_id
 	join mod_resource_version_details detail on detail.resource_id=placement.resource_id and detail.version_id=$3 and detail.status='active'
-	left join lateral (select snapshot.data from resource_import_snapshots snapshot
+	left join lateral (select snapshot.data,snapshot.entry_type_code from resource_import_snapshots snapshot
 	 join catalog_import_revisions revision on revision.id=snapshot.revision_id
 	 where resource.kind_code='minecraft.advancement' and snapshot.resource_id=placement.resource_id
 	  and revision.target_version_id=$3 and revision.is_active and revision.status in ('ready','partial')
-	 order by coalesce(revision.activated_at,revision.created_at) desc limit 1) imported on true
-	left join lateral (select case when detail.definition is not null and detail.definition<>'{}'::jsonb
-	 then detail.definition else coalesce(imported.data,'{}'::jsonb) end data) effective on true
+	 order by coalesce(revision.activated_at,revision.created_at) desc limit 1) imported on true`+visibleSectionDefinitionJoin+`
 	order by subtree.id,placement.ordinal,placement.resource_id`, rootSectionID, modID, versionID)
 	if err != nil {
 		return result, err

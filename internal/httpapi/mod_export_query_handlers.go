@@ -113,16 +113,16 @@ func (s *Server) modExportRegistry(w http.ResponseWriter, r *http.Request) {
 	// Using one extra ID establishes whether the complete registry fits
 	// without reading its JSON or counting the entire revision. PostgreSQL
 	// checks the selected values before sending them to the HTTP server.
-	rows, err := s.db.Query(r.Context(), `with candidate_ids as materialized (
+	rows, err := s.db.Query(r.Context(), `with `+disabledBuiltinFieldsCTE+`, candidate_ids as materialized (
 		select id from resource_import_snapshots where revision_id=$1 and registry=$2 limit $3
 	), candidate_count as materialized (
 		select count(*) total from candidate_ids
 	), entries as materialized (
 		select entity.public_id,resource.canonical_id,resource.namespace,resource.resource_path,
-		       snapshot.translation_key,snapshot.names,snapshot.data,snapshot.icon_path,snapshot.preview_path
+		       snapshot.translation_key,snapshot.names,`+visibleSnapshotData+` data,snapshot.icon_path,snapshot.preview_path
 		from candidate_ids candidate
 		join resource_import_snapshots snapshot on snapshot.id=candidate.id
-		join game_resources resource on resource.entity_id=snapshot.resource_id
+		join game_resources resource on resource.entity_id=snapshot.resource_id`+importedFieldPolicyJoin+`
 		join catalog_entities entity on entity.id=resource.entity_id
 		where (select total from candidate_count)<$3
 	), budget as (
@@ -236,13 +236,13 @@ func (s *Server) modExportRegistryEntries(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "failed to count registry entries")
 		return
 	}
-	rows, err := s.db.Query(r.Context(), `
+	rows, err := s.db.Query(r.Context(), `with `+disabledBuiltinFieldsCTE+`
 		select entity.public_id,resource.canonical_id,snapshot.registry,
 			resource.namespace,resource.resource_path,snapshot.translation_key,
 			snapshot.names,
-			snapshot.data-'names',snapshot.icon_path,snapshot.preview_path
+			(`+visibleSnapshotData+`)-'names',snapshot.icon_path,snapshot.preview_path
 		from resource_import_snapshots snapshot
-		join game_resources resource on resource.entity_id=snapshot.resource_id
+		join game_resources resource on resource.entity_id=snapshot.resource_id`+importedFieldPolicyJoin+`
 		join catalog_entities entity on entity.id=resource.entity_id
 		where snapshot.revision_id=$1 and snapshot.registry=any($2::text[])
 		  and ($3='' or resource.canonical_id ilike '%' || $3 || '%' or snapshot.names::text ilike '%' || $3 || '%')
@@ -364,7 +364,12 @@ func (s *Server) modExportDocumentEntries(w http.ResponseWriter, r *http.Request
 	limit := boundedLimit(r.URL.Query().Get("limit"), 80, 100)
 	offset := boundedOffset(r.URL.Query().Get("offset"))
 	summaryOnly := r.URL.Query().Get("summary") == "1"
-	cacheKey := fmt.Sprintf("export-document:v11:%s:%s:%s:%s:%d:%d:%t", revisionID, kind, query, locale, limit, offset, summaryOnly)
+	var datasetVersion int64
+	if err := s.db.QueryRow(r.Context(), `select version from catalog_dataset_state where singleton`).Scan(&datasetVersion); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to read catalog version")
+		return
+	}
+	cacheKey := fmt.Sprintf("export-document:v12:%d:%s:%s:%s:%s:%d:%d:%t", datasetVersion, revisionID, kind, query, locale, limit, offset, summaryOnly)
 	payload, err := s.cache.GetOrLoad(r.Context(), cacheKey, func(ctx context.Context) ([]byte, error) {
 		var total int
 		if loadErr := s.db.QueryRow(ctx, `select count(*)::int
@@ -374,24 +379,25 @@ func (s *Server) modExportDocumentEntries(w http.ResponseWriter, r *http.Request
 			revisionID, kind, query).Scan(&total); loadErr != nil {
 			return nil, loadErr
 		}
-		rows, loadErr := s.db.Query(ctx, `select entity.public_id,resource.canonical_id,
+		rows, loadErr := s.db.Query(ctx, `with `+disabledBuiltinFieldsCTE+` select entity.public_id,resource.canonical_id,
 			snapshot.names,resource.namespace,snapshot.translation_key,snapshot.icon_path,snapshot.preview_path,
-			case when not $6 then snapshot.data
-				when snapshot.registry='advancements' then jsonb_strip_nulls(jsonb_build_object('parent',coalesce(snapshot.data->'parentId',snapshot.data->'parent'),'display',snapshot.data->'display'))
+			case when not $6 then visible.data
+				when snapshot.registry='advancements' then jsonb_strip_nulls(jsonb_build_object('parent',coalesce(visible.data->'parentId',visible.data->'parent'),'display',visible.data->'display'))
 				when snapshot.registry='loot_tables' then jsonb_strip_nulls(jsonb_build_object(
-					'category',snapshot.data->'category','path',snapshot.data->'path','possible_item_ids',snapshot.data->'possibleItemIds'))
+					'category',visible.data->'category','path',visible.data->'path','possible_item_ids',visible.data->'possibleItemIds'))
 				when snapshot.registry='natural_generation' then jsonb_strip_nulls(jsonb_build_object(
-					'entry_kind',snapshot.data->'entryKind','category',snapshot.data->'category',
-					'feature_type',snapshot.data->'featureType','carver_type',snapshot.data->'carverType',
-					'normalization_status',snapshot.data->'normalizationStatus','outputs',snapshot.data->'outputs',
-					'generation_steps',snapshot.data->'generationSteps'))
+					'entry_kind',visible.data->'entryKind','category',visible.data->'category',
+					'feature_type',visible.data->'featureType','carver_type',visible.data->'carverType',
+					'normalization_status',visible.data->'normalizationStatus','outputs',visible.data->'outputs',
+					'generation_steps',visible.data->'generationSteps'))
 				when snapshot.registry='world_structures' then jsonb_strip_nulls(jsonb_build_object(
-					'catalog_kind',snapshot.data->'catalogKind','structure_type',snapshot.data->'structureType',
-					'generation_step',snapshot.data->'generationStep','biomes',snapshot.data->'biomes',
-					'terrain_adaptation',snapshot.data->'terrainAdaptation','structure_set_ids',snapshot.data->'structureSetIds'))
+					'catalog_kind',visible.data->'catalogKind','structure_type',visible.data->'structureType',
+					'generation_step',visible.data->'generationStep','biomes',visible.data->'biomes',
+					'terrain_adaptation',visible.data->'terrainAdaptation','structure_set_ids',visible.data->'structureSetIds'))
 				else '{}'::jsonb end
 			from resource_import_snapshots snapshot
-			join game_resources resource on resource.entity_id=snapshot.resource_id
+			join game_resources resource on resource.entity_id=snapshot.resource_id`+importedFieldPolicyJoin+`
+			cross join lateral (select `+visibleSnapshotData+` data) visible
 			join catalog_entities entity on entity.id=resource.entity_id
 			where snapshot.revision_id=$1 and snapshot.registry=$2
 			and ($3='' or resource.canonical_id ilike '%' || $3 || '%' or snapshot.names::text ilike '%' || $3 || '%')

@@ -18,7 +18,7 @@ func projectImportedCatalogJSONFields(templates map[string]modContentTemplateDef
 	}
 	for _, group := range entryType.Groups {
 		for _, field := range group.Fields {
-			if field.Type != "json" {
+			if !field.enabled() || field.Type != "json" {
 				continue
 			}
 			value, exists := definition[field.Code]

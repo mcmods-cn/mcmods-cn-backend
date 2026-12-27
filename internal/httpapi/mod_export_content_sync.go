@@ -138,16 +138,20 @@ func syncImportedResourcesToContentVersionTx(ctx context.Context, tx pgx.Tx, rev
 	if foreign {
 		return errImportBaseline
 	}
-	if _, err := tx.Exec(ctx, `insert into mod_resource_version_details(
+	// Recheck staged data at publication. Even an overwrite may only replace
+	// enabled fields. Retain disabled values from the same existing subtype.
+	if _, err := tx.Exec(ctx, `with `+disabledBuiltinFieldsCTE+` insert into mod_resource_version_details(
 		resource_id,version_id,entry_type_code,definition_schema_version,default_locale,definition,icon_file_id,render_file_id,
 		projection_source,import_source_namespace,import_source_kind,import_revision_id,status,created_by,updated_by)
 		select distinct on (snapshot.resource_id) snapshot.resource_id,$2::bigint,
 			snapshot.entry_type_code,snapshot.definition_schema_version,
-			'en-US',snapshot.data,icon.oss_file_id,preview.oss_file_id,
+			'en-US',`+protectedContentDefinition+`,icon.oss_file_id,preview.oss_file_id,
 			'import',revision.source_namespace,revision.source_kind,revision.id,'active',nullif($3::bigint,0),nullif($3::bigint,0)
 		from resource_import_snapshots snapshot
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		join game_resources resource on resource.entity_id=snapshot.resource_id
+		join game_resources resource on resource.entity_id=snapshot.resource_id`+importedFieldPolicyJoin+`
+		left join mod_resource_version_details prior on disabled.codes is not null and prior.resource_id=snapshot.resource_id
+			and prior.version_id=$2 and prior.entry_type_code=snapshot.entry_type_code
 		left join catalog_import_media icon on icon.revision_id=snapshot.revision_id and icon.asset_path=snapshot.icon_path
 		left join catalog_import_media preview on preview.revision_id=snapshot.revision_id and preview.asset_path=snapshot.preview_path
 		where snapshot.revision_id=any($1::text[])
@@ -411,11 +415,11 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 	placementSQL := strings.NewReplacer(
 		"{{template_code}}", importedContentTemplateCodeSQL("snapshot"),
 		"{{loot_category}}", importedLootCategorySQL("snapshot", "snapshot"),
-	).Replace(`with imported_snapshots as materialized (
-		select snapshot.resource_id,resource.canonical_id,resource.kind_code,snapshot.data
+	).Replace(`with ` + disabledBuiltinFieldsCTE + `, imported_snapshots as materialized (
+		select snapshot.resource_id,resource.canonical_id,resource.kind_code,` + visibleSnapshotData + ` data
 		from resource_import_snapshots snapshot
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		join game_resources resource on resource.entity_id=snapshot.resource_id
+		join game_resources resource on resource.entity_id=snapshot.resource_id` + importedFieldPolicyJoin + `
 		join mod_resource_version_details detail on detail.resource_id=snapshot.resource_id and detail.version_id=$2
 		  and detail.projection_source='import' and detail.status='active'
 		  and detail.import_source_namespace=revision.source_namespace and detail.import_source_kind=revision.source_kind

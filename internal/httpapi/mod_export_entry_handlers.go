@@ -80,10 +80,11 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 	var publicID, entryTypeCode string
 	var definitionSchemaVersion int
 	var snapshotData []byte
-	err := s.db.QueryRow(r.Context(), `select resource.entity_id,entity.public_id,resource.canonical_id,revision.mod_id,
-		snapshot.entry_type_code,snapshot.definition_schema_version,snapshot.data
+	err := s.db.QueryRow(r.Context(), `with `+disabledBuiltinFieldsCTE+`
+		select resource.entity_id,entity.public_id,resource.canonical_id,revision.mod_id,
+		snapshot.entry_type_code,snapshot.definition_schema_version,`+visibleSnapshotData+`
 		from resource_import_snapshots snapshot
-		join game_resources resource on resource.entity_id=snapshot.resource_id
+		join game_resources resource on resource.entity_id=snapshot.resource_id`+importedFieldPolicyJoin+`
 		join catalog_entities entity on entity.id=resource.entity_id
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		where snapshot.revision_id=$1 and snapshot.registry=$2

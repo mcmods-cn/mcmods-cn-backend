@@ -111,12 +111,13 @@ func finishDimensionRelations(ctx context.Context, tx pgx.Tx, job, token string,
 			sort.Strings(list)
 		}
 	}
-	_, err = tx.Exec(ctx, `with desired as (
+	_, err = tx.Exec(ctx, `with `+disabledBuiltinFieldsCTE+`, desired as (
  select 'minecraft.dimension' kind,key,'biomeIds' field,value from jsonb_each($4::jsonb)
  union all select 'minecraft.biome',key,'dimensionIds',value from jsonb_each($5::jsonb))
  update resource_import_snapshots s set data=jsonb_set(s.data,array[d.field],d.value)
  from catalog_import_revisions r,game_resources g join desired d on g.kind_code=d.kind and lower(g.canonical_id)=d.key
  where s.revision_id=r.id and s.resource_id=g.entity_id and r.id=any($1) and r.job_id=$2 and r.import_run_token=$3
+ and not exists(select from disabled_fields f where f.kind_code=g.kind_code and f.entry_type_code=s.entry_type_code and d.field=any(f.codes))
  and r.status='staging' and not r.is_active and s.data->d.field is distinct from d.value`, ids, job, token, edges.biomes, edges.dimensions)
 	return err
 }
