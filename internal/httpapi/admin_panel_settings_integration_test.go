@@ -39,6 +39,44 @@ func TestKnownSettingFieldsDistinguishNullFromAbsent(t *testing.T) {
 	}
 }
 
+func TestGeneralSettingsSaveReceiptIntegration(t *testing.T) {
+	f := newTEST013Fixture(t)
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "admin.config.write")
+	const write = "/api/v1/admin/config/general"
+	read := func() siteGeneralConfig {
+		t.Helper()
+		return decodeTEST022Data[siteGeneralConfig](t, f.require(t, "", http.MethodGet, "/api/v1/site/config", nil, http.StatusOK))
+	}
+	// Exercise the wire format used by the browser, including the very first save.
+	initial := read()
+	if initial.Revision < 1 {
+		t.Fatalf("missing initial revision: %+v", initial)
+	}
+	missing := f.require(t, f.editor, http.MethodPut, write, map[string]string{"siteName": "Unversioned", "logoUrl": ""}, http.StatusBadRequest)
+	if !bytes.Contains(missing, []byte("SITE_REVISION_REQUIRED")) || read() != initial {
+		t.Fatal("an unversioned write must be rejected without changing the site")
+	}
+	save := func(revision int64, name string) siteGeneralConfig {
+		t.Helper()
+		payload := map[string]any{"revision": revision, "siteName": "  " + name + "  ", "logoUrl": ""}
+		saved := decodeTEST022Data[siteGeneralConfig](t, f.require(t, f.editor, http.MethodPut, write, payload, http.StatusOK))
+		if saved.Revision != revision+1 || saved.SiteName != name || saved != read() {
+			t.Fatalf("inconsistent site settings receipt for revision %d: %+v", revision, saved)
+		}
+		return saved
+	}
+	first := save(initial.Revision, "Maple")
+	stale := f.require(t, f.editor, http.MethodPut, write, initial, http.StatusConflict)
+	var conflict struct {
+		Code    string            `json:"code"`
+		Details siteGeneralConfig `json:"details"`
+	}
+	if err := json.Unmarshal(stale, &conflict); err != nil || conflict.Code != "SITE_GENERAL_CONFLICT" || conflict.Details != first || read() != first {
+		t.Fatalf("stale editor cannot recover the current revision: %s", stale)
+	}
+	save(first.Revision, "Maple Library")
+}
+
 func TestAdminSettingsPanelsReadIndependentlyAndPreserveUnreadableSettingsIntegration(t *testing.T) {
 	f := newTEST013Fixture(t)
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "admin.config.read", "admin.config.write")
