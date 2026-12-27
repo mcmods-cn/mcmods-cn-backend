@@ -180,6 +180,12 @@ func (s *Server) adminModContentAttributeTemplate(w http.ResponseWriter, r *http
 		writeError(w, http.StatusInternalServerError, "failed to save resource attribute template")
 		return
 	}
+	if edit.Definition != nil {
+		if err = bumpCatalogDatasetVersionTx(r.Context(), tx); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to invalidate resource projections")
+			return
+		}
+	}
 	if len(removed) > 0 {
 		if _, err = tx.Exec(r.Context(), `delete from mod_content_template_localizations where template_id=$1 and locale=any($2)`, templateID, removed); err != nil {
 			writeError(w, 500, "cannot remove translations")

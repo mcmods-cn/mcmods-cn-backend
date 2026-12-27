@@ -128,7 +128,7 @@ func (s *Server) writeModContentLayoutQuery(
 		cursorPath, cursorOrdinal, cursorResourceID = cursor.SortPath, cursor.Ordinal, cursor.ResourceID
 	}
 
-	rows, err := s.db.Query(r.Context(), `with recursive subtree as (
+	rows, err := s.db.Query(r.Context(), `with recursive `+disabledSectionFieldsCTE+`, subtree as (
 		select id,public_id,array[ordinal::bigint,id] sort_path from mod_content_sections where id=$1 and status='active'
 		union all select child.id,child.public_id,parent.sort_path||array[child.ordinal::bigint,child.id]
 		from mod_content_sections child join subtree parent on child.parent_id=parent.id where child.status='active'
@@ -160,13 +160,11 @@ func (s *Server) writeModContentLayoutQuery(
 	from page placement
 	join game_resources resource on resource.entity_id=placement.resource_id
 	left join mod_resource_version_details detail on detail.resource_id=placement.resource_id and detail.version_id=$2 and detail.status='active'
-	left join lateral (select snapshot.names,snapshot.data
+	left join lateral (select snapshot.names,snapshot.data,snapshot.entry_type_code
 	 from resource_import_snapshots snapshot join catalog_import_revisions revision on revision.id=snapshot.revision_id
 	 where resource.kind_code='minecraft.advancement' and snapshot.resource_id=placement.resource_id
 	  and revision.target_version_id=$2 and revision.is_active and revision.status in ('ready','partial')
-	 order by coalesce(revision.activated_at,revision.created_at) desc limit 1) imported on true
-	left join lateral (select case when detail.definition is not null and detail.definition<>'{}'::jsonb
-	 then detail.definition else coalesce(imported.data,'{}'::jsonb) end data) effective on true
+	 order by coalesce(revision.activated_at,revision.created_at) desc limit 1) imported on true`+visibleSectionDefinitionJoin+`
 	left join lateral (select left(localization.name,256) name
 	 from mod_resource_version_detail_localizations localization
 	 where detail.resource_id is not null and localization.resource_id=placement.resource_id and localization.version_id=$2

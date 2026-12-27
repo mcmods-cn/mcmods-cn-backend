@@ -95,6 +95,17 @@ func (s *Server) publicMinecraftVersions(w http.ResponseWriter, r *http.Request)
 	}{config.Versions, config.CommonVersions, config.Loaders, config.LatestRelease, config.LatestSnapshot})
 }
 
+// Keep provider URLs and diagnostics out of the shared public picker response.
+func (s *Server) adminMinecraftVersions(w http.ResponseWriter, r *http.Request) {
+	config, err := loadMinecraftVersionConfig(r.Context(), s.db)
+	if err != nil {
+		log.Printf("load admin Minecraft version configuration: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to load Minecraft version settings")
+		return
+	}
+	writeJSON(w, http.StatusOK, config)
+}
+
 func (s *Server) updateMinecraftVersions(w http.ResponseWriter, r *http.Request) {
 	var payload minecraftVersionConfig
 	if err := decodeJSON(r, &payload); err != nil {
@@ -136,11 +147,10 @@ func (s *Server) syncMinecraftVersions(w http.ResponseWriter, r *http.Request) {
 }
 
 func loadMinecraftVersionConfig(ctx context.Context, db minecraftVersionConfigQueryRower) (minecraftVersionConfig, error) {
-	config := defaultMinecraftVersionConfig()
 	var raw []byte
 	err := db.QueryRow(ctx, `select value from system_settings where key=$1`, minecraftVersionsSettingKey).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return config, nil
+		return defaultMinecraftVersionConfig(), nil
 	}
 	if err != nil {
 		return minecraftVersionConfig{}, fmt.Errorf("%w: read setting: %v", errMinecraftVersionConfigUnavailable, err)
@@ -312,7 +322,7 @@ func normalizeMinecraftVersionConfig(payload minecraftVersionConfig) (minecraftV
 	return minecraftVersionConfig{
 		Versions: versions, CommonVersions: filteredCommonVersions, Loaders: loaders, SourceURL: normalizedMinecraftSourceURL(payload.SourceURL),
 		LastSyncedAt: strings.TrimSpace(payload.LastSyncedAt), LatestRelease: strings.TrimSpace(payload.LatestRelease),
-		LatestSnapshot: strings.TrimSpace(payload.LatestSnapshot), LoaderSyncs: normalizeMinecraftLoaderSyncs(payload.LoaderSyncs),
+		LatestSnapshot: strings.TrimSpace(payload.LatestSnapshot), LoaderSyncs: normalizeMinecraftLoaderSyncs(loaders, payload.LoaderSyncs),
 	}, nil
 }
 
@@ -323,31 +333,37 @@ func normalizedMinecraftSourceURL(value string) string {
 	return mojangVersionManifestURL
 }
 
-func normalizeMinecraftLoaderSyncs(items []minecraftLoaderSyncStatus) []minecraftLoaderSyncStatus {
-	result := make([]minecraftLoaderSyncStatus, 0, len(items))
-	seen := map[string]bool{}
+func normalizeMinecraftLoaderSyncs(loaders []minecraftLoaderOption, items []minecraftLoaderSyncStatus) []minecraftLoaderSyncStatus {
+	byCode := make(map[string]minecraftLoaderSyncStatus)
 	for _, item := range items {
-		item.Code = canonicalMinecraftLoaderCode(item.Code)
-		key := strings.ToLower(item.Code)
-		if item.Code == "" || seen[key] {
+		code := canonicalMinecraftLoaderCode(item.Code)
+		if _, exists := byCode[code]; !exists {
+			byCode[code] = item
+		}
+	}
+	var result []minecraftLoaderSyncStatus
+	for _, source := range minecraftLoaderVersionSources() {
+		if findMinecraftLoader(loaders, source.code) < 0 {
 			continue
 		}
-		seen[key] = true
+		item := byCode[source.code]
+		item.Code = source.code
 		item.SourceURL = strings.TrimSpace(item.SourceURL)
 		item.SourceURLs = uniqueTrimmed(append([]string{item.SourceURL}, item.SourceURLs...), 8)
-		if len(item.SourceURLs) > 0 {
-			item.SourceURL = item.SourceURLs[0]
+		if len(item.SourceURLs) == 0 {
+			item.SourceURLs = []string{source.primaryURL}
 		}
+		item.SourceURL = item.SourceURLs[0]
 		item.LastSyncedAt = strings.TrimSpace(item.LastSyncedAt)
-		item.Error = strings.TrimSpace(item.Error)
-		if len(item.Error) > 500 {
-			item.Error = item.Error[:500]
-		}
-		if item.Status != "synced" && item.Status != "failed" && item.Status != "pending" {
-			item.Status = "failed"
-		}
+		item.Error = truncateMinecraftSyncError(item.Error)
 		if item.VersionCount < 0 {
 			item.VersionCount = 0
+		}
+		// Older manual saves could report an empty, never-verified selection as synced.
+		if item.Status == "" || (item.Status == "synced" && item.VersionCount == 0 && item.LastSyncedAt == "") {
+			item.Status = "pending"
+		} else if item.Status != "synced" && item.Status != "failed" && item.Status != "pending" {
+			item.Status = "failed"
 		}
 		result = append(result, item)
 	}
@@ -413,6 +429,7 @@ func defaultMinecraftVersionConfig() minecraftVersionConfig {
 		Versions:       versions,
 		CommonVersions: []string{"1.21.1", "1.20.1", "1.19.2", "1.18.2", "1.16.5", "1.12.2", "1.7.10"},
 		Loaders:        loaders,
+		LoaderSyncs:    normalizeMinecraftLoaderSyncs(loaders, nil),
 		SourceURL:      mojangVersionManifestURL,
 	}
 }

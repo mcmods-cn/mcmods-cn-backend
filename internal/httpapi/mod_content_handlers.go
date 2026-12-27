@@ -333,6 +333,7 @@ type modContentEntryTypeField struct {
 	ReferenceKind     string            `json:"referenceKind"`
 	ReferenceRegistry string            `json:"referenceRegistry"`
 	Paths             [][]string        `json:"paths"`
+	Enabled           *bool             `json:"enabled,omitempty"`
 	Editable          *bool             `json:"editable,omitempty"`
 }
 

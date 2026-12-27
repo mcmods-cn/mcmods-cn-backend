@@ -162,7 +162,7 @@ func (s *Server) modContentSectionResources(w http.ResponseWriter, r *http.Reque
 		cursorPath, cursorOrdinal, cursorResourceID = cursor.SortPath, cursor.Ordinal, cursor.ResourceID
 	}
 
-	rows, err := s.db.Query(r.Context(), `with recursive subtree as (
+	rows, err := s.db.Query(r.Context(), `with recursive `+disabledSectionFieldsCTE+`, subtree as (
 			select id,public_id,parent_id,array[ordinal::bigint,id] sort_path from mod_content_sections where id=$1 and status='active'
 			union all
 			select child.id,child.public_id,child.parent_id,parent.sort_path||array[child.ordinal::bigint,child.id]
@@ -191,12 +191,10 @@ func (s *Server) modContentSectionResources(w http.ResponseWriter, r *http.Reque
 		left join mod_resource_version_details detail on detail.resource_id=section_resource.resource_id and detail.version_id=$2 and detail.status='active'
 		left join oss_files icon_file on icon_file.id=detail.icon_file_id and icon_file.status='active'
 		 and icon_file.scan_status in ('clean','trusted_generated')
-		left join lateral (select snapshot.revision_id,snapshot.icon_path,snapshot.names,snapshot.data from resource_import_snapshots snapshot
+		left join lateral (select snapshot.revision_id,snapshot.icon_path,snapshot.names,snapshot.data,snapshot.entry_type_code from resource_import_snapshots snapshot
 		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		 where snapshot.resource_id=section_resource.resource_id and revision.target_version_id=$2 and revision.is_active
-		 order by (snapshot.icon_path<>'') desc,revision.created_at desc limit 1) imported on true
-		left join lateral (select case when detail.definition is not null and detail.definition<>'{}'::jsonb
-		 then detail.definition else coalesce(imported.data,'{}'::jsonb) end data) effective on true
+		 order by (snapshot.icon_path<>'') desc,revision.created_at desc limit 1) imported on true`+visibleSectionDefinitionJoin+`
 		left join lateral (select jsonb_object_agg(localization.locale,localization.name) names
 		 from mod_resource_version_detail_localizations localization
 		 where detail.resource_id is not null and localization.resource_id=section_resource.resource_id and localization.version_id=$2

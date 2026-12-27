@@ -621,6 +621,7 @@ func (s *Server) adminSettingsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/admin/config/mail", s.requirePermission("admin.config.read", s.adminMailConfig))
 	s.mux.HandleFunc("PUT /api/v1/admin/config/markdown", s.requirePermission("admin.config.write", s.updateMarkdownConfig))
 	s.mux.HandleFunc("PUT /api/v1/admin/config/profile", s.requirePermission("admin.config.write", s.updateProfileConfig))
+	s.mux.HandleFunc("GET /api/v1/admin/config/minecraft-versions", s.requirePermission("admin.config.read", s.adminMinecraftVersions))
 	s.mux.HandleFunc("PUT /api/v1/admin/config/minecraft-versions", s.requirePermission("admin.config.write", s.updateMinecraftVersions))
 	s.mux.HandleFunc("POST /api/v1/admin/config/minecraft-versions/sync", s.requirePermission("admin.config.write", s.syncMinecraftVersions))
 	s.mux.HandleFunc("PUT /api/v1/admin/config/mail", s.requirePermission("mail.write", s.updateMailConfig))
