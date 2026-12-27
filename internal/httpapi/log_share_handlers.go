@@ -866,28 +866,55 @@ func (s *Server) sendLogArchive(w http.ResponseWriter, r *http.Request, share pu
 	defer f.Close()
 	zw := zip.NewWriter(f)
 	names := map[string]bool{}
-	for _, e := range share.Entries {
-		name, ok := portableArchiveEntryName(e.Name, maxLogArchiveDepth)
-		if !ok || names[portableArchiveKey(name)] {
-			return errors.New("invalid export name")
+	for start := 0; start < len(share.Entries); {
+		end := start
+		var bytes int64
+		var ids []int32
+		var checks []string
+		for end < len(share.Entries) && end-start < 32 {
+			e := share.Entries[end]
+			if end > start && bytes+e.ByteSize > 2<<20 {
+				break
+			}
+			bytes += e.ByteSize
+			ids = append(ids, int32(e.Index))
+			checks = append(checks, e.Checksum)
+			end++
 		}
-		names[portableArchiveKey(name)] = true
-		var body string
-		err = s.db.QueryRow(r.Context(), `select sanitized_text from log_share_entries e join log_shares s on s.id=e.log_share_id
- where s.id=$1 and e.entry_index=$2 and e.status='ready' and e.checksum=$3 and s.status='ready' and s.expires_at>now() and s.deleted_at is null and greatest(s.redaction_version,s.redaction_applied_version)=$4`, record.ID, e.Index, e.Checksum, record.RedactionVersion).Scan(&body)
+		rows, err := s.db.Query(r.Context(), `select e.sanitized_text from unnest($2::int[],$3::text[]) with ordinality p(idx,digest,pos)
+ join log_share_entries e on e.log_share_id=$1 and e.entry_index=p.idx and e.checksum=p.digest
+ join log_shares s on s.id=e.log_share_id
+ where e.status='ready' and s.status='ready' and s.expires_at>now() and s.deleted_at is null
+ and greatest(s.redaction_version,s.redaction_applied_version)=$4 order by p.pos`, record.ID, ids, checks, record.RedactionVersion)
 		if err != nil {
 			return err
 		}
-		if int64(len(body)) != e.ByteSize || e.Checksum != "" && sha256Hex([]byte(body)) != e.Checksum {
-			return errors.New("log content changed")
-		}
-		part, err := zw.Create(name)
+		bodies, err := pgx.CollectRows(rows, pgx.RowTo[string])
 		if err != nil {
 			return err
 		}
-		if _, err = io.WriteString(part, body); err != nil {
-			return err
+		if len(bodies) != end-start {
+			return errors.New("log entries changed")
 		}
+		for i, e := range share.Entries[start:end] {
+			body := bodies[i]
+			name, ok := portableArchiveEntryName(e.Name, maxLogArchiveDepth)
+			if !ok || names[portableArchiveKey(name)] {
+				return errors.New("invalid export name")
+			}
+			names[portableArchiveKey(name)] = true
+			if int64(len(body)) != e.ByteSize || e.Checksum != "" && sha256Hex([]byte(body)) != e.Checksum {
+				return errors.New("log content changed")
+			}
+			part, err := zw.Create(name)
+			if err != nil {
+				return err
+			}
+			if _, err = io.WriteString(part, body); err != nil {
+				return err
+			}
+		}
+		start = end
 	}
 	if err = zw.Close(); err != nil {
 		return err

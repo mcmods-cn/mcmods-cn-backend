@@ -118,6 +118,8 @@ func catalogImportFailureMessage(err error) string {
 	var database *pgconn.PgError
 	var connection *pgconn.ConnectError
 	switch {
+	case errors.Is(err, errLayoutResourceLimit):
+		return errLayoutResourceLimit.Error()
 	case errors.As(err, &input):
 		return input.message
 	case errors.As(err, &operation), errors.As(err, &service), errors.As(err, &client), errors.As(err, &transport):
@@ -333,12 +335,30 @@ func (s *Server) runModExportTransaction(ctx context.Context, action func(pgx.Tx
 }
 
 func (s *Server) runCatalogImportStagingTransaction(ctx context.Context, jobID, runToken string, action func(pgx.Tx) error) error {
-	return s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
-		if err := lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
+	for attempt := 0; ; attempt++ {
+		err := s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
+			// File -> package -> job matches submission. Acquire them in
+			// separate statements so join-plan changes cannot reverse the order.
+			for _, q := range []string{
+				`select f.id from catalog_import_jobs j join catalog_import_packages p on p.id=j.package_id
+ join oss_files f on f.id=p.archive_file_id where j.id=$1 and j.run_token=$2 for key share of f`,
+				`select p.id from catalog_import_jobs j join catalog_import_packages p on p.id=j.package_id
+ where j.id=$1 and j.run_token=$2 for no key update of p`,
+			} {
+				if _, err := tx.Exec(ctx, q, jobID, runToken); err != nil {
+					return err
+				}
+			}
+			if err := lockCatalogImportAttemptTx(ctx, tx, jobID, runToken); err != nil {
+				return err
+			}
+			return action(tx)
+		})
+		var dbErr *pgconn.PgError
+		if attempt == 2 || !errors.As(err, &dbErr) || dbErr.Code != "40P01" || ctx.Err() != nil {
 			return err
 		}
-		return action(tx)
-	})
+	}
 }
 
 type catalogImportMetadata struct {
@@ -417,42 +437,57 @@ func (s *Server) visitStaleAttempts(ctx context.Context, tx pgx.Tx, requeue bool
 		return 0, err
 	}
 	rows.Close()
+	completed := 0
 	for _, attempt := range attempts {
-		if attempt.runToken != "" {
-			failed, err := s.failRetiredImportTx(ctx, tx, attempt.jobID, attempt.runToken)
-			if err != nil {
-				return 0, err
+		err := pgx.BeginFunc(ctx, tx, func(tx pgx.Tx) error {
+			if attempt.runToken != "" {
+				failed, err := s.failRetiredImportTx(ctx, tx, attempt.jobID, attempt.runToken)
+				if err != nil {
+					return err
+				}
+				if failed {
+					return nil
+				}
+				if err = s.compensateCatalogImportArtifactsTx(
+					ctx, tx, attempt.jobID, attempt.runToken, "catalog-import-stale-attempt",
+				); err != nil {
+					return err
+				}
+				if err = deleteCatalogImportStagingTx(ctx, tx, attempt.jobID, attempt.runToken); err != nil {
+					return err
+				}
 			}
-			if failed {
-				continue
-			}
-			if err = s.compensateCatalogImportArtifactsTx(
-				ctx, tx, attempt.jobID, attempt.runToken, "catalog-import-stale-attempt",
-			); err != nil {
-				return 0, err
-			}
-			if err = deleteCatalogImportStagingTx(ctx, tx, attempt.jobID, attempt.runToken); err != nil {
-				return 0, err
-			}
-		}
-		if requeue {
-			tag, err := tx.Exec(ctx, `update catalog_import_jobs
+			if requeue {
+				tag, err := tx.Exec(ctx, `update catalog_import_jobs
                 set status='queued',progress=0,current_stage='recovery',run_token='',heartbeat_at=null,
                 started_at=null,finished_at=null,error_code='',error_detail='{}'::jsonb,updated_at=now()
                 where id=$1 and run_token=$2 and status in ('validating','importing')
                 and coalesce(heartbeat_at,updated_at)<now()-$3::interval`, attempt.jobID, attempt.runToken, pgInterval(modExportStaleAfter))
-			if err != nil {
-				return 0, err
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() != 1 {
+					return errModExportLeaseLost
+				}
+				if err = enqueueModExportAttemptTx(ctx, tx, attempt.jobID, "mod.catalog_import.recovered"); err != nil {
+					return err
+				}
 			}
-			if tag.RowsAffected() != 1 {
-				return 0, errModExportLeaseLost
+
+			return nil
+		})
+		if err != nil {
+			// Roll back only this compensation and enqueue. Delay the next sweep
+			// without releasing ownership to a replacement attempt.
+			if _, delayErr := tx.Exec(ctx, `update catalog_import_jobs set heartbeat_at=now(),error_code='recovery_retry'
+ where id=$1 and run_token=$2 and status in ('validating','importing')`, attempt.jobID, attempt.runToken); delayErr != nil {
+				return 0, errors.Join(err, delayErr)
 			}
-			if err = enqueueModExportAttemptTx(ctx, tx, attempt.jobID, "mod.catalog_import.recovered"); err != nil {
-				return 0, err
-			}
+			continue
 		}
+		completed++
 	}
-	return len(attempts), nil
+	return completed, nil
 }
 
 func pgInterval(value time.Duration) string {

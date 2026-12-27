@@ -214,6 +214,10 @@ func (s *Server) modContentSectionLayout(w http.ResponseWriter, r *http.Request)
 	}
 	edit, err := loadCurrentModContentLayout(r.Context(), s.db, identity.ID, rootSectionID, versionID,
 		rootPublicID, versionPublicID, displayMode, patch)
+	if errors.Is(err, errLayoutResourceLimit) {
+		writeError(w, 422, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read current content layout")
 		return

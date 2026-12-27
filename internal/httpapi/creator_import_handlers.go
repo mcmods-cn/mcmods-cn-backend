@@ -51,6 +51,7 @@ type creatorImportMemberResponse struct {
 	ExternalRole       string `json:"externalRole"`
 	SuggestedRoleCode  string `json:"suggestedRoleCode"`
 	SuggestedRole      string `json:"suggestedRole"`
+	InheritsTeamAccess bool   `json:"inheritsTeamAccess"`
 	PermissionGranting bool   `json:"permissionGranting"`
 	Title              string `json:"title"`
 }
@@ -260,6 +261,8 @@ func (s *Server) hydrateCreatorImportRoleFacts(ctx context.Context, members []cr
 		fact := facts[members[index].SuggestedRoleCode]
 		members[index].SuggestedRole = fact.name
 		members[index].PermissionGranting = fact.permissionGranting
+		// Approved membership inherits the team's approved granting bindings regardless of credit role.
+		members[index].InheritsTeamAccess = true
 	}
 	return nil
 }

@@ -35,7 +35,7 @@ func run(parent context.Context, args []string) error {
 	flags := flag.NewFlagSet("db-initialize", flag.ContinueOnError)
 	bootstrapAdmin := flags.Bool("bootstrap-admin", false, "create the initial administrator on a verified installation only. Run db-initialize separately to install or upgrade")
 	verify := flags.Bool("verify", false, "check the installed schema in a read-only transaction without installing or upgrading")
-	timeout := flags.Duration("timeout", 2*time.Minute, "maximum time for connection, schema checks and data migration")
+	timeout := flags.Duration("timeout", 30*time.Minute, "maximum time for connection, schema checks and data migration")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}

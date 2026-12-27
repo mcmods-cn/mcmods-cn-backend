@@ -128,19 +128,27 @@ func (s *Server) globalRecipeTypes(w http.ResponseWriter, r *http.Request) {
 			query, canonicalID).Scan(&total); err != nil {
 			return nil, err
 		}
-		rows, err := s.db.Query(ctx, `with `+publicRecipeSelectionCTE+latestRecipeTitlesCTE+`
-		select recipe_type.entity_id,entity.public_id,recipe_type.canonical_id,
-			display.names,
-			(select count(*)::int from public_recipes public_recipe join recipes recipe on recipe.entity_id=public_recipe.entity_id
-			 where recipe.recipe_type_id=recipe_type.entity_id),
-			(select count(*)::int from recipe_layout_templates template join catalog_entities template_entity on template_entity.id=template.entity_id
-			 where template.recipe_type_id=recipe_type.entity_id and template_entity.status='active' and `+publicCatalogEntitySQL("template_entity", "recipe_template")+`)
-		from recipe_types recipe_type join catalog_entities entity on entity.id=recipe_type.entity_id
+		rows, err := s.db.Query(ctx, `with `+latestGlobalExportScopeCTE+latestRecipeTitlesCTE+`, type_page as materialized (
+ select recipe_type.entity_id,entity.public_id,recipe_type.canonical_id,display.names
+ from recipe_types recipe_type join catalog_entities entity on entity.id=recipe_type.entity_id
 		left join imported on imported.recipe_type_id=recipe_type.entity_id
 		`+publicRecipeTypeNameProjectionSQL+`
 		where entity.status='active' and `+publicCatalogEntitySQL("entity", "recipe_type")+` and ($4='' or recipe_type.canonical_id=$4) and ($1='' or recipe_type.canonical_id ilike '%'||$1||'%'
 		 or exists(select 1 from jsonb_each_text(display.names) term where term.value ilike '%'||$1||'%'))
-		order by recipe_type.canonical_id limit $2 offset $3`, query, limit, offset, canonicalID)
+		order by recipe_type.canonical_id limit $2 offset $3
+ ), recipe_counts as (
+ select recipe.recipe_type_id,count(*)::int n from type_page t join recipes recipe on recipe.recipe_type_id=t.entity_id
+ join catalog_entities e on e.id=recipe.entity_id and e.status='active'
+ where exists(select from recipe_definitions d where d.recipe_id=recipe.entity_id)
+ or exists(select from recipe_import_snapshots s join latest_revisions r on r.id=s.revision_id where s.recipe_id=recipe.entity_id)
+ group by 1
+ ), template_counts as (
+ select template.recipe_type_id,count(*)::int n from type_page t join recipe_layout_templates template on template.recipe_type_id=t.entity_id
+ join catalog_entities template_entity on template_entity.id=template.entity_id
+ where template_entity.status='active' and `+publicCatalogEntitySQL("template_entity", "recipe_template")+` group by 1)
+ select t.entity_id,t.public_id,t.canonical_id,t.names,coalesce(r.n,0),coalesce(l.n,0)
+ from type_page t left join recipe_counts r on r.recipe_type_id=t.entity_id
+ left join template_counts l on l.recipe_type_id=t.entity_id order by t.canonical_id`, query, limit, offset, canonicalID)
 		if err != nil {
 			return nil, err
 		}
@@ -174,6 +182,12 @@ func (s *Server) globalRecipeTypes(w http.ResponseWriter, r *http.Request) {
 		return map[string]any{"items": items, "total": total, "limit": limit, "offset": offset}, nil
 	})
 }
+
+// Filter both the observation ranking and authoritative branch before sorting.
+var recipesForTypeCTE = strings.NewReplacer(
+	"join recipes recipe on recipe.entity_id=snapshot.recipe_id", "join recipes recipe on recipe.entity_id=snapshot.recipe_id and recipe.recipe_type_id=$1",
+	"join recipe_definitions definition on definition.recipe_id=recipe.entity_id", "join recipe_definitions definition on definition.recipe_id=recipe.entity_id and recipe.recipe_type_id=$1",
+).Replace(publicRecipeSelectionCTE)
 
 func (s *Server) globalRecipeTypeCatalog(w http.ResponseWriter, r *http.Request) {
 	publicID := strings.ToLower(strings.TrimSpace(r.PathValue("publicId")))
@@ -227,7 +241,7 @@ func (s *Server) globalRecipeTypeCatalog(w http.ResponseWriter, r *http.Request)
 			return nil, err
 		}
 		var total, templateCount int
-		if err = s.db.QueryRow(ctx, `with `+publicRecipeSelectionCTE+`
+		if err = s.db.QueryRow(ctx, `with `+recipesForTypeCTE+`
 			select
 				(select count(*)::int from public_recipes public_recipe
 				 join recipes recipe on recipe.entity_id=public_recipe.entity_id where recipe.recipe_type_id=$1),
@@ -236,7 +250,7 @@ func (s *Server) globalRecipeTypeCatalog(w http.ResponseWriter, r *http.Request)
 				 where template.recipe_type_id=$1 and entity.status='active' and `+publicCatalogEntitySQL("entity", "recipe_template")+`)`, entityID).Scan(&total, &templateCount); err != nil {
 			return nil, err
 		}
-		rows, err := s.db.Query(ctx, `with `+publicRecipeSelectionCTE+`
+		rows, err := s.db.Query(ctx, `with `+recipesForTypeCTE+`
 		select public_recipe.entity_id,public_recipe.public_id,public_recipe.recipe_id,public_recipe.source_id_kind,
 			public_recipe.recipe_id_canonical,public_recipe.semantic_fingerprint,public_recipe.snapshot_id,
 			public_recipe.source_revision_id,public_recipe.mod_site_id,`+publicRecipeNoteSQL+`,public_recipe.authoritative

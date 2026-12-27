@@ -133,6 +133,9 @@ func TestOperatorInterruptedUpgradeRollsBackBeforeRetryIntegration(t *testing.T)
 		t.Fatal(err)
 	}
 	err = prepareOperationColumns(ctx, conn, 174)
+	if err == nil {
+		err = prepareSearch181(ctx, conn, 174)
+	}
 	conn.Release()
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +186,8 @@ func TestOperatorInterruptedUpgradeRollsBackBeforeRetryIntegration(t *testing.T)
 	var intact bool
 	if err = pool.QueryRow(ctx, `select generation=174 and definition_fingerprint=$1
 		and not exists(select 1 from pg_attribute where attrelid='ai_tasks'::regclass and attname='retry_of_task_uid')
-		and to_regclass('idx_ai_tasks_business_retry') is null from schema_metadata`, generation174Definition).Scan(&intact); err != nil || !intact {
+		and to_regclass('idx_ai_tasks_business_retry') is null
+ and to_regclass('pending181_catalog_search_resources') is not null from schema_metadata`, generation174Definition).Scan(&intact); err != nil || !intact {
 		t.Fatalf("failed DDL leaked changes: %v", err)
 	}
 	for range 2 {

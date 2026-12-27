@@ -141,14 +141,16 @@ func (s *Server) deleteSystemNotification(w http.ResponseWriter, r *http.Request
 		_, err = tx.Exec(ctx, `delete from broadcast_email_fanouts where notification_id=$1`, id)
 	}
 	if err == nil {
-		err = tx.QueryRow(ctx, `update broadcast_mail_status set cancelled_at=clock_timestamp() where notification_id=$1 returning enqueued`, id).Scan(&queued)
+		err = tx.QueryRow(ctx, `update broadcast_mail_status set cancelled_at=clock_timestamp() where notification_id=$1 returning enqueued,accepted_archived`, id).Scan(&queued, &accepted)
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = nil
 		}
 	}
 	if err == nil && queued > 0 {
+		var liveAccepted int64
 		err = tx.QueryRow(ctx, `select count(*) filter(where p.event_type='accepted'),count(*) filter(where p.event_type in ('reconcile_required','smtp.attempt'))
- from broadcast_mail_operations o join processed_events p on p.consumer='notification.email' and p.event_id=o.operation_id where o.notification_id=$1`, id).Scan(&accepted, &unknown)
+ from broadcast_mail_operations o join processed_events p on p.consumer='notification.email' and p.event_id=o.operation_id where o.notification_id=$1`, id).Scan(&liveAccepted, &unknown)
+		accepted += liveAccepted
 	}
 	if err != nil || tx.Commit(ctx) != nil {
 		writeError(w, 500, "删除系统通知失败")

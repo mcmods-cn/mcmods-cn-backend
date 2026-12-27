@@ -116,6 +116,34 @@ func TestOCT02ProjectionFunctionForwardRepairAndRecovery(t *testing.T) {
 			t.Fatalf("binding failure did not restore original functions and binding: %v", err)
 		}
 	})
+	t.Run("backup does not fence readers and changed preimages fail closed", func(t *testing.T) {
+		err := ChangeProjectionFunctions(ctx, pool, original.Database, nil, func(b ProjectionFunctionBackup) error {
+			var available bool
+			if err := pool.QueryRow(ctx, "select pg_try_advisory_xact_lock_shared(hashtext('mcmods-cn-schema-migrations'))").Scan(&available); err != nil || !available {
+				t.Fatal("backup held exclusive lock", err)
+			}
+			_, err := pool.Exec(ctx, searchServersForModFunctionSQL)
+			return err
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed while writing backup") {
+			t.Fatalf("preimage check: %v", err)
+		}
+		if _, err = pool.Exec(ctx, legacy.Functions[projectionFunctionNames[0]]); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("apply rejects unrelated drift", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, "create table unrelated_drift(id int)"); err != nil {
+			t.Fatal(err)
+		}
+		err := ChangeProjectionFunctions(ctx, pool, original.Database, nil, func(ProjectionFunctionBackup) error { return nil })
+		if _, e := pool.Exec(ctx, "drop table unrelated_drift"); e != nil {
+			t.Fatal(e)
+		}
+		if err == nil || !strings.Contains(err.Error(), "residual catalog drift") {
+			t.Fatalf("drift committed: %v", err)
+		}
+	})
 	var saved ProjectionFunctionBackup
 	if err := ChangeProjectionFunctions(ctx, pool, original.Database, nil,
 		func(backup ProjectionFunctionBackup) error { saved = backup; return nil }); err != nil {

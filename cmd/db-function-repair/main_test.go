@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -27,7 +29,11 @@ func TestFunctionBackupIsPrivateDurableAndCannotOverwrite(t *testing.T) {
 	if err := writeBackup(path, database.ProjectionFunctionBackup{}); err == nil {
 		t.Fatal("existing backup was overwritten")
 	}
-	read, err := readBackup(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := readBackup(path, fmt.Sprintf("%x", sha256.Sum256(data)))
 	if err != nil || !reflect.DeepEqual(read, backup) {
 		t.Fatalf("backup did not retain original definitions: %v", err)
 	}
@@ -39,8 +45,25 @@ func TestFunctionBackupRejectsMalformedUnknownAndOversizedInput(t *testing.T) {
 		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readBackup(path); err == nil {
+		if _, err := readBackup(path, fmt.Sprintf("%x", sha256.Sum256([]byte(input)))); err == nil {
 			t.Fatal("invalid backup was accepted")
 		}
+	}
+}
+
+func TestF01RequireTrustedDigest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "backup.json")
+	if err := writeBackup(path, database.ProjectionFunctionBackup{Database: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = readBackup(path, fmt.Sprintf("%x", sha256.Sum256(data))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = readBackup(path, fmt.Sprintf("%x", sha256.Sum256(nil))); err == nil {
+		t.Fatal("trusted hash mismatch accepted")
 	}
 }

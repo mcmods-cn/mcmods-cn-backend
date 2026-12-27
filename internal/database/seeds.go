@@ -370,6 +370,9 @@ func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
 			return err
 		}
 	}
+	if err := explainTeamAccess(ctx, tx); err != nil {
+		return err
+	}
 	if err := seedContentTranslations(ctx, tx); err != nil {
 		return err
 	}
@@ -414,4 +417,19 @@ func insertSeedUser(ctx context.Context, tx pgx.Tx, user seedUser, passwordHash 
 		return errors.New("incomplete user seed bindings")
 	}
 	return nil
+}
+
+// Change only the shipped descriptions. Preserve custom translations, names
+// and the distinction between a credit role and inherited team authority.
+func explainTeamAccess(ctx context.Context, tx pgx.Tx) error {
+	const oldDescriptions = `{"zh-CN": "参与一般贡献，不获得项目访问权限", "zh-TW": "參與一般貢獻，未授予專案存取權", "ja-JP": "一般的な貢献を行います。プロジェクトのアクセス権は付与されません。", "fr-FR": "Contribution générale sans droit d’accès au projet", "de-DE": "Allgemeine Mitarbeit ohne Projektzugriff", "es-ES": "Contribución general sin acceso al proyecto", "ru-RU": "Общий вклад без предоставления доступа к проекту", "en-US": "General contribution without project access"}`
+	const description = "General contribution. Approved members can inherit their team's project access."
+	_, err := tx.Exec(ctx, `update creator_role_definitions r set
+ description=case when description=$1::jsonb->>'en-US' then $2 else description end,
+ translations=coalesce((select jsonb_object_agg(lang,
+ case when value->>'description'=$1::jsonb->>lang then
+ jsonb_set(value,'{description}',case when lang='en-US' then to_jsonb($2::text) else $3::jsonb->'contributor'->lang->'description' end)
+ else value end) from jsonb_each(r.translations) l(lang,value)),r.translations)
+ where code='contributor' and not is_custom`, oldDescriptions, description, creatorRoleTranslations)
+	return err
 }

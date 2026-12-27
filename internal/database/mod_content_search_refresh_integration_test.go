@@ -44,6 +44,7 @@ func TestResourceSearchRefreshWritesOnlyAffectedPlacementsIntegration(t *testing
 		name, update, word string
 		version, writes    int
 	}{
+		{"unchanged", `update mod_resource_version_detail_localizations set name=name where resource_id=74`, "before", 72, 0},
 		{"rename", `update mod_resource_version_detail_localizations set name='after' where resource_id=74`, "after", 72, 1},
 		{"move", `update mod_resource_version_detail_localizations set version_id=73 where resource_id=74`, "before", 73, 2},
 	} {

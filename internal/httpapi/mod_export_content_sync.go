@@ -468,6 +468,21 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 	if err != nil {
 		return fmt.Errorf("attach imported resources to content sections: %w", err)
 	}
+	// Import and patch share the same per-root editing bound. The version
+	// lock covers this validation as well as the preceding placement writes.
+	var tooLarge bool
+	if err = tx.QueryRow(ctx, `with recursive tree as (
+ select id,id root from mod_content_sections where version_id=$1 and parent_id is null and status='active'
+ union all select c.id,t.root from mod_content_sections c join tree t on t.id=c.parent_id where c.status='active')
+ select exists(select from tree t join mod_content_section_resources p on p.section_id=t.id and p.version_id=$1
+ join catalog_entities e on e.id=p.resource_id and e.status='active' and e.archived_at is null
+ join mod_resource_version_details d on d.resource_id=p.resource_id and d.version_id=p.version_id and d.status='active'
+ group by t.root having count(*)>$2)`, versionID, maxModContentResources).Scan(&tooLarge); err != nil {
+		return err
+	}
+	if tooLarge {
+		return errLayoutResourceLimit
+	}
 	return nil
 }
 

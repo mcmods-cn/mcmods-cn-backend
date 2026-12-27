@@ -10,6 +10,8 @@ SELECT generation, count(*) AS metadata_rows,
 FROM schema_metadata GROUP BY generation;
 
 SELECT status, count(*) AS rows, min(created_at) AS oldest FROM nats_outbox GROUP BY status;
+SELECT pg_total_relation_size('outbox_archive') AS archive_bytes,
+       (SELECT min(archived_at) FROM outbox_archive WHERE payload_digest IS NULL) AS oldest_payload;
 SELECT failure_stage, count(*) AS unresolved FROM dead_letter_events
 WHERE replayed_at IS NULL GROUP BY failure_stage;
 SELECT event_type, count(*) AS emails FROM processed_events
@@ -30,11 +32,11 @@ SELECT status,count(*) AS rehome_jobs FROM oss_rehome_jobs GROUP BY status;
 SELECT role,state,count(*) FROM nats_instances
  WHERE heartbeat_at>now()-interval '30 seconds' GROUP BY role,state;
 SELECT collection_kind,schema_version FROM search_index_state;
-SELECT count(*) AS replayed_without_root FROM nats_outbox
- WHERE delivery_id<>'' AND operation_id IS NULL;
-
 DO $verify$
 BEGIN
+  IF EXISTS (SELECT FROM dead_letter_events d WHERE d.replayed_at IS NOT NULL
+      AND NOT EXISTS(SELECT FROM nats_outbox o WHERE o.event_id=d.event_id AND o.subject=d.subject AND o.operation_id=d.operation_id))
+  THEN RAISE EXCEPTION 'replayed event lacks its original outbox operation'; END IF;
   IF (SELECT count(*) FROM schema_metadata)<>1 OR NOT EXISTS
     (SELECT 1 FROM schema_metadata WHERE singleton AND generation=__GENERATION__
      AND length(definition_fingerprint)>0 AND length(catalog_fingerprint)>0) THEN

@@ -136,8 +136,9 @@ func saveMarkdownPlaygroundDraftRecord(ctx context.Context, db markdownDraftQuer
 		updated_at=now()
 		where (draft.save_session_id=excluded.save_session_id and excluded.client_sequence>draft.client_sequence)
 		   or (draft.save_session_id<>excluded.save_session_id and draft.revision=$3)
-		returning content,revision,updated_at`, userID, req.Content, req.BaseRevision, req.SaveSessionID, req.ClientSequence).
-		Scan(&record.Content, &record.Revision, &record.UpdatedAt)
+		returning revision,updated_at`, userID, req.Content, req.BaseRevision, req.SaveSessionID, req.ClientSequence).
+		Scan(&record.Revision, &record.UpdatedAt)
+	record.Content = req.Content
 	if errors.Is(err, pgx.ErrNoRows) {
 		return markdownPlaygroundDraftRecord{}, errMarkdownDraftConflict
 	}

@@ -461,7 +461,10 @@ func flattenChatComponent(raw json.RawMessage) string {
 	return strings.TrimSpace(strings.Join(parts, ""))
 }
 
-func safeFavicon(value string) string {
+func safeFavicon(value string) string { return SanitizeFavicon(value) }
+
+// SanitizeFavicon is shared by live probes and the legacy icon migration.
+func SanitizeFavicon(value string) string {
 	const prefix = "data:image/png;base64,"
 	if !strings.HasPrefix(value, prefix) || len(value) > 1024*1024 {
 		return ""

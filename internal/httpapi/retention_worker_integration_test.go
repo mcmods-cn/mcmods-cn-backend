@@ -51,11 +51,11 @@ func TestBoundedRetentionAndDueProbesIntegration(t *testing.T) {
  values(sha256('old'),901,1,now()-interval '60 days'),(sha256('recent'),901,1,now()-interval '1 day');
  insert into anti_abuse_content_fingerprints(action,exact_hash,simhash,created_at)
  select 'test','test',i,now()-interval '2 years' from generate_series(1,2050)i;
- insert into nats_outbox(event_id,aggregate_type,aggregate_id,subject,status,payload,trace_id,consumed_at)
- select item,'user','901','notifications','published','{"id":901}','trace',case when item<>'pending' then now()-interval '31 days' end
+ insert into nats_outbox(event_id,aggregate_type,aggregate_id,subject,status,payload,trace_id,published_at,consumed_at)
+ select item,'user','901','notifications','published','{"id":901}','trace',now()-interval '32 days',case when item<>'pending' then now()-interval '31 days' end
  from unnest(array['settled','smtp','dead','pending']) item;
- insert into nats_outbox(event_id,event_type,aggregate_type,aggregate_id,subject,status,payload,consumed_at)
- values ('missing-smtp','notification.direct_message_email.requested','direct_message','901','notifications','published','{}',now()-interval '31 days');
+ insert into nats_outbox(event_id,event_type,aggregate_type,aggregate_id,subject,status,payload,published_at,consumed_at)
+ values ('missing-smtp','notification.direct_message_email.requested','direct_message','901','notifications','published','{}',now()-interval '32 days',now()-interval '31 days');
  insert into processed_events(consumer,event_id,event_type)values('notification.email','smtp','reconcile_required');
  insert into dead_letter_events(event_id,operation_id,event_type,subject,payload,failure_stage)values('dead','dead','error','notifications','{}','worker');
  insert into oss_user_quota_usage(user_id,reserved_source_bytes,reserved_stored_bytes) values(901,8,7);

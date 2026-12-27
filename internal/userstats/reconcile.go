@@ -65,11 +65,14 @@ func Reconcile(ctx context.Context, db *pgxpool.Pool, options Options) (int, err
 		if len(ids) == 0 {
 			return processed, nil
 		}
-		for _, userID := range ids {
-			if err = reconcileUser(ctx, db, userID); err != nil {
+		for len(ids) > 0 {
+			group := ids[:min(32, len(ids))]
+			ids = ids[len(group):]
+			userID := group[len(group)-1]
+			if err = reconcileUsers(ctx, db, group); err != nil {
 				return processed, fmt.Errorf("reconcile user %d: %w", userID, err)
 			}
-			processed++
+			processed += len(group)
 			lastUserID = userID
 			if options.Progress != nil {
 				options.Progress(processed, lastUserID)
@@ -79,55 +82,58 @@ func Reconcile(ctx context.Context, db *pgxpool.Pool, options Options) (int, err
 }
 
 func reconcileUser(ctx context.Context, db *pgxpool.Pool, userID int64) error {
-	tx, err := db.BeginTx(ctx, pgx.TxOptions{})
+	return reconcileUsers(ctx, db, []int64{userID})
+}
+func reconcileUsers(ctx context.Context, db *pgxpool.Pool, ids []int64) error {
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('mcmods-user-statistics:'||($1::bigint)::text,0))`, userID); err != nil {
+	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('mcmods-user-statistics:'||uid::text,0)) from (select unnest($1::bigint[]) uid order by uid) ordered`, ids); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, reconcileUserLockSQL, userID); err != nil {
+	if _, err = tx.Exec(ctx, reconcileUserLockSQL, ids); err != nil {
 		return err
 	}
 	batch := &pgx.Batch{}
 	for _, statement := range contentFactStatements {
-		batch.Queue(statement, userID)
+		batch.Queue(statement, ids)
 	}
-	batch.Queue(activityDailyBackfillSQL, userID)
-	batch.Queue(activityTotalReconcileSQL, userID)
+	batch.Queue(activityDailyBackfillSQL, ids)
+	batch.Queue(activityTotalReconcileSQL, ids)
 	if err = tx.SendBatch(ctx, batch).Close(); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-const reconcileUserLockSQL = `select 1 from users where id=$1 for update`
+const reconcileUserLockSQL = `select 1 from users where id=any($1::bigint[]) order by id for update`
 
 var contentFactStatements = []string{
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at)
-	 select 'mod',project_code,submitted_by,review_status,true,created_at from mods where submitted_by=$1
+	 select 'mod',project_code,submitted_by,review_status,true,created_at from mods where submitted_by=any($1::bigint[])
 	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()
  where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
  is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at)
-	 select 'modpack',public_id,submitted_by,review_status,true,created_at from modpacks where submitted_by=$1
+	 select 'modpack',public_id,submitted_by,review_status,true,created_at from modpacks where submitted_by=any($1::bigint[])
 	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()
  where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
  is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at)
-	 select project_type,public_id,submitted_by,review_status,true,created_at from simple_projects where submitted_by=$1
+	 select project_type,public_id,submitted_by,review_status,true,created_at from simple_projects where submitted_by=any($1::bigint[])
 	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()
  where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
  is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at)
-	 select 'server',public_id,submitted_by,review_status,true,created_at from minecraft_servers where submitted_by=$1
+	 select 'server',public_id,submitted_by,review_status,true,created_at from minecraft_servers where submitted_by=any($1::bigint[])
 	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,current_exists=true,deleted_at=null,updated_at=now()
  where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
  is distinct from (excluded.user_id,excluded.review_status,excluded.current_exists,excluded.deleted_at)`,
 	`insert into user_content_creation_facts(content_type,object_key,user_id,review_status,current_exists,created_at,deleted_at)
 	 select kind,public_id,author_id,review_status,status='active',created_at,case when status='deleted' then updated_at end
-	 from community_posts where author_id=$1
+	 from community_posts where author_id=any($1::bigint[])
 	 on conflict(content_type,object_key) do update set user_id=excluded.user_id,review_status=excluded.review_status,
 	 current_exists=excluded.current_exists,deleted_at=excluded.deleted_at,updated_at=now()
  where (user_content_creation_facts.user_id,user_content_creation_facts.review_status,user_content_creation_facts.current_exists,user_content_creation_facts.deleted_at)
@@ -135,36 +141,36 @@ var contentFactStatements = []string{
 }
 
 const activityDailyBackfillSQL = `with per_action_sources as (
-	select (event.occurred_at at time zone 'UTC')::date stat_date,event.action_id,
+	select event.user_id,(event.occurred_at at time zone 'UTC')::date stat_date,event.action_id,
 		count(*) event_count,sum(event.markdown_added_bytes) added_bytes,sum(event.markdown_deleted_bytes) deleted_bytes,
 		min(event.occurred_at) first_at,max(event.occurred_at) last_at
-	from user_activity_events event where event.user_id=$1
-	group by (event.occurred_at at time zone 'UTC')::date,event.action_id
+	from user_activity_events event where event.user_id=any($1::bigint[])
+	group by event.user_id,(event.occurred_at at time zone 'UTC')::date,event.action_id
 	union all
-	select retained.stat_date,retained.action_id,retained.event_count,retained.markdown_added_bytes,
+	select retained.user_id,retained.stat_date,retained.action_id,retained.event_count,retained.markdown_added_bytes,
 		retained.markdown_deleted_bytes,retained.first_activity_at,retained.last_activity_at
-	from user_statistics_retained_actions retained where retained.user_id=$1
+	from user_statistics_retained_actions retained where retained.user_id=any($1::bigint[])
 ), per_action as (
-	select source.stat_date,action.code,sum(source.event_count) event_count,sum(source.added_bytes) added_bytes,
+	select source.user_id,source.stat_date,action.code,sum(source.event_count) event_count,sum(source.added_bytes) added_bytes,
 		sum(source.deleted_bytes) deleted_bytes,min(source.first_at) first_at,max(source.last_at) last_at
 	from per_action_sources source join activity_actions action on action.id=source.action_id
-	group by source.stat_date,action.code
+	group by source.user_id,source.stat_date,action.code
 ), rolled as (
-	select stat_date,sum(event_count) action_count,coalesce(sum(event_count) filter(where code='view'),0) view_count,
+	select user_id,stat_date,sum(event_count) action_count,coalesce(sum(event_count) filter(where code='view'),0) view_count,
 		coalesce(sum(event_count) filter(where code='edit'),0) edit_count,
 		coalesce(sum(event_count) filter(where code='create'),0) create_count,
 		coalesce(sum(event_count) filter(where code='delete'),0) delete_count,
 		sum(added_bytes) added_bytes,sum(deleted_bytes) deleted_bytes,jsonb_object_agg(code,event_count) action_counts,
 		min(first_at) first_at,max(last_at) last_at
-	from per_action group by stat_date
+	from per_action group by user_id,stat_date
 ), stale_removed as (
-	delete from user_statistics_daily daily where daily.user_id=$1
-		and not exists(select 1 from rolled where rolled.stat_date=daily.stat_date)
+	delete from user_statistics_daily daily where daily.user_id=any($1::bigint[])
+		and not exists(select 1 from rolled where rolled.user_id=daily.user_id and rolled.stat_date=daily.stat_date)
 	returning daily.stat_date
 )
 insert into user_statistics_daily(user_id,stat_date,action_count,view_count,edit_count,create_count,delete_count,
 	markdown_added_bytes,markdown_deleted_bytes,action_counts,first_activity_at,last_activity_at)
-select $1,stat_date,action_count,view_count,edit_count,create_count,delete_count,
+select user_id,stat_date,action_count,view_count,edit_count,create_count,delete_count,
 	added_bytes,deleted_bytes,action_counts,first_at,last_at from rolled
 on conflict(user_id,stat_date) do update set
 	action_count=excluded.action_count,view_count=excluded.view_count,edit_count=excluded.edit_count,
@@ -177,30 +183,31 @@ on conflict(user_id,stat_date) do update set
 
 const activityTotalReconcileSQL = `insert into user_statistics_totals(user_id,action_count,view_count,edit_count,create_count,delete_count,
 	markdown_added_bytes,markdown_deleted_bytes,action_counts,first_activity_at,last_activity_at,last_edit_at,last_comment_at)
-with totals as (
+with people as (select unnest($1::bigint[]) uid), totals as (
+ select people.uid,amounts.* from people cross join lateral (
 	select coalesce(sum(action_count),0) action_count,coalesce(sum(view_count),0) view_count,
 		coalesce(sum(edit_count),0) edit_count,coalesce(sum(create_count),0) create_count,
 		coalesce(sum(delete_count),0) delete_count,coalesce(sum(markdown_added_bytes),0) added_bytes,
 		coalesce(sum(markdown_deleted_bytes),0) deleted_bytes,min(first_activity_at) first_at,max(last_activity_at) last_at
-	from user_statistics_daily where user_id=$1
+	from user_statistics_daily where user_id=people.uid) amounts
 ), per_action as (
-	select entry.key code,sum(entry.value::bigint) event_count
+	select daily.user_id uid,entry.key code,sum(entry.value::bigint) event_count
 	from user_statistics_daily daily cross join lateral jsonb_each_text(daily.action_counts) entry
-	where daily.user_id=$1 group by entry.key
+	where daily.user_id=any($1::bigint[]) group by daily.user_id,entry.key
 ), actions as (
-	select coalesce(jsonb_object_agg(code,event_count),'{}'::jsonb) action_counts from per_action
+	select uid,jsonb_object_agg(code,event_count) action_counts from per_action group by uid
 ), recent as (
-	select greatest(
-		(select max(event.occurred_at) from user_activity_events event where event.user_id=$1 and event.action_id=1),
-		(select max(retained.last_activity_at) from user_statistics_retained_actions retained where retained.user_id=$1 and retained.action_id=1)
+	select uid,greatest(
+		(select max(event.occurred_at) from user_activity_events event where event.user_id=people.uid and event.action_id=1),
+		(select max(retained.last_activity_at) from user_statistics_retained_actions retained where retained.user_id=people.uid and retained.action_id=1)
 	) last_edit_at,greatest(
-		(select max(event.occurred_at) from user_activity_events event where event.user_id=$1 and event.action_id=2 and event.object_type_id=8),
-		(select max(retained.last_comment_at) from user_statistics_retained_actions retained where retained.user_id=$1)
-	) last_comment_at
+		(select max(event.occurred_at) from user_activity_events event where event.user_id=people.uid and event.action_id=2 and event.object_type_id=8),
+		(select max(retained.last_comment_at) from user_statistics_retained_actions retained where retained.user_id=people.uid)
+	) last_comment_at from people
 )
-select $1,totals.action_count,totals.view_count,totals.edit_count,totals.create_count,totals.delete_count,
-	totals.added_bytes,totals.deleted_bytes,actions.action_counts,totals.first_at,totals.last_at,recent.last_edit_at,recent.last_comment_at
-from totals cross join actions cross join recent
+select totals.uid,totals.action_count,totals.view_count,totals.edit_count,totals.create_count,totals.delete_count,
+	totals.added_bytes,totals.deleted_bytes,coalesce(actions.action_counts,'{}'::jsonb),totals.first_at,totals.last_at,recent.last_edit_at,recent.last_comment_at
+from totals join recent using(uid) left join actions using(uid) order by totals.uid
 on conflict(user_id) do update set action_count=excluded.action_count,view_count=excluded.view_count,
 	edit_count=excluded.edit_count,create_count=excluded.create_count,delete_count=excluded.delete_count,
 	markdown_added_bytes=excluded.markdown_added_bytes,markdown_deleted_bytes=excluded.markdown_deleted_bytes,

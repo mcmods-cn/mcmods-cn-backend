@@ -3,7 +3,9 @@ package database
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -94,6 +96,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 		statements = generation174UpgradeStatements()
 	case 174:
 		expected = generation174Definition
+	case 180:
+		expected = generation180Definition
 	case 179:
 		expected = generation179Definition
 	case 178:
@@ -122,13 +126,37 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 			return err
 		}
 	}
-	current, err := fingerprintCatalog(ctx, tx, "public", generation >= 177 || staged, staged)
+	current, err := sourceFingerprint181(ctx, tx, generation, generation >= 177 || staged, staged)
 	if err != nil {
 		return err
 	}
 	if current != recorded {
 		return fmt.Errorf("generation %d database catalog differs from its installed baseline", generation)
 	}
+	if err = verifyFKTriggers(ctx, tx); err != nil {
+		return err
+	}
+	// Only the explicit offline operator gets the remaining migration budget.
+	// The service's ordinary five-minute statement and lock limits stay intact.
+	if deadline, ok := ctx.Deadline(); ok {
+		ms := min(int64(2147483647), max(int64(1), time.Until(deadline).Milliseconds()))
+		if _, err = tx.Exec(ctx, "select set_config('statement_timeout',$1,true)", fmt.Sprintf("%dms", ms)); err != nil {
+			return err
+		}
+	}
+	started := time.Now()
+	var beforeLSN string
+	var beforeBytes int64
+	if err = tx.QueryRow(ctx, "select pg_current_wal_insert_lsn()::text,pg_database_size(current_database())").Scan(&beforeLSN, &beforeBytes); err != nil {
+		return err
+	}
+	if err = preflight181(ctx, tx, generation); err != nil {
+		return err
+	}
+	if err = adoptSearch181(ctx, tx, generation); err != nil {
+		return err
+	}
+	statements = append(statements, legacyEvidenceDDL)
 	if generation < 175 {
 		statements = append(statements, generation175UpgradeStatements()...)
 	}
@@ -164,26 +192,67 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
  idx_fk_mod_gallery_images_mod_gallery_images_oss_file__50d61237,
  idx_fk_modpack_gallery_images_modpack_gallery_images_o_69df0ca5,
  idx_fk_game_resource_aliases_game_resource_aliases_res_ed146eec`)
-		statements = append(statements, coreSchemaStatements()...)
+		statements = append(statements, prepareCore181)
+		for _, q := range coreSchemaStatements() {
+			statements = append(statements, virtualExcerpts181(q))
+		}
+	} else {
+		statements = append(statements, replaceStoredExcerpts181()...)
 	}
 	if generation < 178 {
 		// The creator/target index covers the old single-column FK index.
 		statements = append(statements, `drop index if exists idx_fk_catalog_import_jobs_catalog_import_jobs_created_ab902537`)
-		statements = append(statements, importPipelineStatements()...)
+		statements = append(statements, drainMetadata181)
+		for _, stmt := range importPipelineStatements() {
+			if strings.HasPrefix(stmt, "insert into catalog_package_capabilities select distinct") {
+				stmt = preserveCapabilities181
+			}
+			statements = append(statements, stmt)
+		}
 	}
 	if generation < 179 {
 		statements = append(statements, projectWorkflowUpgradeDDL()...)
 	}
-	statements = append(statements, catalogAndServerDDL()...)
+	if generation < 180 {
+		statements = append(statements, prepareCatalog181)
+		for _, q := range catalogAndServerDDL() {
+			if strings.HasPrefix(q, "create function catalog_") || q == "drop index idx_minecraft_servers_search" {
+				continue
+			}
+			stagedIndex := false
+			for _, idx := range searchIndexes181(generation) {
+				if strings.HasPrefix(q, "create index "+idx.name+" ") {
+					stagedIndex = true
+					break
+				}
+			}
+			if stagedIndex {
+				continue
+			}
+			statements = append(statements, q)
+		}
+	}
 	statements = append(statements, currentForeignKeyIndexes())
 	for index, statement := range statements {
+		step := time.Now()
 		if _, err = tx.Exec(ctx, statement); err != nil {
-			return fmt.Errorf("upgrade schema generation %d statement %d: %w", generation, index+1, err)
+			return fmt.Errorf("upgrade schema generation %d statement %d (%.65s): %w", generation, index+1, statement, err)
+		}
+		if time.Since(step) > time.Second {
+			slog.Info("offline schema operation", "source", generation, "step", index+1, "elapsed", time.Since(step))
 		}
 	}
 	// A pre-anchor database may itself be a logical restore. Resolve source
 	// snapshots once while the operator has the migration lock.
-	if err = rebaseNotificationReceipts(ctx, tx); err != nil {
+	if generation < 177 {
+		err = rebaseNotificationReceipts(ctx, tx)
+	} else {
+		err = ensureNotificationIncarnation(ctx, tx, true)
+	}
+	if err != nil {
+		return err
+	}
+	if err = finish181(ctx, tx, generation); err != nil {
 		return err
 	}
 	var codes, kinds []string
@@ -198,6 +267,11 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	if err != nil {
 		return err
 	}
+	var walBytes, growth int64
+	if err = tx.QueryRow(ctx, `select pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$1::pg_lsn)::bigint,pg_database_size(current_database())-$2::bigint`, beforeLSN, beforeBytes).Scan(&walBytes, &growth); err != nil {
+		return err
+	}
+	slog.Info("schema cutover", "from", generation, "elapsed", time.Since(started), "cluster_wal_bytes", walBytes, "database_growth_bytes", growth)
 	_, err = tx.Exec(ctx, `update public.schema_metadata set generation=$1,definition_fingerprint=$2,catalog_fingerprint=$3
 		where singleton`, schemaGeneration, definitionFingerprint(schemaInstallationStatements()), current)
 	return err

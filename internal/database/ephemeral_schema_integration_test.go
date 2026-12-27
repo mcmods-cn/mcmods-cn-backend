@@ -216,7 +216,10 @@ func assertEphemeralMessages(t *testing.T, ctx context.Context, pool *pgxpool.Po
 
 		t.Fatalf("direct unread after read rows=%d err=%v", unreadRows, err)
 	}
-	if _, err = pool.Exec(ctx, `update direct_messages set read_at=null,recipient_id=987655 where id=987670`); err != nil {
+	if _, err = pool.Exec(ctx, `update direct_messages set recipient_id=sender_id where id=987670`); err == nil {
+		t.Fatal("self-message accepted")
+	}
+	if _, err = pool.Exec(ctx, `update direct_messages set read_at=null,sender_id=987654,recipient_id=987655 where id=987670`); err != nil {
 
 		t.Fatal(err)
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 )
 
+var errArchivedReceipt = errors.New("original acknowledgement expired, request key remains reserved")
 var errIntentConflict = errors.New("operation key already used for a different request")
 var errTicketReplayed = errors.New("download ticket already recorded")
 
@@ -41,7 +42,7 @@ func (op requestReceipt) claim(ctx context.Context, tx pgx.Tx, intent any) (json
 		return nil, errIntentConflict
 	}
 	if len(reply) == 0 {
-		return nil, errors.New("receipt is incomplete")
+		return nil, errArchivedReceipt
 	}
 	return reply, nil
 }
@@ -53,6 +54,10 @@ func (op requestReceipt) complete(ctx context.Context, tx pgx.Tx, result any) er
 	return err
 }
 func writeReceiptFailure(w http.ResponseWriter, err error) {
+	if errors.Is(err, errArchivedReceipt) {
+		writeAPIError(w, 409, "RECEIPT_ARCHIVED", err.Error(), 0, nil)
+		return
+	}
 	if errors.Is(err, errIntentConflict) {
 		writeAPIError(w, 409, "IDEMPOTENCY_KEY_CONFLICT", err.Error(), 0, nil)
 		return

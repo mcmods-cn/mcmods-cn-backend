@@ -97,7 +97,7 @@ func (s *Server) loadAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	err = s.db.QueryRow(r.Context(), `select
 		active_files,stored_bytes,source_bytes,pending_scans,quarantined_files,sampled_at,
  (select count(*) from oss_upload_logs where result='success' and created_at>=current_date)
-		from dashboard_oss_snapshot()`).Scan(
+		from dashboard_oss_totals where singleton`).Scan(
 		&overview.OSS.ActiveFiles,
 		&overview.OSS.StoredBytes,
 		&overview.OSS.SourceBytes,

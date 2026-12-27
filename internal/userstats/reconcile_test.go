@@ -18,7 +18,7 @@ func TestNormalizeOptions(t *testing.T) {
 func TestReconcileSQLExactlyReplacesAllStatisticsFromRawAndRetainedFacts(t *testing.T) {
 	t.Parallel()
 	for _, fragment := range []string{
-		"select 1 from users where id=$1 for update",
+		"select 1 from users where id=any($1::bigint[]) order by id for update",
 		"from user_statistics_retained_actions retained",
 		"action_count=excluded.action_count",
 		"action_counts=excluded.action_counts",

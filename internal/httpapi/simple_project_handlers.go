@@ -1196,6 +1196,20 @@ func (s *Server) loadSimpleProjectCatalogAssociations(ctx context.Context, items
 }
 
 func simpleProjectBySiteID(ctx context.Context, reader projectDetailReader, projectType, siteID string, viewerID int64, editor bool) (simpleProjectResponse, error) {
+	if pool, ok := reader.(interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	}); ok {
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead})
+		if err != nil {
+			return simpleProjectResponse{}, err
+		}
+		defer tx.Rollback(ctx)
+		item, err := simpleProjectBySiteID(ctx, tx, projectType, siteID, viewerID, editor)
+		if err != nil {
+			return item, err
+		}
+		return item, tx.Commit(ctx)
+	}
 	row := reader.QueryRow(ctx, `select project.id,project.public_id,project.project_type,project.slug,project.default_locale,
 		project.abbreviation,project.minecraft_versions,project.loaders,project.categories,project.features,project.resolution,
 		project.performance,project.map_size,project.official_status,project.source_status,project.license,

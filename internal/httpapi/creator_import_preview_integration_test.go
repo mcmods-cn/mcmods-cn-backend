@@ -82,7 +82,7 @@ func TestCreatorImportPreviewDoesNotPersistMembersIntegration(t *testing.T) {
 	}
 	preview := envelope.Data
 	if len(preview.Members) != 2 || preview.Members[0].SuggestedRoleCode != "contributor" ||
-		preview.Members[0].PermissionGranting || preview.Members[1].SuggestedRoleCode != "maintainer" ||
+		!preview.Members[0].InheritsTeamAccess || !preview.Members[1].InheritsTeamAccess || preview.Members[0].PermissionGranting || preview.Members[1].SuggestedRoleCode != "maintainer" ||
 		!preview.Members[1].PermissionGranting {
 		t.Fatalf("unexpected member preview: %#v", preview.Members)
 	}

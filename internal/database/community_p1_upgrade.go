@@ -30,16 +30,7 @@ func communityP1UpgradeStatements() []string {
 		`drop trigger if exists trg_comments_visible_replies on comments`,
 		`create trigger trg_comments_visible_replies after insert or update of status or delete on comments
 			for each row execute function maintain_visible_comment_replies()`,
-		`with counts as (
-			select path.ancestor_id,count(*) descendants,count(*) filter(where path.depth=1) children
-			from comment_closure path join comments reply on reply.id=path.descendant_id
-			where path.depth>0 and reply.status in ('published','deleted') group by path.ancestor_id
-		), totals as (
-			select c.id,coalesce(counts.descendants,0) descendants,coalesce(counts.children,0) children
-			from comments c left join counts on counts.ancestor_id=c.id
-		)
-		update comments c set descendant_count=totals.descendants,child_count=totals.children from totals
-		where c.id=totals.id and (c.descendant_count,c.child_count)<>(totals.descendants,totals.children)`,
+		visibleCommentCountsBackfill,
 		`alter table user_drafts add column if not exists completion_key text`,
 		`with identities as (
 			select draft.id,draft.user_id,case when request.public_id is not null then 'change:'||request.public_id
@@ -123,3 +114,15 @@ const refreshSiteDailyMetricsSQL = `create or replace function refresh_site_dail
 				updated_at=now();
 		end;
 		$$ language plpgsql`
+
+// Reused after the closure repair on upgrade. Keep the released text stable.
+const visibleCommentCountsBackfill = `with counts as (
+			select path.ancestor_id,count(*) descendants,count(*) filter(where path.depth=1) children
+			from comment_closure path join comments reply on reply.id=path.descendant_id
+			where path.depth>0 and reply.status in ('published','deleted') group by path.ancestor_id
+		), totals as (
+			select c.id,coalesce(counts.descendants,0) descendants,coalesce(counts.children,0) children
+			from comments c left join counts on counts.ancestor_id=c.id
+		)
+		update comments c set descendant_count=totals.descendants,child_count=totals.children from totals
+		where c.id=totals.id and (c.descendant_count,c.child_count)<>(totals.descendants,totals.children)`

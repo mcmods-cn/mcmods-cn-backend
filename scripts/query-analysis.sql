@@ -44,13 +44,20 @@ select :'catalog_offset'::integer between 0 and 1000000
 -- SQL ordering and pagination for anonymous Mod heat sorting. The API also
 -- reads the total, the card fields, and its associations.
 explain (analyze, buffers, format text)
-select project.id
-from mods project
-left join public_routes route on route.entity_type='mod' and route.internal_id=project.id
-left join content_popularity_stats popularity on popularity.object_route_id=route.id
-where project.review_status='approved'
-order by coalesce(popularity.heat_score,0) desc,project.updated_at desc,project.id desc
-limit 20 offset :'catalog_offset'::integer;
+with candidates as not materialized (
+ (select project_internal_id id,heat_score,updated_at from admin_project_catalog
+ where entity_type='mod' and review_status='approved'
+ order by heat_score desc,updated_at desc,project_internal_id desc limit (20+:'catalog_offset'::integer))
+ union all
+ (select m.id,coalesce(popularity.heat_score,0),m.updated_at from mods m
+ left join public_routes popularity_route on popularity_route.entity_type='mod' and popularity_route.internal_id=m.id
+ left join content_popularity_stats popularity on popularity.object_route_id=popularity_route.id
+ where 0::bigint>0 and m.submitted_by=0 and m.review_status<>'approved'
+ order by 2 desc,3 desc,1 desc limit (20+:'catalog_offset'::integer))
+),chosen as materialized (
+ select * from candidates order by heat_score desc,updated_at desc,id desc limit 20 offset :'catalog_offset'::integer)
+select m.id from mods m join chosen on chosen.id=m.id where m.review_status='approved'
+order by chosen.heat_score desc,chosen.updated_at desc,chosen.id desc;
 
 -- Public Plugin heat sorting filtered by one Minecraft version and category.
 explain (analyze, buffers, format text)
@@ -69,10 +76,8 @@ limit 20;
 explain (analyze, buffers, format text)
 select server.id
 from minecraft_servers server
-left join public_routes route on route.entity_type='minecraft_server' and route.internal_id=server.id
-left join content_popularity_stats popularity on popularity.object_route_id=route.id
 where server.review_status='approved'
-order by coalesce((popularity.heat_score*1000000)::bigint,0)*2
+order by server.catalog_heat*2
            + case when server.last_online then 1 else 0 end desc,
          server.updated_at desc,server.id desc
 limit 21;
@@ -103,7 +108,7 @@ explain (analyze, buffers, format text)
 select session_hash
 from user_presence_sessions
 where last_active_at<now()-interval '1 day'
-order by last_active_at
+order by last_active_at,session_hash
 limit 1000;
 
 explain (analyze, buffers, format text)

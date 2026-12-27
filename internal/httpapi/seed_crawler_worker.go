@@ -543,6 +543,13 @@ func (worker *SeedCrawlerWorker) executeRun(ctx context.Context, runID int64, ac
 			report.Types[projectType] = seedTypeResult{Count: len(fresh)}
 			hits = append(hits, fresh...)
 		}
+		var preview map[string]seedPreviewInput
+		if dryRun {
+			preview, err = worker.previewInputs(ctx, hits)
+			if err != nil {
+				return stats, err
+			}
+		}
 		seen := map[string]bool{}
 		for _, hit := range hits {
 			if !seedCrawlerDownloadEligible(hit.Downloads, cfg.MinimumDownloads) {
@@ -554,7 +561,7 @@ func (worker *SeedCrawlerWorker) executeRun(ctx context.Context, runID int64, ac
 			seen[hit.ProjectID] = true
 			stats["eligible"]++
 			if dryRun {
-				entry, e := worker.previewSeed(ctx, hit, projectType, ai, binding, targets, balance, enabled)
+				entry, e := worker.previewSeed(preview[hit.ProjectID], hit, projectType, ai, binding, targets, balance, enabled)
 				if e != nil {
 					return stats, e
 				}

@@ -391,7 +391,7 @@ func (s *Server) loadRatingSummary(ctx context.Context, target rateableTarget, v
 	err := s.db.QueryRow(ctx, `select view_count,download_count,favorite_count,comment_count,rating_count,
 		rating_average,dimension_averages,heat_score,long_term_score,trend_score,effective_view_score,
 		promotion_score,quality_modifier,new_project_boost,
-        (select count(*) from content_ratings where object_route_id=$1 and status='published')
+        coalesce((select total from published_review_totals where object_route_id=$1),0)
 		from content_popularity_stats where object_route_id=$1`, target.RouteID).
 		Scan(&response.Engagement.Views, &response.Engagement.Downloads, &response.Engagement.Favorites,
 			&response.Engagement.Comments, &response.RatingCount, &response.OverallAverage, &rawAverages, &response.HeatScore,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -30,11 +31,14 @@ type ProjectionFunctionBackup struct {
 
 // InspectProjectionFunctions performs no DDL or business-data writes.
 func InspectProjectionFunctions(ctx context.Context, pool *pgxpool.Pool) (ProjectionFunctionBackup, int, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return ProjectionFunctionBackup{}, 0, fmt.Errorf("begin function inspection: %w", err)
 	}
 	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, `select set_config('search_path',$1,true),set_config('IntervalStyle','postgres',true),set_config('quote_all_identifiers','off',true)`, applicationSearchPath); err != nil {
+		return ProjectionFunctionBackup{}, 0, err
+	}
 	backup, changed, err := inspectProjectionFunctions(ctx, tx)
 	if err != nil {
 		return ProjectionFunctionBackup{}, 0, err
@@ -54,12 +58,27 @@ func ChangeProjectionFunctions(ctx context.Context, pool *pgxpool.Pool, confirme
 	if confirmedDatabase == "" || persistBackup == nil {
 		return errors.New("function changes require an exact database confirmation and backup destination")
 	}
+	candidate, _, err := InspectProjectionFunctions(ctx, pool)
+	if err != nil {
+		return err
+	}
+	if err = validateProjectionBackup(candidate, confirmedDatabase); err != nil {
+		return err
+	}
+	if restore != nil {
+		if err = validateProjectionBackup(*restore, confirmedDatabase); err != nil {
+			return err
+		}
+	}
+	if err = persistBackup(candidate); err != nil {
+		return fmt.Errorf("persist original function definitions: %w", err)
+	}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return fmt.Errorf("begin function repair: %w", err)
 	}
 	defer tx.Rollback(context.Background())
-	if _, err := tx.Exec(ctx, `select set_config('search_path',$1,true)`, applicationSearchPath); err != nil {
+	if _, err := tx.Exec(ctx, `select set_config('search_path',$1,true),set_config('IntervalStyle','postgres',true),set_config('quote_all_identifiers','off',true)`, applicationSearchPath); err != nil {
 		return fmt.Errorf("set repair schema: %w", err)
 	}
 	// Share the schema installation lock; this command does not increment or
@@ -96,8 +115,8 @@ func ChangeProjectionFunctions(ctx context.Context, pool *pgxpool.Pool, confirme
 				strings.ReplaceAll(body, "'", "''") + "' language plpgsql"
 		}
 	}
-	if err := persistBackup(backup); err != nil {
-		return fmt.Errorf("persist original function definitions: %w", err)
+	if !reflect.DeepEqual(backup, candidate) {
+		return errors.New("projection definitions changed while writing backup")
 	}
 	for _, name := range projectionFunctionNames {
 		if _, err := tx.Exec(ctx, statements[name]); err != nil {
@@ -118,6 +137,19 @@ func ChangeProjectionFunctions(ctx context.Context, pool *pgxpool.Pool, confirme
 			if _, err := tx.Exec(ctx, commentPopularityTriggerDefinitions[name]); err != nil {
 				return fmt.Errorf("install comment popularity binding %s: %w", name, err)
 			}
+		}
+	}
+	if restore == nil {
+		if err = checkInstalledSchema(ctx, tx); err != nil {
+			return fmt.Errorf("residual catalog drift after repair: %w", err)
+		}
+	} else {
+		actual, _, err := inspectProjectionFunctions(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(*restore, actual) {
+			return errors.New("restored definitions do not match backup")
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

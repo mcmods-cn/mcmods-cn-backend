@@ -42,15 +42,51 @@ type seedDiscoveryReport struct {
 	Types   map[string]seedTypeResult
 }
 
-func (worker *SeedCrawlerWorker) previewSeed(ctx context.Context, hit seedModrinthHit, kind string, ai aiConfigPayload, binding aiTaskModelConfig, targets []string, balance int64, enabled bool) (seedPreview, error) {
-	p := seedPreview{ExternalID: hit.ProjectID, ProjectType: kind, Remaining: balance, Missing: []string{}, Source: "search", Status: "new"}
-	var raw []byte
-	var done []string
-	err := worker.server.db.QueryRow(ctx, `select c.status,coalesce(c.translation_source,d.payload),array(select locale from seed_crawler_translation_tasks where candidate_id=c.id and status='completed')
- from seed_crawler_candidates c left join user_drafts d on d.public_id=c.bound_draft_id where c.external_project_id=$1`, hit.ProjectID).Scan(&p.Status, &raw, &done)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return p, err
+type seedPreviewInput struct {
+	Status string
+	Raw    []byte
+	Done   []string
+}
+
+func (worker *SeedCrawlerWorker) previewInputs(ctx context.Context, hits []seedModrinthHit) (map[string]seedPreviewInput, error) {
+	out := make(map[string]seedPreviewInput)
+	for len(hits) > 0 {
+		size := min(len(hits), 50)
+		ids := make([]string, size)
+		for i, hit := range hits[:size] {
+			ids[i] = hit.ProjectID
+		}
+		hits = hits[size:]
+		rows, err := worker.server.db.Query(ctx, `select c.external_project_id,c.status,coalesce(c.translation_source,d.payload),
+ coalesce(l.locales,'{}') from seed_crawler_candidates c left join user_drafts d on d.public_id=c.bound_draft_id
+ left join lateral(select array_agg(locale order by locale) locales from seed_crawler_translation_tasks
+ where candidate_id=c.id and status='completed') l on true where c.external_project_id=any($1::text[])`, ids)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k string
+			var v seedPreviewInput
+			if err = rows.Scan(&k, &v.Status, &v.Raw, &v.Done); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[k] = v
+		}
+		if err = rows.Err(); err != nil {
+			return nil, err
+		}
 	}
+	return out, nil
+}
+
+func (worker *SeedCrawlerWorker) previewSeed(input seedPreviewInput, hit seedModrinthHit, kind string, ai aiConfigPayload, binding aiTaskModelConfig, targets []string, balance int64, enabled bool) (seedPreview, error) {
+	p := seedPreview{ExternalID: hit.ProjectID, ProjectType: kind, Remaining: balance, Missing: []string{}, Source: "search", Status: "new"}
+	var err error
+	if input.Status != "" {
+		p.Status = input.Status
+	}
+	raw, done := input.Raw, input.Done
 	// Search only supplies English summary metadata. A full import can be
 	// larger, so report the model bound until a source is actually pinned.
 	present := map[string]bool{"en-US": true}

@@ -67,6 +67,7 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 	// next category's time. All deadlines still inherit shutdown cancellation.
 	for _, prune := range []func(context.Context){
 		worker.expireBans,
+		worker.refreshDashboardOSS,
 		worker.publishExpiredBanVersions,
 		worker.pruneBlueprintUploads,
 		worker.pruneReportEvidence,
@@ -134,6 +135,12 @@ func (worker *MaintenanceWorker) pruneWithTimeout(ctx context.Context, timeout t
 			}
 		}
 		cancel()
+	}
+}
+
+func (worker *MaintenanceWorker) refreshDashboardOSS(ctx context.Context) {
+	if _, err := worker.server.db.Exec(ctx, "select dashboard_oss_snapshot()"); err != nil {
+		log.Printf("dashboard sample failed: %v", err)
 	}
 }
 

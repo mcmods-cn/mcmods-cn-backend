@@ -119,24 +119,20 @@ func simpleParentKeySQL(alias string) string {
 	return `(case when octet_length(` + value + `)<=80 and strpos(` + value + `,',')=0 then ` + value + ` else 'ref:'||encode(sha256(convert_to(` + value + `,'UTF8')),'hex') end)`
 }
 
-var simpleProjectParentFacetOptionsSQL = `with visible_refs as (
-    select ref.target_id is not null as resolved,` + simpleParentKeySQL("ref") + ` facet_key,
-    left(coalesce(nullif(btrim(parent_mod.primary_name),''),nullif(btrim(parent_pack.primary_name),''),nullif(btrim(parent_project.primary_name),''),nullif(btrim(ref.raw_identifier),''),ref.target_type),160) facet_label
-    from simple_projects project
-	join simple_project_parent_refs ref on ref.project_id=project.id
-	left join mods parent_mod on ref.target_type='mod' and parent_mod.id=ref.target_id and parent_mod.review_status='approved'
-	left join modpacks parent_pack on ref.target_type='modpack' and parent_pack.id=ref.target_id and parent_pack.review_status='approved'
-	left join simple_projects parent_project on ref.target_type=parent_project.project_type and parent_project.id=ref.target_id and parent_project.review_status='approved'
-	where project.project_type=$1 and (project.review_status='approved' or project.submitted_by=$2)
-	  and (ref.target_id is null or coalesce(parent_mod.id,parent_pack.id,parent_project.id) is not null)
-),
-parent_options as materialized (
- select facet_key,coalesce(min(facet_label) filter(where resolved),min(facet_label)) facet_label from visible_refs group by facet_key
+// At write time project.review_status='approved' or project.submitted_by=$2
+// becomes the public audience or one private audience. Compare each option
+// with at most one competing label, including on direct selected-key lookup.
+const simpleProjectParentFacetOptionsSQL = `with options as not materialized (
+ select o.facet_key,o.facet_label from parent_facet_options o
+ where o.project_type=$1 and o.audience in (0,$2::bigint)
+ and not exists(select from parent_facet_options b where b.project_type=o.project_type
+ and b.facet_key=o.facet_key and b.audience=case when o.audience=0 then $2 else 0 end
+ and (not b.resolved,b.facet_label,b.audience)<(not o.resolved,o.facet_label,o.audience))
 ), page as (
-    select * from parent_options where ($3='' or (lower(facet_label),facet_key)>(lower($3),$4))
-    order by lower(facet_label),facet_key limit $5
+ select * from options where ($3='' or (lower(facet_label),facet_key)>(lower($3),$4))
+ order by lower(facet_label),facet_key limit $5
 ), results as (
-    select false selected,* from page union all select true,* from parent_options where facet_key=any($6::text[])
+ select false selected,* from page union all select true,* from options where facet_key=any($6::text[])
 )
 select selected,facet_key,facet_label from results order by selected,lower(facet_label),facet_key`
 

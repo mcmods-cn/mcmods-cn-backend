@@ -212,14 +212,20 @@ func (s *Server) resolveCreatorAvatarTx(
 
 func applyCreatorRelationsTx(ctx context.Context, tx pgx.Tx, creatorID int64, snapshot creatorSnapshot,
 	creatorStatus string, canManageTeamMembers bool, actorID int64) error {
-	if _, err := tx.Exec(ctx, `delete from creator_links where creator_id=$1`, creatorID); err != nil {
-		return err
+	if len(snapshot.Links) > 64 {
+		return errors.New("at most 64 creator links are permitted")
 	}
-	for index, link := range snapshot.Links {
-		if _, err := tx.Exec(ctx, `insert into creator_links(creator_id,link_type,url,label,display_order)
-			values($1,$2,$3,$4,$5)`, creatorID, link.Type, link.URL, link.Label, index); err != nil {
-			return err
-		}
+	types, urls, labels := make([]string, len(snapshot.Links)), make([]string, len(snapshot.Links)), make([]string, len(snapshot.Links))
+	for i, l := range snapshot.Links {
+		types[i], urls[i], labels[i] = l.Type, l.URL, l.Label
+	}
+	if _, err := tx.Exec(ctx, `with desired as materialized (
+ select $1::bigint creator_id,link_type,url,label,pos-1 display_order from unnest($2::text[],$3::text[],$4::text[]) with ordinality l(link_type,url,label,pos)),
+ removed as (delete from creator_links c where c.creator_id=$1 and not exists(select from desired d where (d.link_type,d.url)=(c.link_type,c.url)))
+ insert into creator_links(creator_id,link_type,url,label,display_order) select * from desired
+ on conflict(creator_id,link_type,url) do update set label=excluded.label,display_order=excluded.display_order
+ where (creator_links.label,creator_links.display_order) is distinct from (excluded.label,excluded.display_order)`, creatorID, types, urls, labels); err != nil {
+		return err
 	}
 	if snapshot.Kind != "team" || snapshot.Members == nil {
 		return nil
@@ -496,6 +502,9 @@ func normalizeCreatorSnapshot(snapshot *creatorSnapshot) error {
 	snapshot.AvatarURL = strings.TrimSpace(snapshot.AvatarURL)
 	if snapshot.AvatarURL != "" && !validHTTPURL(snapshot.AvatarURL) {
 		return errors.New("avatar URL must use HTTP or HTTPS")
+	}
+	if len(snapshot.Links) > 64 {
+		return errors.New("at most 64 creator links are permitted")
 	}
 	seenLinks := map[string]struct{}{}
 	cleanLinks := make([]creatorLinkPayload, 0, len(snapshot.Links))

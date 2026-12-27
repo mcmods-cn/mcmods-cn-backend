@@ -41,11 +41,12 @@ func fingerprintCatalog(ctx context.Context, tx pgx.Tx, schema string, sequences
 	return fingerprintColumns(ctx, tx, schema, sequences, staging, false)
 }
 
-func fingerprintColumns(ctx context.Context, tx pgx.Tx, schema string, sequences, staging, logicalOrder bool) (string, error) {
+func fingerprintColumns(ctx context.Context, tx pgx.Tx, schema string, sequences, staging, logicalOrder bool, ignoredIndexes ...string) (string, error) {
 	var fingerprint string
 	err := tx.QueryRow(ctx, `with relations as (
 		select oid, relname, relkind, relrowsecurity, relforcerowsecurity
 		from pg_class where relnamespace=to_regnamespace($1) and not ($3 and relkind='i' and relname='pending_operation_identity')
+ and not (relkind='i' and relname::text=any(coalesce($5::text[],'{}')))
 	), definitions as (
 		select jsonb_build_array('relation',relname,relkind,relrowsecurity,relforcerowsecurity) as definition from relations
 		union all select jsonb_build_array('sequence',r.relname,format_type(s.seqtypid,null),
@@ -75,7 +76,7 @@ func fingerprintColumns(ctx context.Context, tx pgx.Tx, schema string, sequences
 		union all select jsonb_build_array('extension',extname,extversion) from pg_extension where extnamespace=to_regnamespace($1)
 	)
 	select encode(sha256(convert_to(coalesce(string_agg(definition::text,E'\n' order by definition::text collate "C"),''),'UTF8')),'hex')
-	from definitions`, schema, sequences, staging, logicalOrder).Scan(&fingerprint)
+	from definitions`, schema, sequences, staging, logicalOrder, ignoredIndexes).Scan(&fingerprint)
 	if err != nil {
 		return "", fmt.Errorf("read database catalog fingerprint: %w", err)
 	}

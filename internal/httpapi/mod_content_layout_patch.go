@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+var errLayoutResourceLimit = errors.New("layout exceeds the 20000 active resource limit")
+
 const maxModContentLayoutPatchResources = 1000
 
 type modContentLayoutPatch struct {
@@ -153,6 +155,19 @@ func loadCurrentModContentLayout(
 		VersionPublicID: versionPublicID, RootSectionPublicID: rootPublicID, DisplayMode: displayMode,
 		Categories: []modContentLayoutCategoryEdit{}, Resources: []modContentLayoutResourceEdit{},
 	}
+	var oversized bool
+	if err := db.QueryRow(ctx, `with recursive tree as (
+ select id from mod_content_sections where id=$1 and mod_id=$2 and status='active'
+ union all select c.id from mod_content_sections c join tree t on t.id=c.parent_id where c.status='active')
+ select exists(select from tree t join mod_content_section_resources p on p.section_id=t.id and p.version_id=$3
+ join catalog_entities e on e.id=p.resource_id and e.status='active' and e.archived_at is null
+ join mod_resource_version_details d on d.resource_id=p.resource_id and d.version_id=p.version_id and d.status='active'
+ offset $4 limit 1)`, rootSectionID, modID, versionID, maxModContentResources).Scan(&oversized); err != nil {
+		return result, err
+	}
+	if oversized {
+		return result, errLayoutResourceLimit
+	}
 	// The graph needs IDs and positions. Read translation bodies only for
 	// categories explicitly edited, to compare them against the submitted edit.
 	changed := make([]string, 0, len(patch.CategoryChanges))
@@ -213,7 +228,7 @@ func loadCurrentModContentLayout(
 	 where resource.kind_code='minecraft.advancement' and snapshot.resource_id=placement.resource_id
 	  and revision.target_version_id=$3 and revision.is_active and revision.status in ('ready','partial')
 	 order by coalesce(revision.activated_at,revision.created_at) desc limit 1) imported on true`+visibleSectionDefinitionJoin+`
-	order by subtree.id,placement.ordinal,placement.resource_id`, rootSectionID, modID, versionID)
+	order by subtree.id,placement.ordinal,placement.resource_id limit $4`, rootSectionID, modID, versionID, maxModContentResources+1)
 	if err != nil {
 		return result, err
 	}
@@ -232,6 +247,9 @@ func loadCurrentModContentLayout(
 		return result, err
 	}
 	resourceRows.Close()
+	if len(currentResources) > maxModContentResources {
+		return result, errLayoutResourceLimit
+	}
 
 	advancementPublicIDByCanonicalID := make(map[string]string, len(currentResources))
 	importRows := make([]catalogResourceImportRow, 0)

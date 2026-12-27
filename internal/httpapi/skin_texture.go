@@ -235,7 +235,7 @@ const textureLocationSQL = ` from skin_texture_blobs blob
  join skin_texture_locations loc on loc.blob_hash=blob.hash
  join oss_files file on file.id=loc.file_id
  where blob.hash=$1 and ` + trustedTextureSQL + `
- and file.bucket=$2 and file.api_endpoint=$3 and file.region=$4`
+ and file.bucket=$2 and coalesce(nullif(file.api_endpoint,''),file.endpoint)=$3 and file.region=$4`
 
 var textureUploads = make(chan struct{}, 4)
 

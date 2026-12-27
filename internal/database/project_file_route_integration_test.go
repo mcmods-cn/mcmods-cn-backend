@@ -83,7 +83,7 @@ func TestProjectFileIdentityStaysScopedWithoutPublicRouteIntegration(t *testing.
 	if registryRows != 1 || routeRows != 0 || scopedActiveRows != 1 {
 		t.Fatalf("active file registry=%d generic routes=%d scoped rows=%d", registryRows, routeRows, scopedActiveRows)
 	}
-	if _, err = pool.Exec(ctx, `update project_files set status='deleted',updated_at=now() where public_id=$1`, filePublicID); err != nil {
+	if _, err = pool.Exec(ctx, `update project_files set status='deleted',retain_until=now()+interval '30 days',check_after=now()+interval '30 days',updated_at=now() where public_id=$1`, filePublicID); err != nil {
 		t.Fatal(err)
 	}
 	if err = pool.QueryRow(ctx, `select

@@ -479,17 +479,21 @@ func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target co
 	}
 	var existingID int64
 	var existingPublicID, existingStatus string
-	var existingTargetMatches bool
-	if err = tx.QueryRow(r.Context(), `select coalesce(existing.id,0),coalesce(existing.public_id,''),coalesce(existing.status,''),coalesce(
+	var existingTargetMatches, legacyReceipt bool
+	if err = tx.QueryRow(r.Context(), `select coalesce(existing.id,0),coalesce(existing.public_id,''),coalesce(existing.status,''),coalesce(existing.request_digest is null and existing.target_type=$3 and existing.target_id=$4 and existing.target_version_id is not distinct from $5,false),coalesce(
 		existing.target_type=$3::text and existing.target_id=$4::bigint
 		and existing.target_version_id is not distinct from $5::bigint and existing.request_digest=$6,false)
 		from (values (1)) seed(value) left join comments existing
 		  on existing.author_id=$1 and existing.idempotency_key=$2`,
-		claims.Subject, request.IdempotencyKey, target.Type, target.InternalID, target.VersionID, request.digest()).Scan(&existingID, &existingPublicID, &existingStatus, &existingTargetMatches); err != nil {
+		claims.Subject, request.IdempotencyKey, target.Type, target.InternalID, target.VersionID, request.digest()).Scan(&existingID, &existingPublicID, &existingStatus, &legacyReceipt, &existingTargetMatches); err != nil {
 		writeError(w, http.StatusInternalServerError, "发布评论失败")
 		return
 	}
 	if existingID > 0 {
+		if legacyReceipt {
+			writeAPIError(w, 409, "COMMENT_REPLAY_UNAVAILABLE", "原评论缺少请求摘要，请查看已有评论", 0, map[string]string{"commentId": existingPublicID})
+			return
+		}
 		if !existingTargetMatches {
 			writeAPIError(w, http.StatusConflict, "COMMENT_IDEMPOTENCY_SCOPE_CONFLICT", "幂等键已用于其他目标或不同的评论内容", 0, nil)
 			return
