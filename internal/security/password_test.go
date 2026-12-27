@@ -13,11 +13,26 @@ func TestHashPasswordUsesArgon2ID(t *testing.T) {
 	if !strings.HasPrefix(hash, "argon2id$") {
 		t.Fatalf("unexpected password format: %q", hash)
 	}
+	if !UsablePasswordHash(hash) {
+		t.Fatal("generated password is not recognized as a login method")
+	}
 	if !VerifyPassword("correct horse battery staple", hash) {
 		t.Fatal("generated password hash did not verify")
 	}
 	if VerifyPassword("wrong password", hash) {
 		t.Fatal("incorrect password verified")
+	}
+}
+
+func TestUnusablePasswordHashes(t *testing.T) {
+	for _, hash := range []string{
+		"", "password-login-disabled", "oauth-login-disabled", "argon2id$invalid",
+		"argon2id$v=19$m=1048576,t=3,p=2$c2FsdHNhbHQ$MTIzNDU2Nzg5MDEyMzQ1Ng",
+		"argon2id$v=19$m=65536,t=3,p=2$c2FsdHNhbHQ$bad",
+	} {
+		if UsablePasswordHash(hash) {
+			t.Error("invalid login method accepted")
+		}
 	}
 }
 

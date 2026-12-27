@@ -156,11 +156,11 @@ func TestReviewLoginAndOAuthCollisions(t *testing.T) {
 	if _, err := f.db.Exec(f.ctx, `update users set username=$1 where id=$2`, occupied, f.userIDs[f.reviewer]); err != nil {
 		t.Fatal(err)
 	}
-	user, err := s.bindOAuth(f.ctx, profile, clientLocation{}, 0, 0, true)
+	user, err := s.bindOAuth(f.ctx, profile, clientLocation{}, nil, true)
 	if err != nil || user.ID == f.userIDs[f.reviewer] || user.Username == occupied || strings.Contains(user.Username, profile.ProviderUserID) || !strings.HasPrefix(user.Username, "player_") || validateUsername(user.Username) != nil {
 		t.Fatalf("OAuth created %+v, err=%v", user, err)
 	}
-	again, err := s.bindOAuth(f.ctx, profile, clientLocation{}, 0, 0, true)
+	again, err := s.bindOAuth(f.ctx, profile, clientLocation{}, nil, true)
 	if err != nil || again.ID != user.ID {
 		t.Fatalf("repeated OAuth account=%d err=%v", again.ID, err)
 	}

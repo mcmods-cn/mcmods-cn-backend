@@ -4,18 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"log"
 	"net/http"
 	"net/url"
-
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -46,8 +44,8 @@ type oauthProviderProfile struct {
 	loadVerifiedEmail func(context.Context) (string, error)
 }
 
-var supportedOAuthProviders = map[string]struct{}{
-	"wechat": {}, "qq": {}, "google": {}, "github": {},
+var supportedOAuthProviders = map[string]string{
+	"wechat": "WeChat", "qq": "QQ", "google": "Google", "github": "GitHub",
 }
 
 const maxOAuthResponseBytes = 1 << 20
@@ -67,28 +65,61 @@ type oauthSettingsQueryRower interface {
 }
 
 func (s *Server) oauthStart(w http.ResponseWriter, r *http.Request) {
-	provider := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
 	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Method == http.MethodHead {
 		w.Header().Set("Allow", "GET")
 		writeError(w, 405, "method not allowed")
 		return
 	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["intent"]) > 1 || len(q["next"]) > 1 {
+		writeError(w, 400, "invalid authorization parameters")
+		return
+	}
+	switch q.Get("intent") {
+	case "", "login":
+		s.startOAuthFlow(w, r, nil)
+	case "bind":
+		s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			if (origin != "" && origin != s.cfg.FrontendOrigin) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+				writeError(w, 403, "request origin is not allowed")
+				return
+			}
+			claims := currentClaims(r)
+			if claimsExplicitlyAllow(claims, "account.banned") {
+				writeAPIError(w, 403, "account_banned", "account cannot link a login method", 0, nil)
+				return
+			}
+			bind := newOAuthBindState(claims)
+			s.startOAuthFlow(w, r, &bind)
+		})(w, r)
+	default:
+		writeError(w, 400, "unsupported authorization intent")
+	}
+}
+
+func (s *Server) requireOAuthProvider(w http.ResponseWriter, r *http.Request, provider string) (oauthProviderConfig, bool) {
 	cfg, ok, err := s.oauthProviderConfig(r.Context(), provider)
-	if oauthNavigation(r) && (err != nil || !ok || !cfg.loginReady()) {
+	switch {
+	case err == nil && ok && cfg.loginReady():
+		return cfg, true
+	case oauthNavigation(r):
 		oauthFailure(w, r, s.cfg.FrontendOrigin, "unavailable", "", 503)
-		return
-	}
-	if err != nil {
+	case err != nil:
 		writeAPIError(w, http.StatusServiceUnavailable, "OAUTH_SETTINGS_UNAVAILABLE", "third-party login settings are temporarily unavailable", 0, nil)
-		return
-	}
-	if !ok {
+	case !ok:
 		writeError(w, http.StatusNotFound, "不支持的第三方登录")
-		return
-	}
-	if !cfg.loginReady() {
+	default:
 		writeError(w, http.StatusServiceUnavailable, "第三方登录尚未配置")
+	}
+	return oauthProviderConfig{}, false
+}
+
+func (s *Server) startOAuthFlow(w http.ResponseWriter, r *http.Request, bind *oauthBindState) {
+	provider := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
+	cfg, ok := s.requireOAuthProvider(w, r, provider)
+	if !ok {
 		return
 	}
 	next, validNext := normalizeOAuthNext(r.URL.Query().Get("next"))
@@ -101,7 +132,7 @@ func (s *Server) oauthStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "生成登录状态失败")
 		return
 	}
-	if !s.saveOAuthFlow(w, r, provider, cfg, state, next, nil) {
+	if !s.saveOAuthFlow(w, r, provider, cfg, state, oauthFlow{next: next, bind: bind}) {
 		return
 	}
 	http.Redirect(w, r, oauthAuthorizeURL(provider, cfg, state), http.StatusFound)
@@ -115,25 +146,16 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 405, "method not allowed")
 		return
 	}
-	cfg, ok, err := s.oauthProviderConfig(r.Context(), provider)
-	if oauthNavigation(r) && (err != nil || !ok || !cfg.loginReady()) {
-		oauthFailure(w, r, s.cfg.FrontendOrigin, "unavailable", "", 503)
-		return
-	}
-	if err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "OAUTH_SETTINGS_UNAVAILABLE", "third-party login settings are temporarily unavailable", 0, nil)
-		return
-	}
+	cfg, ok := s.requireOAuthProvider(w, r, provider)
 	if !ok {
-		writeError(w, http.StatusNotFound, "不支持的第三方登录")
 		return
 	}
-	if !cfg.loginReady() {
-		writeError(w, http.StatusServiceUnavailable, "第三方登录尚未配置")
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(query["state"]) != 1 || len(query["code"]) > 1 || len(query["error"]) > 1 {
+		oauthFailure(w, r, s.cfg.FrontendOrigin, "state", "", 400)
 		return
 	}
-	state := r.URL.Query().Get("state")
-	next, _, err := s.takeOAuthFlow(w, r, provider, cfg, state, false)
+	flow, err := s.takeOAuthFlow(w, r, provider, cfg, query.Get("state"), false)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) && !errors.Is(err, http.ErrNoCookie) {
 			oauthFailure(w, r, s.cfg.FrontendOrigin, "unavailable", "", 503)
@@ -142,36 +164,75 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		oauthFailure(w, r, s.cfg.FrontendOrigin, "state", "", 400)
 		return
 	}
-	code := strings.TrimSpace(r.URL.Query().Get("code"))
-	if code == "" || r.URL.Query().Get("error") != "" {
+	// Only the consumed database record selects the callback operation. A
+	// bind must never fall through to account creation or session issuance.
+	if flow.bind != nil {
+		s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+			claims := currentClaims(r)
+			if *flow.bind != newOAuthBindState(claims) || claimsExplicitlyAllow(claims, "account.banned") {
+				s.oauthBindRedirect(w, r, flow.next, provider, "session")
+				return
+			}
+			s.completeOAuthCallback(w, r, provider, cfg, flow.next, query, &oauthLink{claims: claims, config: cfg})
+		})(w, r)
+		return
+	}
+	s.completeOAuthCallback(w, r, provider, cfg, flow.next, query, nil)
+}
+
+func (s *Server) completeOAuthCallback(w http.ResponseWriter, r *http.Request, provider string, cfg oauthProviderConfig, next string, query url.Values, link *oauthLink) {
+	fail := func(reason string, status int) {
+		if link != nil {
+			s.oauthBindRedirect(w, r, next, provider, reason)
+			return
+		}
+		oauthFailure(w, r, s.cfg.FrontendOrigin, reason, next, status)
+	}
+	code := strings.TrimSpace(query.Get("code"))
+	if code == "" || query.Get("error") != "" {
 		reason := "provider"
-		if r.URL.Query().Get("error") == "access_denied" || code == "" && r.URL.Query().Get("error") == "" {
+		if query.Get("error") == "access_denied" || code == "" && query.Get("error") == "" {
 			reason = "cancelled"
 		}
-		oauthFailure(w, r, s.cfg.FrontendOrigin, reason, next, 400)
+		fail(reason, 400)
 		return
 	}
 	profile, err := s.fetchOAuthProfile(r.Context(), provider, cfg, code)
-	if err != nil {
+	if err != nil || profile.Provider != provider {
 		log.Printf("oauth callback failed provider=%s error_type=%T", provider, err)
-		oauthFailure(w, r, s.cfg.FrontendOrigin, "provider", next, 502)
+		fail("provider", 502)
 		return
 	}
 	location := s.requestClientLocation(r)
-	user, err := s.bindOAuth(r.Context(), profile, location, 0, 0, false)
+	user, err := s.bindOAuth(r.Context(), profile, location, link, false)
+	if link != nil {
+		reason := ""
+		switch {
+		case errors.Is(err, errOAuthProviderBound):
+			reason = "provider_already_bound"
+		case errors.Is(err, errOAuthConflict):
+			reason = "already_bound_other"
+		case errors.Is(err, errOAuthSession):
+			reason = "session"
+		case err != nil:
+			reason = "unavailable"
+		}
+		s.oauthBindRedirect(w, r, next, provider, reason)
+		return
+	}
 	if errors.Is(err, errOAuthChoice) {
 		choice, e := randomState()
 		if e != nil {
 			oauthFailure(w, r, s.cfg.FrontendOrigin, "unavailable", next, 503)
 			return
 		}
-		if !s.saveOAuthFlow(w, r, provider, cfg, choice, next, &profile) {
+		if !s.saveOAuthFlow(w, r, provider, cfg, choice, oauthFlow{next: next, choice: &profile}) {
 			return
 		}
 		http.Redirect(w, r, s.cfg.FrontendOrigin+"/login?oauth=choose&provider="+provider+"&flow="+choice, 302)
 		return
 	}
-	if errors.Is(err, errOAuthConflict) {
+	if errors.Is(err, errOAuthConflict) || errors.Is(err, errOAuthProviderBound) {
 		oauthFailure(w, r, s.cfg.FrontendOrigin, "conflict", next, 409)
 		return
 	}
@@ -194,6 +255,24 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		redirectURL += "&next=" + url.QueryEscape(next)
 	}
 	http.Redirect(w, r, redirectURL, http.StatusFound)
+}
+
+func (s *Server) oauthBindRedirect(w http.ResponseWriter, r *http.Request, next, provider, reason string) {
+	next, ok := normalizeOAuthNext(next)
+	if !ok || next == "" {
+		next = "/user?section=settings"
+	}
+	target, _ := url.Parse(next)
+	q := target.Query()
+	q.Del("oauth_bound")
+	q.Del("oauth_bind_error")
+	if reason != "" {
+		q.Set("oauth_bind_error", reason)
+	} else {
+		q.Set("oauth_bound", provider)
+	}
+	target.RawQuery = q.Encode()
+	http.Redirect(w, r, s.cfg.FrontendOrigin+target.String(), http.StatusFound)
 }
 
 func (s *Server) updateOAuthConfig(w http.ResponseWriter, r *http.Request) {
@@ -392,7 +471,7 @@ func normalizeOAuthNext(raw string) (string, bool) {
 	if value == "" {
 		return "", true
 	}
-	if len(value) > 2048 || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.Contains(value, `\`) {
+	if len(value) > 2048 || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.Contains(value, `\`) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
 		return "", false
 	}
 	parsed, err := url.Parse(value)
@@ -400,7 +479,7 @@ func normalizeOAuthNext(raw string) (string, bool) {
 		return "", false
 	}
 	decodedPath, err := url.PathUnescape(parsed.EscapedPath())
-	if err != nil || strings.HasPrefix(decodedPath, "//") || strings.Contains(decodedPath, `\`) {
+	if err != nil || strings.HasPrefix(decodedPath, "//") || strings.Contains(decodedPath, `\`) || strings.IndexFunc(decodedPath, unicode.IsControl) >= 0 {
 		return "", false
 	}
 	return value, true

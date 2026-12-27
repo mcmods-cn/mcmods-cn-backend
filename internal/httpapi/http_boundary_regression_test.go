@@ -179,12 +179,12 @@ func TestBoundaryOAuthStateChoiceAndErrors(t *testing.T) {
 	state, _ := randomState()
 	p := oauthProviderProfile{Provider: "wechat", ProviderUserID: "app:open", UnionID: "union"}
 	w := httptest.NewRecorder()
-	if !s.saveOAuthFlow(w, req, "wechat", cfg, state, "/safe", &p) {
+	if !s.saveOAuthFlow(w, req, "wechat", cfg, state, oauthFlow{next: "/safe", choice: &p}) {
 		t.Fatal(w.Code, w.Body)
 	}
 	req.AddCookie(w.Result().Cookies()[0])
-	next, decoded, e := s.takeOAuthFlow(httptest.NewRecorder(), req, "wechat", cfg, state, true)
-	if e != nil || next != "/safe" || decoded.ProviderUserID != p.ProviderUserID || decoded.UnionID != p.UnionID {
+	flow, e := s.takeOAuthFlow(httptest.NewRecorder(), req, "wechat", cfg, state, true)
+	if e != nil || flow.next != "/safe" || flow.bind != nil || flow.choice == nil || flow.choice.ProviderUserID != p.ProviderUserID || flow.choice.UnionID != p.UnionID {
 		t.Fatal("choice lost identity", e)
 	}
 }

@@ -3,19 +3,41 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"github.com/jackc/pgx/v5"
 	"sort"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"mcmods-cn-backend/internal/security"
 )
 
 var errOAuthChoice = errors.New("OAuth identity needs confirmation")
 var errOAuthConflict = errors.New("OAuth identity conflict")
+var errOAuthProviderBound = errors.New("another account is bound for the provider")
 
-func (s *Server) bindOAuth(ctx context.Context, profile oauthProviderProfile, location clientLocation, linkID, authVersion int64, create bool) (loginAccount, error) {
+type oauthLink struct {
+	claims security.Claims
+	config oauthProviderConfig
+}
+
+const oauthOwnersSQL = `select array(
+	select user_id from oauth_accounts where provider=$1 and provider_user_id=$2
+	union select user_id from wechat_identities where alias=any($3)
+)`
+
+func (s *Server) bindOAuth(ctx context.Context, profile oauthProviderProfile, location clientLocation, link *oauthLink, create bool) (loginAccount, error) {
 	var user loginAccount
 	created := false
-	if profile.ProviderUserID == "" || len(profile.ProviderUserID) > 1024 || len(profile.UnionID) > 512 {
+	if _, supported := supportedOAuthProviders[profile.Provider]; !supported || strings.TrimSpace(profile.ProviderUserID) == "" || len(profile.ProviderUserID) > 1024 || len(profile.UnionID) > 512 {
 		return user, errOAuthIdentityUnavailable
+	}
+	if link != nil {
+		if link.claims.Subject <= 0 || link.claims.SessionID == "" {
+			return user, errOAuthSession
+		}
+		// An explicit link always targets the authenticated account. It never
+		// needs an extra email scope, email matching or account creation.
+		profile.loadVerifiedEmail = nil
 	}
 	if profile.loadVerifiedEmail != nil {
 		var known bool
@@ -50,15 +72,17 @@ func (s *Server) bindOAuth(ctx context.Context, profile oauthProviderProfile, lo
 		}
 	}
 	var owners []int64
-	err = tx.QueryRow(ctx, `select array(select user_id from oauth_accounts where provider=$1 and provider_user_id=$2 union select user_id from wechat_identities where alias=any($3))`, profile.Provider, profile.ProviderUserID, keys).Scan(&owners)
+	err = tx.QueryRow(ctx, oauthOwnersSQL, profile.Provider, profile.ProviderUserID, keys).Scan(&owners)
 	if err != nil {
 		return user, err
 	}
-	if len(owners) > 1 || len(owners) == 1 && linkID != 0 && owners[0] != linkID {
+	if len(owners) > 1 || len(owners) == 1 && link != nil && owners[0] != link.claims.Subject {
 		return user, errOAuthConflict
 	}
-	id := linkID
-	if len(owners) == 1 {
+	var id int64
+	if link != nil {
+		id = link.claims.Subject
+	} else if len(owners) == 1 {
 		id = owners[0]
 	}
 	if id > 0 {
@@ -66,8 +90,23 @@ func (s *Server) bindOAuth(ctx context.Context, profile oauthProviderProfile, lo
 		if err != nil {
 			return user, err
 		}
-		if linkID != 0 && (user.Status != "active" || user.authVersion != authVersion) {
-			return user, errOAuthConflict
+		if link != nil {
+			cfg, err := s.checkOAuthMutationTx(ctx, tx, link.claims)
+			if err != nil {
+				return user, err
+			}
+			if !link.config.loginReady() || cfg.Providers[profile.Provider] != link.config {
+				return user, errOAuthSettingsUnavailable
+			}
+		} else {
+			// An unbind may have committed while this login waited for the
+			// user row. Never restore a removed login from an earlier snapshot.
+			if err = tx.QueryRow(ctx, oauthOwnersSQL, profile.Provider, profile.ProviderUserID, keys).Scan(&owners); err != nil {
+				return user, err
+			}
+			if len(owners) != 1 || owners[0] != user.ID {
+				return user, errOAuthConflict
+			}
 		}
 	} else {
 		if !create && (!profile.EmailVerified || profile.Email == "") {
@@ -80,7 +119,7 @@ func (s *Server) bindOAuth(ctx context.Context, profile oauthProviderProfile, lo
 			return tx.QueryRow(
 				ctx,
 				`select id,public_id,username,email,email_verified,status,created_at,last_login_at,avatar_url,signature,auth_version
-			 from users where lower(email)=lower($1) for share`,
+			 from users where lower(email)=lower($1) for update`,
 				profile.Email,
 			).Scan(&user.ID, &user.PublicID, &user.Username, &user.Email, &user.EmailVerified, &user.Status, &user.CreatedAt, &user.LastLoginAt, &user.AvatarURL, &user.Signature, &user.authVersion)
 		}
@@ -141,6 +180,21 @@ func (s *Server) bindOAuth(ctx context.Context, profile oauthProviderProfile, lo
 		if err := s.assignConfiguredRoleTx(ctx, tx, user.ID, "registered"); err != nil {
 			return user, err
 		}
+	} else if link != nil || len(owners) == 0 {
+		// The schema uniquely owns a subject. The user lock also serializes
+		// distinct subjects racing to occupy the same provider slot.
+		var bound, same bool
+		err = tx.QueryRow(ctx, `select count(*)>0, count(*) filter(where provider_user_id=$3)>0
+			from oauth_accounts where user_id=$1 and provider=$2`, user.ID, profile.Provider, profile.ProviderUserID).Scan(&bound, &same)
+		if err != nil {
+			return user, err
+		}
+		if same {
+			return user, tx.Commit(ctx)
+		}
+		if bound {
+			return user, errOAuthProviderBound
+		}
 	}
 	if profile.Provider == "wechat" {
 		for _, key := range keys {
@@ -170,6 +224,11 @@ func (s *Server) bindOAuth(ctx context.Context, profile oauthProviderProfile, lo
 	}
 	if tag.RowsAffected() != 1 {
 		return user, errOAuthConflict
+	}
+	if link != nil {
+		if err = auditOAuthAccountTx(ctx, tx, link.claims, profile.Provider, "oauth.bind"); err != nil {
+			return user, err
+		}
 	}
 	return user, tx.Commit(ctx)
 }

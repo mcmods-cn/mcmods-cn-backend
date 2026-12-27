@@ -149,7 +149,7 @@ func (*siteGeneralConflict) Error() string { return "site settings changed" }
 
 var errSiteRevisionRequired = errors.New("missing site revision")
 
-func (s *Server) saveSiteGeneralConfig(ctx context.Context, payload *siteGeneralConfig, actorID int64) error {
+func (s *Server) saveSiteGeneralConfig(ctx context.Context, payload *siteGeneralConfig, filing siteFilingUpdate, actorID int64) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -174,6 +174,7 @@ func (s *Server) saveSiteGeneralConfig(ctx context.Context, payload *siteGeneral
 	if payload.Revision != previous.Revision {
 		return &siteGeneralConflict{Current: previous}
 	}
+	filing.preserveOmitted(payload, previous)
 	newID, oldID := siteLogoPublicID(payload.LogoURL), siteLogoPublicID(previous.LogoURL)
 	if newID != "" && newID != oldID {
 		var fileID int64

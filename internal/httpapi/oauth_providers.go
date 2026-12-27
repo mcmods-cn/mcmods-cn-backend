@@ -233,7 +233,7 @@ func fetchGoogleProfile(ctx context.Context, cfg oauthProviderConfig, code strin
 	return oauthProviderProfile{
 		Provider:       "google",
 		ProviderUserID: user.Sub,
-		Username:       strings.Split(defaultString(user.Email, user.Sub), "@")[0],
+		Username:       defaultString(user.Name, strings.Split(defaultString(user.Email, user.Sub), "@")[0]),
 		Email:          verifiedEmail,
 		EmailVerified:  user.EmailVerified && verifiedEmail != "",
 		AvatarURL:      user.Picture,
@@ -274,7 +274,7 @@ func fetchQQProfile(ctx context.Context, cfg oauthProviderConfig, code string) (
 	if err := json.Unmarshal([]byte(openIDRaw), &openIDResp); err != nil {
 		return oauthProviderProfile{}, err
 	}
-	if openIDResp.OpenID == "" {
+	if openIDResp.Error != 0 || openIDResp.OpenID == "" || openIDResp.ClientID != cfg.ClientID {
 		return oauthProviderProfile{}, oauthProviderError("QQ", strconv.Itoa(openIDResp.Error), openIDResp.Msg)
 	}
 	userURL := "https://graph.qq.com/user/get_user_info?access_token=" + url.QueryEscape(accessToken) + "&oauth_consumer_key=" + url.QueryEscape(cfg.ClientID) + "&openid=" + url.QueryEscape(openIDResp.OpenID)
@@ -293,8 +293,8 @@ func fetchQQProfile(ctx context.Context, cfg oauthProviderConfig, code string) (
 	return oauthProviderProfile{
 		Provider:       "qq",
 		ProviderUserID: openIDResp.OpenID,
-
-		AvatarURL: user.Figure,
+		Username:       user.Nickname,
+		AvatarURL:      user.Figure,
 	}, nil
 }
 
@@ -314,7 +314,7 @@ func fetchWeChatProfile(ctx context.Context, cfg oauthProviderConfig, code strin
 	if err := httpGetJSON(ctx, "https://api.weixin.qq.com/sns/oauth2/access_token?"+values.Encode(), &tokenResp); err != nil {
 		return oauthProviderProfile{}, err
 	}
-	if tokenResp.AccessToken == "" || tokenResp.OpenID == "" {
+	if tokenResp.ErrCode != 0 || tokenResp.AccessToken == "" || tokenResp.OpenID == "" {
 		return oauthProviderProfile{}, oauthProviderError("微信", strconv.Itoa(tokenResp.ErrCode), tokenResp.ErrMsg)
 	}
 	userURL := "https://api.weixin.qq.com/sns/userinfo?access_token=" + url.QueryEscape(tokenResp.AccessToken) + "&openid=" + url.QueryEscape(tokenResp.OpenID)
@@ -343,6 +343,7 @@ func fetchWeChatProfile(ctx context.Context, cfg oauthProviderConfig, code strin
 		Provider:       "wechat",
 		ProviderUserID: providerID,
 		UnionID:        defaultString(user.UnionID, tokenResp.UnionID),
+		Username:       user.Nickname,
 		AvatarURL:      user.HeadImg,
 	}, nil
 }
