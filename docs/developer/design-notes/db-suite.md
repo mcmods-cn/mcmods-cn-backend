@@ -13,7 +13,7 @@ remain visible on stderr and cannot become test package names; a failed
 
 Use an owned loopback test database. Initialize a new empty PostgreSQL 18.6
 database with `go run ./cmd/db-initialize` using the same configuration as the
-API. This installs generation 180 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179). The CI profile uses the installed schema
+API. This installs generation 183 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182). The CI profile uses the installed schema
 and fixtures create the accounts they need. Set the following variables for
 the owned database.
 

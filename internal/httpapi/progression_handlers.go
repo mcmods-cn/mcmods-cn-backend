@@ -673,7 +673,7 @@ func validateTaskCondition(condition map[string]any) error {
 	if action == "" || objectType == "" || !stringIn(metric, "count", "markdown_bytes") || !integer || target <= 0 {
 		return errors.New("task condition requires action, objectType, metric and a positive target")
 	}
-	if activitycatalog.ActionID(action) == 0 {
+	if action == "view" || activitycatalog.ActionID(action) == 0 {
 		return errors.New("task condition action is unsupported")
 	}
 	if activitycatalog.ObjectTypeID(objectType) == 0 {

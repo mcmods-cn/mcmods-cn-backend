@@ -45,7 +45,7 @@ DB_PEAK_INSTANCES × (DB_MAX_CONNS + ACTIVITY_DB_MAX_CONNS)
 
 ## 数据库安装、发布和恢复
 
-当前基线为 PostgreSQL 18.6，generation 180 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179)。[安装定义](../../internal/database/initialize.go)与[升级分支](../../internal/database/p1_upgrade.go)决定兼容范围。结构变更后用 `python3 -B deploy/release/baseline.py --write` 更新文档，再不带参数复查。
+当前基线为 PostgreSQL 18.6，generation 183 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182)。[安装定义](../../internal/database/initialize.go)与[升级分支](../../internal/database/p1_upgrade.go)决定兼容范围。结构变更后用 `python3 -B deploy/release/baseline.py --write` 更新文档，再不带参数复查。
 
 1. **准备**。从候选提交构建 `go build -o db-initialize ./cmd/db-initialize`。空库先确认目标和权限。升级前暂停扩缩容，排空各区 API、Worker、定时任务和工具，撤销旧写入方权限，记录一致恢复点并备份。迁移锁只协调使用同一把锁的程序。
 2. **安装或升级**。由独立维护 Job 在确认的目标库执行 `./db-initialize -timeout 30m`。默认超时为两分钟。空库在事务内安装结构、必需权限和系统身份。同代库重复运行复核现有结构。首次管理员另按[本地开发中的初始化步骤](local-development.md)创建。

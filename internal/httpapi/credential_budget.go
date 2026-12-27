@@ -20,12 +20,14 @@ import (
 var (
 	credentialRejected, loginAuditFailures, loginUpdateFailures, loginAvatarFailures, deliveryFailures atomic.Uint64
 	errCredentialBusy                                                                                  = errors.New("credential budget exhausted")
-	credentialSlots                                                                                    = semaphore.NewWeighted(credentialCapacity())
+	credentialSlots                                                                                    = semaphore.NewWeighted(credentialLimit)
+	credentialLimit                                                                                    = credentialCapacity()
+	credentialImpossible                                                                               atomic.Uint64
 )
 
 // Reserve at most half the memory limit for Argon2. One normal invocation
 // uses 64 MiB and two lanes. Older, larger encodings consume multiple units.
-func credentialCapacity() int64 {
+func credentialMemoryLimit() int64 {
 	limit := debug.SetMemoryLimit(-1)
 	if runtime.GOOS == "linux" {
 		for _, file := range []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"} {
@@ -37,7 +39,10 @@ func credentialCapacity() int64 {
 			}
 		}
 	}
-	return max(1, min(8, int64((runtime.GOMAXPROCS(0)+1)/2), limit/(128<<20)))
+	return limit / (128 << 20)
+}
+func credentialCapacity() int64 {
+	return max(1, min(8, int64((runtime.GOMAXPROCS(0)+1)/2), credentialMemoryLimit()))
 }
 func reserveCredential(ctx context.Context, encoded string) (func(), bool) {
 	units := int64(1)
@@ -45,11 +50,17 @@ func reserveCredential(ctx context.Context, encoded string) (func(), bool) {
 		var mem, it uint32
 		var lanes uint8
 		if _, err := fmt.Sscanf(parts[2], "m=%d,t=%d,p=%d", &mem, &it, &lanes); err == nil {
+			if int64(mem)*1024 > credentialMemoryLimit()*(64<<20) {
+				credentialImpossible.Add(1)
+				return nil, false
+			}
 			units = max(units, (int64(mem)+65535)/65536, (int64(lanes)+1)/2)
 		}
 	}
 	wait, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancel()
+	// Legacy records can take exclusive ownership of a small CPU pool.
+	units = min(units, credentialLimit)
 	if credentialSlots.Acquire(wait, units) != nil {
 		credentialRejected.Add(1)
 		return nil, false

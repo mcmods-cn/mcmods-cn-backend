@@ -186,22 +186,23 @@ type RedisConfig struct {
 }
 
 type AntiAbuseConfig struct {
-	Enabled                  bool
-	HMACSecret               string `json:"-"`
-	IPHashSecret             string `json:"-"`
-	HMACSecretPrevious       string `json:"-"`
-	IPHashSecretPrevious     string `json:"-"`
-	ChallengeProvider        string
-	TurnstileSiteKey         string
-	TurnstileSecretKey       string
-	TurnstileVerifyURL       string
-	FormTokenTTL             time.Duration
-	FormMinimumAge           time.Duration
-	ChallengeTTL             time.Duration
-	EventRetentionDays       int
-	FingerprintRetentionDays int
-	DNSLookupTimeout         time.Duration
-	DNSCacheTTL              time.Duration
+	Enabled                            bool
+	HMACSecret                         string `json:"-"`
+	IPHashSecret                       string `json:"-"`
+	HMACSecretPrevious                 string `json:"-"`
+	IPHashSecretPrevious               string `json:"-"`
+	ChallengeProvider                  string
+	TurnstileSiteKey                   string
+	TurnstileSecretKey                 string
+	TurnstileVerifyURL                 string
+	TurnstileHostname, TurnstileAction string
+	FormTokenTTL                       time.Duration
+	FormMinimumAge                     time.Duration
+	ChallengeTTL                       time.Duration
+	EventRetentionDays                 int
+	FingerprintRetentionDays           int
+	DNSLookupTimeout                   time.Duration
+	DNSCacheTTL                        time.Duration
 }
 
 type TypesenseConfig struct {
@@ -339,7 +340,18 @@ func (cfg Config) Validate() error {
 		problems = append(problems, errors.New("REDIS_AUTH_RATE_LIMIT_ENABLED must be true in shared mode (APP_REPLICA_COUNT > 1, APP_SHARED_MODE or split roles)"))
 	}
 	problems = append(problems, cfg.validateRedis())
-	problems = append(problems, cfg.validateNATS())
+	problems = append(problems, cfg.validateNATS(), cfg.ValidateNATSTransport(cfg.NATS), cfg.ValidateDatabaseTransport())
+	if cfg.Production() {
+		if cfg.Typesense.Enabled && !strings.HasPrefix(cfg.Typesense.URL, "https://") {
+			problems = append(problems, errors.New("production Typesense requires HTTPS"))
+		}
+		if cfg.Redis.Enabled && (!cfg.Redis.TLS || cfg.Redis.InsecureSkipVerify) {
+			problems = append(problems, errors.New("production Redis requires verified TLS"))
+		}
+		if !cfg.SMTP.SecureTransport() {
+			problems = append(problems, errors.New("production SMTP requires verified TLS on port 465 or 587"))
+		}
+	}
 	problems = append(problems, cfg.validateSMTP())
 	problems = append(problems, cfg.validateDB())
 	problems = append(problems, cfg.validateActivity())
@@ -621,10 +633,11 @@ func loadRedis() RedisConfig {
 }
 func loadAntiAbuse() AntiAbuseConfig {
 	return AntiAbuseConfig{
-		Enabled:                  getenvBool("ANTI_ABUSE_ENABLED", true),
-		ChallengeProvider:        strings.ToLower(getenv("ANTI_ABUSE_CHALLENGE_PROVIDER", "proof")),
-		TurnstileSiteKey:         strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY")),
-		TurnstileSecretKey:       strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")),
+		Enabled:            getenvBool("ANTI_ABUSE_ENABLED", true),
+		ChallengeProvider:  strings.ToLower(getenv("ANTI_ABUSE_CHALLENGE_PROVIDER", "proof")),
+		TurnstileSiteKey:   strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY")),
+		TurnstileSecretKey: strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")),
+		TurnstileHostname:  getenv("TURNSTILE_HOSTNAME", "mcmods.cn"), TurnstileAction: getenv("TURNSTILE_ACTION", "write"),
 		TurnstileVerifyURL:       getenv("TURNSTILE_VERIFY_URL", "https://challenges.cloudflare.com/turnstile/v0/siteverify"),
 		FormTokenTTL:             time.Duration(getenvInt("ANTI_ABUSE_FORM_TOKEN_TTL_MINUTES", 30)) * time.Minute,
 		FormMinimumAge:           time.Duration(getenvInt("ANTI_ABUSE_FORM_MINIMUM_AGE_MS", 800)) * time.Millisecond,
@@ -676,6 +689,9 @@ func (cfg Config) validateRedis() error {
 		}
 		if cfg.Redis.DialTimeout < 50*time.Millisecond || cfg.Redis.ReadTimeout < 50*time.Millisecond || cfg.Redis.WriteTimeout < 50*time.Millisecond {
 			problems = append(problems, errors.New("Redis timeouts must be at least 50 milliseconds"))
+		}
+		if cfg.Redis.PresenceTTL > 15*time.Minute {
+			problems = append(problems, errors.New("presence TTL exceeds 15 minutes"))
 		}
 		if cfg.Redis.UnreadCounterEnabled && (cfg.Redis.UnreadReconcileInterval < time.Minute || cfg.Redis.UnreadReconcileBatchSize < 1 || cfg.Redis.UnreadReconcileBatchSize > 1000) {
 			problems = append(problems, errors.New("Redis unread reconciliation interval and batch size are invalid"))
@@ -785,6 +801,9 @@ func (cfg Config) validateAntiAbuse() error {
 		switch cfg.AntiAbuse.ChallengeProvider {
 		case "proof", "disabled":
 		case "turnstile":
+			if cfg.AntiAbuse.TurnstileVerifyURL != "https://challenges.cloudflare.com/turnstile/v0/siteverify" || cfg.AntiAbuse.TurnstileHostname == "" || cfg.AntiAbuse.TurnstileAction == "" {
+				problems = append(problems, errors.New("invalid Turnstile endpoint or scope"))
+			}
 			if cfg.AntiAbuse.TurnstileSiteKey == "" || cfg.AntiAbuse.TurnstileSecretKey == "" {
 				problems = append(problems, errors.New("TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY are required for the Turnstile challenge provider"))
 			}

@@ -219,8 +219,13 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	exactMatch := false
 	filtered := len(categories)+len(versions)+len(loaders)+len(features)+len(resolutions)+len(performances)+
 		len(mapSizes)+len(parents)+len(statuses)+len(sources)+len(licenses) > 0 || updatedDays != 0
+	if query != "" {
+		budget, cancel := context.WithTimeout(r.Context(), 3500*time.Millisecond)
+		defer cancel()
+		r = r.WithContext(budget)
+	}
 	if catalogSortUsesSearchIndex(sort) && !filtered && excludeSiteID == "" {
-		indexed = s.searchProjectPage(r.Context(), query, projectType, firstCatalogValue(categories), firstCatalogValue(versions), firstCatalogValue(loaders), claims, limit, offset)
+		indexed = s.searchProjectPage(r.Context(), query, projectType, firstCatalogValue(categories), firstCatalogValue(versions), firstCatalogValue(loaders), claims, limit, offset, r.URL.Query().Get("includeTotal") != "false")
 	}
 	if !indexed.Used && query != "" {
 		bounded, release := searchSQLBudget(w, r)

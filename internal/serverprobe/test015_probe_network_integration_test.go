@@ -151,10 +151,7 @@ func TestTEST015StatusAndConfigurationTCPShareOnePinnedDNSResolution(t *testing.
 		}
 		return packet.writePacket(3, nil)
 	})
-	_, port, err := net.SplitHostPort(local)
-	if err != nil {
-		t.Fatal(err)
-	}
+	port := "25565"
 	resolver := &test015ChangingResolver{ips: []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}}
 	dials := []string{}
 	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -190,7 +187,7 @@ func TestTEST015StatusProbeCancellationInterruptsConnectedRead(t *testing.T) {
 		<-release
 		return nil
 	})
-	_, port, _ := net.SplitHostPort(local)
+	port := "25565"
 	resolver := &test015ChangingResolver{ips: []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -236,7 +233,7 @@ func TestTEST015OversizedStatusFrameFailsBeforePayloadRead(t *testing.T) {
 		_, err := connection.Write(header.Bytes())
 		return err
 	})
-	_, port, _ := net.SplitHostPort(local)
+	port := "25565"
 	resolver := &test015ChangingResolver{ips: []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}}
 	_, err := probeWithTransport(context.Background(), "oversize.invalid:"+port, false, resolver, func(ctx context.Context, network, address string) (net.Conn, error) {
 		if address != net.JoinHostPort("1.1.1.1", port) {
@@ -278,7 +275,7 @@ func TestTEST015ConfigurationCancellationReleasesProcessSlot(t *testing.T) {
 		<-release
 		return nil
 	})
-	_, port, _ := net.SplitHostPort(local)
+	port := "25565"
 	resolver := &test015ChangingResolver{ips: []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -446,7 +443,7 @@ func test015ConfigurationTCP(t *testing.T, serve func(*configurationPacketConn) 
 		}
 		return serve(packet)
 	})
-	_, port, _ := net.SplitHostPort(local)
+	port := "25565"
 	resolver := &test015ChangingResolver{ips: []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -24,10 +24,11 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 FROM postgres@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722 AS maintenance
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3-boto3 ca-certificates && \
+RUN apt-get update && apt-get install -y --no-install-recommends python3-boto3 python3 ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=archive-build /out/db-initialize /out/stream-archive /app/
 COPY deploy/backup/objects.py deploy/backup/archive.py /app/
+ENV APP_ENV=production MCMODS_SKIP_DOTENV=true PGSSLMODE=verify-full HOME=/tmp
 USER 65532:65532
 ENTRYPOINT ["/usr/bin/python3", "-B", "/app/archive.py"]
 
@@ -38,6 +39,6 @@ COPY --from=build --chown=65532:65532 /out/tmp /tmp
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /usr/share/zoneinfo/Asia/Shanghai /usr/share/zoneinfo/Asia/Shanghai
 ENV TMPDIR=/tmp TZ=Asia/Shanghai MCMODS_SKIP_DOTENV=true
-EXPOSE 8080
+EXPOSE 8080 9090
 USER 65532:65532
 ENTRYPOINT ["/app/mcmods-cn-backend"]

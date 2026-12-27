@@ -20,7 +20,7 @@ func upgradeStorage182(ctx context.Context, tx pgx.Tx, definition, recorded stri
 	if definition != generation181Definition || current != recorded {
 		return errors.New("storage migration requires the verified generation 181 baseline")
 	}
-	if _, err = tx.Exec(ctx, storage182); err != nil {
+	if _, err = tx.Exec(ctx, storage182+"\n"+runtime183); err != nil {
 		return err
 	}
 	current, err = catalogFingerprint(ctx, tx, "public")

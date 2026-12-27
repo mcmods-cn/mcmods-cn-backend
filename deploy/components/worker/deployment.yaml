@@ -37,7 +37,7 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
-      terminationGracePeriodSeconds: 75
+      terminationGracePeriodSeconds: 95
       volumes:
       - name: tmp
         emptyDir:
@@ -69,6 +69,8 @@ spec:
         - secretRef:
             name: backend-search-worker
         env:
+        - name: APP_ENV
+          value: production
         - name: APP_ROLE
           value: worker
         - name: POD_NAME

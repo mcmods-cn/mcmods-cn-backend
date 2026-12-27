@@ -18,7 +18,9 @@ func WriteExclusiveJSON(path string, value any) (err error) {
 	if file.Name() != path {
 		defer func() {
 			if err != nil {
-				err = errors.Join(err, os.Remove(file.Name()))
+				if remove := os.Remove(file.Name()); remove != nil && !os.IsNotExist(remove) {
+					err = errors.Join(err, remove)
+				}
 			}
 		}()
 	}

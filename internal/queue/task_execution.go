@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"mcmods-cn-backend/internal/diagnostic"
+	"mcmods-cn-backend/internal/lifecycle"
 	"sync/atomic"
 	"time"
 )
@@ -42,7 +43,7 @@ func (c *Client) RunTask(ctx context.Context, code string, operation func(contex
 		return err
 	}
 	start := time.Now()
-	err = operation(work)
+	err = lifecycle.Protect(func() error { return operation(work) })
 	if err != nil {
 		runs.failed.Add(1)
 		if tr := diagnostic.From(ctx); tr.ID != "" {

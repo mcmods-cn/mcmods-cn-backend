@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sync/semaphore"
 	"io"
+	"mcmods-cn-backend/internal/lifecycle"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,18 +31,25 @@ var (
 const subscriptionFlushTimeout = 3 * time.Second
 
 type Status struct {
-	Generation     uint64                  `json:"generation"`
-	DispatchPaused bool                    `json:"dispatchPaused"`
-	Enabled        bool                    `json:"enabled"`
-	Connected      bool                    `json:"connected"`
-	Realtime       bool                    `json:"realtime"`
-	RealtimeReady  bool                    `json:"realtimeReady"`
-	Recovering     bool                    `json:"recovering"`
-	URL            string                  `json:"url"`
-	SubjectPrefix  string                  `json:"subjectPrefix"`
-	Tasks          []config.NATSTaskConfig `json:"tasks"`
-	LastError      string                  `json:"lastError,omitempty"`
-	JetStream      bool                    `json:"jetStream"`
+	ExpectedTasks     int                     `json:"expectedTasks"`
+	BoundTasks        int                     `json:"boundTasks"`
+	LocalReady        bool                    `json:"localReady"`
+	DeliveryReady     bool                    `json:"deliveryReady"`
+	PendingACKs       int                     `json:"pendingACKs"`
+	BroadcastRejected uint64                  `json:"broadcastRejected"`
+	BroadcastLate     uint64                  `json:"broadcastLate"`
+	Generation        uint64                  `json:"generation"`
+	DispatchPaused    bool                    `json:"dispatchPaused"`
+	Enabled           bool                    `json:"enabled"`
+	Connected         bool                    `json:"connected"`
+	Realtime          bool                    `json:"realtime"`
+	RealtimeReady     bool                    `json:"realtimeReady"`
+	Recovering        bool                    `json:"recovering"`
+	URL               string                  `json:"url"`
+	SubjectPrefix     string                  `json:"subjectPrefix"`
+	Tasks             []config.NATSTaskConfig `json:"tasks"`
+	LastError         string                  `json:"lastError,omitempty"`
+	JetStream         bool                    `json:"jetStream"`
 }
 
 type taskHandler func(context.Context, []byte) error
@@ -112,6 +121,12 @@ type DeadLetter struct {
 type DeadLetterSink func(context.Context, DeadLetter) error
 
 type Client struct {
+	admission                        *semaphore.Weighted
+	held                             chan struct{}
+	broadcasts                       chan struct{}
+	rejected, late                   atomic.Uint64
+	pendingACKs                      int
+	lastConsumerCheck                time.Time
 	receipts                         *pgxpool.Pool
 	filesBlocked                     bool
 	frozen                           bool
@@ -155,7 +170,11 @@ func New(ctx context.Context, cfg config.NATSConfig) *Client {
 func NewWithOptions(ctx context.Context, cfg config.NATSConfig, options Options) *Client {
 	clientCtx, cancel := context.WithCancel(ctx)
 	workCtx, cancelWork := context.WithCancel(clientCtx)
+	if options.pendingBytes <= 0 {
+		options.pendingBytes = 64 << 20
+	}
 	client := &Client{
+		admission: semaphore.NewWeighted(options.pendingBytes), held: make(chan struct{}, 64), broadcasts: make(chan struct{}, 16),
 		options:      options,
 		workCtx:      workCtx,
 		cancelWork:   cancelWork,
@@ -254,6 +273,15 @@ func (c *Client) recoverRuntime() error {
 	}
 	if c.taskBlocked("mod_export_import") != c.filesBlocked {
 		pending = true
+	}
+	if conn != nil && conn.IsConnected() && !pending && c.jetStream != nil && time.Since(c.lastConsumerCheck) > 10*time.Second {
+		c.lastConsumerCheck = time.Now()
+		if err := c.auditConsumers(); err != nil {
+			c.mu.Lock()
+			c.subscriptionsPending = true
+			c.mu.Unlock()
+			pending = true
+		}
 	}
 	if conn != nil && !conn.IsClosed() && (!conn.IsConnected() || !pending && !replay.failedOn(conn)) {
 		return nil // Do not compete with the library's active reconnect loop.
@@ -432,6 +460,11 @@ func (c *Client) ReconfigureWithPersistence(cfg config.NATSConfig, persist func(
 	}
 	c.reconfigureMu.Lock()
 	defer c.reconfigureMu.Unlock()
+	if persist != nil && (c.cfg.JetStream.Enabled || cfg.JetStream.Enabled) {
+		if err := c.CheckTopology(cfg); err != nil {
+			return err
+		}
+	}
 	return c.reconfigureLocked(cfg, persist)
 }
 
@@ -600,7 +633,7 @@ func (c *Client) connect(cfg config.NATSConfig) (*nats.Conn, *broadcastReplay, e
 	replay := &broadcastReplay{}
 	options := []nats.Option{
 		nats.Name("mcmods-cn-backend"),
-		nats.Timeout(3 * time.Second),
+		nats.Timeout(3 * time.Second), nats.FlusherTimeout(2 * time.Second), nats.ReconnectBufSize(1 << 20),
 		nats.ReconnectWait(2 * time.Second),
 		nats.MaxReconnects(-1),
 		nats.ErrorHandler(func(conn *nats.Conn, _ *nats.Subscription, err error) { c.setAsyncConnectionError(conn, err) }),
@@ -694,7 +727,23 @@ func (c *Client) Status() Status {
 	connected := c.conn != nil && c.conn.IsConnected()
 	broadcastsConfigured := c.cfg.Realtime && len(c.broadcastSubscriptions) > 0
 	awaitingBroadcastReplay := connected && broadcastsConfigured && !c.replay.confirmedOn(c.conn)
-	return Status{Generation: c.generation, DispatchPaused: c.frozen || c.options.BroadcastOnly,
+	expected, bound, registered := 0, 0, 0
+	for _, t := range c.cfg.Tasks {
+		if !t.Enabled || c.taskBlocked(t.Code) {
+			continue
+		}
+		expected++
+		if _, ok := c.subscriptions[t.Code]; ok {
+			registered++
+		}
+		if _, ok := c.liveTasks[t.Code]; ok {
+			bound++
+		}
+	}
+	eligible := c.canClaimLocked() && expected > 0 && registered == expected
+	local := eligible && (!c.cfg.Enabled || !c.cfg.JetStream.Enabled)
+	delivery := local || eligible && connected && c.jetStream != nil && !c.subscriptionsPending && bound == expected
+	return Status{ExpectedTasks: expected, BoundTasks: bound, LocalReady: local, DeliveryReady: delivery, PendingACKs: c.pendingACKs, BroadcastRejected: c.rejected.Load(), BroadcastLate: c.late.Load(), Generation: c.generation, DispatchPaused: c.frozen || c.options.BroadcastOnly,
 		Enabled:       c.cfg.Enabled,
 		Connected:     connected,
 		Realtime:      c.cfg.Realtime,
@@ -739,6 +788,9 @@ func (c *Client) PublishEvent(ctx context.Context, taskCode, eventID string, raw
 		return errors.New("event ID is required")
 	}
 	message := nats.NewMsg(fullSubject(cfg.SubjectPrefix, task.Subject))
+	if len(raw) > maxEventBytes {
+		return ErrInvalidEventEnvelope
+	}
 	message.Data = raw
 	_, e, decodeErr := UnwrapEvent(raw)
 	if decodeErr != nil || e.EventID != eventID {
@@ -809,16 +861,38 @@ func (c *Client) PublishBroadcast(ctx context.Context, subject string, payload a
 	if err != nil {
 		return err
 	}
-	done := make(chan error, 1)
-	go func() {
-		done <- conn.Publish(fullSubject(cfg.SubjectPrefix, "realtime."+cleanSubjectToken(subject, "event")), raw)
-	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err = <-done:
+	if err = ctx.Err(); err != nil {
 		return err
 	}
+	if len(raw) > maxEventBytes {
+		return ErrInvalidEventEnvelope
+	}
+	c.mu.Lock()
+	if c.stopping || c.closed || c.conn != conn {
+		c.mu.Unlock()
+		return ErrUnavailable
+	}
+	select {
+	case c.broadcasts <- struct{}{}:
+	default:
+		c.mu.Unlock()
+		c.rejected.Add(1)
+		return ErrUnavailable
+	}
+	group := c.deliveries
+	group.Add(1)
+	c.mu.Unlock()
+	defer group.Done()
+	defer func() { <-c.broadcasts }()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	err = conn.Publish(fullSubject(cfg.SubjectPrefix, "realtime."+cleanSubjectToken(subject, "event")), raw)
+	if ctx.Err() != nil {
+		c.late.Add(1)
+		return ctx.Err()
+	}
+	return err
 }
 
 func (c *Client) SubscribeBroadcast(subject string, handler broadcastHandler) error {
@@ -874,7 +948,7 @@ func (c *Client) subscribeBroadcastOn(conn *nats.Conn, cfg config.NATSConfig, de
 		c.mu.RLock()
 		handler := c.broadcastSubscriptions[definition.subject].handler
 		c.mu.RUnlock()
-		handler(c.ctx, message.Subject, message.Data)
+		_ = lifecycle.Protect(func() error { handler(c.ctx, message.Subject, message.Data); return nil })
 	})
 	if err == nil {
 		err = conn.FlushTimeout(subscriptionFlushTimeout)
@@ -1012,7 +1086,7 @@ func (c *Client) setGenerationError(generation uint64, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.generation == generation {
-		c.lastError = err.Error()
+		c.lastError = deliveryFailure(err)
 	}
 }
 

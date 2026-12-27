@@ -85,34 +85,28 @@ func StartPopularityRefreshScheduler(ctx context.Context, db *pgxpool.Pool) {
 	if db == nil {
 		return
 	}
-	lifecycle.Go(ctx, func() {
-		lifecycle.Run(ctx, func() { enqueueTimeDependentStats(ctx, db) })
-		lifecycle.Run(ctx, func() { drainStatsQueues(ctx, db) })
-		lifecycle.Run(ctx, func() { refreshSiteDailyMetrics(ctx, db, true) })
-		lifecycle.Run(ctx, func() { refreshSiteCurrentCounters(ctx, db) })
-		pollTicker := time.NewTicker(contentStatsPollInterval)
-		decayTicker := time.NewTicker(popularityDecayInterval)
-		siteCounterTicker := time.NewTicker(siteCounterInterval)
-		siteMetricsTicker := time.NewTicker(siteMetricsInterval)
-		defer pollTicker.Stop()
-		defer decayTicker.Stop()
-		defer siteCounterTicker.Stop()
-		defer siteMetricsTicker.Stop()
-		for {
-			select {
-			case <-lifecycle.Stopping(ctx):
-				return
-			case <-pollTicker.C:
-				lifecycle.Run(ctx, func() { drainStatsQueues(ctx, db) })
-			case <-decayTicker.C:
-				lifecycle.Run(ctx, func() { enqueueTimeDependentStats(ctx, db) })
-			case <-siteCounterTicker.C:
-				lifecycle.Run(ctx, func() { refreshSiteCurrentCounters(ctx, db) })
-			case <-siteMetricsTicker.C:
-				lifecycle.Run(ctx, func() { refreshSiteDailyMetrics(ctx, db, false) })
+	schedule := func(interval time.Duration, pass func(bool)) {
+		lifecycle.Go(ctx, func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			first := true
+			for {
+				if !lifecycle.Run(ctx, func() { pass(first) }) {
+					return
+				}
+				first = false
+				select {
+				case <-lifecycle.Stopping(ctx):
+					return
+				case <-ticker.C:
+				}
 			}
-		}
-	})
+		})
+	}
+	schedule(popularityDecayInterval, func(bool) { enqueueTimeDependentStats(ctx, db) })
+	schedule(contentStatsPollInterval, func(bool) { drainStatsQueues(ctx, db) })
+	schedule(siteCounterInterval, func(bool) { refreshSiteCurrentCounters(ctx, db) })
+	schedule(siteMetricsInterval, func(first bool) { refreshSiteDailyMetrics(ctx, db, first) })
 }
 
 func refreshSiteCurrentCounters(ctx context.Context, db *pgxpool.Pool) {
@@ -154,8 +148,9 @@ type statsJob struct {
 
 func drainStatsQueues(ctx context.Context, db *pgxpool.Pool) {
 	// The worker executes synchronously. Never start a lease for queued work.
+	deadline := time.Now().Add(1500 * time.Millisecond)
 	content, heat := true, true
-	for i := 0; i < 8*contentStatsBatchSize && (content || heat) && lifecycle.CanClaim(ctx); i++ {
+	for i := 0; i < 8*contentStatsBatchSize && (content || heat) && time.Now().Before(deadline) && lifecycle.CanClaim(ctx); i++ {
 		if heat && i < 4*contentStatsBatchSize {
 			jobs, err := claimCommentHeatTasks(ctx, db, 1)
 			if err != nil {

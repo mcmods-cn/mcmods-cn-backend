@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"golang.org/x/sync/singleflight"
+	"mcmods-cn-backend/internal/flight"
 
 	"mcmods-cn-backend/internal/config"
 )
@@ -117,24 +117,11 @@ func (c *Cache) pauseQueries(err error) {
 	}
 }
 
-func coalesce(ctx context.Context, g *singleflight.Group, key string, load func(context.Context) (any, error)) (any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	result := g.DoChan(key, func() (any, error) {
-		work, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		return load(work)
-	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-result:
-		return r.Val, r.Err
-	}
+func coalesce(ctx context.Context, g *flight.Group, key string, load func(context.Context) (any, error)) (any, error) {
+	return g.Do(ctx, key, 10*time.Second, load)
 }
 
-var ErrLoadBusy = errors.New("cache origin concurrency exhausted")
+var ErrLoadBusy = flight.ErrBusy
 
 func (c *Cache) acquireLoad(ctx context.Context) error {
 	timer := time.NewTimer(250 * time.Millisecond)
@@ -192,8 +179,8 @@ func (c *Cache) sharedFill(ctx context.Context, key string) ([]byte, bool, *fill
 		c.pauseQueries(nil)
 		return nil, false, nil
 	}
-	const lease = 2 * time.Second
-	until := time.Now().Add(lease)
+	const lease = 12 * time.Second
+	until := time.Now().Add(8 * time.Second)
 	waiting := false
 	for {
 		start := time.Now()

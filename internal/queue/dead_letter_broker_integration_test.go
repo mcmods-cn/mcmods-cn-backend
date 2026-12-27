@@ -67,7 +67,7 @@ func TestDeadLetterIsRetainedByBrokerWhenDatabaseSinkFailsIntegration(t *testing
 				t.Fatal("broker recovery record lost its original event envelope")
 			}
 			var info deadLetterInfo
-			if err := json.Unmarshal([]byte(message.Header.Get(deadLetterInfoHeader)), &info); err != nil || info.LastError != prefix {
+			if err := json.Unmarshal([]byte(message.Header.Get(deadLetterInfoHeader)), &info); err != nil || info.LastError != "delivery_failed" {
 				t.Fatalf("broker retained an invalid diagnostic prefix: length=%d, err=%v", len(info.LastError), err)
 			}
 			if message.Header.Get("Nats-Msg-Id") == envelope.EventID {
@@ -158,7 +158,7 @@ func TestDeadLetterDatabaseRecoverySurvivesWorkerRestartIntegration(t *testing.T
 	case letter := <-recovered:
 		if letter.EventID != event.EventID || letter.EventType != event.EventType || letter.TaskCode != "ai" ||
 			letter.Attempts != 1 || letter.AggregateType != event.AggregateType || letter.AggregateID != event.AggregateID ||
-			string(letter.Payload) != string(raw) || letter.LastError != "synthetic provider rejected task" {
+			string(letter.Payload) != string(raw) || letter.LastError != "delivery_failed" {
 			t.Fatalf("recovered dead letter lost its identity, source envelope, or failure metadata: %+v", letter)
 		}
 	case <-ctx.Done():
@@ -319,8 +319,16 @@ func TestUnsupportedDeadLetterDoesNotStarveRecoveryIntegration(t *testing.T) {
 	}
 	select {
 	case actual := <-recovered:
+		if actual.FailureStage != "quarantine" || actual.TaskCode != "quarantine" {
+			t.Fatal("invalid recovery record must be preserved before settlement")
+		}
+		select {
+		case actual = <-recovered:
+		case <-ctx.Done():
+			t.Fatal("quarantine blocked the next record")
+		}
 		if actual.EventID != letter.EventID {
-			t.Fatal("unsupported legacy message reached the database sink")
+			t.Fatal("missing healthy recovery")
 		}
 	case <-ctx.Done():
 		t.Fatal("unsupported legacy message blocked the valid recovery record")

@@ -23,20 +23,13 @@ func TestCanceledCloseStillStopsActivityWorkerAfterInflightWrite(t *testing.T) {
 	if err := monitor.Close(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled close error=%v", err)
 	}
-	waiter := make(chan error, 1)
-	go func() { waiter <- monitor.Close(context.Background()) }()
-	select {
-	case err := <-waiter:
-		t.Fatalf("second Close returned before final flush: %v", err)
-	case <-time.After(20 * time.Millisecond):
+	defer close(store.releaseWrite)
+	bounded, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	if err := monitor.Close(bounded); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unfinished write returned %v", err)
 	}
-	close(store.releaseWrite)
-	select {
-	case err := <-waiter:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("canceled close left the worker running after the in-flight write completed")
+	if dropped := monitor.LocalSnapshot().DroppedBestEffort; dropped != 1 {
+		t.Fatalf("lost %d views", dropped)
 	}
 }

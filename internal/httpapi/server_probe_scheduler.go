@@ -40,13 +40,13 @@ func StartMinecraftServerProbeScheduler(ctx context.Context, db *pgxpool.Pool) {
 		case <-timer.C:
 		}
 
-		ticker := time.NewTicker(minecraftServerProbeInterval)
+		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		cycles := 0
 		for {
 			lifecycle.Run(ctx, func() { probeDueMinecraftServers(ctx, db) })
 			cycles++
-			if cycles%12 == 0 {
+			if cycles%360 == 0 {
 				lifecycle.Run(ctx, func() { cleanupMinecraftServerSamples(ctx, db) })
 			}
 			select {
@@ -65,6 +65,9 @@ func probeDueMinecraftServers(ctx context.Context, db *pgxpool.Pool) {
 // Dependency injection stays private; production and owned integration tests
 // share the same claim transaction, concurrency budget and persistence path.
 func probeDueMinecraftServersWithProbe(ctx context.Context, db *pgxpool.Pool, probe minecraftServerProbeFunc) {
+	var waitGroup sync.WaitGroup
+	defer waitGroup.Wait()
+	completed := make(chan struct{}, 1)
 	batch := func(limit int) (count int) {
 		reserved := limit
 		defer func() {
@@ -119,31 +122,37 @@ func probeDueMinecraftServersWithProbe(ctx context.Context, db *pgxpool.Pool, pr
 			<-minecraftServerProbeSlots
 			reserved--
 		}
-		var waitGroup sync.WaitGroup
 		for _, claim := range claims {
 			reserved--
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
+				defer func() {
+					select {
+					case completed <- struct{}{}:
+					default:
+					}
+				}()
 				defer func() { <-minecraftServerProbeSlots }()
 				if ctx.Err() != nil {
 					return
 				}
-				result, probeErr := probe(ctx, claim.address)
+				var result serverprobe.Result
+				probeErr := lifecycle.Protect(func() error { var err error; result, err = probe(ctx, claim.address); return err })
 				if persistErr := persistMinecraftServerProbe(ctx, db, claim, result, probeErr); persistErr != nil {
 					log.Printf("persist Minecraft server %d probe: %v", claim.id, persistErr)
 				}
 			}()
 		}
-		waitGroup.Wait()
 		return
 	}
 	// Reserve before advancing next_probe_at. A stopped or saturated scheduler
 	// leaves unclaimed rows due for another worker.
-	for remaining := 1000; remaining > 0 && lifecycle.CanClaim(ctx); {
+	end := time.Now().Add(8 * time.Second)
+	for remaining := 2000; remaining > 0 && lifecycle.CanClaim(ctx) && time.Now().Before(end); {
 		limit := 0
 	reserve:
-		for limit < min(remaining, lifecycle.ProbeBudget(ctx)) {
+		for limit < remaining && len(minecraftServerProbeSlots) < lifecycle.ProbeBudget(ctx) {
 			select {
 			case minecraftServerProbeSlots <- struct{}{}:
 				limit++
@@ -152,7 +161,14 @@ func probeDueMinecraftServersWithProbe(ctx context.Context, db *pgxpool.Pool, pr
 			}
 		}
 		if limit == 0 {
-			return
+			select {
+			case <-completed:
+				continue
+			case <-time.After(time.Until(end)):
+				return
+			case <-lifecycle.Stopping(ctx):
+				return
+			}
 		}
 		count := batch(limit)
 		remaining -= count
@@ -180,6 +196,12 @@ func persistMinecraftServerProbe(ctx context.Context, db *pgxpool.Pool, claim mi
 	}
 	if err != nil {
 		return err
+	}
+	if errors.Is(probeErr, serverprobe.ErrDestinationPolicy) {
+		if _, err = tx.Exec(ctx, `update minecraft_servers set last_error='SERVER_DESTINATION_POLICY',last_checked_at=now() where id=$1`, serverID); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 	if probeErr != nil {
 		message := diagnostic.Text(probeErr.Error(), 2000)

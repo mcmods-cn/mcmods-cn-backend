@@ -54,7 +54,7 @@ python3 -B tools/testing/isolated_environment.py run -- go run ./tools/testing/d
 和 Modrinth 元数据测试仍需要各自显式条件。它们与真实 AI 供应商测试不同，不会由本工具偷偷启用。
 每批 `DB_SUITE selection` 列出从 Go 实际发现、传给该次测试进程的顶层用例。对照该批的 PASS、FAIL、SKIP 按包和名称核对；子用例按完整名称单列，选中但没有终态的用例保留为未完成。托管 PostgreSQL 步骤在进程返回后输出 `DB_SUITE runner_exit` 并将同一退出码交给 CI。作业被外部中断时可能没有该行。
 
-复现 CI 空库门时，使用全新且已核实归属的专用 PostgreSQL 18.6 数据库，以 `go run ./cmd/db-initialize` 安装 generation 180 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179)。账号浏览联调使用单独的合成身份。记录实际源码提交、数据库代际、每批终态和仍跳过的用例，恢复与重跑范围以同一源码为准。[批次工具](db-suite.md) · [当前执行结果](governance.md#当前版本与验收)
+复现 CI 空库门时，使用全新且已核实归属的专用 PostgreSQL 18.6 数据库，以 `go run ./cmd/db-initialize` 安装 generation 183 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182)。账号浏览联调使用单独的合成身份。记录实际源码提交、数据库代际、每批终态和仍跳过的用例，恢复与重跑范围以同一源码为准。[批次工具](db-suite.md) · [当前执行结果](governance.md#当前版本与验收)
 
 默认单元/race门和真实DB门应区分环境。若运行默认门，显式取消
 `MCMODS_TEST_DATABASE_URL`并设`MCMODS_RUN_DB_INTEGRATION=0`；应用`DATABASE_URL`

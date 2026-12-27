@@ -2,9 +2,12 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgconn"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -106,12 +109,12 @@ func (c *Client) subscribeAdvisories(js nats.JetStreamContext, cfg config.NATSCo
 		var a maximumDeliveries
 		if json.Unmarshal(msg.Data, &a) != nil || a.Stream != stream || a.Sequence == 0 || a.Consumer == "" {
 			c.setGenerationError(generation, errors.New("invalid max delivery advisory"))
-			_ = msg.Term()
+			c.recoveryFailure(msg, ErrInvalidEventEnvelope)
 			return
 		}
 		if err := c.restoreExhausted(js, cfg, a); err != nil {
 			c.setGenerationError(generation, err)
-			_ = msg.NakWithDelay(10 * time.Second)
+			c.recoveryFailure(msg, err)
 			return
 		}
 		ctx, cancel := context.WithTimeout(c.workCtx, 3*time.Second)
@@ -147,10 +150,52 @@ func (c *Client) restoreExhausted(js nats.JetStreamContext, cfg config.NATSConfi
 				// so the advisory cannot race the recovery consumer with a
 				// second, less informative database write. A publish failure
 				// leaves the advisory unacknowledged for another attempt.
-				return c.publishDeadLetter(js, cfg, l)
+				if err := c.publishDeadLetter(js, cfg, l); err != nil {
+					return c.persistExhausted(l)
+				}
+				return nil
 			}
 		}
 		return c.persistExhausted(l)
 	}
 	return fmt.Errorf("%w: unknown advisory consumer", ErrStreamDrift)
+}
+
+func (c *Client) recoveryFailure(msg *nats.Msg, cause error) {
+	meta, err := msg.Metadata()
+	if err != nil {
+		return
+	}
+	var pg *pgconn.PgError
+	permanent := errors.Is(cause, ErrInvalidEventEnvelope) || errors.Is(cause, ErrStreamDrift) ||
+		errors.As(cause, &pg) && (strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "23") || strings.HasPrefix(pg.Code, "54"))
+	c.mu.RLock()
+	db := c.receipts
+	c.mu.RUnlock()
+	if permanent || meta.NumDelivered >= 6 {
+		if db == nil && permanent {
+			// Custom sinks must confirm a non-replayable capture as well.
+			letter := quarantineLetter(DeadLetter{TaskCode: "recovery", EventID: fmt.Sprintf("%s:%d", meta.Stream, meta.Sequence.Stream), Payload: msg.Data})
+			if err := c.persistExhausted(letter); err == nil {
+				_ = msg.Term()
+				return
+			}
+		}
+		if db != nil {
+			ctx, cancel := context.WithTimeout(c.workCtx, 3*time.Second)
+			defer cancel()
+			hash := sha256.Sum256(msg.Data)
+			reason := "repeated_sink_failure"
+			if permanent {
+				reason = "invalid_recovery_record"
+			}
+			_, err = db.Exec(ctx, `insert into queue_recovery_exceptions(stream,seq,reason,payload_sha256,attempts)
+ values($1,$2,$3,$4,$5) on conflict(stream,seq) do nothing`, meta.Stream, meta.Sequence.Stream, reason, hash[:], meta.NumDelivered)
+			if err == nil {
+				_ = msg.Term()
+				return
+			}
+		}
+	}
+	_ = msg.NakWithDelay(jitteredRetryDelay(time.Second << min(meta.NumDelivered-1, 5)))
 }

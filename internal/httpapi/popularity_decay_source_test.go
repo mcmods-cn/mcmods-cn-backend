@@ -23,7 +23,7 @@ func TestPopularityDecaySchedulerClaimsOnlyIndexedDueRows(t *testing.T) {
 			t.Errorf("decay scheduler is missing %q", required)
 		}
 	}
-	if strings.Count(text, "enqueueTimeDependentStats(ctx, db)") != 2 {
+	if !strings.Contains(text, "schedule(popularityDecayInterval,") || !strings.Contains(text, "pass(first)") {
 		t.Fatal("startup and ticker must both schedule decay")
 	}
 	for _, forbidden := range []string{

@@ -26,6 +26,9 @@ func decodeTaskConfiguration(conditionRaw, rewardsRaw []byte) (taskCondition, ta
 	if err := json.Unmarshal(conditionRaw, &condition); err != nil {
 		return taskCondition{}, taskRewards{}, fmt.Errorf("decode task condition: %w", err)
 	}
+	if condition.Action == "view" {
+		return taskCondition{}, taskRewards{}, errors.New("best-effort views cannot grant rewards")
+	}
 	if condition.Action != normalizedTaskCode(condition.Action) || activitycatalog.ActionID(condition.Action) == 0 {
 		return taskCondition{}, taskRewards{}, errors.New("task condition action is invalid")
 	}

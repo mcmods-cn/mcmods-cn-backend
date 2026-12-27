@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -86,14 +88,23 @@ func parseProjectCatalogPage(w http.ResponseWriter, r *http.Request, kind string
 
 func (s *Server) catalogRows(w http.ResponseWriter, r *http.Request, c *projectCatalogPage, kind, alias, projection, filter string, allowIndex bool, args []any) (pgx.Rows, int, func()) {
 	claims := currentClaims(r)
+	end := func() {}
+	if c.query != "" {
+		var ctx context.Context
+		ctx, end = context.WithTimeout(r.Context(), 3500*time.Millisecond)
+		r = r.WithContext(ctx)
+	}
 	indexed := indexedSearchPage{}
 	if c.afterProject == "" && allowIndex && catalogSortUsesSearchIndex(c.sort) && c.indexable {
-		indexed = s.searchProjectPage(r.Context(), c.query, kind, c.indexTag, "", "", claims, c.limit, c.offset)
+		indexed = s.searchProjectPage(r.Context(), c.query, kind, c.indexTag, "", "", claims, c.limit, c.offset, r.URL.Query().Get("includeTotal") != "false")
 	}
-	release := func() {}
+	release := end
 	if !indexed.Used && c.query != "" {
-		r, release = searchSQLBudget(w, r)
-		if release == nil {
+		var done func()
+		r, done = searchSQLBudget(w, r)
+		release = func() { done(); end() }
+		if done == nil {
+			end()
 			return nil, 0, nil
 		}
 	}
@@ -115,6 +126,8 @@ func (s *Server) catalogRows(w http.ResponseWriter, r *http.Request, c *projectC
 	if indexed.Used {
 		args[2], args[3] = true, indexed.IDs
 		offset = 0
+	} else if r.URL.Query().Get("includeTotal") == "false" {
+		total = -1
 	} else if err := s.db.QueryRow(r.Context(), "select count(*) from "+table+" "+filter, args...).Scan(&total); err != nil {
 		return fail()
 	}

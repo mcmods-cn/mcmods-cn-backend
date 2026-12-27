@@ -12,7 +12,7 @@ python -B local-lab/chaos.py suite
 
 静态清单由 `python -B local-lab/lab.py snapshot` 生成，需 PyYAML。部署测试逐对象比对渲染结果。站点默认请求体上限 12 MiB，Logo 路径 8 MiB，合成 S3 使用独立域名。验证时分别发送等于上限和多一个字节的请求，后者应在网关返回 413。八个任务消费者和两个死信消费者必须逐一匹配流、名称、过滤主题和显式 ACK。
 
-默认使用当前后端构建输入的 SHA-256、固定前端提交和 MinIO 源码提交。可用 `--api-sha` 或 `--web-sha` 指定固定的 40 位提交。前端已支持 `/api/live`、`/api/ready` 后，给 up 同时传 `--target --web-sha <提交>`。默认旧版 web 使用 TCP 探针。3 个 web、2 个 api、2 个 worker 使用各自角色，Worker 无业务 Service，安装和校验使用同一后端镜像。主库校验使用 generation 180 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179)。
+默认使用当前后端构建输入的 SHA-256、固定前端提交和 MinIO 源码提交。可用 `--api-sha` 或 `--web-sha` 指定固定的 40 位提交。前端已支持 `/api/live`、`/api/ready` 后，给 up 同时传 `--target --web-sha <提交>`。默认旧版 web 使用 TCP 探针。3 个 web、2 个 api、2 个 worker 使用各自角色，Worker 无业务 Service，安装和校验使用同一后端镜像。主库校验使用 generation 183 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182)。
 
 - smoke 对每个 API 校验搜索可用，检查强依赖、任务和死信流、所有后端的私有指标、单一有效快照、网关隔离、对象读回和只读 SQL 对账。outage typesense 还要求逐个 API 观察降级和独立恢复。boundaries 通过测试 sidecar 只改变 Ready，核对零端点的 503 和健康实例重启数。
 - kill 在通知事务阻塞时仅强制终止自有 Worker。duplicate 用私有端口转发发送不同流序号的同一事件。generation 将逻辑备份恢复到随机命名的新库，负向代际修改只作用于副本，保留在一次性集群内供核查。

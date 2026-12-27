@@ -63,7 +63,16 @@ func deliverReservedEmail(ctx context.Context, db *pgxpool.Pool, noticeID int64,
 		return mailer.ErrAcceptanceUnknown
 	}
 
-	sendErr := send()
+	// A panic after DATA is just as ambiguous as a lost acceptance reply.
+	// Keep the committed operation fence until explicit reconciliation.
+	sendErr := func() (outcome error) {
+		defer func() {
+			if recover() != nil {
+				outcome = mailer.ErrAcceptanceUnknown
+			}
+		}()
+		return send()
+	}()
 	if errors.Is(sendErr, mailer.ErrAcceptanceUnknown) {
 		return sendErr
 	}

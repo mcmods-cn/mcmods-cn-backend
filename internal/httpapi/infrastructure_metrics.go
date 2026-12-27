@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"mcmods-cn-backend/internal/lifecycle"
 	"mcmods-cn-backend/internal/observability"
 
 	"mcmods-cn-backend/internal/queue"
@@ -417,11 +418,42 @@ func (s *Server) CollectGlobal(ctx context.Context, conn *pgxpool.Conn) (observa
 	}
 	var activity, search int64
 	var age float64
-	err = conn.QueryRow(ctx, "select (select count(*) from activity_event_outbox),count(*),coalesce(extract(epoch from now()-min(created_at)),0) from search_index_queue").Scan(&activity, &search, &age)
+	var delayed, quarantined, exceptions, unapplied, overdue, isolated int64
+	var completionAge, probeAge, activityAge float64
+	err = conn.QueryRow(ctx, `select (select count(*) from activity_event_outbox),
+ count(*) filter(where available_at<=now()),
+ coalesce(extract(epoch from now()-min(created_at) filter(where available_at<=now())),0),
+ count(*) filter(where available_at>now() and isfinite(available_at)),
+ count(*) filter(where not isfinite(available_at)),
+ (select count(*) from queue_recovery_exceptions where resolved_at is null),
+ (select count(*) from activity_reward_exceptions where applied_at is null),
+ (select coalesce(extract(epoch from now()-min(published_at)),0) from nats_outbox where status='published' and consumed_at is null),
+ (select count(*) from minecraft_servers where review_status='approved' and next_probe_at<=now()),
+ (select coalesce(extract(epoch from now()-min(next_probe_at)),0) from minecraft_servers where review_status='approved' and next_probe_at<=now()),
+ (select count(*) from activity_event_outbox where attempts>0),
+ (select coalesce(extract(epoch from now()-min(created_at)),0) from activity_event_outbox where attempts>0)
+ from search_index_queue`).Scan(&activity, &search, &age, &delayed, &quarantined, &exceptions, &unapplied, &completionAge, &overdue, &probeAge, &isolated, &activityAge)
 	if err != nil {
 		return nil, err
 	}
 	v := observability.Values{"expired_ban_publications": float64(d.BanPending), "expired_ban_retries": float64(d.BanRetrying), "outbox_pending": float64(d.PendingOutbox), "outbox_oldest_seconds": d.OldestSeconds, "outbox_retry": float64(d.AwaitingRetry), "dead_letters": float64(d.DeadLetters), "oss_deletion_dead": float64(d.OSSDeletionDead), "oss_rehome_dead": float64(d.OSSRehomeDead), "oss_multipart_dead": float64(d.OSSMultipartDead), "activity_pending": float64(activity), "search_pending": float64(search), "search_oldest_seconds": age}
+	v["search_delayed"] = float64(delayed)
+	v["search_quarantined"] = float64(quarantined)
+	v["recovery_exceptions"] = float64(exceptions)
+	v["reward_exceptions"] = float64(unapplied)
+	v["activity_isolated"] = float64(isolated)
+	v["activity_isolated_age_seconds"] = activityAge
+	v["unconsumed_seconds"] = completionAge
+	v["server_overdue"] = float64(overdue)
+	v["server_overdue_seconds"] = probeAge
+	// Restrict task names to code-owned labels. Avoid exporting arbitrary subjects.
+	for _, task := range queue.DefaultTaskConfigs() {
+		var seconds float64
+		if e := conn.QueryRow(ctx, `select coalesce(extract(epoch from now()-min(published_at)),0) from nats_outbox where subject=$1 and status='published' and consumed_at is null`, task.Code).Scan(&seconds); e != nil {
+			return nil, e
+		}
+		v["unconsumed_"+task.Code+"_seconds"] = seconds
+	}
 	main, dead := s.queue.StreamSamples(ctx)
 	streamMetrics(v, main, dead)
 	return v, nil
@@ -431,6 +463,8 @@ func streamMetrics(v observability.Values, main, dead *queue.StreamUsage) {
 	for prefix, sample := range map[string]*queue.StreamUsage{"stream": main, "dlq_stream": dead} {
 		v[prefix+"_sample_up"] = observability.Bool(sample != nil && sample.MaxBytes > 0)
 		if sample != nil && sample.MaxBytes > 0 {
+			v[prefix+"_messages"] = float64(sample.Messages)
+			v[prefix+"_max_messages"] = float64(sample.MaxMessages)
 			v[prefix+"_bytes"] = float64(sample.Bytes)
 			v[prefix+"_max_bytes"] = float64(sample.MaxBytes)
 		}
@@ -454,7 +488,7 @@ func (s *Server) ProcessMetrics() observability.Values {
 		"nats_heartbeat_failures_total": float64(natsHeartbeatFailures.Load()), "texture_cleaned_total": float64(textureCleaned.Load()), "texture_cleanup_failures_total": float64(textureCleanupFailures.Load()), "ban_publish_failures_total": float64(banPublishFailures.Load()), "stats_lease_lost_total": float64(statsLost.Load()), "stats_not_started_total": float64(statsNotStarted.Load()),
 		"probe_live_total": float64(s.liveRequests.Load()), "probe_ready_total": float64(s.readyRequests.Load()),
 		"probe_pg_failures_total": float64(s.health.pg.failures.Load()), "probe_redis_failures_total": float64(s.health.redis.failures.Load()),
-		"ready": observability.Bool(s.DependenciesReady() && !s.Draining()), "pool_timeouts_total": float64(s.health.poolTimeouts.Load()),
+		"ready": observability.Bool(s.DependenciesReady() && !s.Draining() && (s.cfg.Role != "worker" || q.DeliveryReady)), "pool_timeouts_total": float64(s.health.poolTimeouts.Load()),
 		"sse_connections": float64(connections), "sse_rejected_total": float64(rejected), "sse_dropped_total": float64(dropped),
 		"rate_limit_unavailable_total": float64(c.RateLimitFailClosed), "provider_download_stalls_total": float64(providerStalls.Load()),
 		"provider_download_header_milliseconds_total": float64(providerHeaderMillis.Load()),
@@ -481,7 +515,11 @@ func (s *Server) ProcessMetrics() observability.Values {
 		"cache_hits_total": float64(c.Hits), "cache_misses_total": float64(c.Misses), "cache_errors_total": float64(c.Errors), "cache_origin_total": float64(c.PostgresLoads), "unread_drift_total": float64(c.UnreadDrifts),
 		"search_ready": observability.Bool(s.search.Ready()), "search_fallback_total": float64(searchFallbacks.Load()), "search_busy_total": float64(searchRejected.Load()), "search_timeout_total": float64(searchTimeouts.Load()),
 		"stream_monitoring_enabled": observability.Bool(s.queue.StreamMonitoringEnabled()),
-		"queue_connected":           observability.Bool(q.Connected), "queue_paused": observability.Bool(q.DispatchPaused), "queue_recovering": observability.Bool(q.Recovering),
+		"worker_panics_total":       float64(lifecycle.Recovered.Load()), "credential_impossible_total": float64(credentialImpossible.Load()),
+		"queue_delivery_ready": observability.Bool(q.DeliveryReady), "queue_local_ready": observability.Bool(q.LocalReady),
+		"queue_expected": float64(q.ExpectedTasks), "queue_bound": float64(q.BoundTasks), "queue_pending_acks": float64(q.PendingACKs),
+		"broadcast_rejected_total": float64(q.BroadcastRejected), "broadcast_late_total": float64(q.BroadcastLate),
+		"queue_connected": observability.Bool(q.Connected), "queue_paused": observability.Bool(q.DispatchPaused), "queue_recovering": observability.Bool(q.Recovering),
 		"oss_blocked": observability.Bool(s.cfg.OSSGate.Blocked()), "app_log_failures_total": float64(s.appLogFailures.Load()), "access_dropped_total": float64(logs.OverflowDropped + logs.Failed), "activity_dropped_total": float64(a.DroppedBestEffort), "activity_enqueue_failed_total": float64(a.DurableEnqueueFailures),
 	}
 }

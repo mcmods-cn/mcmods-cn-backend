@@ -102,12 +102,11 @@ func Run() {
 	stop()
 	ctx, cancel := context.WithDeadline(context.Background(), <-shutdownAt)
 	defer cancel()
-	if err = drain(ctx, availability, server, r); err != nil {
-		log.Printf("backend shutdown: %v", err)
+	err = errors.Join(drain(ctx, availability, server, r), <-served)
+	if err != nil {
+		log.Fatal("shutdown_complete=false phase=drain")
 	}
-	if err = <-served; err != nil {
-		log.Fatalf("http server: %v", err)
-	}
+	log.Print("shutdown_complete=true phase=settled")
 }
 
 // Every phase inherits the same hard deadline. Leave time for cancellation,
@@ -119,6 +118,7 @@ func drain(ctx context.Context, h *availabilityHandler, server *http.Server, r *
 	}
 	httpCtx, stop := context.WithTimeout(ctx, 20*time.Second)
 	err := server.Shutdown(httpCtx)
+	log.Printf("shutdown_phase=http success=%t", err == nil)
 	stop()
 	if err != nil {
 		if h.cancelRequests != nil {
@@ -186,6 +186,7 @@ func (r *applicationRuntime) close(ctx context.Context) error {
 		// buffered API records, activity, and the broker's final flush.
 		err = errors.Join(err, r.api.Shutdown(ctx), r.activity.Close(ctx))
 		err = errors.Join(err, r.queue.Drain(ctx))
+		log.Printf("shutdown_phase=workers_and_buffers success=%t", err == nil)
 		r.queue.Close()
 		r.cancelServices()
 		err = errors.Join(err, r.cache.Close())

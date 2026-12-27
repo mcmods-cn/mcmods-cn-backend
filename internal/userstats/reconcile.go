@@ -100,6 +100,7 @@ func reconcileUsers(ctx context.Context, db *pgxpool.Pool, ids []int64) error {
 	for _, statement := range contentFactStatements {
 		batch.Queue(statement, ids)
 	}
+	batch.Queue(retireMissingFacts, ids)
 	batch.Queue(activityDailyBackfillSQL, ids)
 	batch.Queue(activityTotalReconcileSQL, ids)
 	if err = tx.SendBatch(ctx, batch).Close(); err != nil {
@@ -108,6 +109,15 @@ func reconcileUsers(ctx context.Context, db *pgxpool.Pool, ids []int64) error {
 	return tx.Commit(ctx)
 }
 
+// Match identities independently of owner. A reassignment is repaired by
+// upsert, never translated into a deletion by the former owner’s pass.
+const retireMissingFacts = `update user_content_creation_facts f set current_exists=false,deleted_at=coalesce(deleted_at,now()),updated_at=now()
+ where user_id=any($1::bigint[]) and current_exists and not exists(
+ select from mods where f.content_type='mod' and project_code=f.object_key
+ union all select from modpacks where f.content_type='modpack' and public_id=f.object_key
+ union all select from simple_projects where project_type=f.content_type and public_id=f.object_key
+ union all select from minecraft_servers where f.content_type='server' and public_id=f.object_key
+ union all select from community_posts where kind=f.content_type and public_id=f.object_key)`
 const reconcileUserLockSQL = `select 1 from users where id=any($1::bigint[]) order by id for update`
 
 var contentFactStatements = []string{

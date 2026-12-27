@@ -140,7 +140,11 @@ jobs:
       - name: Verify read-only runtime and database commands
         env:
           REF: ${{ steps.candidate.outputs.ref }}
-        run: bash deploy/release/smoke-image.sh "$REF" "$ARCH"
+        run: |
+          set -euo pipefail
+          bash deploy/release/smoke-image.sh "$REF" "$ARCH" "$(cat evidence/maintenance-ref)"
+          docker run --rm --network none --read-only --entrypoint /app/db-initialize "$REF" -schema-info > evidence/schema.json
+          docker run --rm --network none --read-only --entrypoint /app/db-initialize "$(cat evidence/maintenance-ref)" -schema-info | cmp evidence/schema.json -
       - name: Reject fixable high or critical vulnerabilities
         env:
           REF: ${{ steps.candidate.outputs.ref }}
@@ -205,8 +209,13 @@ jobs:
           jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' release/maintenance.json
           echo "tools=$tools" >> "$GITHUB_OUTPUT"
           echo "tools_digest=$tools_digest" >> "$GITHUB_OUTPUT"
-          jq -n --arg commit "$GITHUB_SHA" --arg api "$image@$digest" --arg maintenance "$tools@$tools_digest" \
-            '{commit:$commit,api:$api,maintenance:$maintenance}' > release/backend.json
+          cmp amd64/schema.json arm64/schema.json
+          jq -cS --arg commit "$GITHUB_SHA" --arg api "$image@$digest" --arg maintenance "$tools@$tools_digest" \
+            '. + {commit:$commit,api:$api,maintenance:$maintenance}' amd64/schema.json > release/backend.json
+      - name: Sign schema and both image digests
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: release/backend.json
       - name: Sign maintenance index
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:

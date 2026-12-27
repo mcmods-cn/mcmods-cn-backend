@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -90,7 +91,7 @@ func (g *Group) Start(ctx context.Context) error {
 				g.startErr = ctx.Err()
 			}
 			if g.startErr == nil {
-				g.startErr = entry.start(ctx)
+				g.startErr = Protect(func() error { return entry.start(ctx) })
 			}
 			if g.startErr != nil {
 				g.startErr = fmt.Errorf("start %s: %w", entry.name, g.startErr)
@@ -115,11 +116,25 @@ func (g *Group) Wait(ctx context.Context) error {
 	}
 }
 
+var Recovered atomic.Uint64
+
+// Protect isolates independent invocations. Never log panic values or task bodies.
+func Protect(fn func() error) (err error) {
+	defer func() {
+		if recover() != nil {
+			Recovered.Add(1)
+			slog.Error("worker panic", "error_code", "worker_panic")
+			err = errors.New("worker panic")
+		}
+	}()
+	return fn()
+}
+func isolated(run func()) { _ = Protect(func() error { run(); return nil }) }
 func Go(ctx context.Context, run func()) {
 	if s := from(ctx); s != nil {
-		s.group.wg.Go(run)
+		s.group.wg.Go(func() { isolated(run) })
 	} else {
-		go run()
+		go isolated(run)
 	}
 }
 
@@ -159,7 +174,7 @@ func Run(ctx context.Context, run func()) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		run()
+		isolated(run)
 		return true
 	}
 	timer := time.NewTimer(rand.N(200 * time.Millisecond))
@@ -178,7 +193,7 @@ func Run(ctx context.Context, run func()) bool {
 			}
 			if CanClaim(ctx) {
 				defer func() { <-s.group.slots }()
-				run()
+				isolated(run)
 				return true
 			}
 			<-s.group.slots
@@ -194,7 +209,7 @@ func StartRecovery(ctx context.Context, name string, interval time.Duration, rec
 	managed := from(ctx) != nil
 	var firstErr error
 	if !managed {
-		firstErr = reconcile(ctx)
+		firstErr = Protect(func() error { return reconcile(ctx) })
 		if interval <= 0 {
 			return firstErr
 		}
@@ -202,7 +217,7 @@ func StartRecovery(ctx context.Context, name string, interval time.Duration, rec
 	Go(ctx, func() {
 		pass := func() {
 			if err := reconcile(ctx); err != nil {
-				slog.Error("worker recovery failed", "worker", name, "error", err)
+				slog.Error("worker recovery failed", "worker", name, "error_code", "recovery_failed")
 			}
 		}
 		if managed && !Run(ctx, pass) {

@@ -52,6 +52,9 @@ spec:
             cpu: '2'
             memory: 1Gi
             ephemeral-storage: 1Gi
+        env:
+        - name: APP_ENV
+          value: production
         envFrom:
         - configMapRef:
             name: backend-config

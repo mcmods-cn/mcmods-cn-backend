@@ -110,7 +110,7 @@ func TestStreamCapacityThresholdsAndReadOnlyAPISample(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cfg := config.NATSConfig{Enabled: true, URL: jetStreamIntegrationURL(t), SubjectPrefix: "usage-" + randomEventID(), JetStream: config.JetStreamConfig{Enabled: true, Stream: uniqueJetStreamName("USAGE_"), MaxBytes: 1 << 20, MaxAge: time.Hour, DeadLetterMaxBytes: 2 << 20, DeadLetterMaxAge: 2 * time.Hour}}
+	cfg := config.NATSConfig{Enabled: true, URL: jetStreamIntegrationURL(t), SubjectPrefix: "usage-" + randomEventID(), JetStream: config.JetStreamConfig{Enabled: true, Stream: uniqueJetStreamName("USAGE_"), MaxBytes: 1 << 20, MaxDeliver: 3, MaxAge: time.Hour, DeadLetterMaxBytes: 2 << 20, DeadLetterMaxAge: 2 * time.Hour}}
 	worker := New(ctx, cfg)
 	defer worker.Close()
 	if err := worker.StartupError(); err != nil {

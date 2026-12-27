@@ -505,8 +505,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		if !commit("") {
 			return
 		}
-		s.cache.InvalidatePrefix(r.Context(), "global-tags:")
-		s.cache.InvalidatePrefix(r.Context(), "recipe-types:")
+		// Publication advanced the dataset version used by every public-source cache key.
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status})
 		return
 	}

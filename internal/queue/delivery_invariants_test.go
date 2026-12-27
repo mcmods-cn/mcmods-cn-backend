@@ -80,7 +80,7 @@ func TestBadRecoveryIsDurableAndDoesNotBlockNextLetter(t *testing.T) {
 
 func TestRejectAckAndConsumerDrift(t *testing.T) {
 	for _, name := range []string{"MAIN", "MAIN_DLQ"} {
-		want := nats.StreamConfig{Name: name}
+		want := nats.StreamConfig{Name: name, MaxMsgs: -1, MaxMsgSize: -1}
 		info := &nats.StreamInfo{Config: nats.StreamConfig{Name: name, MaxMsgs: -1, MaxMsgsPerSubject: -1, MaxMsgSize: -1}}
 		if err := validateStream(info, want); err != nil {
 			t.Fatal(err)
@@ -103,7 +103,7 @@ func TestByteWaitHeartbeatsAndHotHandlers(t *testing.T) {
 	defer cancel()
 	cfg := NormalizeConfig(config.NATSConfig{Enabled: true, Realtime: true, URL: jetStreamIntegrationURL(t), SubjectPrefix: "budget-" + randomEventID(), JetStream: config.JetStreamConfig{Enabled: true, Stream: uniqueJetStreamName("BUDGET_"), AckWait: 200 * time.Millisecond, MaxDeliver: 3}, Tasks: []config.NATSTaskConfig{{Code: "test", Enabled: true, Subject: "work", QueueGroup: "workers", MaxConcurrent: 2, TimeoutSeconds: 5}}})
 	var blocked atomic.Bool
-	c := NewWithOptions(ctx, cfg, Options{pendingBytes: 1, FileBlocked: blocked.Load})
+	c := NewWithOptions(ctx, cfg, Options{pendingBytes: 1 << 20, FileBlocked: blocked.Load})
 	defer c.Close()
 	release := make(chan struct{})
 	unlock := sync.OnceFunc(func() { close(release) })
@@ -142,11 +142,19 @@ func TestByteWaitHeartbeatsAndHotHandlers(t *testing.T) {
 		}
 	}
 	checkBroadcast()
+	// Saturate the shared process budget independently of message framing.
+	// The first message holds a small envelope. Charge the remaining headroom.
+	var reserved int64
+	for _, unit := range []int64{1 << 16, 1 << 10, 1} {
+		for c.admission.TryAcquire(unit) {
+			reserved += unit
+		}
+	}
 	publishEnvelope(t, ctx, c, "test", "two", "{}")
 	select {
 	case <-started:
 		t.Fatal("budget exceeded")
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(80 * time.Millisecond):
 	}
 	info, err := c.jetStream.ConsumerInfo(cfg.JetStream.Stream, "workers")
 	if err != nil || info.Delivered.Consumer != 2 || info.NumAckPending != 2 {
@@ -168,6 +176,7 @@ func TestByteWaitHeartbeatsAndHotHandlers(t *testing.T) {
 	if info.Delivered.Consumer != 3 || info.NumAckPending != 2 {
 		t.Fatal(info)
 	}
+	c.admission.Release(reserved)
 	unlock()
 	select {
 	case hot := <-started:

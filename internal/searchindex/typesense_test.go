@@ -21,7 +21,7 @@ func TestSearchUsesAliasAndDecodesFacets(t *testing.T) {
 		if r.URL.Path != "/collections/test_creators/documents/search" {
 			t.Fatalf("unexpected search path %q", r.URL.Path)
 		}
-		if r.URL.Query().Get("facet_by") != "kind" || r.URL.Query().Get("filter_by") != "review_status:=approved" {
+		if r.URL.Query().Get("facet_by") != "kind" || r.URL.Query().Get("filter_by") != "internal_id:>0 && (review_status:=approved)" {
 			t.Fatalf("unexpected search query %q", r.URL.RawQuery)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -60,7 +60,7 @@ func TestImportDocumentsReportsPerDocumentFailure(t *testing.T) {
 
 	client := New(config.TypesenseConfig{Enabled: true, URL: server.URL, APIKey: "test-key", Timeout: time.Second})
 	err := client.ImportDocuments(context.Background(), "projects", []map[string]any{{"id": "mod_1"}, {"id": "mod_2"}})
-	if err == nil || !strings.Contains(err.Error(), "bad document") {
+	if err == nil || strings.Contains(err.Error(), "bad document") || !strings.Contains(err.Error(), "rejected") {
 		t.Fatalf("ImportDocuments() error = %v", err)
 	}
 }

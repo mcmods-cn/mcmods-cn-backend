@@ -119,7 +119,7 @@ func (store *postgresStore) drainOnce(ctx context.Context, limit int) (int, erro
 
 	rows, err := tx.Query(ctx, `select id,user_id,action_id,object_type_id,object_route_id,
 		object_public_id,object_entity_type,object_internal_id,markdown_added_bytes,
-		markdown_deleted_bytes,occurred_at
+		markdown_deleted_bytes,occurred_at,reward_tasks,coalesce(reward_timezone,'')
 		from activity_event_outbox where available_at<=now()
 		order by available_at,id limit $1 for update skip locked`, limit)
 	if err != nil {
@@ -130,13 +130,15 @@ func (store *postgresStore) drainOnce(ctx context.Context, limit int) (int, erro
 	for rows.Next() {
 		var id int64
 		var event Event
+		event.Reward = &RewardPolicy{}
 		var routeID, internalID sql.NullInt64
 		if err = rows.Scan(&id, &event.UserID, &event.ActionID, &event.ObjectTypeID, &routeID,
 			&event.ObjectPublicID, &event.ObjectEntityType, &internalID, &event.MarkdownAddedBytes,
-			&event.MarkdownDeletedBytes, &event.OccurredAt); err != nil {
+			&event.MarkdownDeletedBytes, &event.OccurredAt, &event.Reward.Tasks, &event.Reward.Timezone); err != nil {
 			rows.Close()
 			return 0, err
 		}
+		event.Reward.IntentID = id
 		if routeID.Valid {
 			event.ObjectRouteID = routeID.Int64
 		}

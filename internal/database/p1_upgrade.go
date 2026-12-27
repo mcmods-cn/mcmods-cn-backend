@@ -88,6 +88,8 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	var expected string
 	var statements []string
 	switch generation {
+	case 182:
+		return upgradeRuntime183(ctx, tx, definition, recorded)
 	case 181:
 		return upgradeStorage182(ctx, tx, definition, recorded)
 	case 172:
@@ -257,7 +259,7 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	if err = finish181(ctx, tx, generation); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, storage182); err != nil {
+	if _, err = tx.Exec(ctx, storage182+"\n"+runtime183); err != nil {
 		return err
 	}
 	var codes, kinds []string

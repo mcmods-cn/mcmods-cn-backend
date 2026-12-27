@@ -223,7 +223,18 @@ func (s *Server) markAllNotificationsRead(w http.ResponseWriter, r *http.Request
 
 func (s *Server) unreadSummary(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
-	summary, err := s.cache.LoadUnread(r.Context(), claims.Subject, func(ctx context.Context) (querycache.UnreadSummary, error) {
+	load := s.cache.LoadUnread
+	if s.cfg.SharedMode() {
+		var version string
+		if err := s.db.QueryRow(r.Context(), `select coalesce((select revision from unread_epochs where user_id=0),0)::text||'-'||coalesce((select revision from unread_epochs where user_id=$1),0)::text`, claims.Subject).Scan(&version); err != nil {
+			writeError(w, 503, "failed to validate unread version")
+			return
+		}
+		load = func(ctx context.Context, id int64, loader func(context.Context) (querycache.UnreadSummary, error)) (querycache.UnreadSummary, error) {
+			return s.cache.LoadUnreadVersion(ctx, id, version, loader)
+		}
+	}
+	summary, err := load(r.Context(), claims.Subject, func(ctx context.Context) (querycache.UnreadSummary, error) {
 		items, loadErr := loadUnreadTruth(ctx, s.db, unreadTruthInternalUsersSQL, []int64{claims.Subject})
 		if loadErr != nil {
 			return querycache.UnreadSummary{}, loadErr

@@ -111,6 +111,9 @@ func (s *Server) ReloadNATS(ctx context.Context) error {
 			return config.NATSConfig{}, "", err
 		}
 		revision, err := natsConfigRevision(setting, s.cfg.SettingsEncryptionKey)
+		if err == nil {
+			err = s.cfg.ValidateNATSTransport(setting.Config)
+		}
 		return setting.Config, revision, err
 	}
 	next, revision, err := read()
@@ -142,5 +145,9 @@ func (s *Server) ReloadNATS(ctx context.Context) error {
 		}
 	}
 	s.queue.FreezeDispatch(err != nil)
+	if err == nil && s.cfg.Role == "worker" && !s.queue.Status().DeliveryReady {
+		code = "delivery_unavailable"
+		err = queue.ErrUnavailable
+	}
 	return errors.Join(err, s.recordNATS(ctx, revision, code))
 }

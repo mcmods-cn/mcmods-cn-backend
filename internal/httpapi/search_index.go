@@ -19,7 +19,7 @@ type indexedSearchPage struct {
 }
 
 func (s *Server) searchProjectPage(ctx context.Context, query, projectType, category, version, loader string,
-	claims security.Claims, limit, offset int) indexedSearchPage {
+	claims security.Claims, limit, offset int, includeTotal ...bool) indexedSearchPage {
 	if strings.TrimSpace(query) == "" || !searchPageSupported(s.search, limit, offset) {
 		return indexedSearchPage{}
 	}
@@ -39,7 +39,7 @@ func (s *Server) searchProjectPage(ctx context.Context, query, projectType, cate
 		Infix:    []string{"fallback", "always", "always", "always", "fallback", "fallback", "off"},
 		FilterBy: strings.Join(filters, " && "), SortBy: "_text_match:desc,updated_at:desc",
 		Page: 1, PerPage: 250,
-	}, liveIndexFilters{kind: projectType, viewer: claims.Subject, category: category, version: version, loader: loader, exact: true}, limit, offset)
+	}, liveIndexFilters{kind: projectType, viewer: claims.Subject, category: category, version: version, loader: loader, exact: len(includeTotal) == 0 || includeTotal[0]}, limit, offset)
 }
 
 func (s *Server) searchResourcePage(ctx context.Context, query, kindCode, namespace string, limit, offset int, includeTotal ...bool) indexedSearchPage {
@@ -69,7 +69,7 @@ type indexedServerPage struct {
 }
 
 func (s *Server) searchServerPage(ctx context.Context, request serverCatalogPageRequest) indexedServerPage {
-	if request.Sort == catalogSortName || request.Cursor != nil && request.Cursor.Mode == serverCatalogCursorSQL {
+	if request.requiresSQL() {
 		return indexedServerPage{}
 	}
 	if !searchPageSupported(s.search, request.Limit, 0) {

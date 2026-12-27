@@ -115,7 +115,7 @@ func TestUnreadReleasesOnlyConnectionAndRejectsExpiredFence(t *testing.T) {
 		if err := c.redis.Ping(ctx).Err(); err != nil {
 			return UnreadSummary{}, err
 		}
-		store.FastForward(11 * time.Second)
+		store.FastForward(13 * time.Second)
 		return UnreadSummary{Messages: int64(calls)}, nil
 	})
 	if err != nil || calls != 2 || v.Messages != 2 {
@@ -235,7 +235,7 @@ func TestCancelWaiterAndAdmissionBudgets(t *testing.T) {
 		t.Fatal("canceled waiter blocked")
 	}
 	close(release)
-	if _, err := c.GetOrLoad(t.Context(), "k", load); err != nil || calls.Load() != 1 {
+	if _, err := c.GetOrLoad(t.Context(), "k", load); err != nil || calls.Load() != 2 {
 		t.Fatal(err, calls.Load())
 	}
 	for i := range 64 {

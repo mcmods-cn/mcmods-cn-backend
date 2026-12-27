@@ -40,17 +40,11 @@ func summarizeForgeStatus(payload []byte) (forgeStatusSummary, error) {
 		ForgeData *struct {
 			FMLNetworkVersion int             `json:"fmlNetworkVersion"`
 			D                 json.RawMessage `json:"d"`
-			Mods              []struct {
-				ModID     string `json:"modId"`
-				ModMarker string `json:"modmarker"`
-			} `json:"mods"`
-			Truncated bool `json:"truncated"`
+			Mods              json.RawMessage `json:"mods"`
+			Truncated         bool            `json:"truncated"`
 		} `json:"forgeData"`
 		ModInfo *struct {
-			ModList []struct {
-				ModID   string `json:"modid"`
-				Version string `json:"version"`
-			} `json:"modList"`
+			ModList json.RawMessage `json:"modList"`
 		} `json:"modinfo"`
 	}
 	if err := json.Unmarshal(payload, &status); err != nil {
@@ -67,28 +61,51 @@ func summarizeForgeStatus(payload []byte) (forgeStatusSummary, error) {
 			if err != nil {
 				return forgeStatusSummary{}, err
 			}
-			mods, truncated, err := parseForgeModData(data, status.ForgeData.FMLNetworkVersion)
+			mods, truncated, err := parseForgeModDataMode(data, status.ForgeData.FMLNetworkVersion, false)
 			if err != nil {
 				return forgeStatusSummary{}, err
 			}
 			result.Mods, result.Truncated = mods, result.Truncated || truncated
 			return result, nil
 		}
-		for _, mod := range status.ForgeData.Mods {
-			result.Mods = append(result.Mods, forgeModMarker{ModID: mod.ModID, Marker: mod.ModMarker})
-		}
-		return result, nil
+		return decodeModList(status.ForgeData.Mods, result)
 	}
 	if status.ModInfo != nil {
-		result := forgeStatusSummary{Detected: true}
-		for _, mod := range status.ModInfo.ModList {
-			result.Mods = append(result.Mods, forgeModMarker{ModID: mod.ModID, Marker: mod.Version})
-		}
-		return result, nil
+		return decodeModList(status.ModInfo.ModList, forgeStatusSummary{Detected: true})
 	}
 	return forgeStatusSummary{}, nil
 }
 
+func decodeModList(raw []byte, result forgeStatusSummary) (forgeStatusSummary, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return result, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := dec.Token(); err != nil || first != json.Delim('[') {
+		return result, errors.New("invalid mod list")
+	}
+	budget := 512 << 10
+	for dec.More() {
+		if len(result.Mods) >= 4096 {
+			result.Truncated = true
+			break
+		}
+		var entry struct{ ModID, ModMarker, Version string }
+		if err := dec.Decode(&entry); err != nil {
+			return result, err
+		}
+		if entry.ModMarker == "" {
+			entry.ModMarker = entry.Version
+		}
+		budget -= len(entry.ModID) + len(entry.ModMarker)
+		if budget < 0 {
+			result.Truncated = true
+			break
+		}
+		result.Mods = append(result.Mods, forgeModMarker{ModID: entry.ModID, Marker: entry.ModMarker})
+	}
+	return result, nil
+}
 func rawJSONStringUTF16(raw json.RawMessage) ([]uint16, error) {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return nil, errors.New("value is not a JSON string")
@@ -179,6 +196,9 @@ func decodeForgeOptimized(units []uint16) ([]byte, error) {
 }
 
 func parseForgeModData(data []byte, fmlNetworkVersion int) ([]forgeModMarker, bool, error) {
+	return parseForgeModDataMode(data, fmlNetworkVersion, true)
+}
+func parseForgeModDataMode(data []byte, fmlNetworkVersion int, keepChannels bool) ([]forgeModMarker, bool, error) {
 	reader := bytes.NewReader(data)
 	truncated, err := reader.ReadByte()
 	if err != nil {
@@ -188,6 +208,11 @@ func parseForgeModData(data []byte, fmlNetworkVersion int) ([]forgeModMarker, bo
 	if err = binary.Read(reader, binary.BigEndian, &modCount); err != nil {
 		return nil, false, err
 	}
+	if modCount > 4096 {
+		return nil, false, errors.New("too many Forge mods")
+	}
+	remaining := 512 << 10
+	channelsLeft := 16384
 	mods := make([]forgeModMarker, 0, min(int(modCount), 256))
 	for modIndex := 0; modIndex < int(modCount); modIndex++ {
 		flags, readErr := readVarInt(reader)
@@ -195,7 +220,8 @@ func parseForgeModData(data []byte, fmlNetworkVersion int) ([]forgeModMarker, bo
 			return nil, false, readErr
 		}
 		channelCount := int(uint32(flags) >> 1)
-		if channelCount > 65535 {
+		channelsLeft -= channelCount
+		if channelsLeft < 0 {
 			return nil, false, errors.New("invalid Forge channel count")
 		}
 		modID, readErr := readProtocolString(reader, maxForgeStatusPayload)
@@ -208,6 +234,10 @@ func parseForgeModData(data []byte, fmlNetworkVersion int) ([]forgeModMarker, bo
 			if readErr != nil {
 				return nil, false, readErr
 			}
+		}
+		remaining -= len(modID) + len(marker)
+		if remaining < 0 {
+			return nil, false, errors.New("mod data budget exceeded")
 		}
 		mod := forgeModMarker{ModID: modID, Marker: marker}
 		for channelIndex := 0; channelIndex < channelCount; channelIndex++ {
@@ -223,9 +253,11 @@ func parseForgeModData(data []byte, fmlNetworkVersion int) ([]forgeModMarker, bo
 			if channelErr != nil {
 				return nil, false, channelErr
 			}
-			mod.Channels = append(mod.Channels, forgeChannel{
-				Path: path, Version: version, Required: required != 0,
-			})
+			if keepChannels {
+				mod.Channels = append(mod.Channels, forgeChannel{
+					Path: path, Version: version, Required: required != 0,
+				})
+			}
 		}
 		mods = append(mods, mod)
 	}

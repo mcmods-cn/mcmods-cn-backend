@@ -2,6 +2,9 @@
 from pathlib import Path
 import re
 import sys
+import functools
+import json
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 DB = ROOT / "internal/database"
@@ -22,6 +25,14 @@ DOCS = [
 ]
 
 
+@functools.cache
+def compiled():
+    result = json.loads(subprocess.check_output(["go", "run", "./cmd/db-initialize", "-schema-info"], cwd=ROOT))
+    if result["generation"] != GENERATION or not re.fullmatch("[0-9a-f]{64}", result["definition"]):
+        raise SystemExit("Invalid compiled schema")
+    return result
+
+
 def check(update=False):
     for doc in DOCS:
         path = ROOT / doc
@@ -34,5 +45,6 @@ def check(update=False):
 
 
 if __name__ == "__main__":
+    compiled()
     check("--write" in sys.argv)
     print(BASELINE)

@@ -51,6 +51,37 @@ func TestTEST030SearchRebuildRejectsDowngradesRecoversPoisonAndReportsPersistenc
 	}
 	assertTEST030ProjectionState(t, ctx, pool, projectionSchemaVersion)
 
+	workerA.checkReader(ctx)
+	if !client.Ready() {
+		t.Fatal("active writer not observed")
+	}
+	if _, err := pool.Exec(ctx, "update search_checkpoints set written_at=now()-interval '2 minutes'"); err != nil {
+		t.Fatal(err)
+	}
+	workerA.checkReader(ctx)
+	if client.Ready() {
+		t.Fatal("stopped writer still ready")
+	}
+	if err := workerA.drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	workerA.checkReader(ctx)
+	if !client.Ready() {
+		t.Fatal("writer renewal not observed")
+	}
+	name := typesense.aliasTarget("test030_creators")
+	typesense.mutex.Lock()
+	marker := typesense.collections[name]["mcmods_checkpoint"]
+	delete(typesense.collections[name], "mcmods_checkpoint")
+	typesense.mutex.Unlock()
+	workerA.checkReader(ctx)
+	if client.Ready() {
+		t.Fatal("missing watermark under intact schema")
+	}
+	typesense.mutex.Lock()
+	typesense.collections[name]["mcmods_checkpoint"] = marker
+	typesense.mutex.Unlock()
+
 	var creatorID int64
 	if err := pool.QueryRow(ctx, `insert into creators(kind,name,normalized_name,description_markdown,review_status)
 		values('author','TEST030 Poison','test030 poison','search poison document','approved') returning id`).Scan(&creatorID); err != nil {
@@ -72,8 +103,19 @@ func TestTEST030SearchRebuildRejectsDowngradesRecoversPoisonAndReportsPersistenc
 		Scan(&progressStatus, &progressError); err != nil {
 		t.Fatal(err)
 	}
-	if progressStatus != "failed" || !strings.Contains(progressError, "rejected a document") {
+	if progressStatus != "failed" || progressError != "document_rejected_400" {
 		t.Fatalf("poison progress status=%q error=%q", progressStatus, progressError)
+	}
+	for range 4 {
+		if err := versionFourWorker.rebuild(ctx); err == nil {
+			t.Fatal("retry bypassed cooldown")
+		}
+	}
+	if got := typesense.createsForKindAndVersion("creators", projectionSchemaVersion+1); got != 1 {
+		t.Fatal("unbounded retry", got)
+	}
+	if _, err := pool.Exec(ctx, "update search_index_rebuild_progress set updated_at=now()-interval '2 minutes' where status='failed'"); err != nil {
+		t.Fatal(err)
 	}
 	if err := versionFourWorker.rebuild(ctx); err != nil {
 		t.Fatalf("retry version-four rebuild: %v", err)
@@ -161,7 +203,7 @@ func TestTEST030SearchRebuildRejectsDowngradesRecoversPoisonAndReportsPersistenc
 	prefix := strings.Repeat("错", 666)
 	cause := errors.New(prefix + "误")
 	versionFourWorker.failSearchRebuildProgress(ctx, "creators", cause)
-	if err := pool.QueryRow(ctx, `select last_error from search_index_rebuild_progress where collection_kind='creators' and status='failed'`).Scan(&lastError); err != nil || lastError != prefix {
+	if err := pool.QueryRow(ctx, `select last_error from search_index_rebuild_progress where collection_kind='creators' and status='failed'`).Scan(&lastError); err != nil || lastError != "projection_failed" {
 		t.Errorf("rebuild diagnostic: bytes=%d, err=%v", len(lastError), err)
 	}
 	job := queueJob{DocumentType: "creator", DocumentID: 930032}
@@ -171,7 +213,7 @@ func TestTEST030SearchRebuildRejectsDowngradesRecoversPoisonAndReportsPersistenc
 	if err := versionFourWorker.retry(ctx, []queueJob{job}, cause); err != nil {
 		t.Fatalf("record document retry: %v", err)
 	}
-	if err := pool.QueryRow(ctx, `select last_error from search_index_queue where document_type=$1 and document_id=$2`, job.DocumentType, job.DocumentID).Scan(&lastError); err != nil || lastError != prefix {
+	if err := pool.QueryRow(ctx, `select last_error from search_index_queue where document_type=$1 and document_id=$2`, job.DocumentType, job.DocumentID).Scan(&lastError); err != nil || lastError != "projection_failed" {
 		t.Fatalf("document retry diagnostic: bytes=%d, err=%v", len(lastError), err)
 	}
 }
@@ -355,6 +397,15 @@ func (typesense *test030Typesense) ServeHTTP(response http.ResponseWriter, reque
 				return
 			}
 		}
+		if len(parts) == 4 && parts[2] == "documents" && request.Method == http.MethodGet {
+			doc, ok := typesense.collections[collection][parts[3]]
+			if !ok {
+				response.WriteHeader(404)
+				return
+			}
+			_ = json.NewEncoder(response).Encode(doc)
+			return
+		}
 		if len(parts) == 4 && parts[2] == "documents" && parts[3] == "import" && request.Method == http.MethodPost {
 			if _, exists := typesense.collections[collection]; !exists {
 				http.Error(response, "missing collection", http.StatusNotFound)
@@ -370,7 +421,7 @@ func (typesense *test030Typesense) ServeHTTP(response http.ResponseWriter, reque
 				id, _ := document["id"].(string)
 				if typesense.poisonOnce && id == typesense.poisonID {
 					typesense.poisonOnce = false
-					_, _ = response.Write([]byte(`{"success":false,"error":"TEST030 poison document"}` + "\n"))
+					_, _ = response.Write([]byte(`{"success":false,"code":400,"error":"TEST030 poison document"}` + "\n"))
 					continue
 				}
 				typesense.collections[collection][id] = document

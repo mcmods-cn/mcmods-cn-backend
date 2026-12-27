@@ -89,9 +89,9 @@ func (s *Service) createChallenge(ctx context.Context, input Evaluation, session
 	var publicID string
 	err = s.db.QueryRow(ctx, `insert into anti_abuse_challenges
 		(user_id,session_hash,action,object_key,kind,provider,token_hash,answer_hash,status,ip_hash,expires_at,metadata)
-		values($1,$2,$3,$4,'human',$5,$6,$7,'pending',$8,$9,jsonb_build_object('nonce',$10::text)) returning public_id`,
+		values($1,$2,$3,$4,'human',$5,$6,$7,'pending',$8,$9,jsonb_build_object('nonce',$10::text,'hostname',$11::text,'action',$12::text)) returning public_id`,
 		input.UserID, sessionHash, input.Action, ObjectKey(input.ObjectKey), provider, tokenHash(token), answerHash,
-		ipHash, expiresAt, token).Scan(&publicID)
+		ipHash, expiresAt, token, s.cfg.TurnstileHostname, s.cfg.TurnstileAction).Scan(&publicID)
 	if err != nil {
 		return ChallengeInfo{}, err
 	}
@@ -127,6 +127,10 @@ func (s *Service) verifyChallenge(ctx context.Context, input Evaluation, session
 			passed = s.matchesChallengeAnswer(values["nonce"], answer, answerHash)
 		}
 	case "turnstile":
+		var scope struct{ Hostname, Action string }
+		if s.cfg.ChallengeProvider != "turnstile" || json.Unmarshal(metadata, &scope) != nil || scope.Hostname != s.cfg.TurnstileHostname || scope.Action != s.cfg.TurnstileAction {
+			return false, true, nil
+		}
 		var verifyErr error
 		passed, verifyErr = s.verifyTurnstile(ctx, answer, input.IP)
 		if verifyErr != nil {
@@ -183,15 +187,16 @@ func (s *Service) verifyTurnstile(ctx context.Context, token, remoteIP string) (
 		return false, err
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, 32<<10))
-	if err != nil || response.StatusCode != http.StatusOK {
+	body, err := io.ReadAll(io.LimitReader(response.Body, (32<<10)+1))
+	if err != nil || len(body) > 32<<10 || response.StatusCode != http.StatusOK {
 		return false, fmt.Errorf("turnstile verification failed with status %d", response.StatusCode)
 	}
 	var result struct {
-		Success bool `json:"success"`
+		Success          bool `json:"success"`
+		Hostname, Action string
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return false, err
 	}
-	return result.Success, nil
+	return result.Success && strings.EqualFold(result.Hostname, s.cfg.TurnstileHostname) && result.Action == s.cfg.TurnstileAction, nil
 }

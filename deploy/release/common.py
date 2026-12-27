@@ -11,7 +11,8 @@ import secrets
 import subprocess
 import time
 import yaml
-from baseline import GENERATION
+from baseline import GENERATION, SOURCES, compiled
+import tempfile
 
 ROOT = Path(__file__).absolute().parents[1]
 ROLES = ("worker", "api", "web", "edge")
@@ -24,7 +25,25 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def schema_evidence(backend):
+    require(all(backend.get(k) == v for k, v in compiled().items()), "Unmatched compiled schema evidence")
+    require(re.fullmatch(re.escape(IMAGES["api"]) + r"-maintenance@sha256:[0-9a-f]{64}",
+                         backend.get("maintenance") or ""), "Missing maintenance pin")
+
+
+def verify_evidence(backend):
+    schema_evidence(backend)
+    evidence = {k: backend[k] for k in ("api", "maintenance", "commit", "generation", "definition")}
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "backend.json"
+        path.write_bytes((json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n").encode())
+        call("gh", "attestation", "verify", str(path), "--repo", repo_name("api"),
+             "--signer-workflow", repo_name("api") + "/.github/workflows/release-container.yml",
+             "--source-digest", backend["commit"])
+
+
 def pins(release):
+    schema_evidence(release)
     require(release.get("generation") == GENERATION, "Incompatible generation. Restore a matched snapshot first.")
     for key, repo in IMAGES.items():
         require(re.fullmatch(re.escape(repo) + r"@sha256:[0-9a-f]{64}", release.get(key, "")),
@@ -43,6 +62,7 @@ def arguments(description, schema=False, images=False):
         parser.add_argument("--context", required=True)
         parser.add_argument("--environment", choices=["single-zone-nm", "multi-zone"], required=True)
         parser.add_argument("--execute", action="store_true", help="Apply after preflight. Default is a local plan.")
+        parser.add_argument("--resume-evidence", type=Path, help="Approved resumption from zero")
         parser.add_argument("--archive", type=Path, help="Exclusive release archive path for rollout")
         parser.add_argument("--archive-sha256", help="Trusted digest of the rollback archive")
         parser.add_argument("--bindings", type=Path, help="Per-namespace immutable versioned Secret names")
@@ -60,6 +80,7 @@ def repo_name(name):
 
 
 def verify_maintenance(backend):
+    verify_evidence(backend)
     ref = backend["maintenance"]
     require(re.fullmatch(re.escape(IMAGES["api"]) + r"-maintenance@sha256:[0-9a-f]{64}", ref)
             and re.fullmatch(r"[0-9a-f]{40}", backend["commit"]), "Missing maintenance digest or commit")
@@ -73,6 +94,7 @@ def verify_maintenance(backend):
 
 
 def verify_registry(release):
+    verify_evidence(release)
     for name in IMAGES:
         ref = release[name]
         call("gh", "attestation", "verify", "oci://" + ref, "--repo", repo_name(name),
@@ -102,7 +124,10 @@ class Cluster:
         self.zones = ["mcmods-a"] + (["mcmods-b"] if args.environment == "multi-zone" else [])
         self.overlay = ROOT / "overlays" / args.environment
         self.release = release
+        self.resume = getattr(args, "resume_evidence", None)
         self.owner = None
+        self.traffic = None
+        self.inventory = {}
         self.journal = getattr(args, "journal", None)
         self.bindings = json.loads(args.bindings.read_text(encoding="utf8")) if getattr(args, "bindings", None) else {}
         self.secrets = {}
@@ -164,6 +189,9 @@ class Cluster:
     def job(self, ns, name):
         job = copy.deepcopy(self.jobs.get(ns + "/" + name) or self.job_plan(ns, name))
         job["metadata"]["name"] = name + "-" + secrets.token_hex(5)
+        if name == "db-initialize":
+            job["spec"]["template"]["spec"]["containers"][0]["args"].extend(
+                ["-source-generation", str(self.source_generation)])
         self.recheck()
         require(job["spec"]["template"]["spec"]["containers"][0]["image"] == self.release["api"], "Unpinned job")
         self.guard()
@@ -183,6 +211,13 @@ class Cluster:
             time.sleep(3)
         raise SystemExit("Unknown Job outcome " + target)
 
+    def verify_plan(self, records):
+        # Bind render output, job sources and both traffic directions to packaging.
+        plans = variants(records, self.zones)
+        expected = self.release.get("planSHA256")
+        require(expected and expected == plan_digest(records, plans), "Release bundle changed since packaging")
+        self.traffic = plans
+
     def plan(self):
         raw = call("kubectl", "kustomize", str(self.overlay))
         for key, repo in IMAGES.items():
@@ -194,6 +229,13 @@ class Cluster:
     def resources(self, raw):
         records = list(yaml.safe_load_all(raw))
         require(records and {x["metadata"]["namespace"] for x in records} == set(self.zones), "Unexpected namespace")
+        for item in records:
+            if identity(item).endswith("/configmap/edge-config"):
+                zone = item["metadata"]["namespace"]
+                conf = item["data"]["nginx.conf"]
+                require(conf.count("listen 8081;") == 1, "Unexpected edge listener")
+                item["data"]["nginx.conf"] = conf.replace("listen 8081;",
+                    f"listen 8081;\n    proxy_hide_header X-Mcmods-Probe-Zone;\n    add_header X-Mcmods-Probe-Zone {zone} always;")
         return records
 
     def identity(self):
@@ -222,10 +264,13 @@ class Cluster:
                 and obj.get("writeAccessRevoked") is True and all(obj.get(k) for k in
                 ("postgresBackup", "walPosition", "objectVersions", "streamBackup", "keyVersion",
                  "restoreDrill", "approval", "databaseId", "fenceReceipt")), "Incomplete freeze evidence")
+        require(obj.get("definition") == self.release["definition"]
+                and obj.get("sourceGeneration") in [0, GENERATION, *SOURCES], "Unapproved schema transition")
         self.receipt(obj, "freeze")
         for ns in self.zones:
             identity = self.get(ns, "configmap/database-identity")
-            require(identity.get("immutable") is True and identity["data"]["id"] == obj["databaseId"],
+            require(identity.get("immutable") is True and identity["data"]["id"] == obj["databaseId"]
+                    and identity["data"].get("generation") == str(obj["sourceGeneration"]),
                     "Wrong database")
             for kind in ("deployments", "statefulsets", "replicasets", "daemonsets", "jobs", "cronjobs", "pods", "hpa"):
                 for item in self.get(ns, kind)["items"]:
@@ -258,6 +303,7 @@ class Cluster:
         self.recheck()
         self.receipt(obj, "freeze")
         self.consume(obj)
+        self.source_generation = obj["sourceGeneration"]
 
     def apply(self, ns, item, dry=False):
         if not dry:
@@ -266,6 +312,7 @@ class Cluster:
                         *(["--dry-run=server"] if dry else []), "-o", "json", "-f", "-", resource=item)
         if not dry:
             self.record(ns, json.loads(result), "applied")
+        return json.loads(result) if result else item
 
     def check_route(self, ns):
         for _ in range(40):
@@ -298,6 +345,11 @@ class Cluster:
         for ns in self.zones:
             resources = [x for x in records if x["metadata"]["namespace"] == ns]
             check_game_egress(resources)
+            if not archived:
+                for cm in resources:
+                    if cm["kind"] == "ConfigMap" and cm["metadata"]["name"] == "backend-config":
+                        cm["immutable"] = True
+                        cm["metadata"]["name"] += "-" + digest(cm["data"])[:20]
             configs = {x["metadata"]["name"]: x["data"] for x in resources if x["kind"] == "ConfigMap"}
             roles = {x["metadata"]["name"]: x for x in resources if x["kind"] == "Deployment"}
             require(set(roles) == set(ROLES), "Missing role")
@@ -311,6 +363,8 @@ class Cluster:
                 template = item["spec"]["template"]
                 refs = {}
                 for kind, ref in references(template["spec"]):
+                    if kind == "config" and ref["name"] == "backend-config":
+                        ref["name"] = next(n for n in configs if n.startswith("backend-config-"))
                     name = ref["name"]
                     if kind == "secret":
                         key = ns + "/" + name
@@ -336,7 +390,8 @@ class Cluster:
                 attempt["metadata"]["name"] += "-check-" + secrets.token_hex(3)
                 self.k(ns, "create", "--dry-run=server", "-f", "-", resource=attempt)
             for item in resources:
-                if item["kind"] != "HTTPRoute":
+                if item["kind"] not in ("HTTPRoute", "ReferenceGrant"):
+                    item["metadata"].setdefault("labels", {})["mcmods.cn/owner"] = "release"
                     self.apply(ns, item, dry=True)
         self.recheck()
 
@@ -344,16 +399,18 @@ class Cluster:
         for key, expected in self.secrets.items():
             require(self.secret_version(*key.split("/")) == expected, "Secret drift " + key)
 
-    def check_configs(self):
+    def check_configs(self, staged=False):
         for obj in self.records:
-            if obj["kind"] == "ConfigMap":
+            if obj["kind"] == "ConfigMap" and (not staged or obj.get("immutable")):
                 m = obj["metadata"]
                 live = self.get(m["namespace"], "configmap/" + m["name"])
                 require(live.get("data") == obj.get("data") and live.get("binaryData") == obj.get("binaryData"),
                         "ConfigMap drift " + m["name"])
 
     def archive(self):
-        return dict(format=1, pins=self.release, context=self.context, clusterUID=self.identity(),
+        if self.traffic is None:
+            self.traffic = variants(self.records, self.zones)
+        return dict(format=2, traffic=self.traffic, pins=self.release, context=self.context, clusterUID=self.identity(),
                     zones=self.zones, secrets=self.secrets, records=self.records, jobs=self.jobs)
 
     def deploy(self, records, archive=None, destination=None):
@@ -361,6 +418,11 @@ class Cluster:
             require(archive["clusterUID"] == self.identity(), "Wrong cluster")
             records = copy.deepcopy(records)
             self.jobs = copy.deepcopy(archive["jobs"])
+            self.traffic = archive["traffic"]
+        elif self.release.get("planSHA256"):
+            self.verify_plan(records)
+        else:
+            self.traffic = None
         self.inspect(records, archived=bool(archive))
         bundle = self.archive()
         if archive:
@@ -371,14 +433,40 @@ class Cluster:
             print("Archive SHA256", hashlib.sha256(destination.read_bytes()).hexdigest())
         with self.lock():
             self.recheck()
-            for item in records:
-                if item["kind"] not in ("HTTPRoute", "Deployment", "HorizontalPodAutoscaler"):
+            managed = {identity(x): x for x in records if x["kind"] not in ("HTTPRoute", "ReferenceGrant")}
+            state = self.get(self.zones[0], "configmap/mcmods-release-lock")["data"]
+            old = json.loads(state.get("inventory", "{}"))
+            if archive:
+                require(digest(bundle) in json.loads(state.get("accepted", "[]")), "Archive never accepted")
+            stale = self.retirements(old, managed)
+            for item in managed.values():
+                if item.get("immutable"):
                     self.apply(item["metadata"]["namespace"], item)
             for ns in self.zones:
                 self.recheck()
-                self.check_configs()
+                self.check_configs(staged=True)
                 self.job(ns, "db-verify")
                 self.job(ns, "object-check")
+            zero = {}
+            for ns in self.zones:
+                for dep in self.get(ns, "deployments")["items"]:
+                    role = dep["metadata"]["name"]
+                    if role in ("api", "worker") and dep["spec"].get("replicas") == 0:
+                        zero[ns + "/" + role] = dep["metadata"]["uid"]
+            if zero:
+                require(self.resume, "Supply fresh --resume-evidence after verification")
+                proof = json.loads(self.resume.read_text(encoding="utf8"))
+                require(proof.get("writersAuthorized") is True and proof.get("target") == self.release["api"]
+                        and proof.get("deployments") == zero and proof.get("context") == self.context,
+                        "Writer resumption scope mismatch")
+                self.receipt(proof, "resume")
+                self.consume(proof)
+            for item in managed.values():
+                if not item.get("immutable") and item["kind"] not in ("Deployment", "HorizontalPodAutoscaler"):
+                    self.apply(item["metadata"]["namespace"], item)
+            for item in stale:
+                if item["kind"] == "HorizontalPodAutoscaler":
+                    self.retire(item)
             for ns in self.zones:
                 index = {(x["kind"], x["metadata"]["name"]): x for x in records if x["metadata"]["namespace"] == ns}
                 for role in ROLES:
@@ -388,11 +476,22 @@ class Cluster:
                     self.apply(ns, desired)
                     hpa = index.get(("HorizontalPodAutoscaler", role))
                     if hpa:
+                        dep = self.get(ns, "deployment/" + role)
+                        if dep["spec"].get("replicas") == 0:
+                            require(zero.get(ns + "/" + role) == dep["metadata"]["uid"], "Unapproved zero scale")
+                            self.guard()
+                            self.k(ns, "scale", "deployment/" + role, "--current-replicas=0",
+                                   "--resource-version=" + dep["metadata"]["resourceVersion"],
+                                   "--replicas=" + str(hpa["spec"]["minReplicas"]))
+                            self.record(ns, self.get(ns, "deployment/" + role), "resumed")
                         self.apply(ns, hpa)
                     self.k(ns, "rollout", "status", "deployment/" + role, "--timeout=630s")
                     for _ in range(60):
                         self.guard()
                         status = self.get(ns, "deployment/" + role)
+                        if hpa and not scaling(self.get(ns, "horizontalpodautoscaler/" + role)):
+                            time.sleep(3)
+                            continue
                         if ready(status, hpa["spec"]["minReplicas"] if hpa else desired["spec"]["replicas"],
                                  desired["spec"]["template"]):
                             break
@@ -401,7 +500,84 @@ class Cluster:
                         raise SystemExit("Insufficient updated replicas in " + ns + "/" + role)
             self.recheck()
             self.check_configs()
+            from traffic import capacity
+            for ns in self.zones:
+                capacity(self, ns, bundle)
+            for item in stale:
+                if item["kind"] != "HorizontalPodAutoscaler":
+                    self.retire(item)
+            self.guard()
+            lock = self.get(self.zones[0], "configmap/mcmods-release-lock")
+            inventory = {key: self.get(*key.split("/", 1))["metadata"]["uid"] for key in managed}
+            accepted_bundles = json.loads(state.get("accepted", "[]"))
+            lock["data"].update(inventory=json.dumps(inventory), current=digest(bundle),
+                                accepted=json.dumps(list(dict.fromkeys(accepted_bundles + [digest(bundle)]))[-64:]))
+            self.k(self.zones[0], "replace", "-f", "-", resource=lock)
             print("All zones ready. Site routes unchanged. Traffic requires separate approval.")
+
+
+    def retirements(self, old, managed):
+        stale = []
+        for key, uid in old.items():
+            ns, target = key.split("/", 1)
+            require(ns in self.zones, "Foreign inventory")
+            raw = self.k(ns, "get", target, "--ignore-not-found", "-o", "json")
+            if not raw and target.startswith("horizontalpodautoscaler/"):
+                continue  # removed during an approved write freeze
+            require(raw, "Missing release object " + key)
+            item = json.loads(raw)
+            meta = item["metadata"]
+            require(identity(item) == key and meta["uid"] == uid and
+                    meta["labels"].get("mcmods.cn/owner") == "release", "Ownership drift " + key)
+            if key not in managed:
+                require(item["kind"] in RETIRABLE, "Unreviewed removal " + key)
+                stale.append(item)
+        return stale
+
+    def retire(self, item):
+        self.guard()
+        meta = item["metadata"]
+        ns = meta["namespace"]
+        group, plural = RETIRABLE[item["kind"]]
+        path = f"{group}/namespaces/{ns}/{plural}/{meta['name']}"
+        self.k(ns, "delete", "--raw", path, "-f", "-", resource=dict(
+            apiVersion="v1", kind="DeleteOptions", preconditions=dict(uid=meta["uid"])))
+        self.record(ns, item, "retired")
+        self.k(ns, "wait", "--for=delete", plural + "/" + meta["name"], "--timeout=90s")
+
+
+RETIRABLE = {"NetworkPolicy": ("/apis/networking.k8s.io/v1", "networkpolicies"),
+             "ConfigMap": ("/api/v1", "configmaps"),
+             "HorizontalPodAutoscaler": ("/apis/autoscaling/v2", "horizontalpodautoscalers"),
+             "PodDisruptionBudget": ("/apis/policy/v1", "poddisruptionbudgets")}
+
+
+def identity(item):
+    return item["metadata"]["namespace"] + "/" + item["kind"].lower() + "/" + item["metadata"]["name"]
+
+
+def scaling(hpa):
+    return any(c["type"] == "ScalingActive" and c["status"] == "True"
+               for c in hpa.get("status", {}).get("conditions", []))
+
+
+def plan_digest(records, plans):
+    jobs = {name: yaml.safe_load((ROOT / "jobs" / (name + ".yaml")).read_text(encoding="utf8"))
+            for name in ("db-verify", "db-initialize", "object-check")}
+    return digest(dict(records=records, traffic=plans, jobs=jobs))
+
+
+def variants(records, zones):
+    routes = [x for x in records if x["kind"] == "HTTPRoute" and x["metadata"]["name"] == "site"]
+    require(len(routes) == len(zones), "Missing site")
+    plans = {"restore": routes}
+    if len(zones) == 2:
+        fail = list(yaml.safe_load_all(call("kubectl", "kustomize", str(ROOT / "overlays/failover-a-to-b"))))
+        plans["failover"] = [x for x in fail if x["kind"] == "ReferenceGrant"] + [
+            x for x in fail if identity(x) == "mcmods-a/httproute/site"]
+        require(len(plans["failover"]) == 2, "Missing grant or failover route")
+        plans["failback"] = [x for x in routes if x["metadata"]["namespace"] == "mcmods-a"]
+    return plans
 
 
 def check_game_egress(resources):
@@ -475,7 +651,7 @@ def read_archive(path, checksum, cluster):
     raw = path.read_bytes()
     require(checksum and hashlib.sha256(raw).hexdigest() == checksum, "Expected trusted --archive-sha256")
     bundle = json.loads(raw)
-    require(bundle.get("format") == 1 and bundle.get("zones") == cluster.zones and
+    require(bundle.get("format") == 2 and bundle.get("zones") == cluster.zones and
             bundle.get("context") == cluster.context and bundle["pins"] == cluster.release,
             "Archive scope mismatch")
     return bundle
@@ -505,5 +681,6 @@ def rollout(rollback=False):
     if args.execute:
         require(rollback or args.archive, "Specify --archive for reproducible rollback")
         require(args.journal, "Specify --journal for UID receipts")
+        require(release.get("planSHA256"), "Use the packaged release pins")
         verify_registry(release)
         cluster.deploy(records, archive, None if rollback else args.archive)

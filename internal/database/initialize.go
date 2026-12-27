@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaGeneration = 182
+const schemaGeneration = 183
 
 const applicationSearchPath = "public, pg_temp"
 
@@ -163,6 +163,9 @@ func checkInstalledSchema(ctx context.Context, tx pgx.Tx) error {
 var compiledDefinition = sync.OnceValue(func() string {
 	return definitionFingerprint(schemaInstallationStatements())
 })
+
+// SchemaDefinition returns the canonical DDL fingerprint compiled into this binary.
+func SchemaDefinition() string { return compiledDefinition() }
 
 const readSchemaMetadata = ` from public.schema_metadata
 	where singleton and (select count(*) from public.schema_metadata)=1`

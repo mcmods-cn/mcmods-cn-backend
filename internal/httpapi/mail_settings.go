@@ -99,6 +99,9 @@ func (s *Server) saveMailConfig(ctx context.Context, request mailSettingsChange,
 		return mailConfigPayload{}, err
 	}
 	payload, action, err := request.prepare(current)
+	if s.cfg.Production() && !smtpConfigFromPayload(payload).SecureTransport() {
+		return mailConfigPayload{}, errMailInvalid
+	}
 	if err != nil {
 		return current, err
 	}

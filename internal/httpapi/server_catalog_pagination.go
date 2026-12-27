@@ -41,6 +41,12 @@ type serverCatalogPageRequest struct {
 	Cursor        *serverCatalogPageCursor
 }
 
+// Exact membership is defined over every declaration in SQL. The ranked
+// document holds only a bounded sample for free-text queries.
+func (r serverCatalogPageRequest) requiresSQL() bool {
+	return len(r.ModFilters) > 0 || r.Sort == catalogSortName || r.Cursor != nil && r.Cursor.Mode == serverCatalogCursorSQL
+}
+
 type serverCatalogPageCursor struct {
 	Version   int                  `json:"v"`
 	Scope     string               `json:"s"`

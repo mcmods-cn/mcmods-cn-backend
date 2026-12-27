@@ -114,7 +114,7 @@ func TestQueuePersistsMultilingualFailureDiagnostics(t *testing.T) {
 			if err := pool.QueryRow(ctx, `select status,last_error from nats_outbox where id=$1`, row.id).Scan(&status, &detail); err != nil {
 				t.Fatal(err)
 			}
-			if status != row.state || detail != prefix {
+			if status != row.state || detail != "delivery_failed" {
 				t.Fatalf("unexpected state %q or diagnostic length %d", status, len(detail))
 			}
 		})
@@ -129,14 +129,14 @@ func TestQueuePersistsMultilingualFailureDiagnostics(t *testing.T) {
 		if err := pool.QueryRow(ctx, `select last_error from dead_letter_events where event_id=$1`, letter.EventID).Scan(&detail); err != nil {
 			t.Fatal(err)
 		}
-		if detail != prefix {
+		if detail != "delivery_failed" {
 			t.Fatalf("unexpected broker diagnostic length %d", len(detail))
 		}
 		letter.EventID, letter.LastError = "binary-error", "错误\x00\xff"
 		if err := NewPostgresDeadLetterSink(pool)(ctx, letter); err != nil {
 			t.Fatal(err)
 		}
-		if err := pool.QueryRow(ctx, `select last_error from dead_letter_events where event_id=$1`, letter.EventID).Scan(&detail); err != nil || detail != "错误��" {
+		if err := pool.QueryRow(ctx, `select last_error from dead_letter_events where event_id=$1`, letter.EventID).Scan(&detail); err != nil || detail != "delivery_failed" {
 			t.Fatalf("database-incompatible diagnostic was not normalized: %q, %v", detail, err)
 		}
 	})

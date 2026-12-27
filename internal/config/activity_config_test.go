@@ -11,7 +11,7 @@ func validActivityTestConfig() Config {
 		Env: "development", ReplicaCount: 1, FrontendOrigin: "http://localhost:3000",
 		JWTSecret: "development", SettingsEncryptionKey: "01234567890123456789012345678901", JWTTTL: time.Hour,
 		AntiAbuse: AntiAbuseConfig{ChallengeTTL: time.Minute, DNSLookupTimeout: time.Second, DNSCacheTTL: time.Hour},
-		DB:        DBConfig{MinConns: 1, MaxConns: 12},
+		DB:        DBConfig{Host: "db.internal", SSLMode: "verify-full", MinConns: 1, MaxConns: 12},
 		Activity: ActivityConfig{
 			BatchSize: 256, QueueCapacity: 4096, FlushInterval: time.Second,
 			RetryMinDelay: 250 * time.Millisecond, RetryMaxDelay: 30 * time.Second,

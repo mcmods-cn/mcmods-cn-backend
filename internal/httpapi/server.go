@@ -125,6 +125,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	s.BeginDrain()
+	s.searchCandidates.group.Close()
 	var shutdownErrors []error
 	if s.stopRegistration != nil {
 		s.stopRegistration()

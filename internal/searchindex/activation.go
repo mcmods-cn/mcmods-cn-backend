@@ -73,6 +73,12 @@ func (w *Worker) activateCollection(ctx context.Context, a activation) error {
 		if err != nil {
 			return err
 		}
+		if valid {
+			valid, err = w.markerCurrent(ctx, a.Name)
+			if err != nil {
+				return err
+			}
+		}
 		if !valid {
 			if err = w.retireIntent(ctx, a); err != nil {
 				return err
@@ -146,7 +152,7 @@ func (w *Worker) collectRetired(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	if err := w.withSearchProjectionLease(ctx, false, func(l *Worker) error { return l.collectUnreferenced(ctx) }); err != nil {
-		log.Printf("Typesense cleanup deferred: %v", err)
+		log.Printf("Typesense cleanup deferred: %s", searchFailure(err))
 	}
 }
 
@@ -205,7 +211,7 @@ func (w *Worker) collectUnreferenced(ctx context.Context) error {
 		if err = w.client.DeleteCollection(ctx, a.Name); err != nil {
 			return err
 		}
-		if _, err = w.db.Exec(ctx, `delete from search_index_collections where collection_name=$1 and phase='retired'`, a.Name); err != nil {
+		if _, err = w.db.Exec(ctx, `with forgotten as (delete from search_checkpoints where collection_name=$1) delete from search_index_collections where collection_name=$1 and phase='retired'`, a.Name); err != nil {
 			return err
 		}
 	}

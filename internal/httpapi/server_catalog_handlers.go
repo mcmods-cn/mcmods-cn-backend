@@ -263,7 +263,14 @@ func (s *Server) probeMinecraftServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请填写服务器地址")
 		return
 	}
-	result, err := serverprobe.ProbeWithOptions(r.Context(), request.Address, true)
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	r = r.WithContext(ctx)
+	result, err := serverprobe.ProbeWithOptions(ctx, request.Address, true)
+	if errors.Is(err, serverprobe.ErrDestinationPolicy) {
+		writeAPIError(w, 422, "SERVER_DESTINATION_POLICY", "仅支持公网 TCP 25565", 0, nil)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "无法连接服务器："+err.Error())
 		return
@@ -309,6 +316,10 @@ func (s *Server) createMinecraftServer(w http.ResponseWriter, r *http.Request) {
 	// Re-probe on submission. This avoids accepting a stale or forged result
 	// from step one and guarantees that only reachable servers enter review.
 	probe, err := s.probeMinecraftServerForSubmission(r.Context(), request.Address)
+	if errors.Is(err, serverprobe.ErrDestinationPolicy) {
+		writeAPIError(w, 422, "SERVER_DESTINATION_POLICY", "仅支持公网 TCP 25565", 0, nil)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "提交前无法再次连接服务器："+err.Error())
 		return
@@ -898,7 +909,7 @@ func (s *Server) publicMinecraftServers(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusServiceUnavailable, "server catalog index is temporarily unavailable")
 			return
 		}
-		if request.Sort != catalogSortName || request.Query != "" {
+		if len(request.ModFilters) > 0 || request.Sort != catalogSortName || request.Query != "" {
 			bounded, release := searchSQLBudget(w, r)
 			if release == nil {
 				return

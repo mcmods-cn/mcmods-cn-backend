@@ -238,6 +238,14 @@ func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	queueStatus := s.queue.Status()
+	if s.cfg.Role == "worker" {
+		dependencies["delivery"] = "ready"
+		if !queueStatus.DeliveryReady {
+			dependencies["delivery"] = "unavailable"
+			statusCode, status = http.StatusServiceUnavailable, "not_ready"
+			w.Header().Set("Retry-After", "5")
+		}
+	}
 	if s.queue != nil {
 		if queueStatus.Enabled {
 			dependencies["nats"] = "degraded"

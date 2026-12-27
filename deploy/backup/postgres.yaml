@@ -12,7 +12,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 0
-      activeDeadlineSeconds: 7200
+      activeDeadlineSeconds: 28800
       template:
         metadata:
           labels:
@@ -64,6 +64,8 @@ spec:
             - secretRef:
                 name: mcmods-backup-postgres
             env:
+            - name: PGSSLMODE
+              value: verify-full
             - name: HOME
               value: /tmp
             volumeMounts:
@@ -92,7 +94,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 0
-      activeDeadlineSeconds: 7200
+      activeDeadlineSeconds: 28800
       template:
         metadata:
           labels:
@@ -144,6 +146,8 @@ spec:
             - secretRef:
                 name: mcmods-backup-basebackup
             env:
+            - name: PGSSLMODE
+              value: verify-full
             - name: HOME
               value: /tmp
             volumeMounts:

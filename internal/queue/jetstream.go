@@ -29,8 +29,18 @@ func streamPolicies(cfg config.NATSConfig) ([]nats.StreamConfig, error) {
 	if err := j.ValidateLimits(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStreamDrift, err)
 	}
+	if j.AckWait > 30*time.Minute || j.MaxDeliver > 100 {
+		return nil, fmt.Errorf("%w: invalid retry budget", ErrStreamDrift)
+	}
+	var schedule time.Duration
+	for _, delay := range jetStreamBackoff(j.AckWait, j.MaxDeliver) {
+		schedule += delay
+	}
+	if j.MaxAge < schedule {
+		return nil, fmt.Errorf("%w: retention shorter than retry schedule", ErrStreamDrift)
+	}
 	main := nats.StreamConfig{Name: j.Stream, Retention: nats.LimitsPolicy, Storage: nats.FileStorage,
-		MaxBytes: j.MaxBytes, MaxAge: j.MaxAge, Replicas: j.Replicas, Discard: nats.DiscardNew, Duplicates: 10 * time.Minute}
+		MaxMsgs: 4_000_000, MaxMsgSize: 1 << 20, MaxBytes: j.MaxBytes, MaxAge: j.MaxAge, Replicas: j.Replicas, Discard: nats.DiscardNew, Duplicates: 10 * time.Minute}
 	groups := map[string]bool{}
 	for _, task := range cfg.Tasks {
 		subject := fullSubject(cfg.SubjectPrefix, task.Subject)
@@ -44,6 +54,7 @@ func streamPolicies(cfg config.NATSConfig) ([]nats.StreamConfig, error) {
 	dead := main
 	dead.Name += "_DLQ"
 	dead.Subjects = []string{fullSubject(cfg.SubjectPrefix, "dead-letter.>"), advisorySubject(j.Stream)}
+	dead.MaxMsgs = 500_000
 	dead.MaxAge = j.DeadLetterMaxAge
 	dead.MaxBytes = j.DeadLetterMaxBytes
 	return []nats.StreamConfig{main, dead}, nil
@@ -61,7 +72,7 @@ func validateStream(info *nats.StreamInfo, w nats.StreamConfig) error {
 	}{
 		{"storage", a.Storage, w.Storage}, {"replicas", a.Replicas, w.Replicas}, {"retention", a.Retention, w.Retention}, {"discard", a.Discard, w.Discard},
 		{"maxBytes", a.MaxBytes, w.MaxBytes}, {"maxAge", a.MaxAge, w.MaxAge}, {"duplicates", a.Duplicates, w.Duplicates},
-		{"maxMsgs", a.MaxMsgs, int64(-1)}, {"maxMsgsPerSubject", a.MaxMsgsPerSubject, int64(-1)}, {"maxMsgSize", a.MaxMsgSize, int32(-1)},
+		{"maxMsgs", a.MaxMsgs, w.MaxMsgs}, {"maxMsgsPerSubject", a.MaxMsgsPerSubject, int64(-1)}, {"maxMsgSize", a.MaxMsgSize, w.MaxMsgSize},
 		{"noAck", a.NoAck, false}, {"sealed", a.Sealed, false}, {"discardNewPerSubject", a.DiscardNewPerSubject, false},
 	} {
 		if pair.actual != pair.expected {
