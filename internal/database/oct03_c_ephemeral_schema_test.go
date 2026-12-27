@@ -50,6 +50,9 @@ func TestOCT03CEphemeralFunctionQualificationPreservesBoundariesAndCanonicalizat
 	}{
 		{"case and whitespace", []string{"foo", "foo_bar"}, "CREATE FUNCTION FOO \n\t( ); select FOO_BAR ( ), foo( ), foo\r\n( )"},
 		{"word boundaries and qualification", []string{"foo", "foo_bar"}, "select other_foo(), 1foo(), foo_bar(), public.foo(), pg_temp_3.foo()"},
+		{"nested calls preserve unknown names and spacing", []string{"foo_2", "_bar"}, "select COALESCE \n (FOO_2\t(LOWER (x)), _BAR(1), foo_20 (2))"},
+		{"uncased text and ASCII boundaries", []string{"foo"}, "select FOO ('内容'), 中文foo(), foo中文(), other_foo ('测试')"},
+		{"literal punctuation in names", []string{"foo.bar", "bar"}, "select foo.bar(), fooXbar(), bar()"},
 		{"repeated and quoted body", []string{"foo"}, "do $$ begin perform foo(); execute 'select FOO ( )'; end $$"},
 		{"unrelated statement", []string{"foo"}, "select unrelated(1), fooish(2)"},
 		{"no function names", nil, "select foo()"},

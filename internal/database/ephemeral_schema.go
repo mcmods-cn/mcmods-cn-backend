@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -73,6 +74,8 @@ func InstallEphemeralSchema(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 var ephemeralFunctionDeclarationPattern = regexp.MustCompile(`(?i)create\s+(?:or\s+replace\s+)?function\s+([a-z_][a-z0-9_]*)\s*\(`)
+var ephemeralFunctionWordPattern = regexp.MustCompile(`^\w+$`)
+var ephemeralFunctionCallPattern = regexp.MustCompile(`\b\w+\s*\(`)
 var ephemeralTableDeclarationPattern = regexp.MustCompile(`(?i)\bcreate\s+table\b`)
 
 func ephemeralSchemaFunctionNames(statements []string) []string {
@@ -97,24 +100,24 @@ func ephemeralSchemaFunctionQualifier(namespace string, names []string) func(str
 		return func(statement string) string { return statement }
 	}
 	patterns := make([]*regexp.Regexp, len(names))
-	quoted := make([]string, len(names))
 	canonicalNames := make(map[string]string, len(names))
-	allASCII := true
+	simpleNames := true
 	for i, name := range names {
-		quoted[i] = regexp.QuoteMeta(name)
-		patterns[i] = regexp.MustCompile(`(?i)\b` + quoted[i] + `\s*\(`)
+		patterns[i] = regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(name) + `\s*\(`)
 		key := strings.ToLower(name)
 		_, duplicate := canonicalNames[key]
-		if duplicate || strings.IndexFunc(name, func(r rune) bool { return r > 127 }) >= 0 {
-			allASCII = false
+		if duplicate || !ephemeralFunctionWordPattern.MatchString(name) {
+			simpleNames = false
 		}
 		canonicalNames[key] = name
 	}
-	combined := regexp.MustCompile(`(?i)\b(?:` + strings.Join(quoted, "|") + `)\s*\(`)
+	// Uncased text such as Chinese literals cannot fold into ASCII names.
+	// Keep ordered matching for Unicode case variants such as ſ and K.
+	nonASCIICaseVariant := func(r rune) bool {
+		return r > unicode.MaxASCII && unicode.SimpleFold(r) != r
+	}
 	return func(statement string) string {
-		// The original case-insensitive regex has Unicode folding and ASCII
-		// word boundaries. Preserve that ordered behavior for non-ASCII SQL.
-		if !allASCII || strings.IndexFunc(statement, func(r rune) bool { return r > 127 }) >= 0 {
+		if !simpleNames || strings.IndexFunc(statement, nonASCIICaseVariant) >= 0 {
 			for i, name := range names {
 				if patterns[i].MatchString(statement) {
 					statement = patterns[i].ReplaceAllString(statement, namespace+"."+name+"(")
@@ -122,9 +125,14 @@ func ephemeralSchemaFunctionQualifier(namespace string, names []string) func(str
 			}
 			return statement
 		}
-		return combined.ReplaceAllStringFunc(statement, func(call string) string {
-			name := strings.ToLower(strings.TrimSpace(call[:len(call)-1]))
-			return namespace + "." + canonicalNames[name] + "("
+		// Scan for calls once. Matching an alternation of every schema function
+		// at each word boundary dominates fixture setup under the race detector.
+		return ephemeralFunctionCallPattern.ReplaceAllStringFunc(statement, func(call string) string {
+			name, ok := canonicalNames[strings.ToLower(strings.TrimSpace(call[:len(call)-1]))]
+			if !ok {
+				return call
+			}
+			return namespace + "." + name + "("
 		})
 	}
 }
