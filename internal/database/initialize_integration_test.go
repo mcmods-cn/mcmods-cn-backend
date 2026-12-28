@@ -351,19 +351,31 @@ func TestInitializeRejectsUnknownAndDriftedSchemasIntegration(t *testing.T) {
 	}
 	// pg_dump reconstructs triggers from pg_get_triggerdef. A logical restore
 	// must reproduce the installed catalog without changing the drift guard.
-	var triggerDDL string
-	if err := pool.QueryRow(ctx, `select pg_get_triggerdef(oid) from pg_trigger
-		where tgrelid='catalog_import_revisions'::regclass and tgname='trg_catalog_import_revisions_metrics'`).Scan(&triggerDDL); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, "drop trigger trg_catalog_import_revisions_metrics on catalog_import_revisions"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, triggerDDL); err != nil {
-		t.Fatal(err)
-	}
-	if err := Initialize(ctx, pool); err != nil {
-		t.Fatalf("restored import metrics trigger differs from its installed baseline: %v", err)
+	for _, trigger := range []struct{ table, name string }{
+		{"catalog_import_revisions", "trg_catalog_import_revisions_metrics"},
+		{"skin_assets", "enqueue_skin_invalidation"},
+	} {
+		var ddl string
+		if err := pool.QueryRow(ctx, `select pg_get_triggerdef(oid) from pg_trigger
+			where tgrelid=$1::regclass and tgname=$2`, trigger.table, trigger.name).Scan(&ddl); err != nil {
+			t.Fatal(err)
+		}
+		drop := "drop trigger " + trigger.name + " on " + trigger.table + ";"
+		if _, err := pool.Exec(ctx, drop+ddl); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifySchema(ctx, pool); err != nil {
+			t.Fatalf("restored %s trigger differs from its installed baseline: %v", trigger.name, err)
+		}
+		if _, err := pool.Exec(ctx, drop+strings.Replace(ddl, " OR ", " AND ", 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifySchema(ctx, pool); err == nil || !strings.Contains(err.Error(), "catalog differs") {
+			t.Fatalf("changed %s trigger predicate returned %v", trigger.name, err)
+		}
+		if _, err := pool.Exec(ctx, drop+ddl); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := pool.Exec(ctx, `drop index `+CatalogTagPrefixIndexName); err != nil {
 		t.Fatal(err)

@@ -3,18 +3,12 @@ package searchindex
 import (
 	"context"
 	"errors"
-	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
 )
@@ -23,74 +17,33 @@ func TestSearchDrainDefersClaimWhileAnotherWorkerRebuildsIntegration(t *testing.
 	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
 		t.Skip("set MCMODS_RUN_DB_INTEGRATION=1 to verify cross-instance search rebuild coordination")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	baseConfig, err := pgxpool.ParseConfig(config.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminPool, err := pgxpool.NewWithConfig(ctx, baseConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer adminPool.Close()
-	schemaName := fmt.Sprintf("bug058_search_%d", time.Now().UnixNano())
-	quotedSchema := pgx.Identifier{schemaName}.Sanitize()
-	if _, err = adminPool.Exec(ctx, "create schema "+quotedSchema); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if _, dropErr := adminPool.Exec(context.Background(), "drop schema "+quotedSchema+" cascade"); dropErr != nil {
-			t.Errorf("drop isolated search schema: %v", dropErr)
-		}
-	}()
-
-	scopedConfig, err := pgxpool.ParseConfig(config.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	scopedConfig.MaxConns = 4
-	scopedConfig.ConnConfig.RuntimeParams["search_path"] = schemaName + ",pg_catalog"
-	pool, err := pgxpool.NewWithConfig(ctx, scopedConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	if _, err = pool.Exec(ctx, `create table search_index_queue (
-		document_type text not null,document_id bigint not null,operation text not null,
-		attempts integer not null default 0,available_at timestamptz not null default now(),
-		last_error text not null default '',created_at timestamptz not null default now(),
-		updated_at timestamptz not null default now(),primary key(document_type,document_id));
-		create table search_index_state (
-			collection_kind text primary key,schema_version integer not null,
-			collection_name text not null,rebuilt_at timestamptz not null default now());
-		create table search_index_collections(collection_kind text,collection_name text,previous_target text,schema_version int,phase text);
- create table creators (
-			id bigint primary key,kind text not null,name text not null,description_markdown text not null,
-			review_status text not null,created_by bigint,updated_at timestamptz not null);
-		create table content_localizations (
-			subject_type text not null,subject_id bigint not null,locale text not null,content_markdown text not null);
-		create table creator_claims (id bigint primary key,creator_id bigint not null,status text not null,user_id bigint not null);
-		insert into search_index_queue(document_type,document_id,operation) values('creator',58001,'delete')`); err != nil {
-		t.Fatal(err)
-	}
-
-	var deleted atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodDelete || request.URL.Path != "/collections/bug058_creators/documents/creator_58001" {
-			t.Errorf("unexpected Typesense request %s %s", request.Method, request.URL.Path)
-			http.Error(response, "unexpected request", http.StatusBadRequest)
-			return
-		}
-		deleted.Add(1)
-		response.WriteHeader(http.StatusOK)
-	}))
+	pool := newTEST030IsolatedDatabase(t, ctx)
+	provider := newTEST030Typesense(t)
+	server := httptest.NewServer(provider)
 	defer server.Close()
 	client := New(config.TypesenseConfig{
 		Enabled: true, URL: server.URL, APIKey: "test", CollectionPrefix: "bug058", Timeout: 2 * time.Second,
 	})
 	workerA := NewWorker(pool, client)
 	workerB := NewWorker(pool, client)
+	if _, err := pool.Exec(ctx, `insert into creators(id,kind,name,normalized_name,review_status)
+		values(58001,'author','Lease fixture','lease fixture','approved')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := workerA.rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	alias := client.Alias("creators")
+	target := provider.aliasTarget(alias)
+	id := documentKey("creator", 58001)
+	if !provider.documentExists(alias, id) {
+		t.Fatal("initial rebuild did not index the creator")
+	}
+	if _, err := pool.Exec(ctx, `delete from creators where id=58001`); err != nil {
+		t.Fatal(err)
+	}
 
 	rebuildEntered := make(chan struct{})
 	releaseRebuild := make(chan struct{})
@@ -126,15 +79,16 @@ func TestSearchDrainDefersClaimWhileAnotherWorkerRebuildsIntegration(t *testing.
 		t.Fatal("contending drain waited for the rebuild lease")
 	}
 	var attempts int
-	if err = pool.QueryRow(ctx, `select attempts from search_index_queue where document_type='creator' and document_id=58001`).Scan(&attempts); err != nil {
+	if err := pool.QueryRow(ctx, `select attempts from search_index_queue where document_type='creator' and document_id=58001 and operation='delete'`).Scan(&attempts); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 0 || deleted.Load() != 0 {
-		t.Fatalf("queue changed under rebuild lease: attempts=%d Typesense deletes=%d", attempts, deleted.Load())
+	_, _, deleted := provider.mutationCounts()
+	if attempts != 0 || deleted != 0 || !provider.documentExists(alias, id) {
+		t.Fatalf("queue changed under rebuild lease: attempts=%d Typesense deletes=%d", attempts, deleted)
 	}
 	allowRebuild()
 	select {
-	case err = <-rebuildDone:
+	case err := <-rebuildDone:
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -145,15 +99,19 @@ func TestSearchDrainDefersClaimWhileAnotherWorkerRebuildsIntegration(t *testing.
 		t.Fatal(err)
 	}
 	var remaining int
-	if err = pool.QueryRow(ctx, `select count(*) from search_index_queue`).Scan(&remaining); err != nil {
+	if err := pool.QueryRow(ctx, `select count(*) from search_index_queue`).Scan(&remaining); err != nil {
 		t.Fatal(err)
 	}
-	if remaining != 0 || deleted.Load() != 1 {
-		t.Fatalf("queue was not drained after rebuild: remaining=%d Typesense deletes=%d", remaining, deleted.Load())
+	_, _, deleted = provider.mutationCounts()
+	if remaining != 0 || deleted != 1 || provider.documentExists(alias, id) {
+		t.Fatalf("queue was not drained after rebuild: remaining=%d Typesense deletes=%d", remaining, deleted)
+	}
+	if ok, err := workerB.markerCurrent(ctx, target); err != nil || !ok {
+		t.Fatalf("checkpoint after deletion: current=%t err=%v", ok, err)
 	}
 
 	failedWrite := errors.New("projection write failed")
-	err = workerA.withSearchProjectionLease(ctx, true, func(leased *Worker) error {
+	err := workerA.withSearchProjectionLease(ctx, true, func(leased *Worker) error {
 		var released bool
 		if err := leased.db.QueryRow(ctx, `select pg_advisory_unlock(hashtext($1))`, searchProjectionRebuildLock).Scan(&released); err != nil || !released {
 			t.Fatalf("projection write lost its pinned lease: %t, %v", released, err)

@@ -2,8 +2,6 @@ package searchindex
 
 import (
 	"context"
-	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,6 +39,19 @@ func TestSearchProjectionRetainsLatestCreatorNameAcrossWorkersIntegration(t *tes
 	if _, err := pool.Exec(ctx, `truncate search_index_queue`); err != nil {
 		t.Fatal(err)
 	}
+	// Build the active collection, alias and paired checkpoint before queuing
+	// the first edit. Both workers must use that same physical collection.
+	provider := newTEST030Typesense(t)
+	server := httptest.NewServer(provider)
+	defer server.Close()
+	client := New(config.TypesenseConfig{
+		Enabled: true, URL: server.URL, CollectionPrefix: "order", Timeout: 8 * time.Second,
+	})
+	workerA, workerB := NewWorker(pool, client), NewWorker(pool, client)
+	if err := workerA.rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	target := provider.aliasTarget(client.Alias("creators"))
 	var creatorID int64
 	const previousName, currentName = "Previous author name", "Current author name"
 	if err := pool.QueryRow(ctx, `insert into creators(kind,name,normalized_name,review_status)
@@ -52,40 +63,30 @@ func TestSearchProjectionRetainsLatestCreatorNameAcrossWorkersIntegration(t *tes
 	releasePrevious := make(chan struct{})
 	var releaseOnce sync.Once
 	allowPrevious := func() { releaseOnce.Do(func() { close(releasePrevious) }) }
-	var mutex sync.Mutex
+	defer allowPrevious()
 	var applied []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/collections/order_creators/documents/import" {
-			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
-			return
+	provider.mutex.Lock()
+	provider.importStatus = func(collection string, doc map[string]any) int {
+		if doc["id"] == "mcmods_checkpoint" {
+			return 0
 		}
-		var document struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+		if collection != target || doc["id"] != documentKey("creator", creatorID) {
+			t.Errorf("unexpected import %s/%v", collection, doc["id"])
+			return http.StatusBadRequest
 		}
-		if err := json.NewDecoder(r.Body).Decode(&document); err != nil || document.ID != documentKey("creator", creatorID) {
-			http.Error(w, "unexpected fixture document", http.StatusBadRequest)
-			return
-		}
-		if document.Name == previousName {
+		name, _ := doc["name"].(string)
+		if name == previousName {
 			close(previousAtProvider)
 			select {
 			case <-releasePrevious:
-			case <-r.Context().Done():
-				return
+			case <-ctx.Done():
+				return http.StatusRequestTimeout
 			}
 		}
-		mutex.Lock()
-		applied = append(applied, document.Name)
-		mutex.Unlock()
-		_, _ = io.WriteString(w, "{\"success\":true}\n")
-	}))
-	defer server.Close()
-	defer allowPrevious()
-	client := New(config.TypesenseConfig{
-		Enabled: true, URL: server.URL, CollectionPrefix: "order", Timeout: 8 * time.Second,
-	})
-	workerA, workerB := NewWorker(pool, client), NewWorker(pool, client)
+		applied = append(applied, name)
+		return 0
+	}
+	provider.mutex.Unlock()
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- workerA.drain(ctx) }()
 	select {
@@ -115,8 +116,8 @@ func TestSearchProjectionRetainsLatestCreatorNameAcrossWorkersIntegration(t *tes
 	if err := pool.QueryRow(ctx, `select name,(select count(*) from search_index_queue where document_type='creator' and document_id=$1) from creators where id=$1`, creatorID).Scan(&authoritative, &pending); err != nil {
 		t.Fatal(err)
 	}
-	mutex.Lock()
-	defer mutex.Unlock()
+	provider.mutex.Lock()
+	defer provider.mutex.Unlock()
 	if authoritative != currentName || pending != 0 || len(applied) != 2 || applied[len(applied)-1] != currentName {
 		t.Fatalf("creator projection after both acknowledgements: PostgreSQL name=%q pending=%d applied=%q", authoritative, pending, applied)
 	}
@@ -156,13 +157,20 @@ func TestCreatorRenameRefreshesBoundProjectDocumentsIntegration(t *testing.T) {
 		if err := pool.QueryRow(ctx, `select count(*) from search_index_queue where document_type in ('mod','modpack','simple_project')`).Scan(&pending); err != nil || pending != 0 {
 			t.Fatalf("pending project documents %d, err=%v", pending, err)
 		}
+		target := provider.aliasTarget(client.Alias("projects"))
+		if ok, err := worker.markerCurrent(ctx, target); err != nil || !ok {
+			t.Fatalf("project checkpoint missing or stale: %v", err)
+		}
 		provider.mutex.Lock()
 		defer provider.mutex.Unlock()
-		documents := provider.collections[provider.aliases[client.Alias("projects")]]
-		if len(documents) != 3 {
+		documents := provider.collections[target]
+		if len(documents) != 4 { // Three projects and the verified checkpoint.
 			t.Fatalf("project documents=%v", documents)
 		}
 		for id, document := range documents {
+			if id == "mcmods_checkpoint" {
+				continue
+			}
 			names, ok := document["creators"].([]any)
 			if want == "" && ok && len(names) == 0 {
 				continue

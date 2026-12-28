@@ -42,6 +42,11 @@ func verifyCommunityUpgrade(t *testing.T, source int, definition string, steps i
 	if _, err = tx.Exec(ctx, `insert into schema_metadata values(true,$1,$2,$3,false,now())`, source, definition, fp); err != nil {
 		t.Fatal(err)
 	}
+	// A logical restore must pass the operator's preflight before it can
+	// rebase notification receipts and enter the normal upgrade path.
+	if err = checkUpgradeSource(ctx, tx, source); err != nil {
+		t.Fatalf("generation %d restore preflight: %v", source, err)
+	}
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

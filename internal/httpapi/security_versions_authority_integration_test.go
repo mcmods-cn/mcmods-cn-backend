@@ -195,11 +195,17 @@ func TestSecurityVersionCommittedPropagationFailureAcrossReplicasIntegration(t *
 	}
 	check("warm grant", view, token, http.StatusNoContent)
 	check("warm second session", auth, sibling, http.StatusNoContent)
+	// Lose only the writer's Redis access. Closing Cache also stops its
+	// permission loaders, cancelling authentication before either write.
+	writerRedis := cfg.Redis
+	writerRedis.Username, writerRedis.Password = "unregistered-"+randomHex(10), randomHex(16)
+	a.cache = querycache.New(writerRedis)
+	t.Cleanup(func() { _ = a.cache.Close() })
+	if err := a.cache.Ping(ctx); err == nil {
+		t.Fatal("writer unexpectedly retained Redis access")
+	}
 	put := a.requirePermission("permission.write", a.updateUserPermissions)
 	logout := a.requireAuth(a.logout)
-	if err := a.cache.Close(); err != nil {
-		t.Fatal(err)
-	}
 	committed := func(w *httptest.ResponseRecorder) {
 		t.Helper()
 		var response struct {

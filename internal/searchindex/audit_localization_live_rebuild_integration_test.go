@@ -2,7 +2,6 @@ package searchindex
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -152,12 +151,12 @@ func TestAuditGRR02RealTypesenseRebuildRemovesLegacyNonapprovedTermsIntegration(
 	}
 	var version int
 	var current string
-	if err := db.QueryRow(ctx, `select schema_version,collection_name from search_index_state where collection_kind='resources'`).Scan(&version, &current); err != nil || version != 7 || current == oldSchema.Name {
-		t.Fatalf("rebuild state version=%d new=%v err=%v", version, current != oldSchema.Name, err)
+	if err := db.QueryRow(ctx, `select schema_version,collection_name from search_index_state where collection_kind='resources'`).Scan(&version, &current); err != nil || version != projectionSchemaVersion || current == oldSchema.Name {
+		t.Fatalf("rebuild state version=%d want=%d new=%v err=%v", version, projectionSchemaVersion, current != oldSchema.Name, err)
 	}
 	target, err := client.AliasTarget(ctx, client.Alias("resources"))
 	if err != nil || target != current {
-		t.Fatalf("resource alias did not switch to committed v7 collection: %v", err)
+		t.Fatalf("resource alias target=%q want committed v%d collection %q: %v", target, version, current, err)
 	}
 	// Exercise independent API discovery on the live Typesense fixture.
 	reader := New(client.config)
@@ -193,5 +192,5 @@ func TestAuditGRR02RealTypesenseRebuildRemovesLegacyNonapprovedTermsIntegration(
 	if err := db.QueryRow(ctx, `select collection_name from search_index_state where collection_kind='resources'`).Scan(&current); err != nil || current != currentBefore {
 		t.Fatalf("repeat rebuild unnecessarily replaced current projection: %v", err)
 	}
-	t.Log(fmt.Sprintf("real PostgreSQL + Typesense: v5 legacy terms observed, business Worker rebuilt v7, alias switched, approved name retained, two nonapproved names absent, superseded collection removed, rows preserved, repeat idempotent; prefix=%s", prefix))
+	t.Logf("v5 to v%d rebuild switched the alias, retained the approved name, removed both nonapproved terms and the retired collection, preserved source rows and reused the collection on repeat (prefix=%s)", version, prefix)
 }

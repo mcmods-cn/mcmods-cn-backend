@@ -139,46 +139,57 @@ func TestSchemaSortIndexAndPermissionDrift(t *testing.T) {
 
 func TestPerRowReceiptsAndStaleTokens(t *testing.T) {
 	db, ctx := openSearchRebuildIntegrationPool(t, 15*time.Second)
-	if _, err := db.Exec(ctx, `create temporary table search_index_queue(like public.search_index_queue including all);
+	if _, err := db.Exec(ctx, `create temporary table search_checkpoints(like public.search_checkpoints including all);
+ create temporary table search_index_queue(like public.search_index_queue including all);
  insert into search_index_queue(document_type,document_id,operation) values('creator',1,'upsert'),('creator',2,'upsert'),('creator',3,'delete'),('creator',4,'upsert'),('creator',5,'upsert')`); err != nil {
 		t.Fatal(err)
 	}
-	var deleted atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
-			deleted.Store(true)
-			return
+	provider := newTEST030Typesense(t)
+	provider.collections["creators"] = map[string]map[string]any{"creator_3": {"internal_id": 3}}
+	provider.importStatus = func(_ string, doc map[string]any) int {
+		switch doc["id"] {
+		case "creator_2":
+			return http.StatusBadRequest
+		case "creator_4":
+			return http.StatusServiceUnavailable
+		case "creator_5":
+			// A newer edit supersedes the successful receipt for id 5.
+			if _, err := db.Exec(ctx, `update search_index_queue set updated_at=clock_timestamp()+interval '2 seconds',attempts=0,available_at=now() where document_id=5`); err != nil {
+				t.Error(err)
+			}
 		}
-		// Document order differs from the queue. A newer edit supersedes id 5.
-		if _, err := db.Exec(ctx, `update search_index_queue set updated_at=clock_timestamp()+interval '2 seconds',attempts=0,available_at=now() where document_id=5`); err != nil {
-			t.Error(err)
-		}
-		fmt.Fprint(w, `{"success":false,"code":400,"error":"bad"}
-{"success":true}
-{"success":false,"code":503}
-{"success":true}
-`)
-	}))
+		return 0
+	}
+	srv := httptest.NewServer(provider)
 	defer srv.Close()
 	worker := NewWorker(db, New(config.TypesenseConfig{Enabled: true, URL: srv.URL}))
 	jobs, err := worker.claim(ctx)
 	if err != nil || len(jobs) != 5 {
 		t.Fatal(jobs, err)
 	}
-	registration := searchDocumentRegistration{load: func(context.Context, *Worker, []int64) ([]map[string]any, error) {
+	registration := searchDocumentRegistration{documentType: "creator", load: func(context.Context, *Worker, []int64) ([]map[string]any, error) {
 		var docs []map[string]any
 		for _, id := range []int64{2, 1, 4, 5} {
-			docs = append(docs, map[string]any{"internal_id": id})
+			docs = append(docs, map[string]any{"id": documentKey("creator", id), "internal_id": id})
 		}
 		return docs, nil
 	}}
-	if err = worker.syncDocuments(ctx, "creators", registration, jobs); err == nil || !deleted.Load() {
-		t.Fatal(err, deleted.Load())
+	if err = worker.syncDocuments(ctx, "creators", registration, jobs); err == nil {
+		t.Fatal("missing partial import failure")
+	}
+	if ok, err := worker.markerCurrent(ctx, "creators"); err != nil || !ok {
+		t.Fatalf("successful rows lack a matching checkpoint: %v", err)
+	}
+	provider.mutex.Lock()
+	_, retained := provider.collections["creators"]["creator_3"]
+	provider.mutex.Unlock()
+	if retained {
+		t.Fatal("explicit delete did not settle with the successful imports")
 	}
 	var ok bool
 	if err = db.QueryRow(ctx, `select count(*)=3 and bool_and(case document_id
- when 2 then not isfinite(available_at) and last_error like '%bad%'
- when 4 then isfinite(available_at) and available_at>now()
+ when 2 then not isfinite(available_at) and last_error='document_rejected_400'
+ when 4 then isfinite(available_at) and available_at>now() and last_error='document_rejected_503'
  when 5 then attempts=0 and last_error='' else false end) from search_index_queue`).Scan(&ok); err != nil || !ok {
 		t.Fatal(err, ok)
 	}

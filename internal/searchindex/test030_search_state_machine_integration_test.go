@@ -308,9 +308,9 @@ type test030Typesense struct {
 	createCount int
 	aliasCount  int
 	deleteCount int
-	poisonID    string
-	poisonOnce  bool
 	failDeletes bool
+	// Called under mutex before storing each individual import. Zero accepts it.
+	importStatus func(collection string, document map[string]any) int
 }
 
 func newTEST030Typesense(t *testing.T) *test030Typesense {
@@ -419,10 +419,11 @@ func (typesense *test030Typesense) ServeHTTP(response http.ResponseWriter, reque
 					return
 				}
 				id, _ := document["id"].(string)
-				if typesense.poisonOnce && id == typesense.poisonID {
-					typesense.poisonOnce = false
-					_, _ = response.Write([]byte(`{"success":false,"code":400,"error":"TEST030 poison document"}` + "\n"))
-					continue
+				if typesense.importStatus != nil {
+					if code := typesense.importStatus(collection, document); code != 0 {
+						fmt.Fprintf(response, `{"success":false,"code":%d,"error":"TEST030 rejected document"}`+"\n", code)
+						continue
+					}
 				}
 				typesense.collections[collection][id] = document
 				_, _ = response.Write([]byte(`{"success":true}` + "\n"))
@@ -450,7 +451,13 @@ func (typesense *test030Typesense) ServeHTTP(response http.ResponseWriter, reque
 func (typesense *test030Typesense) failNextImport(documentID string) {
 	typesense.mutex.Lock()
 	defer typesense.mutex.Unlock()
-	typesense.poisonID, typesense.poisonOnce = documentID, true
+	typesense.importStatus = func(_ string, document map[string]any) int {
+		if document["id"] != documentID {
+			return 0
+		}
+		typesense.importStatus = nil
+		return http.StatusBadRequest
+	}
 }
 
 func (typesense *test030Typesense) setFailDeletes(fail bool) {

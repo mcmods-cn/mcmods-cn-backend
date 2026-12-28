@@ -41,6 +41,22 @@ func fingerprintCatalog(ctx context.Context, tx pgx.Tx, schema string, sequences
 	return fingerprintColumns(ctx, tx, schema, sequences, staging, false)
 }
 
+// PostgreSQL expands the row IS DISTINCT FROM in storage182.sql into a
+// left-nested OR. Re-parsing pg_dump's CREATE TRIGGER flattens that OR.
+// Map only the exact restored definition back to the original spelling so
+// existing fingerprints (including backups) stay valid. Removing parentheses
+// from arbitrary predicates could hide a change in boolean precedence.
+const (
+	skinTriggerStart     = "CREATE TRIGGER enqueue_skin_invalidation AFTER UPDATE OF status, model, visibility, review_status ON public.skin_assets FOR EACH ROW WHEN ("
+	skinTriggerEnd       = ") EXECUTE FUNCTION enqueue_skin_invalidation()"
+	skinStatus           = "(old.status IS DISTINCT FROM new.status)"
+	skinModel            = "(old.model IS DISTINCT FROM new.model)"
+	skinVisibility       = "(old.visibility IS DISTINCT FROM new.visibility)"
+	skinReview           = "(old.review_status IS DISTINCT FROM new.review_status)"
+	installedSkinTrigger = skinTriggerStart + "(((" + skinStatus + " OR " + skinModel + ") OR " + skinVisibility + ") OR " + skinReview + ")" + skinTriggerEnd
+	restoredSkinTrigger  = skinTriggerStart + "(" + skinStatus + " OR " + skinModel + " OR " + skinVisibility + " OR " + skinReview + ")" + skinTriggerEnd
+)
+
 func fingerprintColumns(ctx context.Context, tx pgx.Tx, schema string, sequences, staging, logicalOrder bool, ignoredIndexes ...string) (string, error) {
 	var fingerprint string
 	err := tx.QueryRow(ctx, `with relations as (
@@ -68,7 +84,9 @@ func fingerprintColumns(ctx context.Context, tx pgx.Tx, schema string, sequences
 			from relations r join pg_constraint c on c.conrelid=r.oid
 		union all select jsonb_build_array('index',r.relname,i.indisvalid,i.indisready,pg_get_indexdef(i.indexrelid))
 			from relations r join pg_index i on i.indexrelid=r.oid
-		union all select jsonb_build_array('trigger',r.relname,t.tgname,t.tgenabled,pg_get_triggerdef(t.oid))
+		union all select jsonb_build_array('trigger',r.relname,t.tgname,t.tgenabled,
+			case when t.tgname='enqueue_skin_invalidation' and pg_get_triggerdef(t.oid) collate "C"=$6
+				then $7::text else pg_get_triggerdef(t.oid) end)
 			from relations r join pg_trigger t on t.tgrelid=r.oid where not t.tgisinternal
 		union all select jsonb_build_array('view',relname,pg_get_viewdef(oid)) from relations where relkind in ('v','m')
 		union all select jsonb_build_array('routine',pg_get_functiondef(oid))
@@ -76,7 +94,7 @@ func fingerprintColumns(ctx context.Context, tx pgx.Tx, schema string, sequences
 		union all select jsonb_build_array('extension',extname,extversion) from pg_extension where extnamespace=to_regnamespace($1)
 	)
 	select encode(sha256(convert_to(coalesce(string_agg(definition::text,E'\n' order by definition::text collate "C"),''),'UTF8')),'hex')
-	from definitions`, schema, sequences, staging, logicalOrder, ignoredIndexes).Scan(&fingerprint)
+	from definitions`, schema, sequences, staging, logicalOrder, ignoredIndexes, restoredSkinTrigger, installedSkinTrigger).Scan(&fingerprint)
 	if err != nil {
 		return "", fmt.Errorf("read database catalog fingerprint: %w", err)
 	}
