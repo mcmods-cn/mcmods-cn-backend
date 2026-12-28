@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	serverCatalogCursorVersion     = 1
+	serverCatalogCursorVersion     = 2
 	serverCatalogCursorIndexKeyset = "index_keyset"
 	serverCatalogCursorSQL         = "sql"
 )
@@ -39,6 +39,12 @@ type serverCatalogPageRequest struct {
 	Limit         int
 	Scope         string
 	Cursor        *serverCatalogPageCursor
+}
+
+// Exact membership is defined over every declaration in SQL. The ranked
+// document holds only a bounded sample for free-text queries.
+func (r serverCatalogPageRequest) requiresSQL() bool {
+	return len(r.ModFilters) > 0 || r.Sort == catalogSortName || r.Cursor != nil && r.Cursor.Mode == serverCatalogCursorSQL
 }
 
 type serverCatalogPageCursor struct {
@@ -65,7 +71,10 @@ func parseServerCatalogPageRequest(values url.Values) (serverCatalogPageRequest,
 	language, validLanguage := parseCatalogScalar(values.Get("language"))
 	versions, validVersions := parseCatalogList(values.Get("version"), 20)
 	versionMode, validVersionMode := parseCatalogVersionMode(values.Get("versionMode"))
-	modFilters := parseCatalogModFilters(values.Get("mods"))
+	modFilters, ok := parseCatalogModFilters(strings.Join(values["mods"], ","))
+	if !ok {
+		return serverCatalogPageRequest{}, errors.New("invalid mods filter")
+	}
 	modded, validModded := parseCatalogBoolean(values.Get("modded"))
 	online, validOnline := parseCatalogBoolean(values.Get("online"))
 	whitelist, validWhitelist := parseCatalogBoolean(values.Get("whitelist"))

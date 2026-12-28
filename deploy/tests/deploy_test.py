@@ -152,7 +152,7 @@ class DeployTests(unittest.TestCase):
                 self.assertIn("-verify", c["args"])
             self.assertEqual(c["image"], common.IMAGES["api"] + ":release-required")
         pins = {name: repo + "@sha256:" + "a"*64 for name, repo in common.IMAGES.items()}
-        pins.update(generation=common.GENERATION, commit="1"*40, webCommit="2"*40)
+        pins.update(**common.compiled(), maintenance=common.IMAGES["api"]+"-maintenance@sha256:"+"f"*64, commit="1"*40, webCommit="2"*40)
         with tempfile.TemporaryDirectory() as directory:
             release = Path(directory) / "pins.json"
             release.write_text(json.dumps(pins), encoding="utf8")

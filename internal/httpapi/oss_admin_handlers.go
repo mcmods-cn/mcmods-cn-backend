@@ -114,8 +114,9 @@ func (s *Server) updateOSSFileScanStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var request struct {
-		Status string `json:"status"`
-		Note   string `json:"note"`
+		Status            string `json:"status"`
+		ExpectedStoredSHA string `json:"expectedStoredSha256"`
+		Note              string `json:"note"`
 	}
 	if err := decodeJSON(r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, "无效的扫描状态")
@@ -151,9 +152,9 @@ func (s *Server) updateOSSFileScanStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var internalID int64
-	var previousStatus, previousFileStatus string
-	err = tx.QueryRow(r.Context(), `select id,scan_status,status from oss_files where public_id=$1 for update`, publicID).
-		Scan(&internalID, &previousStatus, &previousFileStatus)
+	var previousStatus, previousFileStatus, storedSHA string
+	err = tx.QueryRow(r.Context(), `select id,scan_status,status,stored_sha256 from oss_files where public_id=$1 for update`, publicID).
+		Scan(&internalID, &previousStatus, &previousFileStatus, &storedSHA)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "OSS 文件不存在")
 		return
@@ -166,10 +167,25 @@ func (s *Server) updateOSSFileScanStatus(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if previousFileStatus == "deleted" {
-		writeError(w, http.StatusConflict, "deleted OSS files cannot be rescanned")
+	if request.ExpectedStoredSHA != "" && (storedSHA == "" || request.ExpectedStoredSHA != storedSHA) {
+		writeError(w, 409, "scan target changed")
 		return
 	}
+	if previousFileStatus != "active" && previousFileStatus != "quarantined" {
+		writeError(w, 409, "file has not been adopted")
+		return
+	}
+	if request.Status == "clean" {
+		var proved bool
+		if err = tx.QueryRow(r.Context(), `select stored_sha256 ~ '^[a-f0-9]{64}$' and api_endpoint<>'' and (source_hash_verified and `+ossCommittedSourceHashProofSQL+` or stored_sha256=sha256 and (raster_digest=stored_sha256 or source in ('project_auto_update','minecraft_texture_derived') or scan_status='trusted_generated') and not exists(select from oss_upload_byte_bindings b where b.file_id=file.id)) from oss_files file where id=$1`, internalID).Scan(&proved); err != nil || !proved {
+			writeError(w, 409, "stored byte receipt required")
+			return
+		}
+	} else if _, err = tx.Exec(r.Context(), `update log_shares set status='source_deleted',deleted_at=now() where source_file_id=$1 and deleted_at is null`, internalID); err != nil {
+		writeError(w, 503, "log revocation failed")
+		return
+	}
+
 	fileStatus := "quarantined"
 	if request.Status == "clean" {
 		fileStatus = "active"
@@ -329,6 +345,10 @@ func (s *Server) presignOSSFile(w http.ResponseWriter, r *http.Request) {
 		if err := s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
 			return err
 		}
+		actor, e := resolveCurrentWriteActorTx(ctx, tx, currentClaims(r))
+		if e != nil || !claimsAllow(actor, "oss.read") {
+			return errWritePermissionDenied
+		}
 		var check int64
 		var current, filename string
 		err := tx.QueryRow(ctx, managed+" for share of file", args...).Scan(&check, &current, &filename)
@@ -351,7 +371,7 @@ func (s *Server) presignOSSFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, payload)
 }
 
-func (s *Server) presignOSSFileWithRequest(w http.ResponseWriter, r *http.Request, req ossPresignRequest) bool {
+func (s *Server) presignOSSFileWithRequest(w http.ResponseWriter, r *http.Request, req ossPresignRequest, authorize ossDownloadTransactionHook) bool {
 	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
 	if configErr != nil {
 		w.Header().Set("Retry-After", "15")
@@ -373,7 +393,25 @@ func (s *Server) presignOSSFileWithRequest(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadGateway, "failed to generate OSS download URL")
 		return false
 	}
-	if err = s.commitOSSDownloadTicket(r, req.ObjectKey); err != nil {
+	ctx := withOSSDownloadTransactionHook(r.Context(), func(ctx context.Context, tx pgx.Tx) error {
+		if e := s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
+			return e
+		}
+		if authorize == nil {
+			return errWritePermissionDenied
+		}
+		if e := authorize(ctx, tx); e != nil {
+			return e
+		}
+		var ok bool
+		return tx.QueryRow(ctx, `select true from oss_files file where object_key=$1 and status='active' and scan_status in ('clean','trusted_generated')
+ and bucket=$2 and api_endpoint=$3 and region=$4 and use_cname=$5 and stored_sha256<>'' and `+ossCommittedSourceHashProofSQL+` for share`, req.ObjectKey, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName).Scan(&ok)
+	})
+	if err = s.commitOSSDownloadTicket(r.WithContext(ctx), req.ObjectKey); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errWritePermissionDenied) || errors.Is(err, errOSSCompletedIdentityConflict) {
+			writeError(w, 403, "attachment unavailable")
+			return false
+		}
 		writeError(w, http.StatusInternalServerError, "failed to persist OSS download")
 		return false
 	}
@@ -493,6 +531,9 @@ func configuredOSSClient(cfg ossConfigPayload, useCName bool) (*aliyunoss.Client
 	}
 	if requiresSecurityToken(cfg.AccessKeyID) && cfg.SecurityToken == "" {
 		return nil, fmt.Errorf("OSS STS 临时凭证缺少 SecurityToken: %w", errOSSConfigurationUnavailable)
+	}
+	if err := validateStoredOrigin(cfg, cfg.environment); err != nil {
+		return nil, err
 	}
 	return newOSSClient(cfg, cfg.Endpoint, useCName), nil
 }
@@ -720,13 +761,16 @@ func (s *Server) resolveUserOSSUploadCategory(r *http.Request, category, source 
 		}
 		remainder := strings.TrimSpace(strings.TrimPrefix(normalizedSource, candidate.prefix))
 		siteID := strings.TrimSpace(strings.SplitN(remainder, ":", 2)[0])
-		if siteID == "" || siteID == "draft" {
+		if siteID == "" {
+			return "", errors.New("missing project or draft identifier")
+		}
+		if siteID == "draft" {
 			return ossUserCategory(claims.Subject, normalizeOSSUserFileScope(category, source)), nil
 		}
 		if candidate.projectType == "modpack" {
 			pack, err := modpackBySiteID(r.Context(), s.db, normalizeModSiteID(siteID), claims.Subject, true)
 			if err != nil {
-				return ossUserCategory(claims.Subject, normalizeOSSUserFileScope(category, source)), nil
+				return "", galleryLookupFailure(err)
 			}
 			if !canEditModpack(claims, pack) {
 				return "", errors.New("没有权限向该整合包目录上传文件")
@@ -734,8 +778,8 @@ func (s *Server) resolveUserOSSUploadCategory(r *http.Request, category, source 
 			return ossProjectTextCategory("modpack", pack.PublicID, pack.PublicID, "gallery"), nil
 		}
 		identity, err := s.modIdentity(r.Context(), siteID)
-		if err != nil && candidate.destination == "gallery" {
-			return ossUserCategory(claims.Subject, normalizeOSSUserFileScope(category, source)), nil
+		if err != nil {
+			return "", galleryLookupFailure(err)
 		}
 		if err != nil || !canEditMod(claims, identity) {
 			return "", errors.New("没有权限向该模组目录上传文件")
@@ -907,8 +951,7 @@ func normalizeObjectPrefix(value string) string {
 }
 
 func isAllowedObjectKey(objectKey string, configuredPrefix string) bool {
-	objectKey = strings.TrimSpace(objectKey)
-	if objectKey == "" || strings.HasPrefix(objectKey, "/") || strings.Contains(objectKey, "..") {
+	if !validOSSKey(objectKey) || objectKey == "" || strings.HasPrefix(objectKey, "/") || strings.Contains(objectKey, "..") {
 		return false
 	}
 	prefix := normalizeObjectPrefix(configuredPrefix)
@@ -941,7 +984,7 @@ func metadataValue(metadata map[string]string, key string) string {
 }
 
 func normalizeOSSEndpoint(value string) string {
-	value = strings.TrimSpace(value)
+	value = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(value)), "/")
 	if value == "" {
 		return ""
 	}

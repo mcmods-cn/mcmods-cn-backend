@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
+	"mcmods-cn-backend/internal/flight"
 
 	"mcmods-cn-backend/internal/searchindex"
 )
@@ -28,7 +28,7 @@ type searchCandidateChunk struct {
 type searchCandidateCache struct {
 	mu      sync.Mutex
 	entries map[[32]byte]searchCandidateChunk
-	group   singleflight.Group
+	group   flight.Group
 }
 
 func (s *Server) candidateChunk(ctx context.Context, r searchindex.SearchRequest, generation string) (searchCandidateChunk, bool) {
@@ -40,8 +40,11 @@ func (s *Server) candidateChunk(ctx context.Context, r searchindex.SearchRequest
 		return searchCandidateChunk{}, false
 	}
 	key := sha256.Sum256(keyJSON)
+	if s.search.KindUnavailable(r.Collection) {
+		return searchCandidateChunk{}, false
+	}
 	c := &s.searchCandidates
-	ready := c.group.DoChan(string(key[:]), func() (any, error) {
+	value, err := c.group.Do(ctx, string(key[:]), 1500*time.Millisecond, func(ctx context.Context) (any, error) {
 		c.mu.Lock()
 		old, ok := c.entries[key]
 		c.mu.Unlock()
@@ -74,13 +77,8 @@ func (s *Server) candidateChunk(ctx context.Context, r searchindex.SearchRequest
 		c.entries[key] = chunk
 		return chunk, nil
 	})
-	select {
-	case <-ctx.Done():
-		return searchCandidateChunk{}, false
-	case result := <-ready:
-		chunk, ok := result.Val.(searchCandidateChunk)
-		return chunk, ok && result.Err == nil
-	}
+	chunk, ok := value.(searchCandidateChunk)
+	return chunk, ok && err == nil
 }
 
 // The callback may stop after a lookahead row. An unstable index or exhausted
@@ -169,14 +167,31 @@ func (s *Server) recheckCandidates(ctx context.Context, ids []int64, f liveIndex
 }
 
 func (s *Server) currentVisibleIndexPage(ctx context.Context, r searchindex.SearchRequest, f liveIndexFilters, limit, offset int) indexedSearchPage {
+	ctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	defer cancel()
 	ordered := []int64{}
+	var all []int64
 	complete, ok := s.walkSearchCandidates(ctx, r, func(ids []int64) (bool, error) {
+		if f.exact {
+			all = append(all, ids...)
+			return false, nil
+		}
 		current, err := s.recheckCandidates(ctx, ids, f)
 		ordered = append(ordered, current...)
 		return !f.exact && len(ordered) > offset+limit, err
 	})
 	if !ok {
 		return indexedSearchPage{}
+	}
+	if f.exact {
+		if !complete {
+			return indexedSearchPage{}
+		}
+		var err error
+		ordered, err = s.recheckCandidates(ctx, all, f)
+		if err != nil {
+			return indexedSearchPage{}
+		}
 	}
 	total := len(ordered)
 	start := min(offset, total)

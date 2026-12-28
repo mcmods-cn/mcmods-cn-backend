@@ -59,6 +59,9 @@ type exportResourceSource struct {
 // Registry entries and JEI ingredient media share this lookup so every feature
 // can reference resources owned by another mod.
 func (s *Server) resolveExportResources(ctx context.Context, keys []exportResourceKey) (map[exportResourceKey]exportResourceSource, error) {
+	return s.resolveExportResourceNames(ctx, keys, nil)
+}
+func (s *Server) resolveExportResourceNames(ctx context.Context, keys []exportResourceKey, locales []string) (map[exportResourceKey]exportResourceSource, error) {
 	unique := make([]exportResourceKey, 0, len(keys))
 	seen := make(map[exportResourceKey]struct{}, len(keys))
 	for _, key := range keys {
@@ -101,7 +104,8 @@ func (s *Server) resolveExportResources(ctx context.Context, keys []exportResour
 	select requested.preferred_revision_id,requested.resource_id,requested.resource_kind,
 		coalesce(source.public_id,''),coalesce(source.revision_id,''),
 		coalesce(source.site_id,''),coalesce(source.version_public_id,''),coalesce(source.kind_code,''),coalesce(source.registry,''),
-		coalesce(source.object_id,''),coalesce(source.icon_path,''),coalesce(source.preview_path,''),coalesce(source.names,'{}'::jsonb)
+		coalesce(source.object_id,''),coalesce(source.icon_path,''),coalesce(source.preview_path,''),case when $7::text[] is null then coalesce(source.names,'{}'::jsonb)
+ else coalesce((select jsonb_object_agg(k,source.names->k) from unnest($7::text[]) k where source.names ? k),'{}'::jsonb) end
 	from requested left join lateral (
 		select candidate.entity_id,candidate.public_id,candidate.revision_id,candidate.site_id,candidate.version_public_id,candidate.kind_code,candidate.registry,candidate.object_id,
 			candidate.icon_path,candidate.preview_path,candidate.names
@@ -135,7 +139,7 @@ func (s *Server) resolveExportResources(ctx context.Context, keys []exportResour
 			(candidate.namespace=split_part(requested.resource_id,':',1)) desc,
 			case when requested.resource_kind='' or candidate.resource_kind=requested.resource_kind then 0 else 1 end,
 			candidate.source_time desc limit 1
-	) source on true`, revisionIDs, resourceIDs, kinds, previewAll, previewAllowed, previewDenied)
+	) source on true`, revisionIDs, resourceIDs, kinds, previewAll, previewAllowed, previewDenied, locales)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +173,7 @@ func (s *Server) resolveExportResources(ctx context.Context, keys []exportResour
 			missing = append(missing, key)
 		}
 	}
-	manual, err := s.resolveManualModContentResources(ctx, missing)
+	manual, err := s.resolveManualModContentResources(ctx, missing, locales...)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +183,7 @@ func (s *Server) resolveExportResources(ctx context.Context, keys []exportResour
 	return resolved, nil
 }
 
-func (s *Server) resolveManualModContentResources(ctx context.Context, keys []exportResourceKey) (map[exportResourceKey]exportResourceSource, error) {
+func (s *Server) resolveManualModContentResources(ctx context.Context, keys []exportResourceKey, locales ...string) (map[exportResourceKey]exportResourceSource, error) {
 	result := make(map[exportResourceKey]exportResourceSource)
 	if len(keys) == 0 {
 		return result, nil
@@ -200,7 +204,8 @@ func (s *Server) resolveManualModContentResources(ctx context.Context, keys []ex
 	)
 	select requested.preferred_revision_id,requested.resource_id,requested.resource_kind,
 		coalesce(source.public_id,''),coalesce(source.site_id,''),coalesce(source.version_public_id,''),
-		coalesce(source.kind_code,''),coalesce(source.object_id,''),coalesce(source.names,'{}'::jsonb)
+		coalesce(source.kind_code,''),coalesce(source.object_id,''),case when $7::text[] is null then coalesce(source.names,'{}'::jsonb)
+ else coalesce((select jsonb_object_agg(k,source.names->k) from unnest($7::text[]) k where source.names ? k),'{}'::jsonb) end
 	from requested left join lateral (
 		select entity.public_id,mod.slug site_id,version.public_id version_public_id,
 			resource.kind_code,resource.canonical_id object_id,
@@ -226,7 +231,7 @@ func (s *Server) resolveManualModContentResources(ctx context.Context, keys []ex
  order by (version.id=requested.target_id) desc,(resource.kind_code='mekanism.'||requested.resource_kind) desc,
             (lower(resource.kind_code)=lower('minecraft.'||requested.resource_kind)) desc,
 			version.updated_at desc,resource.entity_id limit 1
-	) source on true`, revisions, resourceIDs, kinds, previewAll, previewAllowed, previewDenied)
+	) source on true`, revisions, resourceIDs, kinds, previewAll, previewAllowed, previewDenied, locales)
 	if err != nil {
 		return nil, err
 	}

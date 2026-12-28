@@ -54,15 +54,22 @@ func lockOSSDeletedRawProof(ctx context.Context, tx pgx.Tx, job ossDeletionJob) 
 	if job.RawUploadBindingID == nil || job.FileID == nil || job.ObjectKey == "" || isOSSSealedObjectKey(job.ObjectKey) {
 		return proof, errOSSDeletionTargetIncomplete
 	}
+	cfg := ossConfigPayload{Bucket: job.Bucket, Endpoint: job.Endpoint}
+	if err := lockOSSOriginalUploadKeyTx(ctx, tx, cfg, job.ObjectKey); err != nil {
+		return proof, err
+	}
+	// Same file -> binding -> queue order as tombstone.
+	if _, e := tx.Exec(ctx, `select id from oss_files where id=$1 for update`, *job.FileID); e != nil {
+		return proof, e
+	}
+	if _, e := tx.Exec(ctx, `select id from oss_upload_byte_bindings where id=$1 for update`, *job.RawUploadBindingID); e != nil {
+		return proof, e
+	}
 	var live bool
 	if err := tx.QueryRow(ctx, `select true from oss_object_deletion_outbox where id=$1 and status='processing' and locked_by=$2 and coalesce(raw_upload_binding_id,legacy_source_binding_id)=$3::uuid and oss_file_id=$4 and bucket=$5 and endpoint=$6 and object_key=$7 for update`, job.ID, job.LockToken, *job.RawUploadBindingID, *job.FileID, job.Bucket, job.Endpoint, job.ObjectKey).Scan(&live); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return proof, errOSSDeletionLeaseLost
 		}
-		return proof, err
-	}
-	cfg := ossConfigPayload{Bucket: job.Bucket, Endpoint: job.Endpoint}
-	if err := lockOSSOriginalUploadKeyTx(ctx, tx, cfg, job.ObjectKey); err != nil {
 		return proof, err
 	}
 	var status string
@@ -178,7 +185,8 @@ func (worker *OSSDeletionWorker) deleteOriginalUpload(ctx context.Context, job o
 	}
 	readCtx, readCancel := context.WithTimeout(ctx, budget)
 	err = withOSSLeaseRenewal(readCtx, min(remaining/4, time.Minute), func(c context.Context) error {
-		tag, e := worker.server.db.Exec(c, `update oss_object_deletion_outbox set locked_at=clock_timestamp() where id=$1 and locked_by=$2 and status='processing' and locked_at+make_interval(secs=>$3)>clock_timestamp()`, job.ID, job.LockToken, int(ossDeletionLeaseTimeout/time.Second))
+		tag, e := worker.server.db.Exec(c, `with locked as materialized(select id,locked_at from oss_object_deletion_outbox where id=$1 and locked_by=$2 and status='processing' for update)
+ update oss_object_deletion_outbox set locked_at=clock_timestamp() where id=(select id from locked where locked_at+make_interval(secs=>$3)>clock_timestamp())`, job.ID, job.LockToken, int(ossDeletionLeaseTimeout/time.Second))
 		if e == nil && tag.RowsAffected() != 1 {
 			return errOSSDeletionLeaseLost
 		}
@@ -215,32 +223,62 @@ func (worker *OSSDeletionWorker) deleteOriginalUpload(ctx context.Context, job o
 	if err != nil {
 		return err
 	}
+	// Commit an irreversible exact-key fence before any more network IO.
+	if err = markRawRetired(ctx, final, job.ObjectKey, proof.BindingID, nil); err != nil {
+		return err
+	}
+	if _, err = requireOSSRawDeletionLeaseTx(ctx, final, job); err != nil {
+		return err
+	}
+	if _, err = final.Exec(ctx, `update oss_object_deletion_outbox set remote_started_at=coalesce(remote_started_at,clock_timestamp()) where id=$1`, job.ID); err != nil {
+		return err
+	}
+	if err = final.Commit(ctx); err != nil {
+		return err
+	}
 	providerCtx, providerCancel := context.WithTimeout(ctx, min(30*time.Second, remaining))
 	defer providerCancel()
+	if err = requireUnversioned(providerCtx, client, job.Bucket); err != nil {
+		return err
+	}
 	absentMultipart, err := ossDeletedRawMultipartAbsent(providerCtx, client, job.Bucket, job.ObjectKey)
 	if err != nil {
 		return err
 	}
 	if !absentMultipart {
-		return deferOSSRawDeletionTx(ctx, final, job, "raw_unsettled_provider_multipart", nil)
+		return errOSSDeleteReferenced
 	}
-	if _, err = requireOSSRawDeletionLeaseTx(ctx, final, job); err != nil {
+	return deleteVerifiedOSSObject(providerCtx, client, job.Bucket, job.ObjectKey)
+}
+
+func deleteVerifiedOSSObject(ctx context.Context, client *aliyunoss.Client, bucket, key string) error {
+	if !validOSSKey(key) {
+		return errInvalidCandidateKey
+	}
+	result, err := client.DeleteObject(ctx, &aliyunoss.DeleteObjectRequest{Bucket: &bucket, Key: &key})
+	if err != nil {
 		return err
 	}
-	// The lease and original-key mutex remain held through DELETE and the
-	// exact provider absence check. No nested pool acquisition occurs here.
-	if _, err := client.DeleteObject(providerCtx, &aliyunoss.DeleteObjectRequest{Bucket: aliyunoss.Ptr(job.Bucket), Key: aliyunoss.Ptr(job.ObjectKey)}); err != nil {
+	// A marker can also return NoSuchKey on GET. Reject a policy change
+	// between the version check and DELETE before recording removal.
+	if result == nil || result.DeleteMarker || result.VersionId != nil && *result.VersionId != "" {
+		return lifecycleViolation("versioned")
+	}
+	return confirmOSSAbsent(ctx, client, bucket, key)
+}
+
+func confirmOSSAbsent(ctx context.Context, client *aliyunoss.Client, bucket, key string) error {
+	res, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: &bucket, Key: &key})
+	if res != nil && res.Body != nil {
+		_ = res.Body.Close()
+	}
+	if isOSSRawObjectAbsent(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	response, absentErr := client.GetObject(providerCtx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(job.Bucket), Key: aliyunoss.Ptr(job.ObjectKey)})
-	if response != nil && response.Body != nil {
-		_ = response.Body.Close()
-	}
-	if !isOSSRawObjectAbsent(absentErr) {
-		return errors.New("terminal original upload absence is not proved")
-	}
-	_, err = requireOSSRawDeletionLeaseTx(ctx, final, job)
-	return err
+	return errors.New("OSS object still present")
 }
 
 // The caller already owns this queue row. Evaluate the current database clock
@@ -265,7 +303,7 @@ func (worker *OSSDeletionWorker) completeOriginalUpload(ctx context.Context, job
 	}
 	defer tx.Rollback(ctx)
 	var id int64
-	err = tx.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 and status='processing' and locked_by=$2 for update`, job.ID, job.LockToken).Scan(&id)
+	err = tx.QueryRow(ctx, `select id from oss_object_deletion_outbox where id=$1 and status='processing' and locked_by=$2 and object_key=$3 and bucket=$4 and endpoint=$5 and coalesce(raw_upload_binding_id,legacy_source_binding_id)=$6::uuid and remote_started_at is not null for update`, job.ID, job.LockToken, job.ObjectKey, job.Bucket, job.Endpoint, job.RawUploadBindingID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errOSSDeletionLeaseLost
 	}

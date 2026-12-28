@@ -13,21 +13,30 @@ func (s *Server) modExportRevisionDetail(w http.ResponseWriter, r *http.Request)
 	if !s.canReadModExportRevision(w, r, id) {
 		return
 	}
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		reviewReadError(w, err, "import comparison")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	var current, baseline string
+	var currentNo int64
+	var published bool
 	var revisionNo, submittedBy int64
 	var status, siteID, projectID, sourceKind, namespace, mc, loader, versionID, versionLabel, digest, archiveName, previous string
 	var active, overwrite, captured bool
 	var versionInternal int64
-	err := s.db.QueryRow(r.Context(), `select revision.revision_no,revision.status,revision.is_active,
+	err = tx.QueryRow(r.Context(), `select revision.revision_no,revision.status,revision.is_active,
  mod.slug,mod.project_code,revision.source_kind,revision.source_namespace,revision.minecraft_version,revision.loader,
  version.public_id,version.label,package.sha256,package.archive_name,coalesce(revision.submitted_by,job.created_by,0),
- job.overwrite_existing,revision.baseline_captured,revision.target_version_id,coalesce(case when revision.activated_at is not null then revision.previous_revision_id else (select prior.id from catalog_import_revisions prior where prior.mod_id=revision.mod_id
- and prior.target_version_id=revision.target_version_id and prior.source_namespace=revision.source_namespace
- and prior.source_kind=revision.source_kind and prior.is_active and prior.id<>revision.id order by prior.revision_no desc limit 1) end,'')
+ job.overwrite_existing,revision.baseline_captured,revision.target_version_id,coalesce(revision.previous_revision_id,''),coalesce(a.id,''),coalesce(a.revision_no,0),revision.activated_at is not null
  from catalog_import_revisions revision join mods mod on mod.id=revision.mod_id
+ left join catalog_import_revisions a on a.mod_id=revision.mod_id and a.target_version_id=revision.target_version_id
+ and a.source_namespace=revision.source_namespace and a.source_kind=revision.source_kind and a.is_active
  join mod_content_versions version on version.id=revision.target_version_id
  join catalog_import_packages package on package.id=revision.package_id
  join catalog_import_jobs job on job.id=revision.job_id where revision.id=$1`, id).Scan(
-		&revisionNo, &status, &active, &siteID, &projectID, &sourceKind, &namespace, &mc, &loader, &versionID, &versionLabel, &digest, &archiveName, &submittedBy, &overwrite, &captured, &versionInternal, &previous)
+		&revisionNo, &status, &active, &siteID, &projectID, &sourceKind, &namespace, &mc, &loader, &versionID, &versionLabel, &digest, &archiveName, &submittedBy, &overwrite, &captured, &versionInternal, &baseline, &current, &currentNo, &published)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "export revision not found")
 		return
@@ -36,8 +45,14 @@ func (s *Server) modExportRevisionDetail(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to read export review detail")
 		return
 	}
+	previous = baseline
+	if !captured && !published {
+		previous = current
+	}
+	stale := !active && !published && (captured && baseline != current || currentNo >= revisionNo)
+	eligible := canReviewProjectSubmission(currentClaims(r), projectID, submittedBy) && (status == "ready" || status == "partial") && !active
 	var added, changed, removed, resourceCount int64
-	err = s.db.QueryRow(r.Context(), `with observations as (
+	err = tx.QueryRow(r.Context(), `with observations as (
  select snapshot.revision_id,snapshot.resource_id,snapshot.data,snapshot.names,snapshot.translation_key,
  snapshot.icon_path,snapshot.preview_path,icon.sha256 icon_hash,preview.sha256 preview_hash
  from resource_import_snapshots snapshot
@@ -62,7 +77,8 @@ func (s *Server) modExportRevisionDetail(w http.ResponseWriter, r *http.Request)
 		"targetVersionPublicId": versionID, "targetVersionLabel": versionLabel, "overwriteExistingImportData": overwrite, "baselineCaptured": captured,
 		"previousRevisionId": previous, "counts": map[string]int64{"resources": resourceCount},
 		"resourceChanges": map[string]int64{"added": added, "changed": changed, "removed": removed},
-		"canReview":       canReviewProjectSubmission(currentClaims(r), projectID, submittedBy) && (status == "ready" || status == "partial") && !active,
+		"canReview":       eligible && !stale, "canApprove": eligible && !stale, "canReject": eligible, "stale": stale,
+		"capturedRevisionId": baseline, "currentRevisionId": current,
 	}
 	claims := currentClaims(r)
 	reviewer := canReviewProjectSubmission(claims, projectID, submittedBy)
@@ -70,8 +86,8 @@ func (s *Server) modExportRevisionDetail(w http.ResponseWriter, r *http.Request)
 		response["package"] = map[string]string{"sha256": digest, "archiveName": archiveName}
 		var count int64
 		var sample []string
-		if !active && overwrite && status == "ready" {
-			err = s.db.QueryRow(r.Context(), `with candidates as (
+		if !active && !stale && overwrite && status == "ready" {
+			err = tx.QueryRow(r.Context(), `with candidates as (
  select e.public_id from mod_resource_version_details detail
  join catalog_entities e on e.id=detail.resource_id
  join resource_import_snapshots old on old.revision_id=detail.import_revision_id and old.resource_id=detail.resource_id
@@ -89,6 +105,10 @@ func (s *Server) modExportRevisionDetail(w http.ResponseWriter, r *http.Request)
 			sample = []string{}
 		}
 		response["archiveCandidateCount"], response["archiveCandidatePublicIds"] = count, sample
+	}
+	if err = tx.Commit(r.Context()); err != nil {
+		reviewReadError(w, err, "import comparison")
+		return
 	}
 	writeJSON(w, 200, response)
 }

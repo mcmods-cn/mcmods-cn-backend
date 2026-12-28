@@ -51,3 +51,11 @@ func (cursor catalogCursorKeys) valid() bool {
 		return validNonNegativeDecimal(cursor.Metric) && !cursor.UpdatedAt.IsZero()
 	}
 }
+
+func parseBoundedOffset(raw string, maximum int) (int, bool) {
+	if raw == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(raw)
+	return n, err == nil && n >= 0 && n <= maximum
+}

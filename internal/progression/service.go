@@ -86,7 +86,17 @@ func (s *Service) ProcessActivityBatchTx(ctx context.Context, tx pgx.Tx, events 
 	for i := range events {
 		events[i].RoleChanged = false
 	}
-	tasks, err := s.activeTasks(ctx, tx)
+	durable := false
+	for _, e := range events {
+		if e.ActionID != activity.ActionView {
+			durable = true
+			break
+		}
+	}
+	if !durable {
+		return nil
+	}
+	tasks, err := s.tasksForEvents(ctx, tx, events)
 	if err != nil || len(tasks) == 0 {
 		return err
 	}
@@ -105,8 +115,15 @@ func (s *Service) ProcessActivityBatchTx(ctx context.Context, tx pgx.Tx, events 
 	locations := batchLocations{"": time.UTC}
 	deltas := make(map[progressKey]progressDelta)
 	for _, event := range events {
-		location := locations.resolve(timezones[event.UserID])
+		zone := timezones[event.UserID]
+		if event.Reward != nil {
+			zone = event.Reward.Timezone
+		}
+		location := locations.resolve(zone)
 		for _, task := range byTarget[target{event.ActionID, event.ObjectTypeID}] {
+			if event.Reward != nil && !slices.Contains(event.Reward.Tasks, task.ID) {
+				continue
+			}
 			if !matchesTask(task.Condition, event) {
 				continue
 			}
@@ -222,7 +239,7 @@ func (s *Service) userTimezones(ctx context.Context, queryer progressionQueryer,
 	userIDs := make([]int64, 0, len(events))
 	seen := make(map[int64]struct{}, len(events))
 	for _, event := range events {
-		if event.UserID <= 0 {
+		if event.UserID <= 0 || event.Reward != nil {
 			continue
 		}
 		if _, exists := seen[event.UserID]; exists {

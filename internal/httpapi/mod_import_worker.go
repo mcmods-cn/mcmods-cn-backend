@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"io"
 	"net"
@@ -164,11 +165,11 @@ func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jo
 		}
 		failureCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, writeErr := s.db.Exec(failureCtx,
+		tag, writeErr := s.db.Exec(failureCtx,
 			`update mod_metadata_import_jobs set status='failed',error=$2,finished_at=now(),updated_at=now()
 			 where public_id=$1 and status='running' and run_token=$3 and updated_at>clock_timestamp()-interval '5 minutes'`,
 			jobID, truncateRunes(importErr.Error(), 2000), runToken)
-		return writeErr
+		return metadataTerminalResult(tag.RowsAffected(), writeErr)
 	}
 	cfg, err := s.modImportConfigFromSettings(ctx)
 	if err != nil {
@@ -192,14 +193,14 @@ func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jo
 		return fail(err)
 	}
 	if owned, progressErr := s.updateModMetadataImportProgress(ctx, jobID, runToken, 25); progressErr != nil || !owned {
-		return progressErr
+		return metadataTerminalResult(0, progressErr)
 	}
 	complete := func(draft any, loadErr error, validate func() error, validationMessage string) error {
 		if loadErr != nil {
 			return fail(loadErr)
 		}
 		if owned, err := s.updateModMetadataImportProgress(ctx, jobID, runToken, 85); err != nil || !owned {
-			return err
+			return metadataTerminalResult(0, err)
 		}
 		if err := validate(); err != nil {
 			return fail(fmt.Errorf("%s: %w", validationMessage, err))
@@ -208,9 +209,9 @@ func (s *Server) runModMetadataImportWithProviderClients(ctx context.Context, jo
 		if err != nil {
 			return fail(err)
 		}
-		_, err = s.db.Exec(ctx, `update mod_metadata_import_jobs set status='completed',progress=100,result=$2::jsonb,error='',
+		tag, err := s.db.Exec(ctx, `update mod_metadata_import_jobs set status='completed',progress=100,result=$2::jsonb,error='',
 			finished_at=now(),updated_at=now() where public_id=$1 and status='running' and run_token=$3 and updated_at>clock_timestamp()-interval '5 minutes'`, jobID, string(result), runToken)
-		return err
+		return metadataTerminalResult(tag.RowsAffected(), err)
 	}
 	if projectType == "modpack" {
 		var draft createModpackRequest
@@ -635,7 +636,10 @@ func getProviderBytes(ctx context.Context, client *http.Client, endpoint string,
 
 var errProviderResponseTooLarge = errors.New("provider response is too large")
 
-func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint string, headers http.Header, maximumBytes int64) (body []byte, err error) {
+func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint string, headers http.Header, maximumBytes int64) ([]byte, error) {
+	return readProviderPage(ctx, client, endpoint, headers, maximumBytes, nil)
+}
+func readProviderPage(ctx context.Context, client *http.Client, endpoint string, headers http.Header, maximumBytes int64, hasNext *bool) (body []byte, err error) {
 	if db, ok := ctx.Value(seedProviderPoolKey{}).(*pgxpool.Pool); ok {
 		release, e := claimSeedProvider(ctx, db, endpoint, client.Timeout)
 		if e != nil {
@@ -659,6 +663,15 @@ func getProviderBytesLimited(ctx context.Context, client *http.Client, endpoint 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		// Provider errors can contain private documents or credential-bearing URLs.
 		return nil, &providerHTTPStatusError{statusCode: response.StatusCode, retryAfter: providerRetryDelay(response.Header.Get("Retry-After"), time.Now()), message: "provider request failed"}
+	}
+	if hasNext != nil {
+		// Only consume the relation. Continuations always use the configured
+		// provider and path, never an arbitrary link supplied by the response.
+		for _, link := range response.Header.Values("Link") {
+			if strings.Contains(link, `rel="next"`) {
+				*hasNext = true
+			}
+		}
 	}
 	var readErr error
 	body, readErr = io.ReadAll(io.LimitReader(response.Body, maximumBytes+1))
@@ -932,4 +945,18 @@ func expireMetadataJobs(ctx context.Context, tx pgx.Tx) error {
  ), cleared as (update mod_metadata_import_jobs j set result=null from candidates c where j.id=c.id and not c.expired)
  delete from mod_metadata_import_jobs j using candidates c where j.id=c.id and c.expired`)
 	return err
+}
+
+var metadataTransitionsLost atomic.Uint64
+var errMetadataAttemptLost = errors.New("metadata import lease expired or superseded")
+
+func metadataTerminalResult(n int64, err error) error {
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		metadataTransitionsLost.Add(1)
+		return errMetadataAttemptLost
+	}
+	return nil
 }

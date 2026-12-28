@@ -307,6 +307,15 @@ func buildCommentWatchPageQuery(userID int64, limit int, filter, sortName string
 		comment.target_type,comment.target_id,comment.target_version_id
 		from comment_watches watch join comments comment on comment.id=watch.comment_id
 		where ` + where + predicate + ` order by ` + order + ` limit $2`
-	query = strings.ReplaceAll(query, "watch.unread_count", visibleWatchUnreadSQL)
+	if sortName == "unread" || filter == "unread" {
+		query = strings.ReplaceAll(query, "watch.unread_count", "visible_counts.n")
+		query = strings.Replace(query, "from comment_watches watch join comments", `from comment_watches watch
+ cross join lateral (select count(*)::integer n from comment_watch_replies wr join comments reply on reply.id=wr.comment_id
+ where wr.watch_id=watch.id and wr.read_at is null and reply.status='published'
+ and not exists(select from user_blocks b where b.blocker_id=watch.user_id and b.blocked_id=reply.author_id)) visible_counts
+ join comments`, 1)
+	} else {
+		query = strings.ReplaceAll(query, "watch.unread_count", visibleWatchUnreadSQL)
+	}
 	return query, args
 }

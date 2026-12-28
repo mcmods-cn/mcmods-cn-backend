@@ -1,23 +1,25 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
 type projectCatalogPage struct {
-	query, excludeSiteID string
-	modFilters           []string
-	limit, offset        int
-	sort                 catalogSort
-	direction            catalogSortDirection
-	filters              []any
-	filtered             bool
-	indexTag             string
-	indexable            bool
+	query, excludeSiteID, afterProject string
+	modFilters                         []string
+	limit, offset                      int
+	sort                               catalogSort
+	direction                          catalogSortDirection
+	filters                            []any
+	filtered                           bool
+	indexTag                           string
+	indexable                          bool
 }
 
 func parseProjectCatalogPage(w http.ResponseWriter, r *http.Request, kind string) *projectCatalogPage {
@@ -31,16 +33,21 @@ func parseProjectCatalogPage(w http.ResponseWriter, r *http.Request, kind string
 	statuses, validStatuses := parseCatalogList(r.URL.Query().Get("status"), 10)
 	sources, validSources := parseCatalogList(r.URL.Query().Get("source"), 10)
 	licenses, validLicenses := parseCatalogList(r.URL.Query().Get("license"), 20)
-	features, validFeatures := parseCatalogList(r.URL.Query().Get("feature"), 20)
+	features, validFeatures := parseCatalogList(strings.Join(r.URL.Query()["feature"], ","), 20)
 	categories, allowedTags, allowedEnvironments := allowedModCategories, allowedModTags, allowedModEnvironments
 	var modFilters []string
 	if kind == "modpack" {
 		categories, allowedTags, allowedEnvironments = allowedModpackCategories, allowedModpackCategories, stringSet("clientOnly", "serverOnly", "bothRequired")
-		modFilters = parseCatalogModFilters(r.URL.Query().Get("mods"))
+		var ok bool
+		modFilters, ok = parseCatalogModFilters(strings.Join(r.URL.Query()["mods"], ","))
+		if !ok {
+			writeAPIError(w, 400, "INVALID_MOD_FILTER", "expected at most 32 distinct valid mod identifiers", 0, map[string]string{"field": "mods"})
+			return nil
+		}
 	}
 	updatedDays, validUpdated := parseCatalogUpdatedRange(r.URL.Query().Get("updated"))
 	if !validQuery || exclusionErr != nil || !validVersions || !validLoaders || !validPrimary || !validTags || !validEnvironments ||
-		!validStatuses || !validSources || !validLicenses || !validFeatures || !validCatalogFeatures(features) || !validUpdated ||
+		!validStatuses || !validSources || !validLicenses || !validFeatures || !validCatalogFeatures(features, kind) || !validUpdated ||
 		!everyCatalogValueAllowed(primaryCategories, categories) || !everyCatalogValueAllowed(tags, allowedTags) ||
 		!everyCatalogValueAllowed(environments, allowedEnvironments) ||
 		!everyCatalogValueAllowed(statuses, allowedModStatuses) || !everyCatalogValueAllowed(sources, allowedModSourceStatuses) ||
@@ -73,19 +80,36 @@ func parseProjectCatalogPage(w http.ResponseWriter, r *http.Request, kind string
 		page.indexTag = tags[0]
 		page.indexable = true
 	}
+	if after := strings.TrimSpace(r.URL.Query().Get("afterProject")); after != "" {
+		if kind != "mod" || !validCatalogPublicID(after) || page.filtered || page.query != "" || page.excludeSiteID != "" || offset != 0 ||
+			!(sort == catalogSortHeat || sort == catalogSortRelevance) || direction != catalogSortDescending {
+			writeError(w, 400, "invalid mod heat continuation")
+			return nil
+		}
+		page.afterProject = after
+	}
 	return page
 }
 
 func (s *Server) catalogRows(w http.ResponseWriter, r *http.Request, c *projectCatalogPage, kind, alias, projection, filter string, allowIndex bool, args []any) (pgx.Rows, int, func()) {
 	claims := currentClaims(r)
-	indexed := indexedSearchPage{}
-	if allowIndex && catalogSortUsesSearchIndex(c.sort) && c.indexable {
-		indexed = s.searchProjectPage(r.Context(), c.query, kind, c.indexTag, "", "", claims, c.limit, c.offset)
+	end := func() {}
+	if c.query != "" {
+		var ctx context.Context
+		ctx, end = context.WithTimeout(r.Context(), 3500*time.Millisecond)
+		r = r.WithContext(ctx)
 	}
-	release := func() {}
+	indexed := indexedSearchPage{}
+	if c.afterProject == "" && allowIndex && catalogSortUsesSearchIndex(c.sort) && c.indexable {
+		indexed = s.searchProjectPage(r.Context(), c.query, kind, c.indexTag, "", "", claims, c.limit, c.offset, r.URL.Query().Get("includeTotal") != "false")
+	}
+	release := end
 	if !indexed.Used && c.query != "" {
-		r, release = searchSQLBudget(w, r)
-		if release == nil {
+		var done func()
+		r, done = searchSQLBudget(w, r)
+		release = func() { done(); end() }
+		if done == nil {
+			end()
 			return nil, 0, nil
 		}
 	}
@@ -107,6 +131,8 @@ func (s *Server) catalogRows(w http.ResponseWriter, r *http.Request, c *projectC
 	if indexed.Used {
 		args[2], args[3] = true, indexed.IDs
 		offset = 0
+	} else if r.URL.Query().Get("includeTotal") == "false" {
+		total = -1
 	} else if err := s.db.QueryRow(r.Context(), "select count(*) from "+table+" "+filter, args...).Scan(&total); err != nil {
 		return fail()
 	}
@@ -116,7 +142,7 @@ func (s *Server) catalogRows(w http.ResponseWriter, r *http.Request, c *projectC
 	if kind == "mod" && !c.filtered && c.query == "" && c.excludeSiteID == "" && (c.sort == catalogSortRelevance || c.sort == catalogSortHeat) && c.direction == catalogSortDescending {
 		// The catalog includes approved projects without a statistics row.
 		// Merge only the viewer's drafts with the indexed public candidates.
-		sql = `with candidates as materialized (
+		sql = `with candidates as not materialized (
     (select project_internal_id id,heat_score,updated_at from admin_project_catalog
       where entity_type='mod' and review_status='approved'
       order by heat_score desc,updated_at desc,project_internal_id desc limit ($2::bigint+$3::bigint))
@@ -129,6 +155,19 @@ func (s *Server) catalogRows(w http.ResponseWriter, r *http.Request, c *projectC
   ) select ` + projection + from + `join chosen on chosen.id=m.id where m.review_status='approved' or m.submitted_by=$1
     order by chosen.heat_score desc,chosen.updated_at desc,chosen.id desc`
 		args = []any{claims.Subject, c.limit, offset}
+		if c.afterProject != "" {
+			// Bind the continuation to a currently visible row, never to another
+			// viewer's draft. Both branches use the same strict three-key order.
+			boundary := `with anchor as materialized (
+ select heat_score,updated_at,project_internal_id from admin_project_catalog p
+ where p.entity_type='mod' and p.public_id=$4 and (p.review_status='approved'
+ or exists(select from mods where id=p.project_internal_id and submitted_by=$1))
+ ), candidates`
+			sql = strings.Replace(sql, "with candidates", boundary, 1)
+			sql = strings.Replace(sql, "review_status='approved'\n      order", "review_status='approved' and (heat_score,updated_at,project_internal_id)<(select * from anchor)\n      order", 1)
+			sql = strings.Replace(sql, "m.review_status<>'approved'", "m.review_status<>'approved' and (coalesce(popularity.heat_score,0),m.updated_at,m.id)<(select * from anchor)", 1)
+			args = append(args, c.afterProject)
+		}
 	}
 	rows, err := s.db.Query(r.Context(), sql, args...)
 	if err != nil {
@@ -149,7 +188,7 @@ func projectCompatibilityPredicate(kind, alias string) string {
 }
 
 // Match each whitespace-separated search term in any of the indexed project
-// fields. Stored excerpts keep the card path independent of full documents.
+// fields. Bound excerpt lengths before matching document text.
 // strpos treats SQL wildcard characters in a project name literally.
 func projectTextPredicate(kind, alias, publicID string) string {
 	identifiers := ""

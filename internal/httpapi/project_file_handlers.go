@@ -192,7 +192,7 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 	var restorable bool
 	var job projectAutomationJob
 	var sourceMatches bool
-	if restoring || r.Method == http.MethodGet {
+	if restoring || isHTTPRead(r) {
 		job, sourceMatches, err = loadRestorationPolicy(r.Context(), tx, project, publicID)
 		if err != nil {
 			writeError(w, 500, "failed to verify file policy")
@@ -224,7 +224,7 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 	clean := storage == "active" && (scan == "clean" || scan == "trusted_generated")
 	canRestore := previousStatus == "deleted" && restorable && clean && approved
 	var hold string
-	if canRestore && mirrorID != nil && (restoring || r.Method == http.MethodGet) {
+	if canRestore && mirrorID != nil && (restoring || isHTTPRead(r)) {
 		hold, err = firstMirrorPublicationHold(r.Context(), tx, job, sourceMatches)
 		if err != nil {
 			reviewReadError(w, err, "redistribution policy")
@@ -232,7 +232,7 @@ func (s *Server) projectFile(w http.ResponseWriter, r *http.Request) {
 		}
 		canRestore = hold == ""
 	}
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		switch {
 		case released != nil:
 			hold = "released"
@@ -369,9 +369,15 @@ func (s *Server) createProjectFile(w http.ResponseWriter, r *http.Request, proje
 	defer tx.Rollback(r.Context())
 	var fileName, contentType, sha256, category, scanStatus string
 	var fileID, sizeBytes, uploaderID int64
+	location, e := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
+	if e != nil || s.lockOSSSettingsRevision(r.Context(), tx, location) != nil {
+		writeError(w, 503, "storage unavailable")
+		return
+	}
 	err = tx.QueryRow(r.Context(), `select id,original_name,content_type,size_bytes,sha256,uploader_id,category,scan_status
-		from oss_files where public_id=$1 and status='active'
-		  and scan_status in ('pending','clean','trusted_generated') for update`, request.OSSFileID).
+		from oss_files file where public_id=$1 and status='active' and source='project_download' and bucket=$2 and api_endpoint=$3 and region=$4 and use_cname=$5 and `+ossCommittedSourceHashProofSQL+`
+ and exists(select from oss_upload_intents i join oss_upload_byte_bindings b on b.upload_object_key=i.object_key where b.file_id=file.id and b.status='committed' and i.scope=$6 and i.state='adopted')
+ and scan_status in ('pending','clean','trusted_generated') for update`, request.OSSFileID, location.Bucket, location.Endpoint, location.Region, location.UseCName, ossProjectDownloadScope(project.ProjectType, project.ProjectID)).
 		Scan(&fileID, &fileName, &contentType, &sizeBytes, &sha256, &uploaderID, &category, &scanStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusBadRequest, "uploaded OSS file not found")
@@ -630,13 +636,17 @@ func (s *Server) downloadProjectFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer tx.Rollback(r.Context())
+		if e := s.lockOSSSettingsRevision(r.Context(), tx, ossConfig); e != nil {
+			writeError(w, 503, "storage unavailable")
+			return
+		}
 		var objectKey, fileName string
 		var internalID int64
 		err := tx.QueryRow(r.Context(), `select oss.object_key,project_file.file_name,project_file.id
 			from project_files project_file join oss_files oss
 				on oss.id=project_file.oss_file_id and oss.status='active' and oss.scan_status in ('clean','trusted_generated')
-			where project_file.public_id=$1 and project_file.project_type=$2 and project_file.project_internal_id=$3 and project_file.status='active' for share of oss,project_file`,
-			strings.ToLower(fileID), project.ProjectType, project.ProjectInternalID).Scan(&objectKey, &fileName, &internalID)
+			where project_file.public_id=$1 and project_file.project_type=$2 and project_file.project_internal_id=$3 and project_file.status='active' and oss.bucket=$4 and oss.api_endpoint=$5 and oss.region=$6 and oss.use_cname=$7 and oss.source in ('project_download','project_auto_update') and oss.stored_sha256=project_file.sha256 and oss.size_bytes=project_file.size_bytes for share of oss,project_file`,
+			strings.ToLower(fileID), project.ProjectType, project.ProjectInternalID, ossConfig.Bucket, ossConfig.Endpoint, ossConfig.Region, ossConfig.UseCName).Scan(&objectKey, &fileName, &internalID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "project file not found")
 			return
@@ -722,6 +732,17 @@ func (s *Server) downloadProjectFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	table := "simple_projects"
+	if project.ProjectType == "mod" {
+		table = "mods"
+	} else if project.ProjectType == "modpack" {
+		table = "modpacks"
+	}
+	var mr, cf string
+	if e := tx.QueryRow(r.Context(), "select modrinth_project_id,curseforge_project_id from "+table+" where id=$1 for share", project.ProjectInternalID).Scan(&mr, &cf); e != nil || mr != project.ModrinthProjectID || cf != project.CurseForgeProjectID {
+		writeError(w, 409, "provider binding changed")
+		return
+	}
 	approved, statusErr := projectFileTargetIsApprovedTx(r.Context(), tx, project.ProjectType, project.ProjectInternalID)
 	if statusErr != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load project publication status")

@@ -36,6 +36,7 @@ type seedCrawlerRunPageCursor struct {
 }
 
 type seedCrawlerCandidatePageRequest struct {
+	Stable bool
 	Status string
 	Limit  int
 	Scope  string
@@ -146,7 +147,14 @@ func parseSeedCrawlerCandidatePageRequest(values url.Values) (seedCrawlerCandida
 	if err != nil {
 		return seedCrawlerCandidatePageRequest{}, err
 	}
+	order := values.Get("order")
+	if order != "" && order != "downloads" && order != "id" {
+		return seedCrawlerCandidatePageRequest{}, errors.New("invalid candidate order")
+	}
 	scope := seedCrawlerPageScope("candidates", status, limit)
+	if order == "id" {
+		scope = seedCrawlerPageScope("candidates-id", status, limit)
+	}
 	cursor := &seedCrawlerCandidatePageCursor{}
 	if err = decodeSeedCrawlerCursor(values.Get("cursor"), scope, cursor); err != nil {
 		return seedCrawlerCandidatePageRequest{}, err
@@ -156,7 +164,7 @@ func parseSeedCrawlerCandidatePageRequest(values url.Values) (seedCrawlerCandida
 	} else if cursor.Downloads < 0 || cursor.ID <= 0 {
 		return seedCrawlerCandidatePageRequest{}, errors.New("invalid seed crawler candidate cursor")
 	}
-	return seedCrawlerCandidatePageRequest{Status: status, Limit: limit, Scope: scope, Cursor: cursor}, nil
+	return seedCrawlerCandidatePageRequest{Stable: order == "id", Status: status, Limit: limit, Scope: scope, Cursor: cursor}, nil
 }
 
 func parseSeedCrawlerPageLimit(raw string) (int, error) {
@@ -254,6 +262,14 @@ func seedCrawlerCandidatePageSQL(request seedCrawlerCandidatePageRequest) (strin
 	if request.Status != "" {
 		query += ` and candidate.status=$1`
 		args = append(args, request.Status)
+	}
+	if request.Stable {
+		if request.Cursor != nil {
+			query += " and candidate.id<$" + strconv.Itoa(len(args)+1)
+			args = append(args, request.Cursor.ID)
+		}
+		query += " order by candidate.id desc limit $" + strconv.Itoa(len(args)+1)
+		return query, append(args, request.Limit+1)
 	}
 	if request.Cursor != nil {
 		start := len(args) + 1

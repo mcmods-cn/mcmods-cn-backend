@@ -30,15 +30,18 @@ func (c *Client) CheckTopology(next config.NATSConfig) error {
 	c.mu.RUnlock()
 	next = NormalizeConfig(next)
 	if !prev.Enabled {
+		if next.Enabled && next.JetStream.Enabled {
+			return ErrMigrationRequired
+		}
 		return nil
 	}
 	if !next.Enabled || RedactURL(next.URL) != RedactURL(prev.URL) || prev.SubjectPrefix != next.SubjectPrefix ||
-		prev.JetStream.Enabled != next.JetStream.Enabled || prev.JetStream.Stream != next.JetStream.Stream || len(prev.Tasks) != len(next.Tasks) {
+		prev.JetStream.MaxDeliver != next.JetStream.MaxDeliver || prev.JetStream.AckWait != next.JetStream.AckWait || prev.JetStream.Enabled != next.JetStream.Enabled || prev.JetStream.Stream != next.JetStream.Stream || len(prev.Tasks) != len(next.Tasks) {
 		return ErrMigrationRequired
 	}
 	for _, task := range prev.Tasks {
 		t, ok := findTask(next.Tasks, task.Code)
-		if !ok || t.Subject != task.Subject || t.QueueGroup != task.QueueGroup {
+		if !ok || t.Subject != task.Subject || t.QueueGroup != task.QueueGroup || t.MaxConcurrent != task.MaxConcurrent {
 			return ErrMigrationRequired
 		}
 	}

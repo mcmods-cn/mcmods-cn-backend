@@ -42,11 +42,13 @@ func serverCatalogConditions(request serverCatalogPageRequest) ([]string, []any)
  select id from minecraft_servers where public_id=lower($%[1]d)
  union all select id from minecraft_servers where to_tsvector('simple',name||' '||short_description||' '||body_markdown||' '||last_motd) @@ plainto_tsquery('simple',$%[1]d)
  union all select id from minecraft_servers where catalog_search_grams(name) @> catalog_search_grams($%[1]d) and strpos(lower(name),lower($%[1]d))>0
- union all select sm.server_id from minecraft_server_mods sm left join mods m on m.id=sm.mod_id and m.review_status='approved'
- where strpos(lower(sm.raw_mod_id),lower($%[1]d))>0
- or strpos(lower(concat_ws(' ',m.project_code,m.slug,m.primary_name,m.secondary_name)),lower($%[1]d))>0
+ union all select sm.server_id from minecraft_server_mods sm where catalog_search_grams(sm.raw_mod_id) @> catalog_search_grams($%[1]d)
+ and strpos(lower(sm.raw_mod_id),lower($%[1]d))>0
+ union all select sm.server_id from minecraft_server_mods sm join mods m on m.id=sm.mod_id and m.review_status='approved'
+ where catalog_search_grams(m.project_code||' '||m.slug||' '||m.primary_name||' '||m.secondary_name) @> catalog_search_grams($%[1]d)
+ and strpos(lower(concat_ws(' ',m.project_code,m.slug,m.primary_name,m.secondary_name)),lower($%[1]d))>0
  union all select sm.server_id from mod_identifiers mi join mods m on m.id=mi.mod_id and m.review_status='approved'
- join minecraft_server_mods sm on sm.mod_id=m.id where strpos(lower(mi.identifier),lower($%[1]d))>0)`, request.Query)
+ join minecraft_server_mods sm on sm.mod_id=m.id where catalog_search_grams(mi.identifier) @> catalog_search_grams($%[1]d) and strpos(lower(mi.identifier),lower($%[1]d))>0)`, request.Query)
 	}
 	if request.Tag != "" {
 		add("server.primary_tag=$%d", request.Tag)
@@ -158,7 +160,7 @@ func serverCatalogDatabaseHeatExpression(direction catalogSortDirection) string 
 	if direction == catalogSortAscending {
 		onlineValue = "case when server.last_online then 0 else 1 end"
 	}
-	return "coalesce((popularity.heat_score*1000000)::bigint,0)*2+" + onlineValue
+	return "server.catalog_heat*2+" + onlineValue
 }
 
 // One ordered descriptor drives both keyset adapters. SQL timestamps retain
@@ -187,7 +189,7 @@ func serverOrderKeys(r serverCatalogPageRequest, row *serverCatalogDatabaseRow, 
 	case catalogSortName:
 		return []serverOrderKey{{"lower(server.name)", "name", &row.SortName, c.Name, 0}}
 	case catalogSortPublished:
-		main = serverOrderKey{"server.created_at", "created_at", &row.CreatedAt, c.CreatedAt, h.CreatedAt}
+		main = serverOrderKey{"coalesce(server.published_at,server.created_at)", "created_at", &row.CreatedAt, c.CreatedAt, h.CreatedAt}
 	case catalogSortUpdated, catalogSortCollected:
 		return []serverOrderKey{updated}
 	case catalogSortRating:

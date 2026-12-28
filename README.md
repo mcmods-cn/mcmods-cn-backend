@@ -28,6 +28,6 @@ APP_ADDR=127.0.0.1:8081 FRONTEND_ORIGIN=http://127.0.0.1:3001 go run .
 | [tools/](tools/) · [scripts/](scripts/) · [local-lab/](local-lab/) | 隔离测试、压测、审计与本地演练 |
 | [deploy/](deploy/README.md) · [.github/workflows/](.github/workflows/) | 部署、恢复、持续集成与镜像发布 |
 
-[数据库安装与恢复](docs/developer/configuration-and-deployment.md#数据库安装发布和恢复)使用 PostgreSQL 18.6，当前基线为 generation 180 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179)。
+[数据库安装与恢复](docs/developer/configuration-and-deployment.md#数据库安装发布和恢复)使用 PostgreSQL 18.6，当前基线为 generation 184 (upgrade from 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183)。
 
 配套仓库有 [社区前端](https://github.com/mcmods-cn/mcmods-cn-frontend) 和 [游戏资料导出工具](https://github.com/mcmods-cn/mcmods_exporter)。

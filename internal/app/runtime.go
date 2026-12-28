@@ -143,6 +143,9 @@ func initializeApplicationRuntime(ctx context.Context, cfg config.Config) (*appl
 		}
 	}
 	natsSetting, err := database.ReadNATSConfig(ctx, r.db, cfg.NATS, cfg.SettingsEncryptionKey, cfg.SettingsEncryptionKeyPrevious)
+	if err == nil {
+		err = cfg.ValidateNATSTransport(natsSetting.Config)
+	}
 	if err != nil {
 		return nil, &runtimeInitializationError{Component: "nats", Code: "nats_configuration_unavailable", PublicMessage: "queue settings are unavailable", Err: err}
 	}

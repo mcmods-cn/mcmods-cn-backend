@@ -250,7 +250,7 @@ func (s *Server) resumeModExportUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isOSSSealedObjectKey(request.ObjectKey) || request.ObjectKey == "" ||
-		!isAllowedObjectKey(request.ObjectKey, ossObjectPrefix(cfg.Prefix, expectedObjectCategory)) ||
+		!isAllowedObjectKey(ossBusinessKey(cfg, request.ObjectKey), ossObjectPrefix(cfg.Prefix, expectedObjectCategory)) ||
 		request.OriginalName == "" ||
 		strings.ToLower(filepath.Ext(request.OriginalName)) != ".zip" ||
 		request.SizeBytes <= 0 || request.SizeBytes > maxOSSUploadBytes ||
@@ -267,7 +267,7 @@ func (s *Server) resumeModExportUpload(w http.ResponseWriter, r *http.Request) {
 	if request.MultipartUploadID == "" {
 		result, presignErr := client.Presign(
 			r.Context(),
-			&aliyunoss.PutObjectRequest{
+			&aliyunoss.PutObjectRequest{CacheControl: aliyunoss.Ptr("private, no-store"),
 				Bucket:      aliyunoss.Ptr(cfg.Bucket),
 				Key:         aliyunoss.Ptr(request.ObjectKey),
 				ContentType: aliyunoss.Ptr(request.ContentType), ContentLength: aliyunoss.Ptr(request.SizeBytes),
@@ -816,12 +816,15 @@ func (s *Server) runExporter(ctx context.Context, jobID, runToken string) error 
 	if err != nil {
 		return err
 	}
+	if err = checkCatalogLocation(ctx, s.db, cfg, sourceFileID, createdBy, objectKey); err != nil {
+		return err
+	}
 	archive, err := s.openCatalogSource(ctx, jobID, client, cfg.Bucket, objectKey, packageID, sourceFileID, expectedHash, archiveSize, maxOSSUploadBytes)
 	if err != nil {
 		return err
 	}
 	defer archive.close()
-	reader, err := zip.NewReader(archive.file, archive.size)
+	reader, err := boundedZIP(ctx, archive.file, archive.size, maxExportFileCount)
 	if err != nil {
 		return withCatalogImportHint(err, "Check that the uploaded file is a complete ZIP archive.")
 	}

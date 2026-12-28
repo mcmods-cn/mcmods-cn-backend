@@ -59,25 +59,24 @@ type userProfileSettingsResponse struct {
 
 func (s *Server) adminProfileConfig(w http.ResponseWriter, r *http.Request) {
 	payload := defaultProfileConfig()
-	if err := s.readEditableSetting(r.Context(), profileConfigSettingKey, &payload); err != nil {
+	rev, err := readRevisionedSetting(r.Context(), s.db, profileConfigSettingKey, &payload)
+	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "PROFILE_SETTINGS_UNAVAILABLE", "profile settings are temporarily unavailable", 0, nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, normalizeProfileConfig(payload))
+	writeJSON(w, http.StatusOK, revisionedSetting(normalizeProfileConfig(payload), rev))
 }
 
 func (s *Server) updateProfileConfig(w http.ResponseWriter, r *http.Request) {
-	var payload profileConfigPayload
-	if err := decodeJSON(r, &payload); err != nil {
+	var input struct {
+		profileConfigPayload
+		ExpectedRevision *int64 `json:"expectedRevision"`
+	}
+	if err := decodeJSON(r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	payload = normalizeProfileConfig(payload)
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "用户资料配置格式不正确")
-		return
-	}
+	payload := normalizeProfileConfig(input.profileConfigPayload)
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "保存用户资料配置失败")
@@ -85,34 +84,7 @@ func (s *Server) updateProfileConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	current := defaultProfileConfig()
-	if err = checkEditableSettingTx(r.Context(), tx, profileConfigSettingKey, &current); err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "PROFILE_SETTINGS_UNAVAILABLE", "profile settings are temporarily unavailable", 0, nil)
-		return
-	}
-	_, err = tx.Exec(
-		r.Context(),
-		`insert into system_settings (key, value, updated_by, updated_at)
-		 values ($1, $2::jsonb, $3, now())
-		 on conflict (key) do update
-		 set value = excluded.value, updated_by = excluded.updated_by, updated_at = now()`,
-		profileConfigSettingKey,
-		string(raw),
-		currentClaims(r).Subject,
-	)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "保存用户资料配置失败")
-		return
-	}
-	if err = enqueueRequestActivityTx(r, tx); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to persist profile activity")
-		return
-	}
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "保存用户资料配置失败")
-		return
-	}
-	s.invalidateSettingsCache(r.Context())
-	writeJSON(w, http.StatusOK, payload)
+	s.saveEditedSetting(w, r, tx, profileConfigSettingKey, input.ExpectedRevision, payload, &current)
 }
 
 func (s *Server) getUserProfileSettings(w http.ResponseWriter, r *http.Request) {

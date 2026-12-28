@@ -83,7 +83,7 @@ func TestInsertMinecraftServerUnresolvedModIntegration(t *testing.T) {
 	if unresolvedCount != len(unresolvedModIDs) {
 		t.Fatalf("saved %d unresolved server mods, want %d", unresolvedCount, len(unresolvedModIDs))
 	}
-	serverMods, err := readMinecraftServerMods(ctx, tx, serverPublicID)
+	serverMods, err := readMinecraftServerMods(ctx, tx, serverPublicID, collectionWindow{Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestInsertMinecraftServerUnresolvedModIntegration(t *testing.T) {
 	if _, err = tx.Exec(ctx, `update mods set review_status='pending' where id=$1`, resolvedModInternalID); err != nil {
 		t.Fatal(err)
 	}
-	unpublished, err := readMinecraftServerMods(ctx, tx, serverPublicID)
+	unpublished, err := readMinecraftServerMods(ctx, tx, serverPublicID, collectionWindow{Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestInsertMinecraftServerUnresolvedModIntegration(t *testing.T) {
 	if selectedEvidenceCount != 2 {
 		t.Fatalf("selected mod retained %d independent evidence records, want machine and manual", selectedEvidenceCount)
 	}
-	updated, err := readMinecraftServerMods(ctx, tx, serverPublicID)
+	updated, err := readMinecraftServerMods(ctx, tx, serverPublicID, collectionWindow{Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}

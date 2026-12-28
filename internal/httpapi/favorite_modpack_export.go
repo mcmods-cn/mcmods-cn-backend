@@ -59,8 +59,7 @@ func favoriteExportDailyLimit(value int) int {
 const (
 	exportReasonNotAMod                      = "NOT_A_MOD"
 	exportReasonNoModrinthSource             = "NO_MODRINTH_SOURCE"
-	exportReasonNoCompatibleMinecraftVersion = "NO_COMPATIBLE_MINECRAFT_VERSION"
-	exportReasonNoCompatibleLoader           = "NO_COMPATIBLE_LOADER"
+	exportReasonNoCompatibleRelease          = "NO_COMPATIBLE_RELEASE"
 	exportReasonNoCompatibleFile             = "NO_COMPATIBLE_FILE"
 	exportReasonMissingDownloadURL           = "MISSING_DOWNLOAD_URL"
 	exportReasonMissingSHA1                  = "MISSING_SHA1"
@@ -546,24 +545,9 @@ func (s *Server) resolveFavoriteModrinthProjectFile(ctx context.Context, project
 	if err != nil {
 		return providerProjectFile{}, exportReasonExternalAPIError, "Modrinth API unavailable"
 	}
-	versionMatch, loaderMatch := false, false
-	candidates := make([]providerProjectFile, 0)
-	for _, file := range files {
-		if !containsFold(file.GameVersions, minecraftVersion) {
-			continue
-		}
-		versionMatch = true
-		if !containsFold(file.Loaders, loader) {
-			continue
-		}
-		loaderMatch = true
-		candidates = append(candidates, file)
-	}
-	if !versionMatch {
-		return providerProjectFile{}, exportReasonNoCompatibleMinecraftVersion, minecraftVersion
-	}
-	if !loaderMatch {
-		return providerProjectFile{}, exportReasonNoCompatibleLoader, loader
+	candidates := compatibleExportFiles(files, minecraftVersion, loader)
+	if len(candidates) == 0 {
+		return providerProjectFile{}, exportReasonNoCompatibleRelease, minecraftVersion + " / " + loader
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return favoriteFilePreferred(candidates[i], candidates[j]) })
 	for _, file := range candidates {
@@ -685,4 +669,16 @@ func favoriteFilePreferred(a, b providerProjectFile) bool {
 		return a.PublishedAt.After(b.PublishedAt)
 	}
 	return a.FileName < b.FileName
+}
+
+// A filtered provider response cannot establish which filter excluded a
+// release. Use the identical intersection for paged and bulk responses.
+func compatibleExportFiles(files []providerProjectFile, game, loader string) []providerProjectFile {
+	var candidates []providerProjectFile
+	for _, file := range files {
+		if containsFold(file.GameVersions, game) && containsFold(file.Loaders, loader) {
+			candidates = append(candidates, file)
+		}
+	}
+	return candidates
 }

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -33,7 +32,7 @@ func (run *ossMaintenanceRun) typedProof(ctx context.Context, file ossMaintenanc
 		endpoint = "binding.file_endpoint"
 	}
 	err := run.s.db.QueryRow(ctx, `select binding.id::text,binding.sealed_source_key,binding.stored_object_key,binding.source_verified_sha256,binding.stored_verified_sha256,binding.source_verified_size_bytes,binding.stored_verified_size_bytes,binding.owner_id,binding.logical_category,binding.source,`+endpoint+`
- from public.oss_upload_byte_bindings binding where binding.file_id=$1 and binding.status='committed' and binding.bucket=$2 and binding.endpoint=$3 order by binding.created_at,binding.id limit 1`, file.ID, cfg.Bucket, cfg.Endpoint).Scan(&proof.ID, &proof.SourceKey, &proof.StoredKey, &proof.SourceSHA, &proof.StoredSHA, &proof.SourceSize, &proof.StoredSize, &proof.Owner, &proof.Category, &proof.Source, &proof.FileEndpoint)
+ from public.oss_upload_byte_bindings binding where binding.file_id=$1 and binding.status='committed' and binding.bucket=$2 and binding.endpoint=$3 and binding.use_cname=$4 and binding.region=$5 order by binding.created_at,binding.id limit 1`, file.ID, cfg.Bucket, cfg.Endpoint, cfg.UseCName, cfg.Region).Scan(&proof.ID, &proof.SourceKey, &proof.StoredKey, &proof.SourceSHA, &proof.StoredSHA, &proof.SourceSize, &proof.StoredSize, &proof.Owner, &proof.Category, &proof.Source, &proof.FileEndpoint)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return proof, false, nil
 	}
@@ -73,7 +72,7 @@ func (run *ossMaintenanceRun) promote(ctx context.Context, e OSSByteMaintenanceE
 		out.Status = "CONFIGURATION_UNAVAILABLE"
 		return out
 	}
-	if file.Bucket != cfg.Bucket || file.Endpoint != cfg.displayEndpoint() || !isAllowedObjectKey(file.Key, cfg.Prefix) || (e.ExpectedDisplayEndpoint != "" && e.ExpectedDisplayEndpoint != file.Endpoint) {
+	if file.APIEndpoint != cfg.Endpoint || file.Region != cfg.Region || file.UseCName != cfg.UseCName || file.Bucket != cfg.Bucket || file.Endpoint != cfg.displayEndpoint() || !isAllowedObjectKey(file.Key, cfg.Prefix) || (e.ExpectedDisplayEndpoint != "" && e.ExpectedDisplayEndpoint != file.Endpoint) {
 		out.Status = "TARGET_LOCATION_MISMATCH"
 		return out
 	}
@@ -230,8 +229,7 @@ func ossMaintenanceReadStatus(err error, missing string) string {
 	if errors.Is(err, errOSSMaintenanceBudget) {
 		return "BYTE_BUDGET_EXCEEDED"
 	}
-	var service *aliyunoss.ServiceError
-	if errors.As(err, &service) && (service.Code == "NoSuchKey" || (service.StatusCode == 404 && service.Code == "BadErrorResponse")) {
+	if isOSSRawObjectAbsent(err) {
 		return missing
 	}
 	return "PROVIDER_ERROR"
@@ -245,6 +243,9 @@ func (run *ossMaintenanceRun) adoptLegacy(ctx context.Context, e OSSByteMaintena
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = run.s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+		return err
+	}
 	acquire, cancelAcquire := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelAcquire()
 	if _, err = tx.Exec(acquire, `select pg_advisory_xact_lock(hashtextextended('oss-completion:'||$1,0))`, cfg.Bucket+":"+cfg.Endpoint+":"+file.Key); err != nil {
@@ -314,6 +315,9 @@ func (run *ossMaintenanceRun) restoreTypedEndpoint(ctx context.Context, e OSSByt
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = run.s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('oss-completion:'||$1,0))`, cfg.Bucket+":"+cfg.Endpoint+":"+file.Key); err != nil {
 		return err
 	}

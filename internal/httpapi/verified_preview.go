@@ -38,7 +38,7 @@ func (s *Server) streamVerifiedPreview(w http.ResponseWriter, r *http.Request, a
 	if err != nil {
 		w.Header().Del("ETag")
 		recordOSSRead(r.Context(), a.size, 0, true)
-		slog.Warn("preview fetch failed", "object", a.key, "request", r.URL.Path, "error", err)
+		slog.Warn("preview fetch failed", "class", classifyOSSDeletionFailure(err).class)
 		w.Header().Set("Cache-Control", "private, no-store")
 		writeError(w, 502, "preview unavailable")
 		return
@@ -53,7 +53,7 @@ func (s *Server) streamVerifiedPreview(w http.ResponseWriter, r *http.Request, a
 	n, err := io.CopyN(w, obj.Body, a.size)
 	recordOSSRead(r.Context(), a.size, n, err != nil || n != a.size)
 	if err != nil || n != a.size {
-		slog.Warn("incomplete preview", "object", a.key, "request", r.URL.Path, "bytes", n, "expected", a.size, "cancelled", r.Context().Err() != nil, "error", err)
+		slog.Warn("incomplete preview", "bytes", n, "expected", a.size, "cancelled", r.Context().Err() != nil)
 		panic(http.ErrAbortHandler)
 	}
 }

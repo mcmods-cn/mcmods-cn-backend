@@ -510,7 +510,7 @@ func (s *Server) modContentVersions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) requireEditableMod(w http.ResponseWriter, r *http.Request) (modIdentityRecord, bool) {
 	var identity modIdentityRecord
 	var err error
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		identity, err = s.readableModIdentity(r.Context(), r.PathValue("siteId"), currentClaims(r), "content.review")
 	} else {
 		identity, err = s.modIdentity(r.Context(), r.PathValue("siteId"))
@@ -523,11 +523,11 @@ func (s *Server) requireEditableMod(w http.ResponseWriter, r *http.Request) (mod
 		writeError(w, http.StatusInternalServerError, "failed to read mod")
 		return identity, false
 	}
-	if !canEditMod(currentClaims(r), identity) && r.Method != http.MethodGet {
+	if !canEditMod(currentClaims(r), identity) && !isHTTPRead(r) {
 		writeError(w, http.StatusForbidden, "permission denied")
 		return identity, false
 	}
-	if r.Method != http.MethodGet {
+	if !isHTTPRead(r) {
 		var pending bool
 		if err = s.db.QueryRow(r.Context(), `select exists(select 1 from change_requests
 			where entity_type='mod' and entity_id=$1 and status='pending')`, identity.ID).Scan(&pending); err != nil {

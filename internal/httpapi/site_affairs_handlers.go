@@ -91,7 +91,7 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "站务页面语言不正确")
 		return
 	}
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		var title, body, pageStatus, translationStatus string
 		var revision, publishedRevision int64
 		err := s.db.QueryRow(r.Context(), `select coalesce(translation.title,''),coalesce(translation.body_markdown,''),page.status,coalesce(translation.status,'draft'),coalesce(translation.revision,0),coalesce(translation.published_revision,0)
@@ -180,15 +180,16 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to persist site affairs activity")
 			return
 		}
-		err = tx.Commit(r.Context())
+		if err = recordAdminOperation(r, tx, "site_affairs.about.update", locale, 200, map[string]any{
+			"published": request.Publish, "baseRevision": *request.BaseRevision, "revision": revision,
+		}); err == nil {
+			err = tx.Commit(r.Context())
+		}
 	}
 	if err != nil {
 		writeError(w, 500, "保存站务页面失败")
 		return
 	}
-	s.writeAppLog(r.Context(), "admin_operation", "info", "site_affairs.about.update", locale, currentClaims(r).Subject, r, 200, 0, map[string]any{
-		"published": request.Publish, "baseRevision": *request.BaseRevision, "revision": revision,
-	})
 	writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "status": status, "translationStatus": status, "pageStatus": pageStatus, "revision": revision, "publishedRevision": publishedRevision})
 }
 
@@ -242,7 +243,7 @@ type saveSiteChangelogRequest struct {
 }
 
 func (s *Server) adminSiteChangelogs(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		s.adminSiteChangelogList(w, r)
 		return
 	}
@@ -290,13 +291,14 @@ func (s *Server) adminSiteChangelogs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to persist site affairs activity")
 			return
 		}
-		err = tx.Commit(r.Context())
+		if err = recordAdminOperation(r, tx, "site_affairs.changelog.create", publicID, 201, nil); err == nil {
+			err = tx.Commit(r.Context())
+		}
 	}
 	if err != nil {
 		writeError(w, 500, "保存站点更新记录失败")
 		return
 	}
-	s.writeAppLog(r.Context(), "admin_operation", "info", "site_affairs.changelog.create", publicID, currentClaims(r).Subject, r, 201, 0, nil)
 	writeJSON(w, http.StatusCreated, changelogReceipt(publicID, status, status, updatedAt, revision, publishedRevision))
 }
 
@@ -317,7 +319,7 @@ func (s *Server) adminSiteChangelogList(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) adminSiteChangelogDetail(w http.ResponseWriter, r *http.Request) {
 	id := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		detail, err := loadAdminSiteChangelogDetail(r.Context(), s.db, id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "更新记录不存在")
@@ -411,11 +413,14 @@ func (s *Server) adminSiteChangelogDetail(w http.ResponseWriter, r *http.Request
 		writeError(w, 500, "failed to persist site affairs activity")
 		return
 	}
+	if err = recordAdminOperation(r, tx, "site_affairs.changelog.update", id, 200, map[string]any{"locale": request.Locale, "published": request.Publish, "withdraw": request.Withdraw, "reschedule": request.Reschedule, "updatedAt": updatedAt}); err != nil {
+		writeError(w, 500, "failed to record admin operation")
+		return
+	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeError(w, 500, "保存更新记录失败")
 		return
 	}
-	s.writeAppLog(r.Context(), "admin_operation", "info", "site_affairs.changelog.update", id, currentClaims(r).Subject, r, 200, 0, map[string]any{"locale": request.Locale, "published": request.Publish, "withdraw": request.Withdraw, "reschedule": request.Reschedule, "updatedAt": updatedAt})
 	if request.Reschedule {
 		writeJSON(w, 200, map[string]any{"id": id, "changeDate": request.ChangeDate, "status": overall, "updatedAt": updatedAt})
 		return

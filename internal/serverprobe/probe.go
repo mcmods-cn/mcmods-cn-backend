@@ -36,7 +36,11 @@ type Mod struct {
 	Confidence string `json:"confidence"`
 }
 
+var ErrDestinationPolicy = errors.New("server destination outside public TCP 25565 policy")
+var statusSlots = make(chan struct{}, 36)
+
 type Result struct {
+	DiscoveryPartial         bool   `json:"discoveryPartial,omitempty"`
 	Address                  string `json:"address"`
 	NormalizedAddress        string `json:"normalizedAddress"`
 	HandshakeHost            string `json:"handshakeHost"`
@@ -103,7 +107,17 @@ type probeDialContextFunc func(context.Context, string, string) (net.Conn, error
 // One implementation serves the public entrypoint and the owned network tests.
 // Resolver and dialer are private dependencies, never user-configurable bypasses.
 func probeWithTransport(ctx context.Context, address string, discoverNamespaces bool, resolver Resolver, dial probeDialContextFunc) (Result, error) {
-	target, err := ResolveTarget(ctx, resolver, address)
+	ctx, end := context.WithTimeout(ctx, 21*time.Second)
+	defer end()
+	select {
+	case statusSlots <- struct{}{}:
+		defer func() { <-statusSlots }()
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
+	deadlineCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	target, err := ResolveTarget(deadlineCtx, resolver, address)
 	if err != nil {
 		return Result{}, err
 	}
@@ -116,8 +130,9 @@ func probeWithTransport(ctx context.Context, address string, discoverNamespaces 
 		Mods:              []Mod{},
 	}
 
-	deadlineCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
+	if target.ConnectPort != defaultMinecraftPort {
+		return Result{}, ErrDestinationPolicy
+	}
 	started := time.Now()
 	conn, err := dial(deadlineCtx, "tcp", net.JoinHostPort(target.ConnectIP.String(), strconv.Itoa(target.ConnectPort)))
 	if err != nil {
@@ -185,6 +200,7 @@ func probeWithTransport(ctx context.Context, address string, discoverNamespaces 
 				ID: namespace, Source: "configuration", Confidence: discovery.Confidence[namespace],
 			})
 		}
+		result.DiscoveryPartial = ctx.Err() != nil || discovery.Diagnostic != ""
 		if discovery.Diagnostic != "" {
 			result.DetectionDiagnostic = discovery.Diagnostic
 		}
@@ -249,8 +265,8 @@ func ResolveTarget(ctx context.Context, resolver Resolver, address string) (Targ
 		return Target{}, fmt.Errorf("resolve Minecraft server: %w", err)
 	}
 	for _, addressRow := range addresses {
-		if !isPublicServerIP(addressRow.IP) {
-			return Target{}, fmt.Errorf("server address resolves to a private or reserved IP")
+		if addressRow.Zone != "" || !isPublicServerIP(addressRow.IP) {
+			return Target{}, fmt.Errorf("%w: private or reserved IP", ErrDestinationPolicy)
 		}
 	}
 	target.ConnectIP = addresses[0].IP
@@ -328,7 +344,7 @@ func isPublicServerIP(ip net.IP) bool {
 		return false
 	}
 	if v4 := ip.To4(); v4 != nil {
-		if v4[0] == 0 || v4[0] == 100 && v4[1]&0xc0 == 64 ||
+		if v4[0] == 192 && v4[1] == 88 && v4[2] == 99 || v4[0] == 0 || v4[0] == 100 && v4[1]&0xc0 == 64 ||
 			v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2) ||
 			v4[0] == 198 && (v4[1] == 18 || v4[1] == 19 || v4[1] == 51 && v4[2] == 100) ||
 			v4[0] == 203 && v4[1] == 0 && v4[2] == 113 ||
@@ -337,8 +353,10 @@ func isPublicServerIP(ip net.IP) bool {
 		}
 		return true
 	}
-	// Documentation (2001:db8::/32), unique local, and IPv4-mapped addresses.
-	return !(len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8)
+	// Match the production IPv6 egress allowlist including transition ranges.
+	return len(ip) == 16 && ip[0]&0xe0 == 0x20 &&
+		!(ip[0] == 0x20 && (ip[1] == 2 || ip[1] == 1 && (ip[2] < 2 || ip[2] == 0xd && ip[3] == 0xb8))) &&
+		!(ip[0] == 0x3f && ip[1] == 0xff && ip[2]&0xf0 == 0)
 }
 
 func parseStatusJSON(payload []byte, result *Result) error {
@@ -461,7 +479,10 @@ func flattenChatComponent(raw json.RawMessage) string {
 	return strings.TrimSpace(strings.Join(parts, ""))
 }
 
-func safeFavicon(value string) string {
+func safeFavicon(value string) string { return SanitizeFavicon(value) }
+
+// SanitizeFavicon is shared by live probes and the legacy icon migration.
+func SanitizeFavicon(value string) string {
 	const prefix = "data:image/png;base64,"
 	if !strings.HasPrefix(value, prefix) || len(value) > 1024*1024 {
 		return ""

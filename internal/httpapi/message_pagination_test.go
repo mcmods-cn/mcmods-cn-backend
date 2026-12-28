@@ -141,7 +141,7 @@ func TestDirectMessagePageSQLUsesIDKeysetsForHistoryAndIncrementalReads(t *testi
 	}
 	incrementalQuery, incrementalArgs := directMessagePageSQL(7, 42, incremental)
 	for _, required := range []string{
-		"anchor as (select id from direct_messages where public_id=$3 and conversation_id=$1)", "message.id>anchor.id", "left join lateral",
+		"anchor as (select id from direct_messages where public_id=$3 and conversation_id=$1 and (sender_id=$2 or recipient_id=$2))", "message.id>anchor.id", "left join lateral",
 		"order by message.id limit $4",
 	} {
 		if !strings.Contains(incrementalQuery, required) {

@@ -194,7 +194,7 @@ func TestWaveUploadIntentIntegration(t *testing.T) {
 		inspectPendingReceipt(t, f, file)
 	}
 	owner := f.userIDs[f.editor]
-	lookup := ossFileHashLookup{Location: &f.cfg, UploaderID: &owner, ScanStatuses: []string{"pending"}}
+	lookup := ossFileHashLookup{Location: &f.cfg, UploaderID: &owner, Source: "owned", ScanStatuses: []string{"pending"}}
 	if _, ok, e := f.server.findExistingOSSFileByHashExact(f.ctx, ticket.SHA256, ticket.SizeBytes, lookup); e != nil || !ok {
 		t.Fatal("current storage miss", e)
 	}
@@ -248,6 +248,9 @@ func TestWaveRawRetirementIntegration(t *testing.T) {
 	}
 	if e := worker.scheduleActiveRawRetirements(f.ctx); e != nil {
 		t.Fatal(e)
+	}
+	if _, e := f.db.Exec(f.ctx, `update users set signature=$1 where id=$2`, tk.ObjectKey, f.userIDs[f.editor]); e == nil {
+		t.Fatal("retired literal rebound")
 	}
 	if _, e := f.db.Exec(f.ctx, `update oss_files set object_key=$1 where public_id=$2`, tk.ObjectKey, file["id"]); e == nil {
 		t.Fatal("retired input rebound")
@@ -323,8 +326,8 @@ func TestWaveOrphanAndUncertainMergeIntegration(t *testing.T) {
 		if _, e = f.db.Exec(f.ctx, `update oss_upload_intents set upload_id=$2 where object_key=$1`, ticket.ObjectKey, id); e != nil {
 			t.Fatal(e)
 		}
-		if _, e = f.db.Exec(f.ctx, `insert into oss_multipart_sessions(owner_id,bucket,endpoint,region,use_cname,object_key,upload_id,original_name,content_type,size_bytes,sha256,category,source,status,expires_at,lease_expires_at)
-    select owner_id,bucket,endpoint,region,use_cname,object_key,upload_id,original_name,content_type,size_bytes,sha256,category,source,'completing',now()-interval '2 hours',now()-interval '1 hour' from oss_upload_intents where object_key=$1`, ticket.ObjectKey); e != nil {
+		if _, e = f.db.Exec(f.ctx, `insert into oss_multipart_sessions(owner_id,bucket,endpoint,region,use_cname,object_key,upload_id,original_name,content_type,size_bytes,sha256,category,source,status,expires_at,lease_expires_at,merge_uncertain)
+    select owner_id,bucket,endpoint,region,use_cname,object_key,upload_id,original_name,content_type,size_bytes,sha256,category,source,'completing',now()-interval '2 hours',now()-interval '1 hour',true from oss_upload_intents where object_key=$1`, ticket.ObjectKey); e != nil {
 			t.Fatal(e)
 		}
 		cleanup := NewOSSMultipartCleanupWorker(f.server.cfg, f.db)

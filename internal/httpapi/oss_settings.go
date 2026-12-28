@@ -52,6 +52,7 @@ func (s *Server) ossConfigFromSettingsStrictWithQueryer(ctx context.Context, db 
 	return s.checkOSSSetting(ctx, db, cfg, err)
 }
 func (s *Server) checkOSSSetting(ctx context.Context, db ossConfigQueryRower, cfg ossConfigPayload, err error) (ossConfigPayload, error) {
+	cfg.environment = s.cfg.Env
 	gate := s.cfg.OSSGate
 	if err != nil {
 		return cfg, err
@@ -77,7 +78,8 @@ func (s *Server) checkOSSSetting(ctx context.Context, db ossConfigQueryRower, cf
 			return ossConfigPayload{}, &OSSConfigError{state, errOSSConfigurationUnavailable}
 		}
 	}
-	return cfg, nil
+	cfg.environment = s.cfg.Env
+	return cfg, validateStoredOrigin(cfg, s.cfg.Env)
 }
 
 func readOSSConfig(ctx context.Context, db ossConfigQueryRower, encryptionKey string, previous ...string) (ossConfigPayload, error) {
@@ -106,6 +108,9 @@ func decodeOSSSetting(raw []byte, err error, encryptionKey string, previous ...s
 		return ossConfigPayload{}, &OSSConfigError{"decrypt_error", errors.New("OSS enabled flag missing")}
 	}
 	payload.Enabled = *stored.Enabled
+	if payload.Enabled && !validOSSRoot(payload.Prefix) {
+		return ossConfigPayload{}, &OSSConfigError{"origin_policy_error", errInvalidOSSEndpoint}
+	}
 	payload = normalizeOSSConfig(payload)
 	payload.revision = sha256.Sum256(raw)
 	if payload.DownloadURLTTLMinutes <= 0 {

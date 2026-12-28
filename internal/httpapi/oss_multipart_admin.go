@@ -88,7 +88,7 @@ func (s *Server) adminReplayOSSMultipartSession(w http.ResponseWriter, r *http.R
 	}
 	ctx := r.Context()
 	fail := func(err error) {
-		slog.Error("replay OSS multipart session", "id", publicID, "error", err)
+		slog.Error("replay OSS multipart session", "id", publicID, "class", classifyOSSDeletionFailure(err).class)
 		writeError(w, http.StatusInternalServerError, "failed to replay OSS multipart cleanup")
 	}
 	tx, err := s.db.Begin(ctx)

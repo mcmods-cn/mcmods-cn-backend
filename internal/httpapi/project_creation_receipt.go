@@ -101,12 +101,16 @@ func (s *Server) prepareProjectAttempt(w http.ResponseWriter, r *http.Request) (
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, true
 	}
-	if err != nil || len(a.replay) == 0 {
+	if err != nil {
 		writeError(w, 503, "project receipt unavailable")
 		return r, false
 	}
 	if !match {
 		writeReceiptFailure(w, errIntentConflict)
+		return r, false
+	}
+	if len(a.replay) == 0 {
+		writeReceiptFailure(w, errArchivedReceipt)
 		return r, false
 	}
 	return r, true

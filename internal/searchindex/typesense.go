@@ -23,6 +23,7 @@ import (
 var ErrUnavailable = errors.New("typesense search is unavailable")
 
 type Client struct {
+	unhealthy   atomic.Pointer[map[string]bool]
 	config      config.TypesenseConfig
 	http        *http.Client
 	ready       atomic.Bool
@@ -174,7 +175,13 @@ func (client *Client) matchesSchema(ctx context.Context, name string, want Colle
 	}
 	for _, w := range want.Fields {
 		g, ok := fields[w.Name]
+		delete(fields, w.Name)
 		if !ok || g.Type != w.Type || g.Facet != w.Facet || g.Optional != w.Optional || g.Infix != w.Infix || indexed(g) != indexed(w) || sortable(g) != sortable(w) {
+			return false, nil
+		}
+	}
+	for name, extra := range fields {
+		if name != "id" && !extra.Optional {
 			return false, nil
 		}
 	}
@@ -205,7 +212,7 @@ type rejectedDocument struct {
 }
 
 func (e *rejectedDocument) Error() string {
-	return fmt.Sprintf("typesense rejected a document (%d): %s", e.code, e.reason)
+	return fmt.Sprintf("typesense rejected a document (%d)", e.code)
 }
 
 func (e *rejectedDocument) permanent() bool {
@@ -288,7 +295,7 @@ func (c *Client) importRows(ctx context.Context, collection string, body io.Read
 		}
 		var rejection error
 		if !*row.Success {
-			rejection = &rejectedDocument{row.Code, truncateSearchString(row.Error, 512)}
+			rejection = &rejectedDocument{row.Code, "document_rejected"}
 		}
 		results = append(results, rejection)
 	}
@@ -305,14 +312,12 @@ func (client *Client) DeleteDocument(ctx context.Context, collection, documentID
 	query := url.Values{"ignore_not_found": {"true"}}
 	err := client.request(ctx, http.MethodDelete,
 		"/collections/"+url.PathEscape(collection)+"/documents/"+url.PathEscape(documentID), query, nil, nil)
-	if isStatus(err, http.StatusNotFound) {
-		return nil
-	}
+	// ignore_not_found already covers a missing document. A 404 is ambiguous.
 	return err
 }
 
 func (client *Client) Search(ctx context.Context, request SearchRequest) (SearchResult, error) {
-	if !client.Ready() {
+	if !client.Ready() || client.KindUnavailable(request.Collection) {
 		return SearchResult{}, ErrUnavailable
 	}
 	page, perPage := max(1, request.Page), min(max(1, request.PerPage), 250)
@@ -332,9 +337,11 @@ func (client *Client) Search(ctx context.Context, request SearchRequest) (Search
 	query.Set("include_fields", fields)
 	query.Set("highlight_fields", "none")
 	query.Set("enable_highlight_v1", "false")
+	filter := "internal_id:>0"
 	if request.FilterBy != "" {
-		query.Set("filter_by", request.FilterBy)
+		filter += " && (" + request.FilterBy + ")"
 	}
+	query.Set("filter_by", filter)
 	if request.SortBy != "" {
 		query.Set("sort_by", request.SortBy)
 	}
@@ -395,7 +402,7 @@ type statusError struct {
 }
 
 func (err *statusError) Error() string {
-	return fmt.Sprintf("Typesense returned HTTP %d: %s", err.Status, err.Body)
+	return fmt.Sprintf("Typesense returned HTTP %d", err.Status)
 }
 
 func isStatus(err error, status int) bool {
@@ -440,7 +447,7 @@ func (client *Client) requestWithContentType(ctx context.Context, method, path s
 			return contextErr
 		}
 		client.SetReady(false)
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return ErrUnavailable
 	}
 	defer response.Body.Close()
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
@@ -455,7 +462,7 @@ func (client *Client) requestWithContentType(ctx context.Context, method, path s
 		return errors.New("Typesense response exceeds 8 MiB")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		responseError := &statusError{Status: response.StatusCode, Body: strings.TrimSpace(string(raw))}
+		responseError := &statusError{Status: response.StatusCode}
 		if response.StatusCode >= http.StatusInternalServerError {
 			client.SetReady(false)
 			return fmt.Errorf("%w: %w", ErrUnavailable, responseError)

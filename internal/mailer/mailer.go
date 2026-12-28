@@ -11,6 +11,7 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,9 @@ func New(cfg config.SMTPConfig) Mailer {
 }
 
 func (m Mailer) Enabled() bool {
+	if (config.Config{Env: os.Getenv("APP_ENV")}).Production() && !m.Config.SecureTransport() {
+		return false
+	}
 	return m.Config.Enabled && m.smtpHost() != "" && strings.TrimSpace(m.Config.From) != "" && m.Config.Port > 0 && m.Config.Port <= 65535
 }
 
@@ -131,14 +135,24 @@ func (b smtpTimeouts) send(ctx context.Context, addr, host string, auth smtp.Aut
 		_ = connection.Close()
 		return err
 	}
-	client, err := smtp.NewClient(connection, host)
+	transport := connection
+	_, port, _ := net.SplitHostPort(addr)
+	if port == "465" {
+		secure := tls.Client(connection, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		if err = secure.HandshakeContext(ctx); err != nil {
+			_ = connection.Close()
+			return err
+		}
+		transport = secure
+	}
+	client, err := smtp.NewClient(transport, host)
 	if err != nil {
 		_ = connection.Close()
 		return err
 	}
 	defer client.Close()
 
-	if requireTLS {
+	if requireTLS && port != "465" {
 		ok, _ := client.Extension("STARTTLS")
 		if !ok {
 			return errors.New("SMTP server does not support required STARTTLS")

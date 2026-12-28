@@ -2,6 +2,9 @@
 import hashlib
 import json
 import os
+import re
+import sqlite3
+import tempfile
 from pathlib import Path
 
 
@@ -12,10 +15,12 @@ def require(ok, message):
 
 def content(client, bucket, key, version):
     require(version and version != "null", "Unversioned object")
-    result = client.get_object(Bucket=bucket, Key=key, VersionId=version)
+    private = version.startswith("unversioned:")
+    result = client.get_object(Bucket=bucket, Key=key, **(
+        {"IfMatch": version.removeprefix("unversioned:")} if private else {"VersionId": version}))
     stream = result["Body"]
     try:
-        require(result["VersionId"] == version, "Version mismatch")
+        require((private and result["ETag"] == version.removeprefix("unversioned:")) or result.get("VersionId") == version, "Version mismatch")
         digest, size = hashlib.sha256(), 0
         for data in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(data)
@@ -37,7 +42,9 @@ def replica(client, source, backup, record):
     identity = json.dumps([source, key, version], separators=(",", ":")).encode()
     target = "versions/" + hashlib.sha256(identity).hexdigest()
     spec = dict(Bucket=backup, Key=target)
-    origin = dict(Bucket=source, Key=key, VersionId=version)
+    origin = dict(Bucket=source, Key=key)
+    if not version.startswith("unversioned:"):
+        origin["VersionId"] = version
     # Immutable target prefix is writable only by the backup service. Reuse a prior
     # verified version on full reconciliation, but always recheck its bytes.
     try:
@@ -68,6 +75,13 @@ def replica(client, source, backup, record):
     return row
 
 
+def private_pages(client, bucket, prefix):
+    for page in client.get_paginator("list_objects_v2").paginate(
+            Bucket=bucket, Prefix=prefix, PaginationConfig={"PageSize": 500}):
+        yield [item | dict(VersionId="unversioned:" + item["ETag"], IsLatest=True, deleted=False, pending=False)
+               for item in page.get("Contents", [])]
+
+
 def pages(client, bucket, prefix):
     for operation, keys in (("list_object_versions", ("Versions", "DeleteMarkers")),
                             ("list_multipart_uploads", ("Uploads",))):
@@ -77,13 +91,23 @@ def pages(client, bucket, prefix):
                    for key in keys for item in page.get(key, [])]
 
 
-def backup_objects(client, directory, source, backup, prefix, batch, inventory=None):
+def backup_objects(client, directory, source, backup, prefix, batch, inventory=None, *, delta=False):
     require(source and backup and source != backup and batch, "Missing frozen inventory identity")
-    for name in (source, backup):
+    parent = None
+    if delta:
+        require(inventory is not None, "Missing incremental events")
+        parent = dict(name=os.environ["PARENT_ARCHIVE"], batch=os.environ["PARENT_BATCH"],
+                      sha256=os.environ["PARENT_MANIFEST_SHA256"])
+    private = os.getenv("SOURCE_UNVERSIONED") == "true"
+    if private:
+        require(not delta and inventory is None and os.environ.get("FREEZE_RECEIPT") and
+                not client.get_bucket_versioning(Bucket=source).get("Status"), "Require frozen unversioned source")
+        inventory = private_pages(client, source, prefix)
+    for name in ([backup] if private else [source, backup]):
         require(client.get_bucket_versioning(Bucket=name)["Status"] == "Enabled", "Versioning required")
     with (directory / "index.jsonl").open("x", encoding="utf8") as index:
         print(json.dumps(dict(batch=batch, source=source, backup=backup, prefix=prefix,
-                              incremental=inventory is not None, parent=os.environ.get("PARENT_BATCH") if inventory is not None else None)), file=index)
+                              incremental=delta, parent=parent, private=private)), file=index)
         for n, page in enumerate(inventory if inventory is not None else pages(client, source, prefix), 1):
             path = directory / f"{n:09}.jsonl"
             with path.open("xb") as out:
@@ -109,12 +133,37 @@ def file_sha(path):
     return sha.hexdigest()
 
 
-def restore_objects(client, directory, bucket, compare_source=False, stride=1):
-    require(stride >= 1, "Invalid sample interval")
-    count = size = candidates = 0
+def chain(directory):
+    scope, expected, seen, result = None, None, set(), []
+    while True:
+        require(not directory.is_symlink() and len(result) < 128, "Invalid inventory depth")
+        index = directory / "index.jsonl"
+        with index.open(encoding="utf8") as src:
+            h = json.loads(next(src))
+        identity = (h["source"], h["backup"], h["prefix"], h.get("private", False))
+        require((scope is None or scope == identity) and h["batch"] and h["batch"] not in seen
+                and (expected is None or expected == h["batch"]), "Broken inventory continuity")
+        scope = identity
+        seen.add(h["batch"])
+        result.append((directory, h))
+        parent = h.get("parent")
+        if not h["incremental"]:
+            require(parent is None, "Unexpected parent of full inventory")
+            return result[::-1]
+        require(isinstance(parent, dict) and re.fullmatch(r"objects-[0-9]{8}T[0-9]{6}Z", parent["name"]),
+                "Missing inventory parent")
+        directory = directory.parent / parent["name"]
+        expected = parent["batch"]
+        marker = directory / "COMPLETE"
+        require(marker.is_file() and file_sha(marker) == parent["sha256"], "Untrusted parent manifest")
+        manifest = json.loads(marker.read_text())
+        require(manifest["name"] == directory.name and
+                manifest["files"]["index.jsonl"] == file_sha(directory / "index.jsonl"), "Wrong ancestor")
+
+
+def inventory_rows(directory, h):
     with (directory / "index.jsonl").open(encoding="utf8") as index:
-        header = json.loads(next(index))
-        require(header["backup"] == bucket and header["source"] != bucket, "Wrong backup bucket")
+        next(index)
         for number, raw in enumerate(index, 1):
             entry = json.loads(raw)
             path = directory / f"{number:09}.jsonl"
@@ -124,13 +173,38 @@ def restore_objects(client, directory, bucket, compare_source=False, stride=1):
                 for line in page:
                     rows += 1
                     row = json.loads(line)
-                    if row.get("pending") or row["deleted"]:
+                    require(row["key"].startswith(h["prefix"]), "Off-scope object")
+                    if not row.get("pending"):
+                        require(row["backup"] == h["backup"] and row["source"] == h["source"]
+                                and row["version"] and type(row["deleted"]) is bool and type(row["latest"]) is bool,
+                                "Invalid version scope")
+                        yield row
+                require(rows == entry["records"], "Incomplete page")
+
+
+def restore_objects(client, directory, bucket, compare_source=False, stride=1, *, verify_bytes=True):
+    require(stride >= 1, "Invalid sample interval")
+    count = size = candidates = 0
+    # Use a disk-backed map. Replay events in interval order, including tombstones.
+    with tempfile.TemporaryDirectory() as tmp:
+        db = sqlite3.connect(str(Path(tmp) / "restore.db"))
+        try:
+            db.execute("create table current(key text primary key, version text, deleted int, sha text)")
+            db.execute("create table seen(key text primary key)")
+            for path, h in chain(directory):
+                require(h["backup"] == bucket and h["source"] != bucket, "Wrong backup bucket")
+                for row in inventory_rows(path, h):
+                    db.execute("insert or ignore into seen values (?)", (row["key"],))
+                    if row["latest"]:
+                        sql = "insert or replace" if h["incremental"] else "insert"
+                        db.execute(sql + " into current values (?,?,?,?)",
+                                   (row["key"],row["version"],row["deleted"],row.get("storedSHA256")))
+                    if row["deleted"] or not verify_bytes:
                         continue
                     candidates += 1
-                    if (candidates - 1) % stride:
+                    if (candidates - 1) % stride and not row["latest"]:
                         continue
                     expected = row["storedSHA256"], row["size"]
-                    require(row["backup"] == bucket and row["source"] == header["source"], "Bucket mismatch")
                     require(content(client, bucket, row["backupKey"], row["backupVersion"]) == expected,
                             "Corrupt backup version")
                     if compare_source:
@@ -138,10 +212,20 @@ def restore_objects(client, directory, bucket, compare_source=False, stride=1):
                                 "Source diverged")
                     count += 1
                     size += row["size"]
-                require(rows == entry["records"], "Incomplete page")
-    require(count, "No version sampled")
-    print("verified_versions", count, "verified_bytes", size, "candidates", candidates)
-    return count, size
+            require(db.execute("select key from seen except select key from current limit 1").fetchone() is None,
+                    "Incomplete inventory has no latest version")
+            result = hashlib.sha256()
+            for record in db.execute("select * from current order by key"):
+                result.update((json.dumps(record, separators=(",", ":"))+"\n").encode())
+            if not verify_bytes:
+                return result.hexdigest()
+            if (directory / "COMPLETE").exists():
+                require(json.loads((directory/"COMPLETE").read_text())["mapSHA256"] == result.hexdigest(),
+                        "Restored map mismatch")
+            print("map_sha256", result.hexdigest(), "verified_versions", count, "verified_bytes", size)
+            return count, size
+        finally:
+            db.close()
 
 
 def delta_pages(client, bucket, key, version, sha, source, prefix, batch):

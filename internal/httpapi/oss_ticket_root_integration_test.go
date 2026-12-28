@@ -27,7 +27,7 @@ func TestAdminOSSTicketAndCompletionUseTheSameRootIntegration(t *testing.T) {
 	}
 	input.Prefix, input.SizeBytes = root+"/operations", int64(len(raw))
 	ticket := decodeTEST022Data[test037Ticket](t, f.require(t, f.editor, http.MethodPost, presign, input, http.StatusOK))
-	if !strings.HasPrefix(ticket.ObjectKey, input.Prefix+"/reports/") {
+	if !strings.HasPrefix(ticket.ObjectKey, ossRoleRoot(f.cfg, "raw")+"/operations/reports/") {
 		t.Fatalf("subdirectory not honored: %s", ticket.ObjectKey)
 	}
 	f.put(t, ticket, raw)

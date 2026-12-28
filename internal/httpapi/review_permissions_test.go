@@ -37,7 +37,7 @@ func TestReviewQueueFilteringPaginationAndFacetsStayInDatabase(t *testing.T) {
 		"filtered as materialized",
 		"strpos(lower(project_name",
 		"count(*)::bigint from filtered",
-		"from visible where category<>'' group by category",
+		"from visible group by grouping sets ((category),(operation),(project_type))",
 		"order by created_at,id,source limit $9 offset $10",
 	} {
 		if !strings.Contains(contentReviewQueueQuery, required) {

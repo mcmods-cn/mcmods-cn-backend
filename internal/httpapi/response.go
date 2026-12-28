@@ -63,13 +63,23 @@ func writeJSONBytes(w http.ResponseWriter, status int, payload []byte) {
 // cannot escape as a partial 200 response. Catalog card DTOs and their nested
 // row caps keep the allocation that precedes this final invariant bounded.
 func writeBoundedCatalogJSON(w http.ResponseWriter, data any) bool {
+	return writeSizeCheckedResponse(w, data, maxCatalogResponseBytes, false)
+}
+func writeLimitedPage(w http.ResponseWriter, data any, budget int) bool {
+	return writeSizeCheckedResponse(w, data, budget, true)
+}
+func writeSizeCheckedResponse(w http.ResponseWriter, data any, budget int, adjustable bool) bool {
 	payload, err := json.Marshal(apiResponse{Data: data})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to encode catalog response")
 		return false
 	}
-	if len(payload) > maxCatalogResponseBytes {
-		writeError(w, http.StatusInternalServerError, "catalog response exceeds byte budget")
+	if len(payload) > budget {
+		if !adjustable {
+			writeError(w, 500, "catalog response exceeds byte budget")
+			return false
+		}
+		writeAPIError(w, 422, "PAGE_TOO_LARGE", "response exceeds byte budget, reduce the page size or expansion", 0, map[string]int{"maxBytes": budget})
 		return false
 	}
 	writeJSONBytes(w, http.StatusOK, payload)
@@ -110,6 +120,9 @@ func markBackendResponse(w http.ResponseWriter) {
 func decodeJSON(r *http.Request, target any) error {
 	limited := &io.LimitedReader{R: r.Body, N: maxJSONRequestBodyBytes + 1}
 	decoder := json.NewDecoder(limited)
+	if _, ok := target.(*catalogRecipeEdit); ok {
+		decoder.UseNumber()
+	}
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		return err

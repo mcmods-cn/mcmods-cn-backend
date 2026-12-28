@@ -79,7 +79,14 @@ func ActionID(code string) int16 { return activitycatalog.ActionID(code) }
 
 func ObjectTypeID(code string) int16 { return activitycatalog.ObjectTypeID(code) }
 
+type RewardPolicy struct {
+	IntentID int64
+	Tasks    []int64
+	Timezone string
+}
 type Event struct {
+	historyRecorded bool
+	Reward          *RewardPolicy `json:"-"`
 	// Populated only on the transaction-local copy, for post-commit cache invalidation.
 	RoleChanged   bool `json:"-"`
 	UserID        int64
@@ -167,12 +174,15 @@ type activityStore interface {
 }
 
 type Monitor struct {
-	store    activityStore
-	options  Options
-	incoming chan Event
-	close    chan struct{}
-	wake     chan struct{}
-	stopped  chan struct{}
+	work      context.Context
+	cancel    context.CancelFunc
+	admission sync.RWMutex
+	store     activityStore
+	options   Options
+	incoming  chan Event
+	close     chan struct{}
+	wake      chan struct{}
+	stopped   chan struct{}
 
 	closeOnce sync.Once
 	closeErr  error // Published by closing stopped.
@@ -186,7 +196,8 @@ func NewMonitor(db *pgxpool.Pool, processor ProjectionProcessor, options Options
 
 func newMonitor(store activityStore, options Options) *Monitor {
 	options = normalizeOptions(options)
-	monitor := &Monitor{
+	work, cancel := context.WithCancel(context.Background())
+	monitor := &Monitor{work: work, cancel: cancel,
 		store: store, options: options, incoming: make(chan Event, options.QueueCapacity),
 		close: make(chan struct{}), wake: make(chan struct{}, 1), stopped: make(chan struct{}),
 	}
@@ -224,6 +235,11 @@ func trimField(value string, maximum int) string {
 // RecordBestEffort never blocks the request. Once the bounded queue is full it
 // drops the view and increments DroppedBestEffort instead of growing memory.
 func (m *Monitor) RecordBestEffort(event Event) bool {
+	if m == nil {
+		return false
+	}
+	m.admission.RLock()
+	defer m.admission.RUnlock()
 	if m == nil || m.store == nil || m.closed.Load() {
 		return false
 	}
@@ -274,7 +290,11 @@ func (m *Monitor) Close(ctx context.Context) error {
 	if m == nil || m.store == nil {
 		return nil
 	}
+	stop := context.AfterFunc(ctx, m.cancel)
+	defer stop()
 	m.closeOnce.Do(func() {
+		m.admission.Lock()
+		defer m.admission.Unlock()
 		m.closed.Store(true)
 		close(m.close)
 	})
@@ -282,12 +302,14 @@ func (m *Monitor) Close(ctx context.Context) error {
 	case <-m.stopped:
 		return m.closeErr
 	case <-ctx.Done():
+		m.cancel()
 		return ctx.Err()
 	}
 }
 
 func (m *Monitor) run() {
 	defer close(m.stopped)
+	defer m.cancel()
 	done := make(chan struct{})
 	go func() { defer close(done); m.runDurable() }()
 	defer func() { <-done }()
@@ -319,7 +341,7 @@ func (m *Monitor) run() {
 				case event := <-m.incoming:
 					pending = append(pending, event)
 				default:
-					ctx, cancel := context.WithTimeout(context.Background(), m.options.WriteTimeout)
+					ctx, cancel := context.WithTimeout(m.work, m.options.WriteTimeout)
 					m.closeErr = m.flushAll(ctx, pending)
 					cancel()
 					return
@@ -350,7 +372,7 @@ func (m *Monitor) runDurable() {
 
 func (m *Monitor) flushBestEffort(pending []Event, previousDelay time.Duration) ([]Event, time.Time, time.Duration) {
 	count := min(len(pending), m.options.BatchSize)
-	ctx, cancel := context.WithTimeout(context.Background(), m.options.WriteTimeout)
+	ctx, cancel := context.WithTimeout(m.work, m.options.WriteTimeout)
 	err := m.store.WriteBestEffort(ctx, pending[:count])
 	cancel()
 	if err != nil {
@@ -376,6 +398,8 @@ func (m *Monitor) flushAll(ctx context.Context, pending []Event) error {
 	for len(pending) > 0 {
 		count := min(len(pending), m.options.BatchSize)
 		if err := m.store.WriteBestEffort(ctx, pending[:count]); err != nil {
+			m.metrics.droppedBestEffort.Add(uint64(len(pending)))
+			m.metrics.pendingMemory.Store(0)
 			return err
 		}
 		m.metrics.flushedBestEffort.Add(uint64(count))
@@ -390,23 +414,27 @@ func (m *Monitor) drainDurable(previousDelay time.Duration) (time.Time, time.Dur
 	if m.options.CanDrain != nil && !m.options.CanDrain() {
 		return time.Time{}, 0
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.options.WriteTimeout)
+	ctx, cancel := context.WithTimeout(m.work, m.options.WriteTimeout)
 	count, err := m.store.DrainDurable(ctx, m.options.BatchSize)
 	cancel()
 	if err != nil {
 		m.metrics.flushFailures.Add(1)
 		m.metrics.retries.Add(1)
 		m.recordError("drain durable activity", err)
-		delay := m.nextRetryDelay(previousDelay)
-		return jitteredRetryAt(delay), delay
+		if count == 0 {
+			delay := m.nextRetryDelay(previousDelay)
+			return jitteredRetryAt(delay), delay
+		}
 	}
 	if count > 0 {
 		m.metrics.flushedDurable.Add(uint64(count))
 		m.metrics.flushBatches.Add(1)
 		m.metrics.lastFlushUnix.Store(time.Now().UTC().Unix())
-		m.metrics.lastError.Store("")
+		if err == nil {
+			m.metrics.lastError.Store("")
+		}
 	}
-	if count == m.options.BatchSize {
+	if count == m.options.BatchSize || err != nil && count > 0 {
 		select {
 		case m.wake <- struct{}{}:
 		default:

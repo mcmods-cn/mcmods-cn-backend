@@ -53,10 +53,8 @@ func EntitySQL(alias, entityType string) string {
 		canonical = alias + `.published_revision_id is not null`
 		observation = `exists(select 1 from recipe_layout_templates public_template
 		 join recipe_template_import_snapshots public_snapshot on public_snapshot.id=public_template.import_snapshot_id
-		 join catalog_import_revisions public_revision on public_revision.id=public_snapshot.revision_id
-		 join mods public_mod on public_mod.id=public_revision.mod_id
-		 where public_template.entity_id=` + alias + `.id and public_revision.is_active
-		 and public_revision.status in ('ready','partial') and public_mod.review_status='approved')`
+		 join catalog_import_revisions revision on revision.id=public_snapshot.revision_id
+         where public_template.entity_id=` + alias + `.id and ` + ActiveImportSQL + `)`
 		identity = `exists(select 1 from recipe_layout_templates public_template where public_template.entity_id=` + alias + `.id
 		 and public_template.import_snapshot_id is null)`
 	default:

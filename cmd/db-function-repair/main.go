@@ -5,7 +5,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,6 +31,7 @@ func main() {
 
 func run() error {
 	apply := flag.Bool("apply", false, "apply the four reviewed functions and comment bindings")
+	digest := flag.String("restore-sha256", "", "independently trusted SHA-256 of the private restore artifact")
 	restorePath := flag.String("restore", "", "restore definitions from a trusted backup produced by this command")
 	confirmedDatabase := flag.String("confirm-database", "", "exact database name required for apply or restore")
 	backupPath := flag.String("backup", "", "new private backup file required before apply or restore")
@@ -53,7 +56,10 @@ func run() error {
 	}
 	var restore *database.ProjectionFunctionBackup
 	if *restorePath != "" {
-		backup, err := readBackup(*restorePath)
+		if len(*digest) != 64 {
+			return errors.New("restore requires an independent -restore-sha256")
+		}
+		backup, err := readBackup(*restorePath, *digest)
 		if err != nil {
 			return err
 		}
@@ -80,7 +86,7 @@ func run() error {
 		return err
 	}
 	if restore != nil {
-		fmt.Println("four projection functions and comment bindings restored; business rows and schema generation unchanged")
+		fmt.Println("four projection functions and comment bindings restored; legacy definitions may differ from startup baseline, run db-initialize -verify")
 	} else {
 		fmt.Println("four projection functions and comment bindings repaired; business rows and schema generation unchanged")
 	}
@@ -94,9 +100,9 @@ func writeBackup(path string, backup database.ProjectionFunctionBackup) error {
 	return nil
 }
 
-func readBackup(path string) (database.ProjectionFunctionBackup, error) {
+func readBackup(path string, trusted string) (database.ProjectionFunctionBackup, error) {
 	var backup database.ProjectionFunctionBackup
-	file, err := os.Open(path)
+	file, err := repairbackup.OpenPrivate(path)
 	if err != nil {
 		return backup, errors.New("cannot open the selected function backup")
 	}
@@ -105,7 +111,14 @@ func readBackup(path string) (database.ProjectionFunctionBackup, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
 		return backup, errors.New("function backup must be a regular file no larger than 1 MiB")
 	}
-	decoder := json.NewDecoder(io.LimitReader(file, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(file, 1<<20+1))
+	if err != nil || int64(len(raw)) != info.Size() {
+		return backup, errors.New("function backup read failed or size changed")
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(raw)) != trusted {
+		return backup, errors.New("function backup digest mismatch")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&backup); err != nil {
 		return backup, errors.New("invalid function backup JSON")

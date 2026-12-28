@@ -20,6 +20,7 @@ type ossMaintenanceReferences struct {
 // text/JSON/array columns are conservatively inspected; a budget overflow is
 // unknown and blocks changes rather than silently declaring no references.
 var ossMaintenanceNonBindingTables = map[string]bool{
+	"oss_inventory_scan": true, "oss_object_inventory": true, "oss_literal_refs": true, "oss_storage_totals": true, "oss_storage_capacity": true,
 	"oss_upload_maintenance_actions": true, "oss_upload_byte_bindings": true,
 	"oss_upload_logs": true, "oss_scan_logs": true, "oss_download_stats": true,
 	"oss_multipart_sessions": true, "oss_user_upload_quota_reservations": true,

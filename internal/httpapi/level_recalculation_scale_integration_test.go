@@ -241,7 +241,11 @@ func invokeLevelConfigUpdateIntegration(
 	thresholds string,
 ) (int64, time.Duration) {
 	t.Helper()
-	body := fmt.Sprintf(`{"roleTrackCode":"level_scale","levelThresholds":%s}`, thresholds)
+	var version int64
+	if err := server.db.QueryRow(ctx, "select version from level_system_config where singleton").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"roleTrackCode":"level_scale","levelThresholds":%s,"version":%d}`, thresholds, version)
 	request := httptest.NewRequest(http.MethodPut, "/api/v1/admin/levels/config", strings.NewReader(body))
 	request = request.WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: operatorID}))
 	response := httptest.NewRecorder()

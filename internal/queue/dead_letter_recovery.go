@@ -9,7 +9,6 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/diagnostic"
 )
 
 const deadLetterInfoHeader = "MCMods-Dead-Letter-Info"
@@ -28,7 +27,7 @@ type deadLetterInfo struct {
 
 func (c *Client) publishDeadLetter(js nats.JetStreamContext, cfg config.NATSConfig, letter DeadLetter) error {
 	info := deadLetterInfo{letter.EventID, letter.EventType, letter.TaskCode,
-		letter.AggregateType, letter.AggregateID, diagnostic.Text(letter.LastError, 1000), letter.Attempts}
+		letter.AggregateType, letter.AggregateID, safeDeliveryDetail(letter.LastError), letter.Attempts}
 	raw, err := json.Marshal(info)
 	if err != nil {
 		return err
@@ -68,15 +67,7 @@ func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContex
 		if err := json.Unmarshal([]byte(message.Header.Get(deadLetterInfoHeader)), &info); err != nil ||
 			info.EventID == "" || info.TaskCode == "" || info.Attempts < 1 ||
 			message.Subject != fullSubject(cfg.SubjectPrefix, "dead-letter."+info.TaskCode) {
-			// Older broker records have no metadata. Preserve them for manual
-			// inspection instead of inventing an event identity or discarding them.
-			c.setGenerationError(generation, errors.New("dead-letter recovery metadata is invalid or unsupported"))
-			// Term ends this consumer's unsupported delivery, but LimitsPolicy
-			// retains the record in the stream. A poison legacy record must not
-			// occupy the single recovery slot and starve newer valid records.
-			if err := message.Term(); err != nil {
-				c.setGenerationError(generation, err)
-			}
+			c.recoveryFailure(message, ErrInvalidEventEnvelope)
 			return
 		}
 		c.mu.RLock()
@@ -95,7 +86,7 @@ func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContex
 			ctx = eventContext(ctx, e)
 		}
 		letter := DeadLetter{OperationID: operation, DeliveryID: delivery, EventID: info.EventID, EventType: info.EventType, TaskCode: info.TaskCode,
-			FailureStage: "consumer:" + info.TaskCode, LastError: info.LastError, AggregateType: info.AggregateType,
+			FailureStage: "consumer:" + info.TaskCode, LastError: safeDeliveryDetail(info.LastError), AggregateType: info.AggregateType,
 			AggregateID: info.AggregateID, Payload: message.Data, Attempts: info.Attempts}
 		if id := message.Header.Get("MCMods-Event-ID"); id != "" && id != info.EventID || operation != "" && message.Header.Get("MCMods-Operation-ID") != "" && message.Header.Get("MCMods-Operation-ID") != operation {
 			letter = quarantineLetter(letter)
@@ -106,14 +97,7 @@ func (c *Client) subscribeDeadLettersOn(conn *nats.Conn, js nats.JetStreamContex
 		}
 		if err != nil {
 			c.setGenerationError(generation, err)
-			metadata, _ := message.Metadata()
-			delay := time.Second
-			if metadata != nil {
-				for attempt := uint64(1); attempt < min(metadata.NumDelivered, 6); attempt++ {
-					delay *= 2
-				}
-			}
-			_ = message.NakWithDelay(min(delay, 30*time.Second))
+			c.recoveryFailure(message, err)
 			return
 		}
 		if err := message.AckSync(nats.Context(ctx)); err != nil {

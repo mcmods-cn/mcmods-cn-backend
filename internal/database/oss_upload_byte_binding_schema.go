@@ -135,14 +135,17 @@ func inspectOSSUploadByteBindings(ctx context.Context, q schemaQueryer, counts b
 	}
 	var body, expression string
 	var functionValid, fkValid, indexValid bool
-	if err := q.QueryRow(ctx, `select coalesce((select prosrc from pg_proc where oid=to_regprocedure($1)),''),coalesce((select provolatile='i' and not prosecdef and proparallel='s' and prorettype='boolean'::regtype from pg_proc where oid=to_regprocedure($1)),false),coalesce((select pg_get_expr(conbin,conrelid) from pg_constraint where conrelid='public.oss_upload_byte_bindings'::regclass and conname='oss_upload_byte_bindings_shape' and contype='c' and convalidated),''),exists(select 1 from pg_constraint where conrelid='public.oss_upload_byte_bindings'::regclass and conname='oss_upload_byte_bindings_file_fk' and contype='f' and confrelid='public.oss_files'::regclass and confdeltype='r' and convalidated)`, ossUploadByteBindingProofSignature).Scan(&body, &functionValid, &expression, &fkValid); err != nil {
+	if err := q.QueryRow(ctx, `select coalesce((select prosrc from pg_proc where oid=to_regprocedure($1)),''),coalesce((select provolatile='i' and not prosecdef and proparallel='s' and prorettype='boolean'::regtype from pg_proc where oid=to_regprocedure($1)),false),coalesce((select pg_get_expr(conbin,conrelid) from pg_constraint where conrelid='public.oss_upload_byte_bindings'::regclass and conname='oss_upload_byte_bindings_shape' and contype='c' and convalidated),''),exists(select 1 from pg_constraint where conrelid='public.oss_upload_byte_bindings'::regclass and conname='oss_upload_byte_bindings_file_fk' and contype='f' and confrelid='public.oss_files'::regclass and confdeltype='r' and convalidated and conenforced
+ and conkey=array[(select attnum from pg_attribute where attrelid=conrelid and attname='file_id' and not attisdropped)]
+ and confkey=array[(select attnum from pg_attribute where attrelid=confrelid and attname='id' and not attisdropped)])`, ossUploadByteBindingProofSignature).Scan(&body, &functionValid, &expression, &fkValid); err != nil {
 		return state, err
 	}
 	normalize := func(value string) string { return strings.Join(strings.Fields(value), " ") }
 	if !functionValid || normalize(body) != normalize(ossUploadByteBindingProofBody) || normalize(expression) != normalize(ossUploadByteBindingProofExpression) || !fkValid {
 		return state, errors.New("incompatible OSS byte binding proof function or constraint")
 	}
-	if err := q.QueryRow(ctx, `select exists(select 1 from pg_index index_row where index_row.indexrelid=to_regclass('public.oss_upload_byte_bindings_committed_upload') and index_row.indisunique and index_row.indisvalid and pg_get_indexdef(index_row.indexrelid,1,true)='bucket' and pg_get_indexdef(index_row.indexrelid,2,true)='endpoint' and pg_get_indexdef(index_row.indexrelid,3,true)='upload_object_key' and index_row.indnkeyatts=3 and pg_get_expr(index_row.indpred,index_row.indrelid)=$1)`, "(status = 'committed'::text)").Scan(&indexValid); err != nil {
+	if err := q.QueryRow(ctx, `select exists(select 1 from pg_index index_row where index_row.indexrelid=to_regclass('public.oss_upload_byte_bindings_committed_upload') and index_row.indrelid='public.oss_upload_byte_bindings'::regclass and index_row.indisready
+ and index_row.indimmediate and index_row.indisunique and index_row.indisvalid and pg_get_indexdef(index_row.indexrelid,1,true)='bucket' and pg_get_indexdef(index_row.indexrelid,2,true)='endpoint' and pg_get_indexdef(index_row.indexrelid,3,true)='upload_object_key' and index_row.indnkeyatts=3 and pg_get_expr(index_row.indpred,index_row.indrelid)=$1)`, "(status = 'committed'::text)").Scan(&indexValid); err != nil {
 		return state, err
 	}
 	if !indexValid {

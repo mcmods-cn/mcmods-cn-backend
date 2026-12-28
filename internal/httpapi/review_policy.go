@@ -56,31 +56,36 @@ type reviewConfig struct {
 }
 
 func (s *Server) getReviewConfig(w http.ResponseWriter, r *http.Request) {
-	config, err := readReviewConfig(r.Context(), s.db)
+	config := defaultReviewConfig()
+	rev, err := readRevisionedSetting(r.Context(), s.db, reviewConfigSettingKey, &config)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "读取审核设置失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, config)
+	writeJSON(w, 200, revisionedSetting(config, rev))
 }
 
 func (s *Server) updateReviewConfig(w http.ResponseWriter, r *http.Request) {
+	var fields map[string]json.RawMessage
+	var expected *int64
+	if decodeJSON(r, &fields) != nil || json.Unmarshal(fields["expectedRevision"], &expected) != nil || expected == nil || *expected < 0 {
+		writeError(w, 400, "expectedRevision is required")
+		return
+	}
+	delete(fields, "expectedRevision")
 	var request map[string]*bool
-	if decodeJSON(r, &request) != nil || !completeReviewPolicy(request) {
-		writeError(w, http.StatusBadRequest, "请为每项审核设置指定是否需要审核")
+	if json.Unmarshal(catalogJSON(fields), &request) != nil || !completeReviewPolicy(request) {
+		writeError(w, 400, "complete review settings required")
 		return
 	}
-	raw, _ := json.Marshal(request)
-	_, err := s.db.Exec(r.Context(), `insert into system_settings(key,value,updated_by,updated_at)
-		values($1,$2::jsonb,$3,now())
-		on conflict(key) do update
-		set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`,
-		reviewConfigSettingKey, string(raw), currentClaims(r).Subject)
+	tx, err := s.db.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "保存审核设置失败")
+		writeError(w, 503, "settings temporarily unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, request)
+	defer tx.Rollback(r.Context())
+	defaults := defaultReviewConfig()
+	s.saveEditedSetting(w, r, tx, reviewConfigSettingKey, expected, request, &defaults)
 }
 
 func completeReviewPolicy(values map[string]*bool) bool {

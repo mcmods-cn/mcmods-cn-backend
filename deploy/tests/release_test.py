@@ -26,16 +26,17 @@ from package import package
 class Fake(common.Cluster):
     def __init__(self):
         release = {name: repo + "@sha256:" + "a"*64 for name, repo in common.IMAGES.items()}
-        release.update(generation=common.GENERATION, commit="1"*40, webCommit="2"*40)
+        release.update(**baseline.compiled(), maintenance=common.IMAGES["api"]+"-maintenance@sha256:"+"f"*64, commit="1"*40, webCommit="2"*40)
         super().__init__(SimpleNamespace(context="test", environment="multi-zone"), common.pins(release))
         self.calls, self.live, self.version, self.replayed = [], {}, {}, set()
         self.fail, self.lose = None, False
         self.locked = "idle"
+        self.state = {}
         self.endpoints = {}
         self.proof = {}
         for ns in self.zones:
-            self.live[ns, "configmap/database-identity"] = dict(immutable=True, data=dict(id="db"))
-            self.live[ns, "httproute/site"] = dict(metadata=dict(generation=5, namespace=ns),
+            self.live[ns, "configmap/database-identity"] = dict(immutable=True, data=dict(id="db",generation="181"))
+            self.live[ns, "httproute/site"] = dict(metadata=dict(resourceVersion="1",generation=5, namespace=ns),
                 spec=dict(rules=[dict(backendRefs=[dict(name="edge", port=8082)])]),
                 status=dict(parents=[dict(parentRef=dict(name="public", sectionName="https"),
                     conditions=[dict(type=k, status="True", observedGeneration=5) for k in ("Accepted","ResolvedRefs")])]))
@@ -47,7 +48,7 @@ class Fake(common.Cluster):
         if kind == "namespace/kube-system":
             return dict(metadata=dict(uid="cluster"))
         if kind == "configmap/mcmods-release-lock":
-            return dict(data=dict(owner=self.locked))
+            return dict(data=self.state | dict(owner=self.locked))
         if ns == "mcmods-approvals":
             return dict(immutable=True, data=dict(sha256=common.digest(self.proof)))
         if "/" in kind:
@@ -60,15 +61,16 @@ class Fake(common.Cluster):
                 return json.dumps(self.endpoints[ns,cmd[3].split("=")[1]])
             return json.dumps(self.get(ns,cmd[1]))
         if cmd[0] == "replace":
+            self.state = resource["data"].copy()
             self.locked = resource["data"]["owner"]
             return ""
         if cmd[:2] == ("create","configmap"):
             common.require(cmd[2] not in self.replayed, "Replayed")
             self.replayed.add(cmd[2])
             return ""
-        if cmd[:2] == ("delete", "referencegrant/a-to-b"):
+        if cmd[:2] == ("delete", "--raw"):
             self.calls.append((False, ns, "DeleteGrant", "a-to-b"))
-            self.live.pop((ns, cmd[1]), None)
+            self.live.pop((ns, "referencegrant/a-to-b"), None)
             return ""
         if cmd[0] == "rollout":
             return ""
@@ -84,6 +86,8 @@ class Fake(common.Cluster):
             self.locked = "other"
         obj["metadata"].update(uid="uid-"+name,resourceVersion="1",generation=4)
         key = ns,kind.lower()+"/"+name
+        if kind == "HorizontalPodAutoscaler":
+            obj["status"] = dict(conditions=[dict(type="ScalingActive",status="True")])
         if kind == "Job":
             common.require(key not in self.live, "Job replay")
             obj["status"] = dict(conditions=[dict(type="Complete",status="True")])
@@ -121,6 +125,71 @@ class Release(unittest.TestCase):
         quiet.__enter__()
         self.addCleanup(quiet.__exit__, None, None, None)
 
+    def test_resume_seeds_each_zero_target_before_hpa(self):
+        c = self.c
+        now = int(time.time())
+        minimum = {(x["metadata"]["namespace"],x["metadata"]["name"]):x["spec"]["minReplicas"]
+                   for x in self.records if x["kind"]=="HorizontalPodAutoscaler"}
+        zero = {ns+"/"+r: "uid-"+r for ns in c.zones for r in ("worker","api")}
+        for ns in c.zones:
+            c.live[ns,"deployments"] = {"items":[dict(metadata=dict(name=r,uid="uid-"+r),spec=dict(replicas=0))
+                                                  for r in ("api","worker")]}
+        c.proof = dict(clusterUID="cluster",context=c.context,zones=c.zones,changeId="reopen",issuedAt=now,
+                       expiresAt=now+240,token="5"*32,deployments=zero,target=c.release["api"],writersAuthorized=True)
+        c.resume = self.path
+        c.resume.write_text(json.dumps(c.proof))
+        seen = {}
+        original = c.k
+
+        def run(ns,*cmd,resource=None):
+            if cmd[0]=="scale":
+                role=cmd[1].split("/")[1]
+                self.assertIn("--current-replicas=0",cmd)
+                self.assertIn("--resource-version=1",cmd)
+                self.assertEqual(sum(k=="Job" and not dry for dry,_,k,_ in c.calls),4)
+                self.assertEqual(c.replayed, {"used-"+"5"*32})
+                seen[ns,role]=int(cmd[-1].split("=")[1])
+                self.assertEqual(seen[ns,role],minimum[ns,role])
+                c.live[ns,cmd[1]]["spec"]["replicas"]=8
+                return ""
+            if cmd[0]=="apply" and "--dry-run=server" not in cmd:
+                role=resource["metadata"]["name"]
+                if ns+"/"+role in zero:
+                    if resource["kind"]=="HorizontalPodAutoscaler":
+                        self.assertIn((ns,role),seen)
+                    if resource["kind"]=="Deployment":
+                        result=original(ns,*cmd,resource=resource)
+                        c.live[ns,"deployment/"+role]["spec"]["replicas"]=0
+                        return result
+            return original(ns,*cmd,resource=resource)
+
+        with patch.object(c,"k",side_effect=run):
+            c.deploy(self.records)
+        self.assertEqual(len(seen),4)
+
+    def test_packaged_plan_rejects_changed_host_before_jobs(self):
+        c=self.c
+        plans=common.variants(self.records,c.zones)
+        c.release["planSHA256"]=common.plan_digest(self.records,plans)
+        c.verify_plan(self.records)
+        plans["restore"][0]["spec"]["hostnames"]=["other.invalid"]
+        with self.assertRaisesRegex(SystemExit, "changed since packaging"):
+            c.deploy(self.records)
+        self.assertFalse(c.calls)
+
+    def test_inventory_uid_and_retirement_preconditions(self):
+        c=self.c
+        c.deploy(self.records)
+        key="mcmods-b/networkpolicy/backend"
+        old=json.loads(c.state["inventory"])
+        with self.assertRaisesRegex(SystemExit,"Ownership drift"):
+            c.retirements({key:"replaced"},{})
+        item,=c.retirements({key:old[key]}, {})
+        with patch.object(c,"guard"),patch.object(c,"k") as calls:
+            c.retire(item)
+        self.assertEqual(calls.call_args_list[0].kwargs["resource"]["preconditions"],{"uid":old[key]})
+        self.assertIn("/networkpolicies/backend",calls.call_args_list[0].args[3])
+
     def test_all_zones_first_and_preserve_every_route(self):
         c = self.c
         c.live["mcmods-a","httproute/site"]["spec"]["rules"][0]["backendRefs"] = [
@@ -156,6 +225,8 @@ class Release(unittest.TestCase):
                 self.assertEqual(writes,[])
             self.assertNotIn("Deployment",writes)
             self.assertNotIn("HTTPRoute",writes)
+            self.assertTrue(set(writes)<= {"ConfigMap","Job"})
+            self.assertTrue(all(name.startswith("backend-config-") for dry,_,kind,name in c.calls if not dry and kind=="ConfigMap"))
 
     def test_lost_lock_or_config_drift_stops_writes(self):
         self.c.lose = True
@@ -168,7 +239,7 @@ class Release(unittest.TestCase):
                 self.fail()
         c = Fake()
         c.deploy(copy.deepcopy(self.plan))
-        c.live["mcmods-b","configmap/backend-config"]["data"]["APP_ZONE"]="wrong"
+        c.live[next(k for k in c.live if k[0]=="mcmods-b" and k[1].startswith("configmap/backend-config-"))]["data"]["APP_ZONE"]="wrong"
         with self.assertRaisesRegex(SystemExit,"ConfigMap drift"):
             c.check_configs()
 
@@ -194,7 +265,7 @@ class Release(unittest.TestCase):
         c.secrets = {"mcmods-a/backend-db-initialize":["backend-db-initialize-uid","1"]}
         now = int(time.time())
         valid = dict(clusterUID="cluster",zones=c.zones,changeId="change",context="test",target=c.release["api"],
-            databaseId="db",fenceReceipt="receipt",writeAccessRevoked=True,postgresBackup="pg",walPosition="1",
+            definition=c.release["definition"],sourceGeneration=181,databaseId="db",fenceReceipt="receipt",writeAccessRevoked=True,postgresBackup="pg",walPosition="1",
             objectVersions="v",streamBackup="s",keyVersion="k",restoreDrill="passed",approval="ticket",
             issuedAt=now,expiresAt=now+240,token="1"*32,jobSecrets=c.secrets)
         def attempt(**overrides):
@@ -250,17 +321,17 @@ class Release(unittest.TestCase):
 
     def test_maintenance_requires_attestation_and_two_platforms(self):
         ref = common.IMAGES["api"]+"-maintenance@sha256:"+"f"*64
-        artifact = dict(maintenance=ref,commit="a"*40)
+        artifact = dict(**baseline.compiled(),api=self.c.release["api"],maintenance=ref,commit="a"*40)
         with self.assertRaises(SystemExit):
             maintenance.render(artifact|dict(maintenance="tool:latest"))
         platforms = dict(manifests=[dict(platform=dict(os="linux",architecture=x)) for x in ("amd64","arm64")])
-        with patch.object(common,"call",side_effect=["",json.dumps(platforms)]*2) as calls:
+        with patch.object(common,"call",side_effect=["","",json.dumps(platforms)]*2) as calls:
             for restore in [True,False]:
-                doc = json.dumps(maintenance.render(artifact,restore))
+                doc = json.dumps(maintenance.render(artifact,restore,"a"*64))
                 self.assertNotIn("release-required",doc)
                 self.assertEqual(doc.count(ref),3 if restore else 4)
             self.assertIn("--source-digest",calls.call_args_list[0].args)
-        with patch.object(common,"call",side_effect=["",'{"manifests":[]}']), self.assertRaises(SystemExit):
+        with patch.object(common,"call",side_effect=["","",'{"manifests":[]}']), self.assertRaises(SystemExit):
             maintenance.render(artifact)
 
     def test_approved_restore_probes_every_zone_before_mutating_routes(self):
@@ -270,6 +341,8 @@ class Release(unittest.TestCase):
                                execute=True,journal=self.path.parent/"traffic.jsonl",evidence=self.path.parent/"proof")
         now = int(time.time())
         c.proof = dict(context=c.context,direction="restore",clusterUID="cluster",changeId="change",zones=c.zones,
+                       sourceGenerations=dict.fromkeys(c.zones,5),
+                       trafficSHA256=common.digest(["restore",c.archive()["traffic"]["restore"]]),
                        archiveSHA256=hashlib.sha256(self.path.read_bytes()).hexdigest(),approval="external",
                        issuedAt=now,expiresAt=now+240,token="a"*32,domain="mcmods.cn",fenceReceipt="fenced",
                        restorePoint="point",capacityReport="c",latencyReport="l",sharedDataDomain=True,
@@ -303,10 +376,11 @@ class Release(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     traffic.switch(args)
                 self.assertFalse(c.calls)
-                c.proof.update(direction=action, token=token)
+                c.proof.update(direction=action, token=token,sourceGenerations=dict.fromkeys(c.zones,4),
+                               trafficSHA256=common.digest([action,c.archive()["traffic"][action]]))
                 args.evidence.write_text(json.dumps(c.proof))
                 traffic.switch(args)
-                probe.assert_called_once_with(c, target, "mcmods.cn")
+                probe.assert_any_call(c, target, "mcmods.cn", "mcmods-a")
                 self.assertEqual([(ns,kind) for dry,ns,kind,_ in c.calls if not dry], expected)
                 rules = c.get("mcmods-a", "httproute/site")["spec"]["rules"]
                 self.assertTrue(rules)
@@ -337,6 +411,9 @@ class Release(unittest.TestCase):
         backend,front=self.c.release,dict(commit="f"*40,image=self.c.release["web"],deploymentId="build",
                                           publicConfig="c"*64,staticManifest="d"*64)
         self.assertEqual(package(backend,front)["webCommit"],front["commit"])
+        for drift in ({"generation":baseline.GENERATION-1},{"definition":"0"*64},{"maintenance":"tag"}):
+            with self.assertRaises(SystemExit):
+                package(backend|drift,front)
         with self.assertRaises(SystemExit):
             package(backend,front|dict(publicConfig=""))
         with patch.object(baseline,"ROOT",self.path.parent),patch.object(baseline,"DOCS",[self.path.name]):

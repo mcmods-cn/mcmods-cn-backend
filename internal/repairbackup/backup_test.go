@@ -21,6 +21,15 @@ func TestWriteExclusiveJSONPreservesExistingFile(t *testing.T) {
 	}
 }
 
+func TestF03FailedEncodeDoesNotPublish(t *testing.T) {
+	dir := t.TempDir()
+	if e := WriteExclusiveJSON(filepath.Join(dir, "backup"), make(chan int)); e == nil {
+		t.Fatal("unsupported value")
+	}
+	if entries, e := os.ReadDir(dir); e != nil || len(entries) != 0 {
+		t.Fatal("partial backup left behind")
+	}
+}
 func TestWriteExclusiveJSONCreatesPrivateBackup(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "private.json")

@@ -288,7 +288,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 	}
 	levelHandler := server.requirePermission("permission.write", server.updateLevelConfig)
 	if response := performTEST044Request(ctx, levelHandler, adminToken, http.MethodPut,
-		"/api/v1/admin/levels/config", `{"roleTrackCode":"test044_track","levelThresholds":[100,1000]}`, nil); response.Code != http.StatusOK {
+		"/api/v1/admin/levels/config", `{"version":1,"roleTrackCode":"test044_track","levelThresholds":[100,1000]}`, nil); response.Code != http.StatusOK {
 		t.Fatalf("enable level track status=%d body=%s", response.Code, response.Body.String())
 	}
 	runTEST044LevelRecalculation(t, ctx, pool)
@@ -301,7 +301,7 @@ func TestTEST044EconomyPermissionsConcurrencyInventoryAndLevelRevocationIntegrat
 		t.Fatalf("sender level=%d want=1", senderLevel)
 	}
 	if response := performTEST044Request(ctx, levelHandler, adminToken, http.MethodPut,
-		"/api/v1/admin/levels/config", `{"roleTrackCode":"","levelThresholds":[]}`, nil); response.Code != http.StatusOK {
+		"/api/v1/admin/levels/config", `{"version":2,"roleTrackCode":"","levelThresholds":[]}`, nil); response.Code != http.StatusOK {
 		t.Fatalf("clear level track status=%d body=%s", response.Code, response.Body.String())
 	}
 	runTEST044LevelRecalculation(t, ctx, pool)

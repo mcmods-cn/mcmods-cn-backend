@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -202,7 +203,7 @@ func lockOSSUserQuotaTx(ctx context.Context, tx pgx.Tx, userID int64) (time.Time
 		return time.Time{}, err
 	}
 	var usageDate time.Time
-	if err := tx.QueryRow(ctx, `select (current_timestamp at time zone 'UTC')::date`).Scan(&usageDate); err != nil {
+	if err := tx.QueryRow(ctx, `select (clock_timestamp() at time zone 'UTC')::date`).Scan(&usageDate); err != nil {
 		return time.Time{}, err
 	}
 	if _, err := tx.Exec(ctx, `insert into oss_user_daily_quota_usage(user_id,usage_date) values($1,$2) on conflict do nothing`, userID, usageDate); err != nil {
@@ -291,13 +292,62 @@ func adjustOSSUserReservedQuotaTx(ctx context.Context, tx pgx.Tx, userID int64, 
 func loadLockedOSSUserQuotaSnapshotsTx(ctx context.Context, tx pgx.Tx, userID int64, usageDate time.Time) (ossUserQuotaSnapshot, ossUserQuotaSnapshot, error) {
 	var total, daily ossUserQuotaSnapshot
 	err := tx.QueryRow(ctx, `select
-		total.active_source_bytes,total.active_stored_bytes,total.reserved_source_bytes,total.reserved_stored_bytes,
-		daily.active_source_bytes,daily.active_stored_bytes,daily.reserved_source_bytes,daily.reserved_stored_bytes
+		coalesce(charged.source_bytes,0),coalesce(charged.stored_bytes,0),total.reserved_source_bytes,total.reserved_stored_bytes,
+		coalesce(ing.source_bytes,0),coalesce(ing.stored_bytes,0),daily.reserved_source_bytes,daily.reserved_stored_bytes
 		from oss_user_quota_usage total
 		join oss_user_daily_quota_usage daily on daily.user_id=total.user_id and daily.usage_date=$2
-		where total.user_id=$1 for update of total,daily`, userID, usageDate).Scan(
+		left join oss_charged_usage charged on charged.owner_id=$1 left join oss_daily_ingress ing on ing.owner_id=$1 and ing.day=$2 where total.user_id=$1 for update of total,daily`, userID, usageDate).Scan(
 		&total.activeSource, &total.activeStored, &total.reservedSource, &total.reservedStored,
 		&daily.activeSource, &daily.activeStored, &daily.reservedSource, &daily.reservedStored,
 	)
 	return total, daily, err
+}
+
+// Re-read the session and effective entitlements after any provider I/O.
+func currentUploadLimits(r *http.Request, tx pgx.Tx, scope, category string, size int64) (ossUserQuotaLimits, error) {
+	actor, err := resolveCurrentWriteActorTx(r.Context(), tx, currentClaims(r))
+	if err != nil {
+		return ossUserQuotaLimits{}, err
+	}
+	allowed := true
+	if scope == ossReportEvidenceScope {
+		allowed = claimsAllow(actor, "report.create")
+	}
+	if scope == "" {
+		allowed = claimsAllow(actor, "oss.write")
+	}
+	if _, id, ok := parseOSSProjectDownloadScope(scope); ok {
+		allowed = claimsAllow(actor, "project.download.upload."+id)
+	}
+	for _, prefix := range []string{ossModExportScopePrefix, ossModCatalogScopePrefix} {
+		if id, ok := strings.CutPrefix(scope, prefix); ok {
+			allowed = canEditProjectRevision(actor, "mod", id)
+		}
+	}
+	if parts := strings.Split(category, "/"); scope == "user" && len(parts) >= 3 && parts[0] == "project" && (parts[1] == "mods" || parts[1] == "modpacks") {
+		allowed = canEditProjectRevision(actor, strings.TrimSuffix(parts[1], "s"), parts[2])
+	}
+	if parts := strings.Split(category, "/"); scope == "user" && len(parts) > 2 {
+		if parts[0] == "project" {
+			switch parts[1] {
+			case "authors", "teams":
+				allowed = claimsAllow(actor, "admin.*") || claimsAllow(actor, "creator.edit") || claimsAllow(actor, "creator.edit."+parts[2])
+			case "catalogs":
+				allowed = claimsAllow(actor, "content.write")
+			}
+		} else if strings.Contains(category, "/files/creator-avatar/") {
+			allowed = claimsAllow(actor, "creator.create")
+		}
+	}
+	if !allowed {
+		return ossUserQuotaLimits{}, errWritePermissionDenied
+	}
+	if !usesUserUploadQuota(scope) {
+		return ossUserQuotaLimits{}, nil
+	}
+	limits, err := ossUserQuotaLimitsForRequest(r.WithContext(context.WithValue(r.Context(), claimsContextKey, actor)))
+	if err == nil {
+		err = limits.validateSingle(size)
+	}
+	return limits, err
 }

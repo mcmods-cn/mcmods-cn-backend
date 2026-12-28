@@ -51,10 +51,10 @@ func TestLoadServerDocumentsQueryIntegration(t *testing.T) {
 		create temporary table content_popularity_stats (like public.content_popularity_stats including all);
 		insert into minecraft_servers(
 			id,public_id,slug,address,normalized_address,handshake_host,connect_host,connect_port,
-			name,primary_tag,submitted_by,review_status,last_online,created_at,updated_at
+			name,primary_tag,submitted_by,review_status,last_online,created_at,updated_at,published_at
 		) values(4242,'sperf021a','perf-021','perf.example:25565','perf.example:25565',
 			'perf.example','127.0.0.1',25565,'Performance Server','technology',1,'approved',true,
-			timestamptz '2025-01-02 03:04:05+00',timestamptz '2025-02-03 04:05:06+00');
+			timestamptz '2025-01-02 03:04:05+00',timestamptz '2025-02-03 04:05:06+00',timestamptz '2025-01-03 03:04:05.123456+00');
 		insert into public_routes(id,public_id,entity_type,internal_id,canonical_path)
 		values(7171,'rperf021a','minecraft_server',4242,'/servers/sperf021a');
 		insert into content_popularity_stats(
@@ -72,7 +72,7 @@ func TestLoadServerDocumentsQueryIntegration(t *testing.T) {
 	document := documents[0]
 	for field, expected := range map[string]any{
 		"internal_id": int64(4242),
-		"created_at":  int64(1735787045), "updated_at": int64(1738555506),
+		"created_at":  int64(1735873445123456), "updated_at": int64(1738555506000000),
 		"heat_sort_asc": int64(24691356), "heat_sort_desc": int64(24691357),
 		"download_count": int64(123), "favorite_count": int64(45), "rating_score": int64(41250),
 		"rating_count": int64(17), "view_count": int64(678), "comment_count": int64(9),

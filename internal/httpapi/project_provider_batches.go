@@ -16,13 +16,18 @@ import (
 )
 
 type automationCheckpoint struct {
-	Summary map[string]any `json:"summary,omitempty"`
-	Offset  int            `json:"offset,omitempty"`
-	Anchor  string         `json:"anchor,omitempty"`
-	Revisit bool           `json:"revisit,omitempty"`
+	GitHubPage int               `json:"githubPage,omitempty"`
+	Receipts   map[string]string `json:"receipts,omitempty"`
+	Failed     []string          `json:"failed,omitempty"`
+	Summary    map[string]any    `json:"summary,omitempty"`
+	Offset     int               `json:"offset,omitempty"`
+	Anchor     string            `json:"anchor,omitempty"`
+	Revisit    bool              `json:"revisit,omitempty"`
 }
 
-func (p automationCheckpoint) more() bool { return p.Offset > 0 || p.Anchor != "" || p.Revisit }
+func (p automationCheckpoint) more() bool {
+	return p.GitHubPage > 0 || p.Offset > 0 || p.Anchor != "" || p.Revisit
+}
 
 // Workers without an HTTP response cache still enforce the same response limits.
 func (s *Server) providerPayload(ctx context.Context, key string, load func(context.Context) ([]byte, error)) ([]byte, error) {
@@ -230,7 +235,7 @@ func (worker *ProjectAutomationWorker) forgeReleases(ctx context.Context, job pr
 	}
 	rows, err := worker.server.db.Query(ctx, `select file_id,coalesce(body,''),last_error from project_release_cache
  join unnest($2::text[],$3::text[]) as input(file_id,source_version) using(file_id,source_version)
- where source_key=$1 and next_check_at>now()`, key, ids, stamps)
+ where source_key=$1 and next_check_at>now() and last_error=''`, key, ids, stamps)
 	if err != nil {
 		return nil, err
 	}

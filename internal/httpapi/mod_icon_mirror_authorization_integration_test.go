@@ -61,15 +61,15 @@ func TestExternalImageReuseRequiresExactOwnerAndPurposeIntegration(t *testing.T)
 	var filePublicID string
 	if err = pool.QueryRow(ctx, `insert into oss_files(
 		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
-		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
+		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,stored_sha256,raster_digest)
 		values('test','https://oss.example.invalid','test',$1,$2,$3,'icon.png','icon.png',
-		'image/png',$4,$4,$5,$6,'active','clean') returning id,public_id`,
+		'image/png',$4,$4,$5,$6,'active','clean','https://oss.example.invalid',$5,$5) returning id,public_id`,
 		objectKey, category, source, size, digest, ownerID).Scan(&fileID, &filePublicID); err != nil {
 		t.Fatal(err)
 	}
 
 	options := externalImageMirrorOptions{category: category, source: source}
-	record, err := loadExternalImageRecord(ctx, pool, "test", objectKey, options, ownerID, false)
+	record, err := loadExternalImageRecord(ctx, pool, ossConfigPayload{Bucket: "test", Region: "test", Endpoint: "https://oss.example.invalid"}, objectKey, options, ownerID, false)
 	if err != nil || record.result.FileInternalID != fileID || record.result.FilePublicID != filePublicID {
 		t.Fatalf("exact owner and purpose was not reusable: err=%v record=%+v", err, record)
 	}
@@ -86,7 +86,7 @@ func TestExternalImageReuseRequiresExactOwnerAndPurposeIntegration(t *testing.T)
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := loadExternalImageRecord(ctx, pool, "test", objectKey, test.options, test.uploaderID, false); !errors.Is(err, errUnsupportedExternalModIcon) {
+			if _, err := loadExternalImageRecord(ctx, pool, ossConfigPayload{Bucket: "test", Region: "test", Endpoint: "https://oss.example.invalid"}, objectKey, test.options, test.uploaderID, false); !errors.Is(err, errUnsupportedExternalModIcon) {
 				t.Fatal("cross-boundary OSS image reuse was authorized")
 			}
 		})

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -14,7 +15,7 @@ var errInvalidStoredProjectIcon = errors.New("project icon must be an accessible
 // An endpoint and object key identify storage, not permission. In particular,
 // user-controlled icon URLs must never turn private uploads into signed URLs.
 func storedOSSObjectKey(cfg ossConfigPayload, storedURL string) (string, bool) {
-	for _, endpoint := range []string{cfg.PublicEndpoint, cfg.Endpoint} {
+	for _, endpoint := range append([]string{cfg.PublicEndpoint, cfg.Endpoint}, cfg.DeliveryAliases...) {
 		if key, ok := ossObjectKeyUnderEndpoint(storedURL, endpoint); ok {
 			return key, true
 		}
@@ -23,14 +24,14 @@ func storedOSSObjectKey(cfg ossConfigPayload, storedURL string) (string, bool) {
 }
 
 func storedRasterOSSFileAuthorized(ctx context.Context, query revisionQuery, cfg ossConfigPayload, objectKey string, actorID int64, lock bool) (bool, error) {
-	statement := `select id,coalesce(uploader_id,0),content_type,endpoint from oss_files
-		where bucket=$1 and object_key=$2 and (api_endpoint=$3 or (api_endpoint='' and endpoint=$3)) and status='active' and scan_status in ('clean','trusted_generated')`
+	statement := `select id,coalesce(uploader_id,0),content_type,endpoint from oss_files file
+		where ` + rasterReceiptSQL + ` and region=$4 and use_cname=$5 and bucket=$1 and object_key=$2 and api_endpoint=$3 and status='active' and scan_status in ('clean','trusted_generated')`
 	if lock {
 		statement += ` for share`
 	}
 	var fileID, uploaderID int64
 	var contentType, endpoint string
-	err := query.QueryRow(ctx, statement, cfg.Bucket, objectKey, cfg.Endpoint).Scan(&fileID, &uploaderID, &contentType, &endpoint)
+	err := query.QueryRow(ctx, statement, cfg.Bucket, objectKey, cfg.Endpoint, cfg.Region, cfg.UseCName).Scan(&fileID, &uploaderID, &contentType, &endpoint)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -44,7 +45,7 @@ func storedRasterOSSFileAuthorized(ctx context.Context, query revisionQuery, cfg
 		return true, nil
 	}
 	aliases := make([]string, 0, 3)
-	for _, base := range []string{cfg.PublicEndpoint, cfg.Endpoint, endpoint} {
+	for _, base := range append([]string{cfg.PublicEndpoint, cfg.Endpoint, endpoint}, cfg.DeliveryAliases...) {
 		if base != "" {
 			aliases = append(aliases, strings.TrimRight(base, "/")+"/"+objectKey)
 		}
@@ -86,9 +87,14 @@ func (s *Server) resolveStoredOSSImageURLsForViewer(ctx context.Context, cfg oss
 	seen := make(map[string]bool)
 	for i, raw := range urls {
 		raw = strings.TrimSpace(raw)
+		if cfg.failure != nil {
+			continue
+		}
 		key, internal := storedOSSObjectKey(cfg, raw)
 		if !internal {
-			resolved[i] = raw
+			if externalImageURL(cfg, raw) {
+				resolved[i] = raw
+			}
 			continue
 		}
 		byIndex[i] = key
@@ -106,10 +112,10 @@ func (s *Server) resolveStoredOSSImageURLsForViewer(ctx context.Context, cfg oss
 		"$3", `array[rtrim($3::text,'/')||'/'||file.object_key,rtrim($4::text,'/')||'/'||file.object_key,rtrim(file.endpoint,'/')||'/'||file.object_key]`,
 	).Replace(storedRasterPublicBindingSQL)
 	rows, err := s.db.Query(ctx, `select file.object_key from oss_files file
-		where file.bucket=$1 and (file.api_endpoint=$4 or (file.api_endpoint='' and file.endpoint=$4)) and file.object_key=any($2::text[]) and file.status='active'
+		where `+rasterReceiptSQL+` and file.region=$7 and file.use_cname=$8 and file.bucket=$1 and file.api_endpoint=$4 and file.object_key=any($2::text[]) and file.status='active'
 		  and file.scan_status in ('clean','trusted_generated') and lower(btrim(split_part(file.content_type,';',1)))=any($6::text[])
 		  and ((file.uploader_id=$5 and $5>0) or (`+publicBinding+`))`,
-		cfg.Bucket, keys, cfg.PublicEndpoint, cfg.Endpoint, viewerID, safeRasterContentTypes)
+		cfg.Bucket, keys, cfg.PublicEndpoint, cfg.Endpoint, viewerID, safeRasterContentTypes, cfg.Region, cfg.UseCName)
 	if err != nil {
 		return nil, err
 	}
@@ -190,13 +196,13 @@ func (s *Server) resolveStoredProjectRevisionIconURLs(ctx context.Context, cfg o
 		  and (file.api_endpoint=$8 or (file.api_endpoint='' and file.endpoint=$8))
 		  and file.status='active' and file.scan_status in ('clean','trusted_generated')
 		  and lower(btrim(split_part(file.content_type,';',1)))=any($9::text[])
-		where revision.created_by>0 and revision.entity_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon')
+		where `+rasterReceiptSQL+` and file.region=$10 and file.use_cname=$11 and revision.created_by>0 and revision.entity_type in ('mod','modpack','plugin','map','resource_pack','shader_pack','datapack','addon')
 		  and (exists(select 1 from mods where revision.entity_type='mod' and id=revision.entity_id)
 		    or exists(select 1 from modpacks where revision.entity_type='modpack' and id=revision.entity_id)
 		    or exists(select 1 from simple_projects where project_type=revision.entity_type and id=revision.entity_id))
 		  and split_part(split_part(revision.snapshot->>'iconUrl','?',1),'#',1)=any(array[
 		    rtrim($7::text,'/')||'/'||file.object_key,rtrim($8::text,'/')||'/'||file.object_key,rtrim(file.endpoint,'/')||'/'||file.object_key])`,
-		indices, entityTypes, entityIDs, revisionIDs, keys, cfg.Bucket, cfg.PublicEndpoint, cfg.Endpoint, safeRasterContentTypes)
+		indices, entityTypes, entityIDs, revisionIDs, keys, cfg.Bucket, cfg.PublicEndpoint, cfg.Endpoint, safeRasterContentTypes, cfg.Region, cfg.UseCName)
 	if err != nil {
 		return nil, err
 	}
@@ -238,6 +244,9 @@ func validateStoredProjectIconURL(ctx context.Context, query revisionQuery, cfg 
 	}
 	key, internal := storedOSSObjectKey(cfg, proposedURL)
 	if !internal {
+		if !externalImageURL(cfg, proposedURL) {
+			return "", errInvalidStoredProjectIcon
+		}
 		return proposedURL, nil
 	}
 	allowed, err := storedRasterOSSFileAuthorized(ctx, query, cfg, key, actorID, true)
@@ -248,4 +257,33 @@ func validateStoredProjectIconURL(ctx context.Context, query revisionQuery, cfg 
 		return "", errInvalidStoredProjectIcon
 	}
 	return ossStoredObjectURL(cfg, key), nil
+}
+
+// Unknown historical hosts and signed provider links must never become
+// pass-through redirects after an endpoint switch or configuration failure.
+func externalImageURL(cfg ossConfigPayload, raw string) bool {
+	if cfg.failure != nil {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || !validHTTPURL(raw) {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(host, ".aliyuncs.com") || host == "oss.mcmods.cn" {
+		return false
+	}
+	path := strings.ToLower(u.Path)
+	for _, prefix := range []string{"/v2/", "/_mcmods_sealed_v1/", "/user/", "/project/", "/moderation/", "/" + ossRoot(cfg.Prefix) + "/"} {
+		if strings.Contains(path, prefix) {
+			return false
+		}
+	}
+	for k := range u.Query() {
+		k = strings.ToLower(k)
+		if strings.HasPrefix(k, "x-oss-") || strings.HasPrefix(k, "x-amz-") || k == "signature" || k == "ossaccesskeyid" {
+			return false
+		}
+	}
+	return true
 }

@@ -340,7 +340,7 @@ func (s *Server) normalizeCatalogRecipeEdit(ctx context.Context, typeID, recipeI
 
 func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 	entity, err := s.catalogEditorEntityByPublicID(r.Context(), r.PathValue("publicId"), "recipe")
-	if errors.Is(err, errCatalogEditorNotFound) || err == nil && entity.Status == "archived" && r.Method == http.MethodGet {
+	if errors.Is(err, errCatalogEditorNotFound) || err == nil && entity.Status == "archived" && isHTTPRead(r) {
 		writeError(w, http.StatusNotFound, "recipe not found")
 		return
 	}
@@ -359,7 +359,7 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to read recipe")
 		return
 	}
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		active, activeErr := s.catalogRecipeTypeIsActive(r.Context(), typeID)
 		if activeErr != nil {
 			logCatalogEditorReadFailure("recipe parent activity", activeErr)
@@ -371,7 +371,7 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Method == http.MethodGet && !s.requirePublicCatalogEntity(w, r, entity) {
+	if isHTTPRead(r) && !s.requirePublicCatalogEntity(w, r, entity) {
 		return
 	}
 
@@ -385,11 +385,12 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 			writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
 			return
 		}
-		var typePublicID string
-		if err = s.db.QueryRow(r.Context(), `select public_id from catalog_entities where id=$1 and entity_type='recipe_type'`, typeID).Scan(&typePublicID); err != nil {
-			writeError(w, http.StatusNotFound, "recipe type not found")
+		parent, err := lookupRecipeParent(r.Context(), s.db, typeID, "")
+		if err != nil {
+			writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
 			return
 		}
+		typePublicID := parent.PublicID
 		snapshot := catalogEditorSnapshot{Operation: "edit", Reason: edit.Reason, Kind: "recipe", EntityID: entity.ID, PublicID: entity.PublicID,
 			ParentEntityID: typeID, ParentPublicID: typePublicID,
 			DefaultLocale: edit.DefaultLocale, Localizations: edit.Localizations, Recipe: &edit}
@@ -666,7 +667,7 @@ func collectCatalogTagMembers(rows pgx.Rows, primary, secondary string, count *i
 		locale, name := catalogResolvedName(names, primary, secondary, defaultLocale)
 		iconURL := ""
 		if iconID.Valid {
-			iconURL = "/api/v1/catalog/resources/" + publicID + "/icon"
+			iconURL = catalogResourceAssetURL(publicID, "icon", "")
 		}
 		item := map[string]any{"_entityID": entityID, "publicId": publicID, "id": canonicalID, "kind": kindCode,
 			"registry": catalogResourceRegistry(kindCode, registry), "namespace": namespace, "ordinal": ordinal, "locale": locale, "name": name,
@@ -717,7 +718,7 @@ func (s *Server) catalogRecipeTypesCatalysts(ctx context.Context, typeIDs []int6
 		locale, name := catalogResolvedName(names, primary, secondary, defaultLocale)
 		iconURL := ""
 		if iconID.Valid {
-			iconURL = "/api/v1/catalog/resources/" + publicID + "/icon"
+			iconURL = catalogResourceAssetURL(publicID, "icon", "")
 		}
 		result[typeID] = append(result[typeID], map[string]any{"publicId": publicID, "id": canonicalID, "kind": kindCode,
 			"registry": catalogResourceRegistry(kindCode, ""), "namespace": namespace, "ordinal": ordinal, "locale": locale, "name": name,

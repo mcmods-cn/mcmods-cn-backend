@@ -871,13 +871,14 @@ func setPublicCacheControlIfAllowed(w http.ResponseWriter, value string) {
 }
 
 func (s *Server) redirectModExportMedia(w http.ResponseWriter, r *http.Request, revisionID, assetPath string) {
-	var objectKey, contentType, digest, bucket, endpoint string
+	var objectKey, contentType, digest, bucket, endpoint, region string
+	var cname bool
 	var byteLength int64
 	// A reviewer can read pending media on this same route. Only mark a
 	// redirect embeddable when the exact derived PNG is also public on its own.
 	var publicPNG bool
-	err := s.db.QueryRow(r.Context(), `select f.object_key,m.content_type,m.byte_length,
-		m.sha256,f.bucket,f.endpoint,(m.media_kind='png'
+	const mediaSQL = `select f.object_key,m.content_type,m.byte_length,
+		m.sha256,f.bucket,f.api_endpoint,f.region,f.use_cname,(m.media_kind='png'
  and revision.is_active and revision.status in ('ready','partial')
 		 and version.status='active' and mod.review_status='approved')
 		from catalog_import_media m join oss_files f on f.id=m.oss_file_id
@@ -885,10 +886,11 @@ func (s *Server) redirectModExportMedia(w http.ResponseWriter, r *http.Request, 
 		join mods mod on mod.id=revision.mod_id
 		join mod_content_versions version on version.id=revision.target_version_id and version.mod_id=mod.id
 		where m.revision_id=$1 and m.asset_path=$2 and f.status='active' and f.scan_status in ('clean','trusted_generated')
- and f.content_type=m.content_type and f.sha256=m.sha256 and f.size_bytes=m.byte_length and m.byte_length>0
- and ((m.media_kind='png' and m.content_type='image/png') or
- (m.media_kind='translation_bundle' and m.content_type='application/gzip' and m.asset_path like '_locales/%.json.gz'))`, revisionID, assetPath).
-		Scan(&objectKey, &contentType, &byteLength, &digest, &bucket, &endpoint, &publicPNG)
+ and f.content_type=m.content_type and f.stored_sha256=m.sha256 and f.sha256=m.sha256 and f.size_bytes=m.byte_length and m.byte_length>0
+ and ((m.media_kind='png' and f.raster_digest=m.sha256 and m.content_type='image/png') or
+ (m.media_kind='translation_bundle' and m.content_type='application/gzip' and m.asset_path like '_locales/%.json.gz'))`
+	err := s.db.QueryRow(r.Context(), mediaSQL, revisionID, assetPath).
+		Scan(&objectKey, &contentType, &byteLength, &digest, &bucket, &endpoint, &region, &cname, &publicPNG)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "asset not found")
 		return
@@ -897,10 +899,62 @@ func (s *Server) redirectModExportMedia(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusInternalServerError, "failed to read media asset")
 		return
 	}
-	cfg := s.ossConfigFromSettings(r.Context())
-	if bucket != cfg.Bucket || endpoint != cfg.Endpoint {
+	cfg, e := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if e != nil || !cfg.Enabled {
+		writeAPIError(w, 503, "OSS_STORAGE_UNAVAILABLE", "storage unavailable", 15, nil)
+		return
+	}
+	if bucket != cfg.Bucket || endpoint != cfg.Endpoint || region != cfg.Region || cname != cfg.UseCName {
 		writeError(w, 404, "asset not found")
 		return
+	}
+	authorize := func() bool {
+		ctx := r.Context()
+		err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+			if e := s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
+				return e
+			}
+			var key, mime, sha, b, ep, reg string
+			var n int64
+			var use, public bool
+			if e := tx.QueryRow(ctx, mediaSQL+" for share", revisionID, assetPath).Scan(&key, &mime, &n, &sha, &b, &ep, &reg, &use, &public); e != nil {
+				return e
+			}
+			if key != objectKey || mime != contentType || sha != digest || byteLength != n || b != bucket || ep != endpoint || reg != region || use != cname || public != publicPNG {
+				return errOSSCompletedIdentityConflict
+			}
+			if public {
+				return nil
+			}
+			var identity modIdentityRecord
+			var active bool
+			var submitted int64
+			if e := tx.QueryRow(ctx, `select m.id,m.project_code,m.slug,m.submitted_by,
+ e.is_active and e.status in ('ready','partial') and v.status='active' and v.mod_id=m.id and m.review_status='approved',coalesce(e.submitted_by,j.created_by,0)
+ from catalog_import_revisions e join mods m on m.id=e.mod_id join catalog_import_jobs j on j.id=e.job_id join mod_content_versions v on v.id=e.target_version_id where e.id=$1 for share`, revisionID).Scan(&identity.ID, &identity.UniqueID, &identity.SiteID, &identity.SubmittedByID, &active, &submitted); e != nil {
+				return e
+			}
+			if active {
+				return nil
+			}
+			actor, e := resolveCurrentWriteActorTx(ctx, tx, currentClaims(r))
+			if e != nil {
+				return e
+			}
+			if !canEditMod(actor, identity) && !canReviewProjectSubmission(actor, identity.UniqueID, submitted) {
+				return errWritePermissionDenied
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errWritePermissionDenied) || errors.Is(err, errOSSCompletedIdentityConflict) {
+				writeError(w, 404, "asset not found")
+			} else {
+				writeAPIError(w, 503, "OSS_STORAGE_UNAVAILABLE", "storage unavailable", 15, nil)
+			}
+			return false
+		}
+		return true
 	}
 	if r.URL.Query().Get("proxy") == "renderer" && isRendererTextureAsset(assetPath) {
 		if contentType != "image/png" {
@@ -928,11 +982,25 @@ func (s *Server) redirectModExportMedia(w http.ResponseWriter, r *http.Request, 
 			writeError(w, 502, "invalid renderer texture")
 			return
 		}
-		writeCheckedExportBytes(w, r, contentType, digest, data)
+		if authorize() {
+			writeCheckedExportBytes(w, r, contentType, digest, data)
+		}
 		return
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	s.redirectOSSObjectAccess(anonymousPublicRasterRedirect(w, publicPNG), r, objectKey, ossObjectAccessOptions{})
+	access, err := s.resolveOSSObjectAccessWithConfig(r.Context(), cfg, objectKey, ossObjectAccessOptions{})
+	if err != nil {
+		writeError(w, 502, "failed to generate OSS access URL")
+		return
+	}
+	if !authorize() {
+		return
+	}
+	if err = s.commitRequestActivity(r); err != nil {
+		writeError(w, 500, "failed to persist download activity")
+		return
+	}
+	http.Redirect(anonymousPublicRasterRedirect(w, publicPNG), r, access.URL, http.StatusTemporaryRedirect)
 }
 
 func isRendererTextureAsset(assetPath string) bool {

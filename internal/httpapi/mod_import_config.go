@@ -140,13 +140,16 @@ func (s *Server) updateModImportConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to persist import activity")
 		return
 	}
+	if err = recordAdminOperation(r, tx, "update_mod_import_config", modImportConfigSettingKey, http.StatusOK, map[string]any{
+		"modrinth": payload.Modrinth.Enabled, "curseforge": payload.CurseForge.Enabled, "github": payload.GitHub.Enabled,
+	}); err != nil {
+		writeError(w, 500, "failed to record admin operation")
+		return
+	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存模组数据源配置失败")
 		return
 	}
-	s.writeAppLog(r.Context(), "admin_operation", "info", "update_mod_import_config", modImportConfigSettingKey, currentClaims(r).Subject, r, http.StatusOK, 0, map[string]any{
-		"modrinth": payload.Modrinth.Enabled, "curseforge": payload.CurseForge.Enabled, "github": payload.GitHub.Enabled,
-	})
 	writeJSON(w, http.StatusOK, modImportSettingsDocument{redactModImportConfig(payload), encryptedSettingRevision(stored)})
 }
 

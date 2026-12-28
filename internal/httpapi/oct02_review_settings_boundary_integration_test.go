@@ -172,22 +172,30 @@ func TestOCT02ConcurrentNotificationTemplateSavesKeepDistinctSourceVersionsInteg
 }
 
 func TestReviewPolicyReplacementRequiresEveryBooleanIntegration(t *testing.T) {
-	requireOCT02DatabaseIntegration(t)
-	db := openNotificationTemplateTestDB(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := db.Exec(ctx, `create temp table system_settings(
-		key text primary key, value jsonb not null, updated_by bigint not null, updated_at timestamptz not null)`); err != nil {
-		t.Fatal(err)
-	}
-	handler := &Server{db: db}
+	f := newTEST013Fixture(t)
+	ctx, db := f.ctx, f.db
+	grantTEST044Permissions(t, ctx, db, f.userIDs[f.editor], "admin.config.write")
 	put := func(raw string) int {
 		t.Helper()
-		r := httptest.NewRequest(http.MethodPut, "/api/v1/admin/config/reviews", strings.NewReader(raw))
-		r = r.WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: 1}))
-		w := httptest.NewRecorder()
-		handler.updateReviewConfig(w, r)
-		return w.Code
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+			t.Fatal(err)
+		}
+		if fields != nil {
+			fields["expectedRevision"] = json.RawMessage("1")
+		}
+		req, err := http.NewRequestWithContext(ctx, "PUT", f.origin.URL+"/api/v1/admin/config/reviews", strings.NewReader(string(catalogJSON(fields))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+f.editor)
+		resp, err := f.origin.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
 	}
 	intended := requireAllContentReviews()
 	intended.BlueprintCreate = false

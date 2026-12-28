@@ -219,8 +219,13 @@ func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
 	exactMatch := false
 	filtered := len(categories)+len(versions)+len(loaders)+len(features)+len(resolutions)+len(performances)+
 		len(mapSizes)+len(parents)+len(statuses)+len(sources)+len(licenses) > 0 || updatedDays != 0
+	if query != "" {
+		budget, cancel := context.WithTimeout(r.Context(), 3500*time.Millisecond)
+		defer cancel()
+		r = r.WithContext(budget)
+	}
 	if catalogSortUsesSearchIndex(sort) && !filtered && excludeSiteID == "" {
-		indexed = s.searchProjectPage(r.Context(), query, projectType, firstCatalogValue(categories), firstCatalogValue(versions), firstCatalogValue(loaders), claims, limit, offset)
+		indexed = s.searchProjectPage(r.Context(), query, projectType, firstCatalogValue(categories), firstCatalogValue(versions), firstCatalogValue(loaders), claims, limit, offset, r.URL.Query().Get("includeTotal") != "false")
 	}
 	if !indexed.Used && query != "" {
 		bounded, release := searchSQLBudget(w, r)
@@ -648,6 +653,10 @@ func (s *Server) createSimpleProjectRevision(w http.ResponseWriter, r *http.Requ
 	if writeCreatorChoice(w, err) {
 		return
 	}
+	if errors.Is(err, errSimpleProjectSiteIDTaken) {
+		writeAPIError(w, 409, "PROJECT_SLUG_TAKEN", "project site ID is already used", 0, nil)
+		return
+	}
 	if errors.Is(err, errProjectModerationHidden) {
 		writeError(w, http.StatusConflict, errProjectModerationHidden.Error())
 		return
@@ -977,6 +986,9 @@ func applySimpleProjectSnapshotTx(ctx context.Context, tx pgx.Tx, projectID, rev
 		snapshot.Resolution, snapshot.Performance, snapshot.MapSize, snapshot.OfficialStatus, snapshot.SourceStatus,
 		snapshot.License, snapshot.CurseForgeProjectID, snapshot.ModrinthProjectID, snapshot.IconURL,
 		snapshot.SearchKeywords, snapshot.SubmissionMethod, revisionID); err != nil {
+		if uniqueConstraint(err, "simple_projects_project_type_slug_key") {
+			return errSimpleProjectSiteIDTaken
+		}
 		return err
 	}
 	if err := replaceSimpleProjectAssociationsTx(ctx, tx, projectID, snapshot.ProjectType, revisionID, actorID,
@@ -1033,7 +1045,7 @@ func projectReferenceIdentity(value string) (string, bool) {
 }
 
 func validateSimpleVersions(w http.ResponseWriter, r *http.Request, tx pgx.Tx, values []string, status int) bool {
-	_, err := authoritativeMinecraftVersionCodes(r.Context(), tx, values, 500)
+	err := validatePublicationVersions(r.Context(), tx, values, 500)
 	if err == nil {
 		return true
 	}
@@ -1196,6 +1208,20 @@ func (s *Server) loadSimpleProjectCatalogAssociations(ctx context.Context, items
 }
 
 func simpleProjectBySiteID(ctx context.Context, reader projectDetailReader, projectType, siteID string, viewerID int64, editor bool) (simpleProjectResponse, error) {
+	if pool, ok := reader.(interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	}); ok {
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead})
+		if err != nil {
+			return simpleProjectResponse{}, err
+		}
+		defer tx.Rollback(ctx)
+		item, err := simpleProjectBySiteID(ctx, tx, projectType, siteID, viewerID, editor)
+		if err != nil {
+			return item, err
+		}
+		return item, tx.Commit(ctx)
+	}
 	row := reader.QueryRow(ctx, `select project.id,project.public_id,project.project_type,project.slug,project.default_locale,
 		project.abbreviation,project.minecraft_versions,project.loaders,project.categories,project.features,project.resolution,
 		project.performance,project.map_size,project.official_status,project.source_status,project.license,
@@ -1374,18 +1400,30 @@ func (s *Server) simpleProjectGalleryImage(w http.ResponseWriter, r *http.Reques
 	projectType := normalizeSimpleProjectType(r.PathValue("projectType"))
 	var objectKey, contentType string
 	var anonymousAllowed bool
-	err := s.db.QueryRow(r.Context(), `select file.object_key,file.content_type,
+	lookup := func(q ossConfigQueryRower) error {
+		return q.QueryRow(r.Context(), `select file.object_key,file.content_type,
 		coalesce(project.review_status='approved' or project.submitted_by=0,false)
 		from simple_project_gallery_images gallery
 		join simple_projects project on project.id=gallery.project_id and project.project_type=$1 and project.slug=$2
 		join oss_files file on file.id=gallery.oss_file_id and `+trustedRasterFileSQL+`
 		where gallery.public_id=$3 and (project.review_status='approved' or project.submitted_by=$4)`, projectType,
-		normalizeModSiteID(r.PathValue("siteId")), strings.ToLower(r.PathValue("publicId")), currentClaims(r).Subject).Scan(&objectKey, &contentType, &anonymousAllowed)
+			normalizeModSiteID(r.PathValue("siteId")), strings.ToLower(r.PathValue("publicId")), currentClaims(r).Subject).Scan(&objectKey, &contentType, &anonymousAllowed)
+	}
+	err := lookup(s.db)
 	if err != nil {
 		writeProjectReadError(w, err, "project gallery image")
 		return
 	}
-	s.redirectCatalogOSSAsset(anonymousPublicRasterRedirect(w, anonymousAllowed), r, objectKey, contentType)
+	s.redirectCatalogOSSAsset(anonymousPublicRasterRedirect(w, anonymousAllowed), r, objectKey, contentType, func(tx pgx.Tx) error {
+		previous := objectKey
+		if e := lookup(tx); e != nil {
+			return e
+		}
+		if previous != objectKey {
+			return errOSSCompletedIdentityConflict
+		}
+		return nil
+	})
 }
 
 func (s *Server) simpleProjectHistory(w http.ResponseWriter, r *http.Request) {

@@ -84,6 +84,7 @@ func (s *Server) retentionPolicies() []retentionPolicy {
 		archivePopularity("events_daily", "event_date", 120),
 		archivePopularity("daily_snapshots", "metric_date", 365),
 	}
+	policies = append(policies, historyPolicies()...)
 	if cfg.EventRetentionDays >= 7 {
 		policies = append(policies, retentionTable("anti_abuse_events", "created_at", "id", cfg.EventRetentionDays, "", ""))
 	}
@@ -135,7 +136,7 @@ func (s *Server) retentionPass(parent context.Context) error {
 				}
 			}
 			if round == 0 {
-				result = errors.Join(result, pruneQuotaReservations(ctx, c), s.retireCatalogMedia(ctx, c))
+				result = errors.Join(result, pruneQuotaReservations(ctx, c), s.retireCatalogMedia(ctx, c), settlePendingWallets(ctx, c))
 			}
 			policies = next
 		}

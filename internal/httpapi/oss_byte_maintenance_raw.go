@@ -20,7 +20,7 @@ func (run *ossMaintenanceRun) loadRawProof(ctx context.Context, e OSSByteMainten
 	var file ossMaintenanceFile
 	var proof ossMaintenanceRawProof
 	err := run.s.db.QueryRow(ctx, `select to_jsonb(file)::text,binding.id::text,binding.upload_object_key,binding.sealed_source_key,binding.stored_object_key,binding.source_verified_sha256,binding.stored_verified_sha256,binding.source_verified_size_bytes,binding.stored_verified_size_bytes,binding.created_at
- from public.oss_upload_byte_bindings binding join public.oss_files file on file.id=binding.file_id where binding.id=$1::uuid and binding.bucket=$2 and binding.endpoint=$3 and file.status='active' and file.source_hash_verified and `+ossByteBindingCurrentFileProofSQL, e.BindingID, cfg.Bucket, cfg.Endpoint).Scan(&file.snapshot, &proof.ID, &proof.Key, &proof.SourceKey, &proof.StoredKey, &proof.SourceSHA, &proof.StoredSHA, &proof.SourceSize, &proof.StoredSize, &proof.Created)
+ from public.oss_upload_byte_bindings binding join public.oss_files file on file.id=binding.file_id where binding.id=$1::uuid and binding.bucket=$2 and binding.endpoint=$3 and binding.region=$4 and binding.use_cname=$5 and file.status='active' and file.source_hash_verified and `+ossByteBindingCurrentFileProofSQL, e.BindingID, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName).Scan(&file.snapshot, &proof.ID, &proof.Key, &proof.SourceKey, &proof.StoredKey, &proof.SourceSHA, &proof.StoredSHA, &proof.SourceSize, &proof.StoredSize, &proof.Created)
 	if err == nil {
 		err = json.Unmarshal([]byte(file.snapshot), &file)
 	}
@@ -242,6 +242,9 @@ func (run *ossMaintenanceRun) executeRawCleanup(ctx context.Context, e OSSByteMa
 	if err != nil {
 		return err
 	}
+	if err = run.s.lockOSSSettingsRevision(acquire, tx, cfg); err != nil {
+		return err
+	}
 	var binding string
 	if err = tx.QueryRow(acquire, `select id::text from public.oss_upload_byte_bindings where id=$1::uuid and file_id=$2 and status='committed' for share`, proof.ID, file.ID).Scan(&binding); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -261,7 +264,7 @@ func (run *ossMaintenanceRun) executeRawCleanup(ctx context.Context, e OSSByteMa
 	}
 	cancelAcquire()
 	var valid bool
-	if err = tx.QueryRow(ctx, `select exists(select 1 from public.oss_files file join public.oss_upload_byte_bindings binding on binding.file_id=file.id where binding.id=$1::uuid and binding.bucket=$2 and binding.endpoint=$3 and file.status='active' and file.source_hash_verified and `+ossByteBindingCurrentFileProofSQL+`)`, proof.ID, cfg.Bucket, cfg.Endpoint).Scan(&valid); err != nil {
+	if err = tx.QueryRow(ctx, `select exists(select 1 from public.oss_files file join public.oss_upload_byte_bindings binding on binding.file_id=file.id where binding.id=$1::uuid and binding.bucket=$2 and binding.endpoint=$3 and binding.region=$4 and binding.use_cname=$5 and file.status='active' and file.source_hash_verified and `+ossByteBindingCurrentFileProofSQL+`)`, proof.ID, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName).Scan(&valid); err != nil {
 		return err
 	}
 	if !valid {
@@ -299,13 +302,11 @@ func (run *ossMaintenanceRun) finishRawRetirement(ctx context.Context, e OSSByte
 	if !absent {
 		return errOSSMaintenanceConflict
 	}
-	if _, err = client.DeleteObject(remote, &aliyunoss.DeleteObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(proof.Key)}); err != nil {
+	if err = requireUnversioned(remote, client, cfg.Bucket); err != nil {
 		return err
 	}
-	_, err = client.HeadObject(remote, &aliyunoss.HeadObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(proof.Key)})
-	var service *aliyunoss.ServiceError
-	if !errors.As(err, &service) || !(service.Code == "NoSuchKey" || (service.StatusCode == 404 && service.Code == "BadErrorResponse")) {
-		return errors.New("raw object absence was not established")
+	if err = deleteVerifiedOSSObject(remote, client, cfg.Bucket, proof.Key); err != nil {
+		return err
 	}
 	tx, err := run.s.db.Begin(ctx)
 	if err != nil {

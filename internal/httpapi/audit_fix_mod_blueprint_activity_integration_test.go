@@ -67,7 +67,7 @@ func TestAuditFixCMP003BlueprintMetadataActivitySharesTransaction(t *testing.T) 
 	path := "/api/v1/blueprints/" + upload.publicID
 	for _, stage := range []string{"initial", "edit"} {
 		t.Run(stage, func(t *testing.T) {
-			request := blueprintUpdateRequest{Title: "Atomic metadata " + stage, Description: "owned fixture text"}
+			request := blueprintUpdateRequest{BaseRevisionID: blueprintFormBase(t, f.test013Fixture, f.editor, path), Title: "Atomic metadata " + stage, Description: "owned fixture text"}
 			auditFixInjectActivityFailure(t, f.test013Fixture, f.userIDs[f.editor], true)
 			before := f.facts(t)
 			response := f.require(t, f.editor, http.MethodPut, path, request, 500)

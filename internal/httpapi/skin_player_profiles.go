@@ -38,7 +38,7 @@ func replaceDefaultProfile(ctx context.Context, tx pgx.Tx, ownerID, profileID in
 }
 func (s *Server) myPlayerProfiles(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		s.listMyPlayerProfiles(w, r)
 	case http.MethodPost:
 		s.createPlayerProfile(w, r)

@@ -52,7 +52,7 @@ func TestSimpleProjectParentFacetEndpointIsBoundedAndIndependentOfCatalogPage(t 
 	handler := string(handlerSource)
 	for _, required := range []string{
 		`GET /api/v1/content-projects/{projectType}/facets/parents`,
-		"request.Limit+1", "nextCursor", "hasMore", "project.review_status='approved' or project.submitted_by=$2",
+		"request.Limit+1", "nextCursor", "hasMore", "o.audience in (0,$2::bigint)",
 	} {
 		if !strings.Contains(server+handler, required) {
 			t.Fatalf("missing parent facet contract %q", required)
@@ -64,25 +64,19 @@ func TestSimpleProjectParentFacetEndpointIsBoundedAndIndependentOfCatalogPage(t 
 }
 
 func TestSimpleProjectParentFacetTraversesVisibleDistinctOptionsIntegration(t *testing.T) {
-	db := openGlobalCatalogTestDB(t)
 	ctx := context.Background()
-	if _, err := db.Exec(ctx, `create temp table simple_projects(
-		id bigint primary key,project_type text not null,slug text not null,primary_name text not null,
-		review_status text not null,submitted_by bigint not null
-	); create temp table simple_project_parent_refs(
-		id bigint primary key,project_id bigint not null,target_type text not null,target_id bigint,raw_identifier text not null
-	); create temp table mods(id bigint primary key,slug text not null,primary_name text not null,review_status text not null default 'approved');
-	create temp table modpacks(id bigint primary key,slug text not null,primary_name text not null,review_status text not null default 'approved');
-	insert into simple_projects(id,project_type,slug,primary_name,review_status,submitted_by)
+	db := newTEST018IsolatedDatabase(t, ctx)
+	if _, err := db.Exec(ctx, `insert into users(id,username,email,password_hash) select n,'member'||n,n||'@example.test','x' from unnest(array[7,42,77]) n;
+ insert into simple_projects(id,project_type,slug,primary_name,review_status,submitted_by)
 	select value,'addon','addon-'||value,'Addon '||value,'approved',7 from generate_series(1,125) value;
-	insert into mods(id,slug,primary_name)
-	select value,'parent-'||lpad(value::text,3,'0'),'Parent '||lpad(value::text,3,'0') from generate_series(1,125) value;
+	insert into mods(id,project_code,slug,primary_name,review_status)
+	select value,new_public_id(),'parent-'||lpad(value::text,3,'0'),'Parent '||lpad(value::text,3,'0'),'approved' from generate_series(1,125) value;
 	insert into simple_project_parent_refs(id,project_id,target_type,target_id,raw_identifier)
 	select value,value,'mod',value,'' from generate_series(1,125) value;
-	insert into simple_project_parent_refs values(1001,1,'mod',1,''),(1004,2,'mod',null,'parent-001');
+	insert into simple_project_parent_refs(id,project_id,target_type,target_id,raw_identifier) values(1001,2,'mod',1,''),(1004,2,'mod',null,'parent-001');
  update mods set primary_name='Zulu parent' where id=120;
-	insert into simple_projects values(1001,'addon','own-pending','Own pending','pending',42),(1002,'addon','hidden-pending','Hidden pending','pending',77);
-	insert into simple_project_parent_refs values(1002,1001,'plugin',null,'own-parent'),(1003,1002,'plugin',null,'hidden-parent')`); err != nil {
+	insert into simple_projects(id,project_type,slug,primary_name,review_status,submitted_by) values(1001,'addon','own-pending','Own pending','pending',42),(1002,'addon','hidden-pending','Hidden pending','pending',77);
+	insert into simple_project_parent_refs(id,project_id,target_type,target_id,raw_identifier) values(1002,1001,'plugin',null,'own-parent'),(1003,1002,'plugin',null,'hidden-parent')`); err != nil {
 		t.Fatal(err)
 	}
 	server := &Server{db: db}

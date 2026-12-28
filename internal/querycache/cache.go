@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"golang.org/x/sync/singleflight"
+	"mcmods-cn-backend/internal/flight"
 
 	"mcmods-cn-backend/internal/config"
 )
@@ -126,7 +126,7 @@ type Cache struct {
 	repairing, closed         bool
 	stopRepair                chan struct{}
 	repairs                   sync.WaitGroup
-	unreadGroup               singleflight.Group
+	unreadGroup               flight.Group
 	cfg                       config.RedisConfig
 	prefix                    string
 	ttl                       time.Duration
@@ -145,7 +145,7 @@ type Cache struct {
 	limits                    map[string]*localLimit
 	limitExpirations          localLimitHeap
 	realtimeLeases            map[string]localRealtimeLease
-	group                     singleflight.Group
+	group                     flight.Group
 	metrics                   metricCounters
 	latencyMu                 sync.Mutex
 	latencies                 []time.Duration
@@ -213,7 +213,12 @@ func (c *Cache) Config() config.RedisConfig {
 }
 
 func (c *Cache) Close() error {
-	if c == nil || c.redis == nil {
+	if c == nil {
+		return nil
+	}
+	c.group.Close()
+	c.unreadGroup.Close()
+	if c.redis == nil {
 		return nil
 	}
 	c.repairMu.Lock()
@@ -805,7 +810,7 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 			if !c.storeLocal(key, value, ttl, revision, true) {
 				return lookupOnly(value), nil
 			}
-		} else if reservation != nil && !reservation.commit(ctx, value, ttl) {
+		} else if reservation != nil && !reservation.commit(ctx, value, ttl) && !immutableKey(key) {
 			return lookupOnly(value), nil
 		}
 		return value, nil
@@ -817,12 +822,47 @@ func (c *Cache) GetOrLoadCacheableTTL(ctx context.Context, key string, ttl time.
 		return []byte(loaded.(lookupOnly)), nil
 	}
 	if value, ok := loaded.([]byte); ok {
-		if ranLoader || c.redis == nil {
+		if ranLoader || c.redis == nil || immutableKey(key) {
 			return bytes.Clone(value), nil
 		}
 		// A late joiner may have arrived after a peer's invalidation.
-		if current, hit := c.Get(ctx, key); hit {
-			return current, nil
+		// Batch waiters that could have crossed an invalidation. Close
+		// admission to the batch before reading Redis or SQL. No caller
+		// arriving after that read starts can inherit a stale result.
+		next := "\x00recheck:" + flight
+		leader := false
+		checked, e := coalesce(ctx, &c.group, next, func(work context.Context) (any, error) {
+			leader = true
+			select {
+			case <-work.Done():
+				return nil, work.Err()
+			case <-time.After(2 * time.Millisecond):
+			}
+			c.group.Forget(next)
+			if c.canQueryRedis() {
+				if current, hit := c.Get(work, key); hit {
+					return current, nil
+				}
+			}
+			if err := c.acquireLoad(work); err != nil {
+				return nil, err
+			}
+			defer c.releaseLoad()
+			c.metrics.postgresLoads.Add(1)
+			fresh, share, err := loader(work)
+			if !share {
+				return lookupOnly(fresh), err
+			}
+			return fresh, err
+		})
+		if e != nil {
+			return nil, e
+		}
+		if fresh, ok := checked.([]byte); ok {
+			return bytes.Clone(fresh), nil
+		}
+		if leader {
+			return []byte(checked.(lookupOnly)), nil
 		}
 	}
 	if err := c.acquireLoad(ctx); err != nil {
@@ -1107,4 +1147,12 @@ func (c *Cache) storeLocal(key string, value []byte, ttl time.Duration, revision
 	c.localBytes += len(value)
 	c.local[key] = localEntry{value: value, expiresAt: time.Now().Add(ttl)}
 	return true
+}
+
+// Only keys containing an authoritative generation may share a cacheable
+// origin result after a failed shared write. Lookup-only values never share.
+func immutableKey(key string) bool {
+	return strings.HasPrefix(key, "public-source:v1:") && strings.Contains(key, ":dataset:") ||
+		strings.HasPrefix(key, "export-document:v12:") || strings.HasPrefix(key, "export-locale-bundle:v3:") ||
+		strings.HasPrefix(key, "user-card:metrics:v2:") || strings.HasPrefix(key, "anti-abuse:bot-rules:v2:")
 }

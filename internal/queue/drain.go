@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mcmods-cn-backend/internal/config"
+	"mcmods-cn-backend/internal/lifecycle"
 	"slices"
 	"sync"
 	"time"
@@ -166,8 +168,12 @@ func (c *Client) bindPush(js nats.JetStreamContext, stream string, policy nats.C
 	if err := validateConsumer(info.Config, policy); err != nil {
 		return err
 	}
-	sub, err := js.QueueSubscribe(policy.FilterSubject, policy.DeliverGroup, handle, nats.Bind(stream, policy.Durable), nats.ManualAck(), nats.AckExplicit())
+	sub, err := js.QueueSubscribe(policy.FilterSubject, policy.DeliverGroup, func(m *nats.Msg) { _ = lifecycle.Protect(func() error { handle(m); return nil }) }, nats.Bind(stream, policy.Durable), nats.ManualAck(), nats.AckExplicit())
 	if err != nil {
+		return err
+	}
+	if err = sub.SetPendingLimits(min(policy.MaxAckPending, 16), 2<<20); err != nil {
+		_ = sub.Unsubscribe()
 		return err
 	}
 	if gate != nil {
@@ -217,5 +223,33 @@ func validateConsumer(got, want nats.ConsumerConfig) error {
 			return fmt.Errorf("%w: consumer %s incompatible %s", ErrStreamDrift, want.Durable, p.name)
 		}
 	}
+	return nil
+}
+
+// Called under reconfigureMu. A deleted or detached durable must trigger rebinding.
+func (c *Client) auditConsumers() error {
+	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+	defer cancel()
+	c.mu.RLock()
+	cfg, js := c.cfg, c.jetStream
+	var names []config.NATSTaskConfig
+	for _, t := range cfg.Tasks {
+		if _, ok := c.liveTasks[t.Code]; ok {
+			names = append(names, t)
+		}
+	}
+	c.mu.RUnlock()
+	pending := 0
+	for _, task := range names {
+		policy := durablePolicy(cfg, task)
+		info, err := js.ConsumerInfo(cfg.JetStream.Stream, policy.Durable, nats.Context(ctx))
+		if err != nil || !info.PushBound || validateConsumer(info.Config, policy) != nil {
+			return ErrUnavailable
+		}
+		pending += info.NumAckPending
+	}
+	c.mu.Lock()
+	c.pendingACKs = pending
+	c.mu.Unlock()
 	return nil
 }

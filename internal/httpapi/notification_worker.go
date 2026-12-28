@@ -23,6 +23,9 @@ const notificationTaskCode = "notifications"
 const broadcastEmailBatchSize = 128
 
 type notificationEvent struct {
+	RequestID      int64             `json:"requestId,omitempty"`
+	ReviewStatus   string            `json:"reviewStatus,omitempty"`
+	ThroughUserID  int64             `json:"throughUserId,omitempty"`
 	Generation     string            `json:"generation,omitempty"`
 	MessageID      string            `json:"messageId,omitempty"`
 	WatchID        int64             `json:"watchId,omitempty"`
@@ -77,6 +80,8 @@ func (worker *NotificationWorker) handleEvent(ctx context.Context, raw []byte) e
 	switch event.Action {
 	case "system":
 		return worker.createSystemNotification(ctx, event)
+	case "review_completion_batch":
+		return pgx.BeginFunc(ctx, worker.db, func(tx pgx.Tx) error { return drainReviewPage(ctx, tx, event) })
 	case "broadcast_email_batch":
 		return worker.sendBroadcastEmailBatch(ctx, event.NotificationID, event.AfterUserID)
 	case "direct":
@@ -167,10 +172,15 @@ func (worker *NotificationWorker) createSystemNotification(ctx context.Context, 
 			return err
 		}
 	}
+	var revision int64
+	if err = tx.QueryRow(ctx, globalInboxRevisionSQL).Scan(&revision); err != nil {
+		return err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
 	worker.cache.BumpUnreadEpoch(ctx)
+	publishUserBroadcast(worker.queue, 0, globalInboxHint(revision))
 	return nil
 }
 

@@ -59,10 +59,10 @@ func resolveDecision(profile accountProfile, settings Settings, input Evaluation
 	if challengePassed && decision.Outcome == Allow {
 		decision.Outcome, decision.Code = AllowWithLog, "challenge_passed"
 	}
-	if challengeUnavailable {
+	if challengeUnavailable && decision.Outcome != TempBlock && decision.Outcome != Deny && decision.Outcome != AccountReview {
 		decision = Decision{Outcome: Moderation, Code: "moderation_required", Message: "验证服务暂时不可用，提交已进入审核", RiskScore: score, Rules: compactStrings(rules), Moderation: true}
 	}
-	if input.Administrator && decision.Outcome != Deny {
+	if input.Administrator && decision.Outcome != Deny && decision.Outcome != TempBlock && decision.Outcome != AccountReview {
 		decision.Outcome = AllowWithLog
 		decision.Code = "administrator_allowed"
 		decision.Message = "request allowed"

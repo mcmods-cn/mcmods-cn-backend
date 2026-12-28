@@ -86,7 +86,15 @@ func (worker *BlueprintWorker) writePendingBlueprintArtifact(
 	if err != nil {
 		return blueprintArtifact{}, err
 	}
-	objectKey := blueprintArtifactObjectKey(cfg.Prefix, category, jobID, attempt, role, extension)
+	objectKey := blueprintArtifactObjectKey(ossRoleRoot(cfg, ossPrivate), category, jobID, attempt, role, extension)
+	if !validOSSKey(objectKey) {
+		return blueprintArtifact{}, errInvalidCandidateKey
+	}
+	if safeRasterContentType(contentType) {
+		if _, e := validateRasterImageBytes(data, contentType); e != nil {
+			return blueprintArtifact{}, e
+		}
+	}
 	digest := sha256.Sum256(data)
 	sha := hex.EncodeToString(digest[:])
 	tx, err := worker.db.Begin(ctx)
@@ -94,6 +102,9 @@ func (worker *BlueprintWorker) writePendingBlueprintArtifact(
 		return blueprintArtifact{}, err
 	}
 	defer tx.Rollback(ctx)
+	if err = (&Server{db: worker.db, cfg: worker.cfg}).lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+		return blueprintArtifact{}, err
+	}
 	blueprintID, err := lockLiveBlueprintJobTx(ctx, tx, jobID, runToken, attempt)
 	if err != nil {
 		return blueprintArtifact{}, err
@@ -107,7 +118,7 @@ func (worker *BlueprintWorker) writePendingBlueprintArtifact(
 		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
 		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$11,'pending','trusted_generated',$12,$13) returning id`,
 		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey,
-		ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, nullableUserID(uploaderID), cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).
+		ossCategoryFromObjectKey(ossBusinessKey(cfg, objectKey), cfg.Prefix), source, originalName, contentType, len(data), sha, nullableUserID(uploaderID), cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).
 		Scan(&artifact.fileID)
 	if err != nil {
 		return blueprintArtifact{}, err
@@ -126,7 +137,7 @@ func (worker *BlueprintWorker) writePendingBlueprintArtifact(
 	if err = tx.Commit(ctx); err != nil {
 		return blueprintArtifact{}, err
 	}
-	_, uploadErr := client.PutObject(ctx, &aliyunoss.PutObjectRequest{
+	_, uploadErr := client.PutObject(ctx, &aliyunoss.PutObjectRequest{ForbidOverwrite: aliyunoss.Ptr("true"), CacheControl: aliyunoss.Ptr("private, no-store"),
 		Bucket:        aliyunoss.Ptr(cfg.Bucket),
 		Key:           aliyunoss.Ptr(objectKey),
 		ContentType:   aliyunoss.Ptr(contentType),
@@ -207,7 +218,7 @@ func activateBlueprintArtifactTx(ctx context.Context, tx pgx.Tx, artifact bluepr
 	if fileID != artifact.fileID {
 		return errBlueprintArtifactState
 	}
-	tag, err := tx.Exec(ctx, `update oss_files set status='active',stored_sha256=$2,updated_at=now() where id=$1 and status='pending' and sha256=$2 and scan_status='trusted_generated' and object_key=$3`, fileID, artifact.verifiedSHA, artifact.objectKey)
+	tag, err := tx.Exec(ctx, `update oss_files set status='active',stored_sha256=$2,raster_digest=case when content_type in ('image/png','image/webp','image/jpeg','image/gif') then $2 else '' end,updated_at=now() where id=$1 and status='pending' and sha256=$2 and scan_status='trusted_generated' and object_key=$3`, fileID, artifact.verifiedSHA, artifact.objectKey)
 	if err != nil {
 		return err
 	}

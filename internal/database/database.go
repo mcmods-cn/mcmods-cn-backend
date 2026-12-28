@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -41,6 +42,9 @@ func ConnectMaintenance(ctx context.Context, cfg config.Config) (*pgxpool.Pool, 
 }
 
 func connectBudgeted(ctx context.Context, cfg config.Config, minimum, maximum int32, name string) (*pgxpool.Pool, error) {
+	if err := cfg.ValidateDatabaseTransport(); err != nil {
+		return nil, err
+	}
 	if err := cfg.ValidateConnectionBudget(0); err != nil {
 		return nil, err
 	}
@@ -81,6 +85,16 @@ func connectPool(ctx context.Context, dbConfig config.DBConfig, minConns, maxCon
 	poolConfig, err := pgxpool.ParseConfig(dbConfig.ConnString())
 	if err != nil {
 		return nil, RedactedError("parse database configuration", err)
+	}
+	policy := config.Config{Env: os.Getenv("APP_ENV"), DB: dbConfig}
+	if err := policy.ValidateDatabaseTransport(); err != nil {
+		return nil, err
+	}
+	if policy.Production() {
+		c := poolConfig.ConnConfig
+		if c.TLSConfig == nil || c.TLSConfig.InsecureSkipVerify || len(c.Fallbacks) > 0 || c.TLSConfig.ServerName == "" {
+			return nil, errors.New("unverified production PostgreSQL transport")
+		}
 	}
 	poolConfig.MaxConns = maxConns
 	poolConfig.MinConns = minConns

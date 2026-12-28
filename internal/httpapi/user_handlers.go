@@ -136,8 +136,9 @@ func saveMarkdownPlaygroundDraftRecord(ctx context.Context, db markdownDraftQuer
 		updated_at=now()
 		where (draft.save_session_id=excluded.save_session_id and excluded.client_sequence>draft.client_sequence)
 		   or (draft.save_session_id<>excluded.save_session_id and draft.revision=$3)
-		returning content,revision,updated_at`, userID, req.Content, req.BaseRevision, req.SaveSessionID, req.ClientSequence).
-		Scan(&record.Content, &record.Revision, &record.UpdatedAt)
+		returning revision,updated_at`, userID, req.Content, req.BaseRevision, req.SaveSessionID, req.ClientSequence).
+		Scan(&record.Revision, &record.UpdatedAt)
+	record.Content = req.Content
 	if errors.Is(err, pgx.ErrNoRows) {
 		return markdownPlaygroundDraftRecord{}, errMarkdownDraftConflict
 	}
@@ -235,7 +236,7 @@ func (s *Server) userOSSFiles(w http.ResponseWriter, r *http.Request) {
 		if progress != "" {
 			record["progressUrl"] = progress
 		}
-		record["canDownload"] = fileMatchesConfig(cfg, bucket, physicalEndpoint, region) && isAllowedObjectKey(objectKey, ossUserPrefix(cfg.Prefix, claims.Subject))
+		record["canDownload"] = fileMatchesConfig(cfg, bucket, physicalEndpoint, region) && isAllowedObjectKey(ossBusinessKey(cfg, objectKey), ossUserPrefix(cfg.Prefix, claims.Subject))
 		files = append(files, record)
 	}
 	if err := rows.Err(); err != nil {
@@ -295,10 +296,11 @@ func (s *Server) userOSSFileQuota(w http.ResponseWriter, r *http.Request) {
 
 func loadUserOSSFileQuotaUsage(ctx context.Context, query userOSSFileQuotaQuerier, userID int64) (userOSSFileQuotaUsage, error) {
 	var usage userOSSFileQuotaUsage
-	if err := query.QueryRow(ctx, `select coalesce(d.active_source_bytes,0),coalesce(d.active_stored_bytes,0),coalesce(t.active_source_bytes,0),coalesce(t.active_stored_bytes,0)
+	if err := query.QueryRow(ctx, `select coalesce(d.source_bytes,0),coalesce(d.stored_bytes,0),
+ coalesce(t.source_bytes,0),coalesce(t.stored_bytes,0)
  from (values($1::bigint)) u(id)
- left join oss_user_daily_quota_usage d on d.user_id=u.id and d.usage_date=(now() at time zone 'UTC')::date
- left join oss_user_quota_usage t on t.user_id=u.id`, userID).Scan(&usage.DailySourceUsed, &usage.DailyStoredUsed, &usage.TotalSourceUsed, &usage.TotalStoredUsed); err != nil {
+ left join oss_daily_ingress d on d.owner_id=u.id and d.day=(now() at time zone 'UTC')::date
+ left join oss_charged_usage t on t.owner_id=u.id`, userID).Scan(&usage.DailySourceUsed, &usage.DailyStoredUsed, &usage.TotalSourceUsed, &usage.TotalStoredUsed); err != nil {
 		return userOSSFileQuotaUsage{}, err
 	}
 	return usage, nil
@@ -346,7 +348,7 @@ func (s *Server) presignUserOSSFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "文件 ID 与 ObjectKey 不一致")
 		return
 	}
-	if isAllowedObjectKey(req.ObjectKey, path.Join(ossRoot(cfg.Prefix), ossUserDirectory)) && !isAllowedObjectKey(req.ObjectKey, ossUserPrefix(cfg.Prefix, claims.Subject)) {
+	if isAllowedObjectKey(ossBusinessKey(cfg, req.ObjectKey), path.Join(ossRoot(cfg.Prefix), ossUserDirectory)) && !isAllowedObjectKey(ossBusinessKey(cfg, req.ObjectKey), ossUserPrefix(cfg.Prefix, claims.Subject)) {
 		writeError(w, 400, "OSS ObjectKey 不属于用户文件目录")
 		return
 	}
@@ -359,14 +361,14 @@ func (s *Server) presignUserOSSFile(w http.ResponseWriter, r *http.Request) {
 		writeFileLookupFailure(w, err)
 		return
 	}
-	allowed := req.ObjectKey != "" && isAllowedObjectKey(req.ObjectKey, ossUserPrefix(cfg.Prefix, claims.Subject))
+	allowed := req.ObjectKey != "" && isAllowedObjectKey(ossBusinessKey(cfg, req.ObjectKey), ossUserPrefix(cfg.Prefix, claims.Subject))
 	if !allowed && req.ObjectKey != "" {
 		// Only the uploader's exact creator-avatar purpose may extend this route
 		// outside personal files. Recheck the current creator and edit permission;
 		// do not turn ownership into a generic project-directory signing grant.
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(source)), "creator_avatar:") {
 			if category, err := s.resolveUserOSSUploadCategory(r, "", source); err == nil {
-				allowed = isAllowedObjectKey(req.ObjectKey, ossObjectPrefix(cfg.Prefix, category))
+				allowed = isAllowedObjectKey(ossBusinessKey(cfg, req.ObjectKey), ossObjectPrefix(cfg.Prefix, category))
 			}
 		}
 	}
@@ -431,7 +433,7 @@ func (s *Server) deleteUserOSSFile(w http.ResponseWriter, r *http.Request) {
 	}
 	req.ObjectKey = resolvedKey
 	userPrefix := ossUserPrefix(cfg.Prefix, claims.Subject)
-	if req.ObjectKey == "" || !isAllowedObjectKey(req.ObjectKey, userPrefix) {
+	if req.ObjectKey == "" || !isAllowedObjectKey(ossBusinessKey(cfg, req.ObjectKey), userPrefix) {
 		writeError(w, http.StatusBadRequest, "OSS ObjectKey 不属于用户文件目录")
 		return
 	}
@@ -455,6 +457,13 @@ func (s *Server) deleteUserOSSFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if reason != "" {
 		writeAPIError(w, 409, "FILE_LOCKED", "文件正在审核或导入，暂时无法删除", 0, map[string]string{"lockReason": reason})
+		return
+	}
+	if used, e := hasOSSOwner(r.Context(), tx, fileID); e != nil {
+		writeError(w, 503, "file ownership unavailable")
+		return
+	} else if used {
+		writeError(w, 409, "file is still in use")
 		return
 	}
 	if err = s.tombstoneOSSFileTx(r.Context(), tx, fileID, "user-delete"); err != nil {

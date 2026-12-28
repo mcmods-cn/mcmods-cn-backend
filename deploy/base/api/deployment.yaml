@@ -37,7 +37,7 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
-      terminationGracePeriodSeconds: 75
+      terminationGracePeriodSeconds: 95
       volumes:
       - name: tmp
         emptyDir:
@@ -65,6 +65,8 @@ spec:
         - configMapRef:
             name: backend-config
         env:
+        - name: APP_ENV
+          value: production
         - name: APP_ROLE
           value: api
         - name: POD_NAME

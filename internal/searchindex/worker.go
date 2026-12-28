@@ -18,13 +18,13 @@ import (
 
 	"mcmods-cn-backend/internal/catalogvisibility"
 	"mcmods-cn-backend/internal/database"
-	"mcmods-cn-backend/internal/diagnostic"
+
 	"mcmods-cn-backend/internal/lifecycle"
 )
 
 const (
-	searchQueueBatchSize         = 200
-	searchRebuildPageSize        = 500
+	searchQueueBatchSize         = 64
+	searchRebuildPageSize        = 32
 	searchImportByteBudget       = 8 << 20
 	searchDocumentArrayItemLimit = 64
 	searchDocumentArrayByteLimit = 8 << 10
@@ -79,13 +79,16 @@ func (worker *Worker) run(ctx context.Context) {
 				cancel()
 				worker.client.SetReady(current && err == nil)
 				if current && err == nil {
+					if worker.checkFreshness(ctx) != nil {
+						worker.client.SetReady(false)
+					}
 					worker.collectRetired(ctx)
 				}
 				nextCheck = time.Now().Add(30 * time.Second)
 			}
 			if !worker.client.Ready() {
 				if err := worker.rebuild(ctx); err != nil {
-					log.Printf("Typesense rebuild failed; PostgreSQL fallback active: %v", err)
+					log.Printf("Typesense rebuild failed; PostgreSQL fallback active: %s", searchFailure(err))
 					delay = 15 * time.Second
 					return
 				}
@@ -94,7 +97,7 @@ func (worker *Worker) run(ctx context.Context) {
 				return
 			}
 			if err := worker.drain(ctx); err != nil {
-				log.Printf("Typesense queue sync failed; queued changes will be retried: %v", err)
+				log.Printf("Typesense queue sync failed; queued changes will be retried: %s", searchFailure(err))
 			}
 		}) || !waitSearchWorker(ctx, delay) {
 			return
@@ -131,8 +134,11 @@ func (worker *Worker) checkReader(ctx context.Context) {
 	check, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	current, err := worker.projectionsCurrent(check)
+	if current && err == nil {
+		err = worker.checkFreshness(check)
+	}
 	if err != nil {
-		log.Printf("Typesense reader verification failed: %v", err)
+		log.Printf("Typesense reader verification failed: %s", searchFailure(err))
 	}
 	if !current || err != nil || check.Err() != nil {
 		worker.client.SetReady(false)
@@ -199,6 +205,9 @@ func (worker *Worker) rebuildProjections(ctx context.Context) error {
 	if err := worker.resumeActivations(ctx); err != nil {
 		return err
 	}
+	if err := worker.collectUnreferenced(ctx); err != nil {
+		return err
+	}
 	for _, registration := range searchRegistry {
 		kind := registration.kind
 		current, currentErr := worker.projectionCurrent(ctx, registration)
@@ -218,8 +227,21 @@ func (worker *Worker) rebuildProjections(ctx context.Context) error {
 			return err
 		}
 		template.Name = collection
+		var allowed bool
+		if err = worker.db.QueryRow(ctx, `select (select count(*) from search_index_collections where collection_kind=$1 and phase<>'active')<3
+ and not exists(select from search_index_rebuild_progress where collection_kind=$1 and status='failed' and updated_at>now()-interval '1 minute')`, kind).Scan(&allowed); err != nil {
+			return err
+		}
+		if !allowed {
+			return errors.New("projection candidate limit or retry cooldown")
+		}
+		// An ambiguous create blocks further allocation until reconciled. Never
+		// delete a remote collection based solely on a matching name.
 		if err = worker.beginSearchRebuildProgress(ctx, kind, collection); err != nil {
 			return fmt.Errorf("begin %s search rebuild progress: %w", kind, err)
+		}
+		if _, err = worker.db.Exec(ctx, `insert into search_create_intents(kind,collection_name)values($1,$2)`, kind, collection); err != nil {
+			return err
 		}
 		if err = worker.client.CreateCollection(ctx, template); err != nil {
 			worker.failSearchRebuildProgress(ctx, kind, err)
@@ -227,13 +249,17 @@ func (worker *Worker) rebuildProjections(ctx context.Context) error {
 		}
 		// Only a confirmed create confers ownership. Never infer it from a
 		// live alias, a prefix, or a response lost during collection creation.
-		if _, err = worker.db.Exec(ctx, `insert into search_index_collections(collection_name,collection_kind,schema_version,previous_target,phase)
+		if _, err = worker.db.Exec(ctx, `with confirmed as (delete from search_create_intents where kind=$2 and collection_name=$1) insert into search_index_collections(collection_name,collection_kind,schema_version,previous_target,phase)
  values($1,$2,$3,$4,'building')`, collection, kind, worker.projectionVersion, oldCollection); err != nil {
 			return err
 		}
 		if err = worker.rebuildCollectionDocuments(ctx, registration, collection); err != nil {
 			worker.failSearchRebuildProgress(ctx, kind, err)
 			return fmt.Errorf("stream %s search documents: %w", kind, err)
+		}
+		if err = worker.writeMarker(ctx, registration, collection); err != nil {
+			worker.failSearchRebuildProgress(ctx, kind, err)
+			return err
 		}
 		tag, err := worker.db.Exec(ctx, `update search_index_collections set phase='activating',updated_at=now()
  where collection_name=$1 and phase='building'`, collection)
@@ -342,7 +368,7 @@ func (worker *Worker) recordSearchRebuildProgress(
 }
 
 func (worker *Worker) failSearchRebuildProgress(ctx context.Context, kind string, cause error) {
-	message := diagnostic.Text(cause.Error(), 2000)
+	message := searchFailure(cause)
 	_, _ = worker.db.Exec(ctx, `update search_index_rebuild_progress set status='failed',last_error=$2,updated_at=now()
 		where collection_kind=$1`, kind, message)
 }
@@ -370,6 +396,25 @@ func (worker *Worker) projectionsCurrent(ctx context.Context) (bool, error) {
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
+	// Read marker identities before starting parallel HTTP requests. A
+	// leased worker owns one PostgreSQL connection and cannot run SQL concurrently.
+	markers := map[string]int64{}
+	markerRows, err := worker.db.Query(ctx, `select c.collection_name,c.marker from search_checkpoints c join search_index_state s using(collection_name)`)
+	if err != nil {
+		return false, err
+	}
+	for markerRows.Next() {
+		var name string
+		var marker int64
+		if err = markerRows.Scan(&name, &marker); err != nil {
+			markerRows.Close()
+			return false, err
+		}
+		markers[name] = marker
+	}
+	if err = markerRows.Err(); err != nil {
+		return false, err
+	}
 	var group errgroup.Group
 	group.SetLimit(3)
 	checked := make([]bool, len(searchRegistry))
@@ -389,6 +434,9 @@ func (worker *Worker) projectionsCurrent(ctx context.Context) (bool, error) {
 				return nil
 			}
 			checked[i], err = worker.client.matchesSchema(ctx, target, r.schema)
+			if checked[i] && err == nil {
+				checked[i], err = worker.client.checkMarker(ctx, target, markers[target])
+			}
 			return err
 		})
 	}
@@ -451,12 +499,17 @@ func (worker *Worker) projectionCurrent(
 	if !exists {
 		return false, nil
 	}
-	return true, nil
+	return worker.markerCurrent(ctx, collection)
 }
 
 func (worker *Worker) drain(ctx context.Context) error {
 	return worker.withSearchProjectionLease(ctx, false, func(leasedWorker *Worker) error {
-		return leasedWorker.drainWithLease(ctx)
+		if err := leasedWorker.drainWithLease(ctx); err != nil {
+			return err
+		}
+		_, err := leasedWorker.db.Exec(ctx, `update search_checkpoints c set written_at=now() from search_index_state s
+ where c.collection_name=s.collection_name and c.written_at<now()-interval '10 seconds'`)
+		return err
 	})
 }
 
@@ -486,7 +539,26 @@ func (worker *Worker) drainWithLease(ctx context.Context) error {
 			continue
 		}
 		alias := worker.client.Alias(collection.kind)
-		if err := worker.syncDocuments(ctx, alias, documentRegistration, typedJobs); err != nil {
+		target, err := worker.client.AliasTarget(ctx, alias)
+		if err == nil {
+			var correct bool
+			e := worker.db.QueryRow(ctx, `select exists(select from search_index_state where collection_kind=$1 and collection_name=$2 and schema_version=$3)`, collection.kind, target, worker.projectionVersion).Scan(&correct)
+			ok := false
+			if e == nil && correct {
+				ok, e = worker.markerCurrent(ctx, target)
+			}
+			if e != nil {
+				err = e
+			} else if !ok {
+				err = errors.New("projection watermark lost")
+				worker.client.SetReady(false)
+			}
+		}
+		if err != nil {
+			batchErrors = append(batchErrors, err, worker.retry(ctx, typedJobs, err))
+			continue
+		}
+		if err := worker.syncDocuments(ctx, target, documentRegistration, typedJobs); err != nil {
 			batchErrors = append(batchErrors, err)
 		}
 	}
@@ -531,6 +603,15 @@ func (w *Worker) syncDocuments(ctx context.Context, alias string, registration s
 	}
 	// Explicit deletes and missing sources settle independently of import
 	// errors, including a partial receipt for one HTTP request.
+	if len(completed) > 0 {
+		r, _, err := registeredDocument(registration.documentType)
+		if err != nil {
+			return err
+		}
+		if err = w.writeMarker(ctx, r, alias); err != nil {
+			return errors.Join(err, w.retry(ctx, jobs, err))
+		}
+	}
 	return errors.Join(w.completeBatch(ctx, completed), w.persistFailures(ctx, retry, failures), errors.Join(failures...))
 }
 
@@ -636,7 +717,7 @@ func (w *Worker) persistFailures(ctx context.Context, jobs []queueJob, failures 
 	permanent := make([]bool, len(jobs))
 	unknown := make([]bool, len(jobs))
 	for i, err := range failures {
-		reasons[i] = diagnostic.Text(err.Error(), 2000)
+		reasons[i] = searchFailure(err)
 		var rejected *rejectedDocument
 		if errors.As(err, &rejected) {
 			permanent[i] = rejected.permanent()
@@ -681,11 +762,13 @@ func (worker *Worker) loadTypedDocuments(ctx context.Context, documentType strin
 	return registration.load(ctx, worker, ids)
 }
 
-const approvedCreatorSQL = `select binding.subject_type,binding.subject_id,(array_agg(distinct left(creator.name,512)
- order by left(creator.name,512)))[1:16] items
+const approvedCreatorSQL = `select subject_type,subject_id,(array_agg(distinct left(name,512)
+ order by left(name,512)))[1:16] items
+ from unnest($1::bigint[]) ids(id)
+ cross join lateral (select binding.subject_type,binding.subject_id,creator.name
  from content_creator_bindings binding join creators creator on creator.id=binding.creator_id
- where binding.status='approved' and binding.subject_id=any($1::bigint[]) and `
-const groupCreatorsSQL = ` group by binding.subject_type,binding.subject_id`
+ where binding.status='approved' and binding.subject_id=ids.id and `
+const groupCreatorsSQL = ` order by creator.name,creator.id limit 16) selected_creators group by subject_type,subject_id`
 
 const modSQL = `with selected_mods as (
 			select * from mods mod where mod.id=any($1::bigint[])
@@ -695,25 +778,28 @@ const modSQL = `with selected_mods as (
 					filter(where localization.name<>''))[1:16] names,
 				(array_agg(left(localization.summary,256)||' '||left(localization.content_markdown,512)
 					order by localization.locale))[1:16] text
-			from content_localizations localization
-			where localization.subject_type='mod' and localization.subject_id=any($1::bigint[])
+			from unnest($1::bigint[]) ids(id)
+            cross join lateral (select subject_id,name,locale,summary,content_markdown from content_localizations
+            where subject_type='mod' and subject_id=ids.id order by locale limit 16) localization
 			group by localization.subject_id
 		), identifiers as (
 			select identifier.mod_id,(array_agg(left(identifier.identifier,128)
 				order by identifier.display_order,identifier.id))[1:64] items
-			from mod_identifiers identifier where identifier.mod_id=any($1::bigint[]) group by identifier.mod_id
+			from unnest($1::bigint[]) ids(id)
+            cross join lateral(select mod_id,identifier,display_order,id from mod_identifiers where mod_id=ids.id order by display_order,id limit 64) identifier group by identifier.mod_id
 		), creator_names as (` + approvedCreatorSQL + `binding.subject_type='mod'` + groupCreatorsSQL + `
 		), tags as (
-			select tag.mod_id,(array_agg(left(tag.tag,128) order by tag.tag))[1:64] items from mod_tags tag
-			where tag.mod_id=any($1::bigint[]) group by tag.mod_id
+			select tag.mod_id,(array_agg(left(tag.tag,128) order by tag.tag))[1:64] items from unnest($1::bigint[]) ids(id)
+            cross join lateral (select mod_id,tag from mod_tags where mod_id=ids.id order by tag limit 64) tag group by tag.mod_id
 		), compatibilities as (
 			select compatibility.mod_id,
 				(array_agg(distinct left(compatibility.minecraft_version,64)
 					order by left(compatibility.minecraft_version,64)))[1:64] versions,
 				(array_agg(distinct left(compatibility.loader,64)
 					order by left(compatibility.loader,64)))[1:64] loaders
-			from mod_loader_compatibilities compatibility
-			where compatibility.mod_id=any($1::bigint[]) group by compatibility.mod_id
+			from unnest($1::bigint[]) ids(id)
+            cross join lateral (select mod_id,minecraft_version,loader from mod_loader_compatibilities
+            where mod_id=ids.id order by minecraft_version,loader limit 256) compatibility group by compatibility.mod_id
 		)
 		select mod.id,'mod'::text,mod.project_code,mod.slug,
 			array[left(mod.primary_name,2048),left(mod.secondary_name,2048),left(mod.abbreviation,512)]||
@@ -736,21 +822,23 @@ const modpackSQL = `with selected_modpacks as (
 					filter(where localization.name<>''))[1:16] names,
 				(array_agg(left(localization.summary,256)||' '||left(localization.content_markdown,512)
 					order by localization.locale))[1:16] text
-			from content_localizations localization
-			where localization.subject_type='modpack' and localization.subject_id=any($1::bigint[])
+			from unnest($1::bigint[]) ids(id)
+            cross join lateral (select subject_id,name,locale,summary,content_markdown from content_localizations
+            where subject_type='modpack' and subject_id=ids.id order by locale limit 16) localization
 			group by localization.subject_id
 		), creator_names as (` + approvedCreatorSQL + `binding.subject_type='modpack'` + groupCreatorsSQL + `
 		), tags as (
-			select tag.modpack_id,(array_agg(left(tag.tag,128) order by tag.tag))[1:64] items from modpack_tags tag
-			where tag.modpack_id=any($1::bigint[]) group by tag.modpack_id
+			select tag.modpack_id,(array_agg(left(tag.tag,128) order by tag.tag))[1:64] items from unnest($1::bigint[]) ids(id)
+            cross join lateral (select modpack_id,tag from modpack_tags where modpack_id=ids.id order by tag limit 64) tag group by tag.modpack_id
 		), compatibilities as (
 			select compatibility.modpack_id,
 				(array_agg(distinct left(compatibility.minecraft_version,64)
 					order by left(compatibility.minecraft_version,64)))[1:64] versions,
 				(array_agg(distinct left(compatibility.loader,64)
 					order by left(compatibility.loader,64)))[1:64] loaders
-			from modpack_loader_compatibilities compatibility
-			where compatibility.modpack_id=any($1::bigint[]) group by compatibility.modpack_id
+			from unnest($1::bigint[]) ids(id)
+            cross join lateral (select modpack_id,minecraft_version,loader from modpack_loader_compatibilities
+            where modpack_id=ids.id order by minecraft_version,loader limit 256) compatibility group by compatibility.modpack_id
 		)
 		select pack.id,'modpack'::text,pack.public_id,pack.slug,
 			array[left(pack.primary_name,2048),left(pack.secondary_name,2048),left(pack.abbreviation,512)]||
@@ -774,8 +862,8 @@ const simpleProjectSQL = `with selected_projects as (
 					filter(where localization.name<>''))[1:16] names,
 				(array_agg(left(localization.summary,256)||' '||left(localization.body_markdown,512)
 					order by localization.locale))[1:16] text
-			from simple_project_localizations localization
-			where localization.project_id=any($1::bigint[]) group by localization.project_id
+			from unnest($1::bigint[]) ids(id)
+            cross join lateral(select project_id,name,summary,locale,body_markdown from simple_project_localizations where project_id=ids.id order by locale limit 16) localization group by localization.project_id
 		), creator_names as (` + approvedCreatorSQL + `binding.subject_type in ('plugin','map','resource_pack','shader_pack','datapack','addon')` + groupCreatorsSQL + `
 		)
 		select project.id,project.project_type,project.public_id,project.slug,
@@ -921,9 +1009,8 @@ func (worker *Worker) loadResourceDocuments(ctx context.Context, ids []int64) ([
  where localization.catalog_entity_id=entity.id and localization.review_status='approved' and localization.name<>''
  union all select imported_name.value,1,imported_name.key from resource_import_snapshots snapshot
  join catalog_import_revisions revision on revision.id=snapshot.revision_id
- join mods source_mod on source_mod.id=revision.mod_id
  cross join lateral jsonb_each_text(snapshot.names) imported_name where snapshot.resource_id=entity.id and imported_name.value<>''
- and revision.is_active and revision.status in ('ready','partial') and source_mod.review_status='approved'
+ and `+catalogvisibility.ActiveImportSQL+`
  ) names`)+`
  from catalog_entities entity join game_resources resource on resource.entity_id=entity.id
 		where entity.id=any($1::bigint[]) and entity.status='active' and entity.archived_at is null
@@ -950,9 +1037,9 @@ func (worker *Worker) loadResourceDocuments(ctx context.Context, ids []int64) ([
 
 func (worker *Worker) loadServerDocuments(ctx context.Context, ids []int64) ([]map[string]any, error) {
 	rows, err := worker.db.Query(ctx, `select server.id,server.public_id,server.name,
-		array[server.short_description,server.body_markdown,server.last_motd],server.primary_tag,
-		server.languages,server.minecraft_versions,server.loader,server.modded,server.last_online,
-		server.has_whitelist,server.online_mode,server.review_status,server.created_at,server.updated_at,
+		array[left(server.short_description,2048),left(server.body_markdown,8192),left(server.last_motd,1024)],server.primary_tag,
+		array(select left(x,128) from unnest(server.languages[1:64]) x),array(select left(x,128) from unnest(server.minecraft_versions[1:64]) x),server.loader,server.modded,server.last_online,
+		server.has_whitelist,server.online_mode,server.review_status,coalesce(server.published_at,server.created_at),server.updated_at,
 		coalesce((popularity.heat_score*1000000)::bigint,0),coalesce(popularity.download_count,0),
 		coalesce(popularity.favorite_count,0),coalesce((popularity.bayesian_rating*10000)::bigint,0),
 		coalesce(popularity.rating_count,0),coalesce(popularity.view_count,0),coalesce(popularity.comment_count,0),
@@ -963,7 +1050,7 @@ func (worker *Worker) loadServerDocuments(ctx context.Context, ids []int64) ([]m
 			union all
 			select identifier.identifier,6::bigint+identifier.display_order from minecraft_server_mods server_mod
 			join mods mod on mod.id=server_mod.mod_id and mod.review_status='approved'
-			join mod_identifiers identifier on identifier.mod_id=mod.id where server_mod.server_id=server.id
+			join lateral (select identifier,display_order from mod_identifiers where mod_id=mod.id order by display_order,id limit 64) identifier on true where server_mod.server_id=server.id
 		`)+`
 		from minecraft_servers server
 		left join public_routes popularity_route
@@ -999,7 +1086,7 @@ func (worker *Worker) loadServerDocuments(ctx context.Context, ids []int64) ([]m
 			"text": compactStrings(text), "mods": compactStrings(mods), "primary_tag": primaryTag,
 			"languages": compactStrings(languages), "minecraft_versions": compactStrings(versions), "loader": loader,
 			"modded": modded, "online": online, "whitelist": whitelist, "online_mode": onlineMode,
-			"review_status": reviewStatus, "created_at": created.Unix(), "updated_at": updated.Unix(),
+			"review_status": reviewStatus, "created_at": created.UnixMicro(), "updated_at": updated.UnixMicro(),
 			"heat_sort_asc": heatSortAsc, "heat_sort_desc": heatSortDesc, "download_count": downloads,
 			"favorite_count": favorites, "rating_score": rating, "rating_count": ratingCount,
 			"view_count": views, "comment_count": comments,
@@ -1026,7 +1113,7 @@ func compactStrings(values []string) []string {
 			continue
 		}
 		seen[value] = true
-		result = append(result, value)
+		result = append(result, strings.Clone(value))
 		remainingBytes -= len(value)
 	}
 	return result

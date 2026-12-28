@@ -10,7 +10,7 @@ import sys
 import time
 from urllib.parse import quote
 
-from objects import backup_objects, restore_objects, delta_pages, file_sha, free, require
+from objects import chain, backup_objects, restore_objects, delta_pages, file_sha, free, require
 
 VAULT = Path("/vault")
 STAMP = r"[0-9]{8}T[0-9]{6}Z"
@@ -79,9 +79,50 @@ def restore_db(path):
     password = quote(env["PGPASSWORD"], safe="")
     port = int(env.get("PGPORT", "5432"))
     target = f"postgres://{user}:{password}@{host}:{port}/{db}?sslmode=verify-full"
+    if env.get("PGSSLROOTCERT"):
+        target += "&sslrootcert=" + quote(env["PGSSLROOTCERT"], safe="")
     child = dict(env, DATABASE_URL=target, MCMODS_SKIP_DOTENV="true")
     for args in ([], ["-verify"]):
         run("/app/db-initialize", "-timeout", "30m", *args, env=child)
+
+
+def sync(path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def sync_tree(path):
+    for root, _, files in os.walk(path, topdown=False):
+        for name in files:
+            sync(Path(root) / name)
+        sync(root)
+
+
+def publish_set(day):
+    parts = {}
+    for name in ("pg", "objects", "streams"):
+        paths = sorted(VAULT.glob(name + "-" + day + "T??????Z/COMPLETE"))
+        if not paths:
+            return
+        marker = paths[-1]
+        manifest = json.loads(marker.read_text())
+        parts[name] = dict(name=marker.parent.name, sha256=file_sha(marker), key=manifest["keyVersion"],
+                           freeze=manifest["freeze"], scope=manifest["scope"])
+    require(len({(p["scope"], p["freeze"]) for p in parts.values()}) == 1, "Incompatible recovery boundaries")
+    raw = json.dumps(parts, sort_keys=True).encode()
+    import hashlib
+    key = hashlib.sha256(raw).hexdigest()
+    final = VAULT / ("set-" + key)
+    with final.with_suffix(".partial").open("xb") as out:
+        out.write(raw)
+    sync(final.with_suffix(".partial"))
+    final.with_suffix(".partial").rename(final)
+    sync(VAULT)
+    print("recovery_set_sha256", key, "frozen", bool(parts["pg"]["freeze"]))
 
 
 def prune(prefix, now):
@@ -89,7 +130,33 @@ def prune(prefix, now):
     require(days >= 1, "Unsafe retention")
     # A separate custodian supplies exact, confirmed offsite manifest digests.
     confirmations = json.loads(os.environ.get("OFFSITE_RECEIPTS_JSON", "{}"))
+    protected = set(json.loads(os.environ.get("RESTORE_PINS_JSON", "[]")))
+    latest = sorted(VAULT.glob(prefix + "-????????T??????Z/COMPLETE"))
+    if latest:
+        protected.add(latest[-1].parent.name)
+    sets = sorted(VAULT.glob("set-" + "?" * 64), key=lambda s: s.stat().st_mtime)
+    if sets:
+        verified = os.environ.get("VERIFIED_RECOVERY_SET_SHA256", "")
+        if not verified:
+            return  # no externally confirmed drill, no destructive expiry
+        require(re.fullmatch("[0-9a-f]{64}", verified) and file_sha(VAULT/("set-"+verified)) == verified,
+                "Missing verified recovery point")
+        protected.add("set-" + verified)
+    for s in sets:
+        if s == sets[-1] or now - s.stat().st_mtime <= days*86400 or s.name in protected:
+            protected.update(v["name"] for v in json.loads(s.read_text()).values())
+        elif confirmations.get(s.name) == file_sha(s):
+            s.unlink()
+        else:
+            protected.update(v["name"] for v in json.loads(s.read_text()).values())
+    if prefix == "objects":
+        for marker in latest:
+            if (marker.parent.name in protected or confirmations.get(marker.parent.name) != file_sha(marker)
+                    or now - marker.stat().st_mtime <= days*86400):
+                protected.update(path.name for path, _ in chain(marker.parent))
     for p in VAULT.glob(prefix + "-*"):
+        if p.name in protected:
+            continue
         if p.is_symlink() or not re.fullmatch(prefix + "-" + STAMP, p.name):
             continue
         marker = p / "COMPLETE"
@@ -99,22 +166,48 @@ def prune(prefix, now):
 
 
 def maintenance(mode, name):
+    if os.name != "posix":
+        return perform(mode, name)  # local test fixtures
+    import fcntl
+    fd = os.open(VAULT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH if mode == "restore" else fcntl.LOCK_EX)
+        return perform(mode, name)
+    finally:
+        os.close(fd)
+
+
+def perform(mode, name):
     env = os.environ
     restoring = mode == "restore"
     require(mode in ("backup", "restore") and name in ("objects", "streams", "pg", "base"), "Invalid operation")
+    if name in ("pg","base") and env.get("APP_ENV")=="production":
+        require(env.get("PGSSLMODE")=="verify-full" and env.get("PGHOST")
+                and not any(env.get(k) for k in ("PGSERVICE","PGSERVICEFILE","PGHOSTADDR","PGOPTIONS"))
+                and re.fullmatch("[a-zA-Z0-9_-]+", env.get("PGDATABASE","")), "Unsafe backup database options")
     now = datetime.datetime.now(datetime.timezone.utc)
-    stamp = env["RESTORE_STAMP"] if restoring else now.strftime("%Y%m%dT%H%M%SZ")
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    if restoring:
+        key = env["RESTORE_SET_SHA256"]
+        require(re.fullmatch("[a-f0-9]{64}", key), "Invalid recovery set")
+        receipt = VAULT / ("set-" + key)
+        require(file_sha(receipt) == key, "Untrusted recovery set")
+        part = json.loads(receipt.read_text())[name]
+        stamp = part["name"].removeprefix(name+"-")
+        require(part["key"] == env["KEY_VERSION"] and part["scope"] == env["BACKUP_SCOPE"],
+                "Wrong recovery scope")
     require(re.fullmatch(STAMP, stamp), "Invalid archive stamp")
     final = VAULT / (name + "-" + stamp)
     path = final if restoring else final.with_suffix(".partial")
     if restoring:
-        require(file_sha(path / "COMPLETE") == env["EXPECTED_MANIFEST_SHA256"], "Untrusted archive")
+        require(file_sha(path / "COMPLETE") == part["sha256"], "Untrusted archive")
         manifest = json.loads((path / "COMPLETE").read_text())
         require(manifest["name"] == final.name and manifest["files"], "Wrong batch")
         for filename, sha in manifest["files"].items():
-            require(file_sha(path / filename) == sha, "Archive checksum mismatch")
+            require(Path(filename).name == filename and not (path / filename).is_symlink() and file_sha(path / filename) == sha, "Archive checksum mismatch")
     else:
-        prune(name, now.timestamp())
+        require(env.get("BACKUP_SCOPE") and env.get("KEY_VERSION"), "Missing recovery identity")
+        require((env.get("FROZEN") == "true") == bool(env.get("FREEZE_RECEIPT")), "Missing external fence")
         require(free(VAULT) >= int(env.get("MIN_FREE_BYTES", 2**30)), "Insufficient backup capacity")
         require(not final.exists(), "Duplicate batch")
         path.mkdir(mode=0o700)
@@ -131,7 +224,7 @@ def maintenance(mode, name):
                 if env.get("DELTA_KEY") and now.weekday() != 6:
                     inventory = delta_pages(client, env["BACKUP_BUCKET"], env["DELTA_KEY"], env["DELTA_VERSION"],
                                             env["DELTA_SHA256"], env["SOURCE_BUCKET"], prefix, batch)
-                backup_objects(client, path, env["SOURCE_BUCKET"], env["BACKUP_BUCKET"], prefix, batch, inventory)
+                backup_objects(client, path, env["SOURCE_BUCKET"], env["BACKUP_BUCKET"], prefix, batch, inventory, delta=inventory is not None)
         elif name == "streams":
             run("/app/stream-archive", mode, str(path))
         elif name == "pg":
@@ -145,10 +238,18 @@ def maintenance(mode, name):
             files = (["data/backup_manifest"] if name == "base" else ["index.jsonl"] if name == "objects"
                      else sorted(p.name for p in path.iterdir()))
             marker = path / "COMPLETE"
-            marker.write_text(json.dumps(dict(name=final.name, files={k: file_sha(path / k) for k in files}),
+            marker.write_text(json.dumps(dict(name=final.name, scope=env["BACKUP_SCOPE"],
+                                         freeze=env.get("FREEZE_RECEIPT"), keyVersion=env["KEY_VERSION"],
+                                         mapSHA256=restore_objects(client,path,env["BACKUP_BUCKET"],verify_bytes=False)
+                                         if name == "objects" else None, files={k: file_sha(path / k) for k in files}),
                                          sort_keys=True))
             sha = file_sha(marker)
+            sync_tree(path)
             path.rename(final)
+            sync(VAULT)
+            if name != "base":
+                publish_set(stamp[:8])
+            prune(name, now.timestamp())
             print("complete", final.name, "manifest_sha256", sha, "completed_at", int(time.time()),
                   "vault_free_bytes", free(VAULT))
     finally:

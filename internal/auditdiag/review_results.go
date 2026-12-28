@@ -64,13 +64,13 @@ const ReviewResultsSQL = `with decisions as (
 )
  select revision_public_id,decision_public_id,event_type,created_at,
  exists(select 1 from users where id=scoped.submitted_by),
- (select count(*) from nats_outbox intent
+ (select count(*) from nats_outbox intent left join outbox_archive archived using(event_id)
   where intent.aggregate_type='user' and intent.aggregate_id=scoped.submitted_by::text
   and intent.event_type='notification.direct' and intent.subject='notifications'
   and intent.created_at>=scoped.created_at and intent.created_at<least(coalesce(next_decision_at,$4),$4)
-  and intent.payload->>'templateKey'='review_'||scoped.event_type
-  and intent.payload->>'recipientId'=scoped.submitted_by::text
-  and intent.payload->'data'->>(case when $1='modpack' then 'modpackId' when $1='creator' then 'creatorId' else 'projectId' end)=$2),
+  and coalesce(archived.payload,intent.payload)->>'templateKey'='review_'||scoped.event_type
+  and coalesce(archived.payload,intent.payload)->>'recipientId'=scoped.submitted_by::text
+  and coalesce(archived.payload,intent.payload)->'data'->>(case when $1='modpack' then 'modpackId' when $1='creator' then 'creatorId' else 'projectId' end)=$2),
  (select count(*) from notifications notification
   where notification.recipient_id=scoped.submitted_by and notification.template_key='review_'||scoped.event_type
   and notification.created_at>=scoped.created_at and notification.created_at<least(coalesce(next_decision_at,$4),$4)

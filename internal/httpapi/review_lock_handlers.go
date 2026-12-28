@@ -249,41 +249,64 @@ func reviewAggregateType(entityType string) string {
 }
 
 func createReviewCompletionNotificationsTx(ctx context.Context, tx pgx.Tx, requestID int64, status string) error {
-	// The caller holds the request lock, fencing subscriptions until commit.
-	// Claim in user order and enqueue exactly those rows in the same transaction.
-	for {
-		rows, err := tx.Query(ctx, `with selected as (
- select user_id from review_completion_subscriptions where change_request_id=$1 and notified_at is null
+	// Admission also locks the request and requires pending status. The high
+	// watermark plus notified_at therefore defines a stable, restartable audience.
+	var through int64
+	var large bool
+	if err := tx.QueryRow(ctx, `select coalesce(max(user_id),0),exists(select from review_completion_subscriptions
+ where change_request_id=$1 and notified_at is null offset 32 limit 1)
+ from review_completion_subscriptions where change_request_id=$1`, requestID).Scan(&through, &large); err != nil {
+		return err
+	}
+	event := notificationEvent{Action: "review_completion_batch", RequestID: requestID, ReviewStatus: status, ThroughUserID: through}
+	if large {
+		return enqueueReviewPage(ctx, tx, event)
+	}
+	return drainReviewPage(ctx, tx, event)
+}
+func enqueueReviewPage(ctx context.Context, tx pgx.Tx, event notificationEvent) error {
+	return enqueueNotificationTaskTx(ctx, tx, "review.completion.batch", "change_request", strconv.FormatInt(event.RequestID, 10), "", event)
+}
+func drainReviewPage(ctx context.Context, tx pgx.Tx, event notificationEvent) error {
+	rows, err := tx.Query(ctx, `with selected as (
+ select user_id from review_completion_subscriptions where change_request_id=$1 and notified_at is null and user_id<=$2 and user_id>$3
  order by user_id limit 512 for update
  )
  update review_completion_subscriptions s set notified_at=now()
  from selected,change_requests r where r.id=$1 and s.change_request_id=r.id and s.user_id=selected.user_id and s.notified_at is null
- returning s.user_id,s.target_label,s.target_url,r.public_id`, requestID)
-		if err != nil {
-			return err
-		}
-		batch, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queue.OutboxEntry, error) {
-			var userID int64
-			var label, url, publicID string
-			if err := row.Scan(&userID, &label, &url, &publicID); err != nil {
-				return queue.OutboxEntry{}, err
-			}
-			if userID <= 0 {
-				return queue.OutboxEntry{}, errors.New("invalid review recipient")
-			}
-			return queue.OutboxEntry{EventType: "review.completed", AggregateID: strconv.FormatInt(userID, 10), Payload: notificationEvent{
-				Action: "direct", RecipientID: userID, Kind: "system", TemplateKey: "review_completed", TemplateValues: map[string]string{"name": label},
-				Data: map[string]any{"targetLabel": label, "url": url, "reviewStatus": status, "changeRequestId": publicID},
-			}}, nil
-		})
-		if err != nil {
-			return err
-		}
-		if err = queue.EnqueueBatchTx(ctx, tx, notificationTaskCode, "user", batch); err != nil {
-			return err
-		}
-		if len(batch) < 512 {
-			return nil
-		}
+ returning s.user_id,s.target_label,s.target_url,r.public_id`, event.RequestID, event.ThroughUserID, event.AfterUserID)
+	if err != nil {
+		return err
 	}
+	batch, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queue.OutboxEntry, error) {
+		var userID int64
+		var label, url, publicID string
+		if err := row.Scan(&userID, &label, &url, &publicID); err != nil {
+			return queue.OutboxEntry{}, err
+		}
+		if userID <= 0 {
+			return queue.OutboxEntry{}, errors.New("invalid review recipient")
+		}
+		return queue.OutboxEntry{EventType: "review.completed", AggregateID: strconv.FormatInt(userID, 10), Payload: notificationEvent{
+			Action: "direct", RecipientID: userID, Kind: "system", TemplateKey: "review_completed", TemplateValues: map[string]string{"name": label},
+			Data: map[string]any{"targetLabel": label, "url": url, "reviewStatus": event.ReviewStatus, "changeRequestId": publicID},
+		}}, nil
+	})
+	if err != nil {
+		return err
+	}
+	if err = queue.EnqueueBatchTx(ctx, tx, notificationTaskCode, "user", batch); err != nil {
+		return err
+	}
+	if len(batch) < 512 {
+		return nil
+	}
+	for _, entry := range batch {
+		uid, err := strconv.ParseInt(entry.AggregateID, 10, 64)
+		if err != nil {
+			return err
+		}
+		event.AfterUserID = max(event.AfterUserID, uid)
+	}
+	return enqueueReviewPage(ctx, tx, event)
 }

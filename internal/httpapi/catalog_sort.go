@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -98,24 +100,26 @@ func parseCatalogList(value string, maximum int) ([]string, bool) {
 	return result, true
 }
 
-func parseCatalogModFilters(value string) []string {
-	result := make([]string, 0, 8)
-	seen := make(map[string]struct{}, 8)
-	for _, candidate := range strings.Split(value, ",") {
+func parseCatalogModFilters(value string) ([]string, bool) {
+	if value == "" {
+		return []string{}, true
+	}
+	seen := map[string]bool{}
+	var result []string
+	for candidate := range strings.SplitSeq(value, ",") {
 		normalized := catalogpolicy.NormalizeModIdentifier(candidate)
 		if normalized == "" {
-			continue
+			return nil, false
 		}
-		if _, exists := seen[normalized]; exists {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		result = append(result, normalized)
-		if len(result) == 32 {
-			break
+		if !seen[normalized] {
+			if len(result) >= 32 {
+				return nil, false
+			}
+			seen[normalized] = true
+			result = append(result, normalized)
 		}
 	}
-	return result
+	return result, true
 }
 
 func parseCatalogQuery(value string) (string, bool) {
@@ -144,11 +148,36 @@ func parseCatalogVersionMode(value string) (string, bool) {
 	}
 }
 
-var catalogFeatureKeys = stringSet("tutorials", "items", "gallery", "downloads", "reviewed", "claimed", "serverSupport", "modpackAllowed", "severeIssues")
-
-func validCatalogFeatures(values []string) bool {
+// Only expose filters with a predicate for the selected project table.
+func projectFeaturePredicates(kind string) map[string]string {
+	alias := "m"
+	if kind == "modpack" {
+		alias = "pack"
+	} else if kind != "mod" {
+		return nil
+	}
+	return map[string]string{
+		"gallery":   "exists(select 1 from " + kind + "_gallery_images gallery where gallery." + kind + "_id=" + alias + ".id)",
+		"downloads": catalogDownloadSourceSQL(kind, alias),
+		"reviewed":  alias + ".review_status='approved'",
+	}
+}
+func projectFeatureSQL(kind string) string {
+	p := projectFeaturePredicates(kind)
+	var sql strings.Builder
+	for _, key := range slices.Sorted(maps.Keys(p)) {
+		sql.WriteString(" when '" + key + "' then " + p[key])
+	}
+	return sql.String()
+}
+func validCatalogFeatures(values []string, kinds ...string) bool {
+	kind := "mod"
+	if len(kinds) > 0 {
+		kind = kinds[0]
+	}
+	predicates := projectFeaturePredicates(kind)
 	for _, value := range values {
-		if !catalogFeatureKeys[value] {
+		if predicates[value] == "" {
 			return false
 		}
 	}

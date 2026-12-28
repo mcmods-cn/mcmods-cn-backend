@@ -52,7 +52,7 @@ func (s *Server) registerCatalogImportArtifacts(
 			}
 		}
 		asset.ObjectKey = strings.TrimSpace(asset.ObjectKey)
-		if asset.ObjectKey == "" || asset.Digest == "" || asset.ByteLength < 0 || asset.ContentType == "" {
+		if !validOSSKey(asset.ObjectKey) || asset.Digest == "" || asset.ByteLength < 0 || asset.ContentType == "" {
 			return nil, errors.New("catalog import artifact metadata is incomplete")
 		}
 		if existing, ok := byObjectKey[asset.ObjectKey]; ok {
@@ -74,6 +74,11 @@ func (s *Server) registerCatalogImportArtifacts(
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if cfg.revision != [32]byte{} {
+		if err = s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+			return nil, err
+		}
+	}
 	// COPY and validate before taking the lease row. All writes below are
 	// ordered sets and the reconciliation query fences retries and collisions.
 	if _, err = tx.Exec(ctx, `create temp table import_objects(k text primary key,category text,original text,mime text,n bigint,digest text,w int,h int,reused bigint) on commit drop`); err != nil {
@@ -82,7 +87,7 @@ func (s *Server) registerCatalogImportArtifacts(
 	if err = copyImportRows(ctx, tx, "import_objects", []string{"k", "category", "original", "mime", "n", "digest", "w", "h"}, len(objectKeys), func(i int) ([]any, error) {
 		k := objectKeys[i]
 		a := byObjectKey[k]
-		return []any{k, ossCategoryFromObjectKey(k, cfg.Prefix), a.Original, a.ContentType, a.ByteLength, a.Digest, a.Width, a.Height}, nil
+		return []any{k, ossCategoryFromObjectKey(ossBusinessKey(cfg, k), cfg.Prefix), a.Original, a.ContentType, a.ByteLength, a.Digest, a.Width, a.Height}, nil
 	}); err != nil {
 		return nil, err
 	}
@@ -97,7 +102,7 @@ func (s *Server) registerCatalogImportArtifacts(
  join catalog_import_jobs j on j.mod_id=r.mod_id
  left join catalog_media_keys mk on mk.file_id=f.id
  where j.id=$1 and j.run_token=$2 and j.created_by=$3 and f.uploader_id=$3 and r.status in ('ready','partial','superseded')
- and f.bucket=$4 and f.endpoint=$5 and f.source=$6 and f.status='active' and f.scan_status='clean'
+ and f.bucket=$4 and f.api_endpoint=$5 and f.region=$8 and f.use_cname=$9 and f.stored_sha256=o.digest and (o.mime<>'image/png' or f.raster_digest=o.digest) and f.source=$6 and f.status='active' and f.scan_status='clean'
  and f.sha256=o.digest and f.size_bytes=o.n and f.content_type=o.mime
  and m.content_type=o.mime and m.sha256=o.digest and m.byte_length=o.n
  and ((o.w>0 and m.media_kind='png' and m.width=o.w and m.height=o.h and mk.encoder=$7 and mk.width=o.w and mk.height=o.h and mk.digest=o.digest)
@@ -105,7 +110,7 @@ func (s *Server) registerCatalogImportArtifacts(
  order by f.id limit 1 for share of f
  ) match
  ), held as (insert into catalog_media_holds(job_id,run_token,file_id) select distinct $1,$2,id from matches order by id on conflict do nothing)
- update import_objects o set reused=m.id from matches m where m.k=o.k`, jobID, runToken, uploaderID, cfg.Bucket, cfg.Endpoint, source, catalogPNGEncoder); err != nil {
+ update import_objects o set reused=m.id from matches m where m.k=o.k`, jobID, runToken, uploaderID, cfg.Bucket, cfg.Endpoint, source, catalogPNGEncoder, cfg.Region, cfg.UseCName); err != nil {
 			return nil, err
 		}
 	}
@@ -182,7 +187,7 @@ func activateCatalogImportArtifactsTx(ctx context.Context, tx pgx.Tx, jobID, run
 		where job_id=$1 and run_token=$2 and status='planned'`, jobID, runToken).Scan(&planned); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `update oss_files set status='active',updated_at=now()
+	tag, err := tx.Exec(ctx, `update oss_files set status='active',stored_sha256=sha256,raster_digest=case when content_type='image/png' then sha256 else '' end,updated_at=now()
 		where status='pending' and id in (
 			select oss_file_id from catalog_import_job_artifacts
 			where job_id=$1 and run_token=$2 and status='planned' and uploaded_at is not null and cleanup_reason is null
@@ -211,9 +216,10 @@ func (s *Server) compensateCatalogImportArtifactsTx(ctx context.Context, tx pgx.
 	if err := tx.QueryRow(ctx, `select id from catalog_import_jobs where id=$1 for update`, jobID).Scan(&lockedJobID); err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `update catalog_import_job_artifacts set cleanup_reason=coalesce(cleanup_reason,$3)
- where job_id=$1 and ($2='' or run_token=$2) and status='planned'
- returning oss_file_id,cleanup_reason,coalesce(upload_until>clock_timestamp(),false)`, jobID, runToken, reason)
+	if _, err := tx.Exec(ctx, `update catalog_import_job_artifacts set cleanup_reason=$3 where job_id=$1 and ($2='' or run_token=$2) and status='planned' and cleanup_reason is null`, jobID, runToken, reason); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `select oss_file_id,cleanup_reason,false from catalog_import_job_artifacts where job_id=$1 and ($2='' or run_token=$2) and status='planned' and (upload_until is null or upload_until<=clock_timestamp()) order by oss_file_id limit 32 for update skip locked`, jobID, runToken)
 	if err != nil {
 		return err
 	}

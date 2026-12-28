@@ -97,7 +97,7 @@ func validatePublishedVersion(ctx context.Context, tx pgx.Tx, s modContentSnapsh
 	var conflict bool
 	if err := tx.QueryRow(ctx, `select exists(select from catalog_import_revisions r join mod_content_versions v on v.id=r.target_version_id
  where v.mod_id=$1 and v.public_id=$2 and r.is_active and
- (not r.minecraft_version=any($3::text[]) or not exists(select from unnest($4::text[]) l where lower(l)=lower(r.loader))))`, s.ModID, s.PublicID, s.Version.MinecraftVersions, s.Version.Loaders).Scan(&conflict); err != nil {
+ (`+importEnvironmentMismatchSQL("$3::text[]", "$4::text[]")+`))`, s.ModID, s.PublicID, s.Version.MinecraftVersions, s.Version.Loaders).Scan(&conflict); err != nil {
 		return err
 	}
 	if conflict {

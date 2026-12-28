@@ -107,7 +107,7 @@ func runLogBatches(ctx context.Context, connection *pgxpool.Conn, pending []logC
 		out.Remaining[stmt.Label] = true
 	}
 	for round := 0; round < logRetentionMaxRounds && len(pending) > 0; round++ {
-		next := pending[:0]
+		next := make([]logCleanupStatement, 0, len(pending))
 		for _, stmt := range pending {
 			if err := ctx.Err(); err != nil {
 				return errors.Join(append(failures, err)...)
@@ -141,6 +141,9 @@ func measureLogBacklog(ctx context.Context, conn *pgxpool.Conn, statements []log
 	out.HasMore = len(out.Failed) > 0
 	for _, stmt := range statements {
 		out.RemainingCounts[stmt.Label] = -1
+		out.Remaining[stmt.Label] = true
+	}
+	for _, stmt := range statements {
 		if ctx.Err() != nil || conn.Conn().IsClosed() {
 			out.HasMore = true
 			return errors.Join(append(errs, errors.New("cleanup deadline or connection lost"))...)

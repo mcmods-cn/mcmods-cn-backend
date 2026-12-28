@@ -13,7 +13,7 @@ import (
 func (s *Server) applyBackgroundTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, request shopUseRequest, userID int64) bool {
 	file, resolveErr := resolveTrustedRasterOSSFilePublicID(r.Context(), tx, request.FileID, ossRasterBindingScope{UploaderID: userID})
 	if resolveErr != nil {
-		writeError(w, http.StatusBadRequest, "profile background file is required")
+		writeShopLookupError(w, resolveErr, true)
 		return false
 	}
 	cfg, configErr := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), tx)
@@ -47,7 +47,7 @@ func applyHeatTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, request shop
 	}
 	target, resolveErr := resolveRateableTargetWithQueryer(r.Context(), tx, targetType, request.TargetID)
 	if resolveErr != nil {
-		writeError(w, http.StatusNotFound, "heat boost target was not found")
+		writeShopLookupError(w, resolveErr, false)
 		return false
 	}
 	routeID, internalID := target.RouteID, target.InternalID
@@ -127,4 +127,16 @@ func nextHeatPromotionSequenceTx(ctx context.Context, tx pgx.Tx, objectRouteID i
 
 func effectivePromotionPower(basePower float64, previousUseCount int64) float64 {
 	return basePower / (1 + float64(max(0, previousUseCount))*0.2)
+}
+
+func writeShopLookupError(w http.ResponseWriter, err error, background bool) {
+	if errors.Is(err, pgx.ErrNoRows) || background && errors.Is(err, errOSSFileNotBindable) {
+		if background {
+			writeError(w, 400, "profile background file is required")
+		} else {
+			writeError(w, 404, "heat boost target was not found")
+		}
+		return
+	}
+	writeAPIError(w, 503, "SHOP_LOOKUP_UNAVAILABLE", "shop lookup temporarily unavailable", 5, nil)
 }

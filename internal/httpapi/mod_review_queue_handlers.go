@@ -169,7 +169,7 @@ const contentReviewQueueCTE = `
 		join mods mod on mod.id=export_revision.mod_id
 		where export_revision.status in ('ready','partial') and not export_revision.is_active
 	), visible as materialized (
-		select distinct on (source,id) revision_id,id,source,category,operation,project_type,created_at,
+		select revision_id,id,source,category,operation,project_type,created_at,
       ($8::text='' or strpos(lower(project_name || ' ' || title || ' ' ||
         coalesce((select username from users where users.id=queue.user_id),'') || ' ' || project_id),$8)>0) matches
       from queue
@@ -178,7 +178,6 @@ const contentReviewQueueCTE = `
          (project_id=any($1::text[]) or ($11::boolean and not project_id=any($12::text[])))
          and user_id>0 and user_id<>$4::bigint
         )))
-      order by source,id,created_at
  ), filtered as materialized (
     select revision_id,id,source,created_at from visible
     where ($5::text='' or category=$5)
@@ -187,10 +186,12 @@ const contentReviewQueueCTE = `
       and matches
  )`
 
-const contentReviewQueueQuery = contentReviewQueueCTE + `,
+const reviewPage = `,
  page_keys as materialized (
    select * from filtered order by created_at,id,source limit $9 offset $10
- ), page as (
+ )` + reviewHydration
+
+const reviewHydration = `, page as (
     select q.id,q.source,q.category,q.operation,q.aggregate_type,q.project_type,q.project_id,
       q.slug,q.project_name,u.public_id user_public_id,coalesce(u.username,'') username,q.title,q.created_at,
       case when q.requires_global or $3 then 'global' else 'project' end reviewer_scope,
@@ -208,28 +209,65 @@ const contentReviewQueueQuery = contentReviewQueueCTE + `,
     cross join lateral (select * from queue where revision_id=k.revision_id and source=k.source
       union all select * from queue where k.source='export' and source='export' and id=k.id limit 1) q
     left join users u on u.id=q.user_id
-	), category_facets as (
-		select coalesce(jsonb_agg(jsonb_build_object('value',value,'count',item_count) order by value),'[]'::jsonb) value
-		from (select category value,count(*)::bigint item_count from visible where category<>'' group by category) facet
-	), operation_facets as (
-		select coalesce(jsonb_agg(jsonb_build_object('value',value,'count',item_count) order by value),'[]'::jsonb) value
-		from (select operation value,count(*)::bigint item_count from visible where operation<>'' group by operation) facet
-	), project_type_facets as (
-		select coalesce(jsonb_agg(jsonb_build_object('value',value,'count',item_count) order by value),'[]'::jsonb) value
-		from (select project_type value,count(*)::bigint item_count from visible where project_type<>'' group by project_type) facet
-	)
-	select coalesce((select jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+	)`
+
+const reviewFacets = `, facet_counts as (
+ select grouping(category,operation,project_type) level,coalesce(category,operation,project_type) value,count(*) n
+ from visible group by grouping sets ((category),(operation),(project_type))
+ ), facets as (
+ select level,jsonb_agg(jsonb_build_object('value',value,'count',n) order by value) items
+ from facet_counts where value<>'' group by level
+ )`
+
+const reviewItems = `
+ select coalesce((select jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
 		'id',id,'source',source,'category',category,'operation',operation,'aggregateType',aggregate_type,
 		'projectType',nullif(project_type,''),'projectId',nullif(project_id,''),'modSiteId',slug,'modName',project_name,
 		'userId',user_public_id,'username',username,'title',title,'summary',summary,'createdAt',created_at,
 		'reviewUrl',review_url,'reviewerScope',reviewer_scope
-	)) order by created_at,id,source) from page),'[]'::jsonb),
+	)) order by created_at,id,source) from page),'[]'::jsonb)`
+
+const contentReviewQueueQuery = contentReviewQueueCTE + reviewPage + reviewFacets + reviewItems + `,
 	(select count(*)::bigint from filtered),
 	jsonb_build_object(
-		'categories',(select value from category_facets),
-		'operations',(select value from operation_facets),
-		'projectTypes',(select value from project_type_facets)
+		'categories',coalesce((select items from facets where level=3),'[]'::jsonb),
+		'operations',coalesce((select items from facets where level=5),'[]'::jsonb),
+		'projectTypes',coalesce((select items from facets where level=6),'[]'::jsonb)
 	)`
+
+// Without exact totals the visibility and filter predicates can be pushed
+// through to each ordered source, without building aggregate worktables.
+var reviewInline = strings.ReplaceAll(contentReviewQueueCTE, " as materialized (", " as not materialized (")
+
+// Probe the first ordered keys on each side of the union. If historical
+// revisions or scope filters leave too few matches, use the complete
+// filtered plan in the same snapshot. Deep offsets skip the probes.
+func reviewItemsOnlyQuery(offset int64) string {
+	if offset >= 500 {
+		return reviewInline + reviewPage + reviewItems
+	}
+	return reviewInline + `,
+ probes as materialized (
+  (select r.id revision_id,r.public_id id,r.created_at from content_revisions r
+   order by r.created_at,r.public_id limit (($9::bigint+$10::bigint)*2))
+  union all
+  (select null::bigint,id,created_at from catalog_import_revisions
+   where status in ('ready','partial') and not is_active order by created_at,id limit (($9+$10)*2))
+ order by created_at,id fetch first (($9+$10)*2) rows with ties
+ ),
+ hits as materialized (
+  select f.* from probes p cross join lateral (
+   select * from filtered where p.revision_id=revision_id
+   union all select * from filtered where p.revision_id is null and source='export' and id=p.id limit 1
+  ) f
+ ),
+ enough as (select count(*)>=$9+$10 ok from hits),
+ page_keys as materialized (
+   select * from hits where (select ok from enough)
+   union all select * from filtered where not (select ok from enough)
+   order by created_at,id,source limit $9 offset $10
+ )` + reviewHydration + reviewItems
+}
 
 func (s *Server) adminModContentReviews(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
@@ -249,14 +287,25 @@ func (s *Server) adminModContentReviews(w http.ResponseWriter, r *http.Request) 
 	offset := reviewQueueOffset(r.URL.Query().Get("offset"))
 	var items, facets []byte
 	var total int64
+	statement := contentReviewQueueQuery
+	outputs := []any{&items, &total, &facets}
+	itemsOnly := r.URL.Query().Get("includeStats") == "false"
+	if itemsOnly {
+		statement = reviewItemsOnlyQuery(offset)
+		outputs = outputs[:1]
+	}
 	err := s.db.QueryRow(
-		r.Context(), contentReviewQueueQuery,
+		r.Context(), statement,
 		projectReviewIDs(claims), canReviewAllContent(claims), canReviewAllProjects(claims), claims.Subject,
 		category, operation, projectType, query, limit, offset,
 		claimsAllow(claims, "project.review.*"), projectReviewDeniedIDs(claims),
-	).Scan(&items, &total, &facets)
+	).Scan(outputs...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load pending reviews")
+		return
+	}
+	if itemsOnly {
+		writeJSON(w, http.StatusOK, map[string]any{"items": json.RawMessage(items)})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

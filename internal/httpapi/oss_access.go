@@ -48,13 +48,21 @@ type generatedOSSReceipt struct {
 }
 
 func (s *Server) storeGeneratedObject(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey, originalName, contentType string, data []byte, uploaderID int64, source string, register func(pgx.Tx, generatedOSSReceipt) error) (generatedOSSReceipt, error) {
-	expiry, err := scheduleOSSUploadExpiry(ctx, s.db, cfg, objectKey, "generated-candidate", nil)
+	if !validOSSKey(objectKey) {
+		return generatedOSSReceipt{}, errInvalidCandidateKey
+	}
+	if safeRasterContentType(contentType) {
+		if _, e := validateRasterImageBytes(data, contentType); e != nil {
+			return generatedOSSReceipt{}, e
+		}
+	}
+	expiry, err := scheduleOSSUploadExpiry(ctx, s.db, cfg, objectKey, "generated-candidate", nil, int64(len(data)))
 	if err != nil {
 		return generatedOSSReceipt{}, err
 	}
 	digest := sha256.Sum256(data)
 	sha := hex.EncodeToString(digest[:])
-	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{
+	_, err = client.PutObject(ctx, &aliyunoss.PutObjectRequest{ForbidOverwrite: aliyunoss.Ptr("true"), CacheControl: aliyunoss.Ptr("private, no-store"),
 		Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey), ContentType: aliyunoss.Ptr(contentType),
 		ContentLength: aliyunoss.Ptr(int64(len(data))), Body: bytes.NewReader(data), Metadata: map[string]string{"sha256": sha},
 	})
@@ -74,14 +82,19 @@ func (s *Server) storeGeneratedObject(ctx context.Context, client *aliyunoss.Cli
 		return generatedOSSReceipt{}, err
 	}
 	defer tx.Rollback(ctx)
+	if cfg.revision != [32]byte{} {
+		if err = s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+			return generatedOSSReceipt{}, err
+		}
+	}
 	if err = adoptOSSCandidate(ctx, tx, expiry, objectKey); err != nil {
 		return generatedOSSReceipt{}, err
 	}
 	var receipt generatedOSSReceipt
-	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,uploader_id,status,scan_status,api_endpoint,use_cname)
-		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$10,$11,'active','trusted_generated',$12,$13)
+	err = tx.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,sha256,stored_sha256,uploader_id,status,scan_status,api_endpoint,use_cname,raster_digest)
+		values($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$9,$10,$10,$11,'active','trusted_generated',$12,$13,case when $14 then $10 else '' end)
 		returning id,public_id`,
-		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(objectKey, cfg.Prefix), source, originalName, contentType, len(data), sha, uploaderID, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&receipt.id, &receipt.publicID)
+		cfg.Bucket, cfg.displayEndpoint(), cfg.Region, objectKey, ossCategoryFromObjectKey(ossBusinessKey(cfg, objectKey), cfg.Prefix), source, originalName, contentType, len(data), sha, uploaderID, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint), safeRasterContentType(contentType)).Scan(&receipt.id, &receipt.publicID)
 	if err == nil && register != nil {
 		err = register(tx, receipt)
 	}
@@ -111,7 +124,7 @@ func (s *Server) resolveOSSObjectAccessWithConfig(
 	options ossObjectAccessOptions,
 ) (ossObjectAccess, error) {
 	objectKey = strings.TrimSpace(objectKey)
-	if objectKey == "" {
+	if !validOSSKey(objectKey) {
 		return ossObjectAccess{}, fmt.Errorf("missing OSS ObjectKey")
 	}
 	expires := options.Expires
@@ -139,7 +152,7 @@ func (s *Server) resolveOSSObjectAccessWithConfig(
 	if err != nil {
 		return ossObjectAccess{}, err
 	}
-	request := &aliyunoss.GetObjectRequest{
+	request := &aliyunoss.GetObjectRequest{ResponseCacheControl: aliyunoss.Ptr("private, no-store"),
 		Bucket: aliyunoss.Ptr(cfg.Bucket),
 		Key:    aliyunoss.Ptr(objectKey),
 	}
@@ -243,7 +256,7 @@ func (s *Server) publicInlineOSSFile(w http.ResponseWriter, r *http.Request) {
 	}
 	var objectKey string
 	err := s.db.QueryRow(r.Context(), `select file.object_key from oss_files file where file.public_id=$1
- and `+trustedRasterFileSQL+` and file.bucket=$2 and file.region=$3 and `+userFileStorageEndpoint+`=$4 and (
+ and `+trustedRasterFileSQL+` and file.bucket=$2 and file.region=$3 and file.api_endpoint=$4 and file.use_cname=$5 and (
  exists(select from stickers st join sticker_packs p on p.id=st.pack_id where st.image_file_id=file.id and st.status='active' and p.status='active' and file.source='sticker_derived' and file.scan_status='trusted_generated')
  or exists(select from community_posts post where post.cover_file_id=file.id and post.status='active' and post.review_status='approved')
  or exists(select from mod_gallery_images g join mods m on m.id=g.mod_id where g.oss_file_id=file.id and m.review_status='approved')
@@ -252,7 +265,7 @@ func (s *Server) publicInlineOSSFile(w http.ResponseWriter, r *http.Request) {
  and strpos(l.content_markdown,'](/api/v1/oss/files/'||file.public_id||'/content)')>0)
  or exists(select from community_posts post where post.status='active' and post.review_status='approved' and post.author_id=file.uploader_id and starts_with(lower(file.source),'community')
  and strpos(post.body_markdown,'](/api/v1/oss/files/'||file.public_id||'/content)')>0)
- )`, publicID, cfg.Bucket, cfg.Region, cfg.Endpoint).Scan(&objectKey)
+ )`, publicID, cfg.Bucket, cfg.Region, cfg.Endpoint, cfg.UseCName).Scan(&objectKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "public OSS file does not exist")
 		return

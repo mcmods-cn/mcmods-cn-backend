@@ -481,7 +481,7 @@ func TestWave05TextureLocationProofAndCleanup(t *testing.T) {
 	for _, bucket := range []string{"two", "one"} {
 		cfg.Bucket = bucket
 		var n int
-		if err = tx.QueryRow(ctx, `select count(*)`+textureLocationSQL, texture.Hash, bucket, cfg.Endpoint, cfg.Region).Scan(&n); err != nil || n != 1 {
+		if err = tx.QueryRow(ctx, `select count(*)`+textureLocationSQL, texture.Hash, bucket, cfg.Endpoint, cfg.Region, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint)).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("receipt %s %d %v", bucket, n, err)
 		}
 	}

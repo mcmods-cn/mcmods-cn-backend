@@ -283,8 +283,15 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			if err = applyCommunityPostSnapshotTx(r.Context(), tx, postID, revisionID, snapshot, security.Claims{Subject: submittedBy}); errors.Is(err, errCommunityPostProjectReferenceNotVisible) {
 				writeError(w, http.StatusConflict, "community post project reference is no longer visible")
 				return
+			} else if errors.Is(err, errResourceMissing) || errors.Is(err, errResourceKind) {
+				writeAPIError(w, 409, "COMMUNITY_REFERENCE_CHANGED", "return the proposal for correction and resubmit its resource references", 0, nil)
+				return
 			} else if err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to publish community post")
+				return
+			}
+			if err = tx.QueryRow(r.Context(), `select title from community_posts where id=$1`, postID).Scan(&title); err != nil {
+				writeError(w, 503, "failed to read published title")
 				return
 			}
 		} else {
@@ -353,6 +360,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				writeError(w, http.StatusInternalServerError, "failed to publish modpack")
+				return
+			}
+			if err = tx.QueryRow(r.Context(), `select primary_name from modpacks where id=$1`, modpackID).Scan(&title); err != nil {
+				writeError(w, 503, "failed to read published title")
 				return
 			}
 		} else {
@@ -428,6 +439,10 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			}
 			if err = applySimpleProjectSnapshotTx(r.Context(), tx, projectID, revisionID, claims.Subject,
 				canManageAuthors, canManageTeams, snapshot, parents); err != nil {
+				if errors.Is(err, errSimpleProjectSiteIDTaken) {
+					writeAPIError(w, 409, "PROJECT_SLUG_TAKEN", "project site ID is already used", 0, nil)
+					return
+				}
 				if errors.Is(err, errProjectModerationHidden) {
 					writeProjectModerationConflict(w, r, tx, changeRequestID, claims.Subject)
 					return
@@ -494,7 +509,19 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.Status == "approved" {
-			if err = publishCatalogEditorSnapshotTx(r.Context(), tx, revisionID, snapshotRaw, claims.Subject); err != nil {
+			// A recorded conflict is committed. Roll back any partial materialization
+			// before writing that outcome.
+			if err = pgx.BeginFunc(r.Context(), tx, func(publication pgx.Tx) error {
+				return publishCatalogEditorSnapshotTx(r.Context(), publication, revisionID, snapshotRaw, claims.Subject)
+			}); err != nil {
+				if errors.Is(err, errCatalogEditorConflict) {
+					if errors.Is(err, errUnknownMinecraftVersionCodes) || errors.Is(err, errInvalidMinecraftVersionCodes) {
+						conflict(err.Error())
+					} else {
+						conflict("catalog content changed after submission, refresh and rebase")
+					}
+					return
+				}
 				writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
 				return
 			}
@@ -505,8 +532,7 @@ func (s *Server) reviewContentRevision(w http.ResponseWriter, r *http.Request) {
 		if !commit("") {
 			return
 		}
-		s.cache.InvalidatePrefix(r.Context(), "global-tags:")
-		s.cache.InvalidatePrefix(r.Context(), "recipe-types:")
+		// Publication advanced the dataset version used by every public-source cache key.
 		writeJSON(w, http.StatusOK, map[string]any{"revisionId": revisionPublicID, "status": request.Status})
 		return
 	}

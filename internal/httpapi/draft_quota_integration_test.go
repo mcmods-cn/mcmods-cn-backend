@@ -20,7 +20,7 @@ func TestDraftQuotaCountsAndReclaimsAtomically(t *testing.T) {
 	if _, err = tx.Exec(ctx, `create temp table user_drafts(
 		id bigserial primary key,user_id bigint not null,draft_key text not null,
 		payload_bytes integer generated always as (octet_length(payload::text)) stored,payload jsonb not null check(jsonb_typeof(payload)='object') check(octet_length(payload::text)<=524288),
-		change_request_id bigint,review_target_id bigint,submitted_at timestamptz,expires_at timestamptz not null) on commit drop`); err != nil {
+		completion_key text,change_request_id bigint,review_target_id bigint,submitted_at timestamptz,expires_at timestamptz not null) on commit drop`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = tx.Exec(ctx, `insert into user_drafts(user_id,draft_key,payload,expires_at)
@@ -44,6 +44,9 @@ func TestDraftQuotaCountsAndReclaimsAtomically(t *testing.T) {
 		values(2,'done-a','{"v":"a"}',10,now(),now()+interval '1 day'),
 		(2,'done-a','{"v":"older"}',10,now(),now()+interval '1 day'),
 		(2,'done-b','{"v":"b"}',11,now(),now()+interval '1 day')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `update user_drafts set completion_key=case when change_request_id=11 then 'change:aaaaaaaaa' when draft_key='done-a' then 'change:bbbbbbbbb:'||lpad(id::text,9,'0') end,change_request_id=null where user_id=2`); err != nil {
 		t.Fatal(err)
 	}
 	if err = enforceUserDraftQuota(ctx, tx, 2, "done-c", json.RawMessage(`{"v":"c"}`), true, policy); !errors.Is(err, errUserDraftCountQuota) {

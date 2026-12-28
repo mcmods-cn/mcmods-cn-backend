@@ -180,19 +180,11 @@ func syncMinecraftVersionCatalog(ctx context.Context, db *pgxpool.Pool) (config 
 }
 
 func runMinecraftCatalogSync(ctx context.Context, db *pgxpool.Pool, scheduled bool) (config minecraftVersionConfig, returnErr error) {
-	lease, err := acquireMinecraftVersionSyncLease(ctx, db)
+	// Read and release before discovery. Publication compares this exact
+	// revision under the same key, so even the first insert is fenced.
+	current, baseline, err := readMinecraftSyncBaseline(ctx, db)
 	if err != nil {
 		return minecraftVersionConfig{}, err
-	}
-	defer func() {
-		if err := lease.Release(ctx); err != nil {
-			returnErr = errors.Join(returnErr, err)
-		}
-	}()
-
-	current, err := loadMinecraftVersionConfig(ctx, lease.connection)
-	if err != nil {
-		return minecraftVersionConfig{}, fmt.Errorf("load Minecraft version configuration before synchronization: %w", err)
 	}
 	if scheduled {
 		last, e := time.Parse(time.RFC3339, current.LastSyncedAt)
@@ -205,11 +197,11 @@ func runMinecraftCatalogSync(ctx context.Context, db *pgxpool.Pool, scheduled bo
 			// Preserve a fresh manual selection even before the first discovery.
 			// A failed incremental refresh must not starve the next daily discovery.
 			var updated time.Time
-			if err := lease.connection.QueryRow(ctx, `select updated_at from system_settings where key=$1`, minecraftVersionsSettingKey).Scan(&updated); err != nil {
+			if err := db.QueryRow(ctx, `select updated_at from system_settings where key=$1`, minecraftVersionsSettingKey).Scan(&updated); err != nil {
 				return current, err
 			}
 			if recent || !updated.Before(window) {
-				return refreshPendingArtifacts(ctx, lease.connection, current)
+				return refreshPendingArtifacts(ctx, db, current, baseline)
 			}
 			break
 		}
@@ -229,14 +221,14 @@ func runMinecraftCatalogSync(ctx context.Context, db *pgxpool.Pool, scheduled bo
 	syncConfiguredLoaderVersions(ctx, &current)
 	artifacts, err := synchronizeMRPackLoaderArtifacts(ctx, &current)
 	if err != nil {
-		return minecraftVersionConfig{}, fmt.Errorf("failed to synchronize Minecraft loader artifacts: %w", err)
+		return minecraftVersionConfig{}, fmt.Errorf("%w: %w", errMinecraftDiscovery, err)
 	}
 
 	normalized, err := normalizeMinecraftVersionConfig(current)
 	if err != nil {
 		return minecraftVersionConfig{}, err
 	}
-	if err = saveSynchronizedMinecraftVersionConfig(ctx, lease.connection, normalized, artifacts); err != nil {
+	if err = saveMinecraftSyncResult(ctx, db, &normalized, artifacts, &baseline); err != nil {
 		return minecraftVersionConfig{}, fmt.Errorf("failed to save synchronized Minecraft versions: %w", err)
 	}
 	return normalized, nil
@@ -799,4 +791,20 @@ func findMinecraftLoader(loaders []minecraftLoaderOption, code string) int {
 
 func truncateMinecraftSyncError(value string) string {
 	return diagnostic.Text(strings.TrimSpace(value), 500)
+}
+
+var errMinecraftDiscovery = errors.New("Minecraft provider discovery failed")
+
+func readMinecraftSyncBaseline(ctx context.Context, db *pgxpool.Pool) (config minecraftVersionConfig, revision int64, err error) {
+	lease, err := acquireMinecraftVersionSyncLease(ctx, db)
+	if err != nil {
+		return config, 0, err
+	}
+	defer func() { err = errors.Join(err, lease.Release(context.WithoutCancel(ctx))) }()
+	config, err = loadMinecraftVersionConfig(ctx, lease.connection)
+	if err != nil {
+		return config, 0, fmt.Errorf("load Minecraft version configuration before synchronization: %w", err)
+	}
+	err = lease.connection.QueryRow(ctx, `select coalesce((select revision from system_settings where key=$1),0)`, minecraftVersionsSettingKey).Scan(&revision)
+	return
 }

@@ -513,7 +513,7 @@ func (worker *FavoriteModpackExportWorker) prepareExportArtifact(ctx context.Con
 	if err != nil {
 		return 0, cfg, err
 	}
-	prefix := path.Join(ossObjectPrefix(cfg.Prefix, "temporary/modpack-exports/"+task), result.SHA256) + "/"
+	prefix := path.Join(ossObjectPrefix(ossRoleRoot(cfg, "exports"), "temporary/modpack-exports/"+task), result.SHA256) + "/"
 	var id int64
 	var key string
 	err = worker.server.db.QueryRow(ctx, `select coalesce(candidate.id,0),coalesce(candidate.object_key,'')
@@ -624,7 +624,7 @@ func (worker *FavoriteModpackExportWorker) finalizeFavoriteExportArtifact(ctx co
 		if err = worker.server.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
 			return false, err
 		}
-		prefix := path.Join(ossObjectPrefix(cfg.Prefix, "temporary/modpack-exports/"+taskID), sha256) + "/"
+		prefix := path.Join(ossObjectPrefix(ossRoleRoot(cfg, "exports"), "temporary/modpack-exports/"+taskID), sha256) + "/"
 		if err = tx.QueryRow(ctx, `select exists(select 1 from oss_files where id=$1 and uploader_id=$2 and size_bytes=$3
             and stored_sha256=$4 and sha256=$4 and starts_with(object_key,$5) and source='favorite_modpack_export'
             and scan_status='trusted_generated' and bucket=$6 and api_endpoint=$7 and region=$8

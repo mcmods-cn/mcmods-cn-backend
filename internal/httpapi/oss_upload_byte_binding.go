@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+
 	"strings"
 	"sync"
 	"time"
@@ -47,7 +48,10 @@ func (s *Server) sealOSSUploadedSource(ctx context.Context, client *aliyunoss.Cl
 		return nil, errors.New("invalid OSS byte-binding source")
 	}
 	b := &ossUploadByteBinding{Owner: owner, ID: newExportID(), Token: newExportID(), UploadKey: req.ObjectKey, cfg: cfg}
-	b.SourceKey = path.Join(path.Dir(req.ObjectKey), ossSealedUploadComponent, b.ID, path.Base(req.ObjectKey))
+	b.SourceKey = ossSealedKey(cfg, req.ObjectKey, b.ID)
+	if !validOSSTicketKey(cfg, req.ObjectKey) {
+		return nil, errOSSCompletedIdentityConflict
+	}
 	b.StoredKey = b.SourceKey
 	if err := s.persistOSSByteBindingPreparation(ctx, b, req, owner, head.ContentLength); err != nil {
 		return nil, fmt.Errorf("%w: %w", errOSSByteBindingPersistence, err)
@@ -61,7 +65,7 @@ func (s *Server) sealOSSUploadedSource(ctx context.Context, client *aliyunoss.Cl
 		}
 	}
 	verifying := err == nil
-	if err == nil && requiresSynchronousCatalogImageValidation(req.Source) {
+	if err == nil && inspectUploadImage(req) {
 		b.raster, err = readOSSUploadedRaster(b.ctx, client, cfg, b.SourceKey, head.ContentLength, req.SHA256)
 	} else if err == nil {
 		err = verifyOSSUploadedSourceBytes(b.ctx, client, cfg, b.SourceKey, head.ContentLength, req.SHA256, &b.pngAnimated)
@@ -101,7 +105,7 @@ func (s *Server) startOSSByteBindingHeartbeat(parent context.Context, b *ossUplo
 
 func ownedOSSByteBindingCandidate(b *ossUploadByteBinding, key string) bool {
 	dir := path.Dir(key)
-	return isOSSSealedObjectKey(key) && path.Base(dir) == b.ID && path.Base(path.Dir(dir)) == ossSealedUploadComponent && dir == path.Dir(b.SourceKey)
+	return validOSSKey(key) && isOSSSealedObjectKey(key) && path.Base(dir) == b.ID && path.Base(path.Dir(dir)) == ossSealedUploadComponent && dir == path.Dir(b.SourceKey)
 }
 
 func (s *Server) planOSSByteBindingStoredKey(b *ossUploadByteBinding, key string) error {

@@ -180,3 +180,131 @@ spec:
       annotations:
         summary: Reconcile oss_multipart_dead before retry
         runbook_url: https://github.com/mcmods-cn/mcmods-cn-backend/blob/main/deploy/README.md#alerts
+    - alert: McmodsDeliveryUnavailable
+      expr: >-
+        mcmods_queue_delivery_ready{role="worker"} == 0
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: Worker dispatch is frozen or missing consumers
+    - alert: McmodsPublishedUnconsumed
+      expr: >-
+        max by(data_domain) (mcmods_global_unconsumed_seconds) > 900
+      for: 2m
+      labels:
+        severity: critical
+      annotations:
+        summary: Published tasks have no committed receipt
+    - alert: McmodsWorkerDatabasePressure
+      expr: >-
+        mcmods_db_worker_acquired / mcmods_db_worker_max > 0.85 or rate(mcmods_db_worker_wait_seconds_total[5m]) > 0.2
+      for: 3m
+      labels:
+        severity: warning
+      annotations:
+        summary: Worker database connections exhausted
+    - alert: McmodsRecoveryExceptions
+      expr: >-
+        mcmods_global_recovery_exceptions > 0 or mcmods_global_reward_exceptions > 0 or mcmods_global_activity_isolated_age_seconds > 300
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: Review isolated delivery and reward evidence
+    - alert: McmodsProjectionQuarantined
+      expr: >-
+        mcmods_global_search_quarantined > 0
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: Correct quarantined search documents
+    - alert: McmodsServerSamplesOverdue
+      expr: >-
+        mcmods_global_server_overdue_seconds > 60
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: Approved servers awaiting probes
+    - alert: McmodsBackupMissed
+      expr: >-
+        (kube_cronjob_spec_suspend{cronjob=~"backup-(postgres|queue|objects)"} == 0 unless on(namespace,cronjob) (time() - kube_cronjob_status_last_successful_time < 100800)) or (kube_cronjob_spec_suspend{cronjob="backup-basebackup"} == 0 unless on(namespace,cronjob) (time() - kube_cronjob_status_last_successful_time < 619200))
+      for: 15m
+      labels:
+        severity: critical
+      annotations:
+        summary: Enabled backup has no recent success
+    - alert: McmodsBackupFailed
+      expr: >-
+        kube_job_status_failed{job_name=~"(backup|restore)-.*"} > 0
+      for: 3m
+      labels:
+        severity: warning
+      annotations:
+        summary: Inspect failed recovery job
+    - alert: McmodsVaultSpace
+      expr: >-
+        kubelet_volume_stats_available_bytes{persistentvolumeclaim="backup-vault"} / kubelet_volume_stats_capacity_bytes < 0.2 or absent(kubelet_volume_stats_available_bytes{persistentvolumeclaim="backup-vault"})
+      for: 10m
+      labels:
+        severity: warning
+      annotations:
+        summary: Backup vault has low or unknown capacity
+    - alert: McmodsRestoreStale
+      expr: >-
+        absent(mcmods_verified_recovery_set_seconds) or time() - max(mcmods_verified_recovery_set_seconds) > 604800
+      for: 10m
+      labels:
+        severity: critical
+      annotations:
+        summary: No verified recovery set in seven days
+    - alert: McmodsWorkerPanic
+      expr: >-
+        increase(mcmods_worker_panics_total[10m]) > 0
+      for: 0s
+      labels:
+        severity: warning
+      annotations:
+        summary: Worker callback failed unexpectedly
+    - alert: McmodsMissingPostgresSchedule
+      expr: >-
+        absent(kube_cronjob_info{cronjob="backup-postgres"})
+      for: 10m
+      labels:
+        severity: critical
+      annotations:
+        summary: Required daily backup schedule missing
+    - alert: McmodsMissingObjectsSchedule
+      expr: >-
+        absent(kube_cronjob_info{cronjob="backup-objects"})
+      for: 10m
+      labels:
+        severity: critical
+      annotations:
+        summary: Required daily backup schedule missing
+    - alert: McmodsMissingQueueSchedule
+      expr: >-
+        absent(kube_cronjob_info{cronjob="backup-queue"})
+      for: 10m
+      labels:
+        severity: critical
+      annotations:
+        summary: Required daily backup schedule missing
+    - alert: McmodsStreamForecast
+      expr: >-
+        mcmods_global_stream_messages / mcmods_global_stream_max_messages > 0.8 or predict_linear(mcmods_global_stream_bytes[30m],3600) > mcmods_global_stream_max_bytes
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: Stream near count capacity or projected byte limit
+    - alert: McmodsDlqStreamForecast
+      expr: >-
+        mcmods_global_dlq_stream_messages / mcmods_global_dlq_stream_max_messages > 0.8 or predict_linear(mcmods_global_dlq_stream_bytes[30m],3600) > mcmods_global_dlq_stream_max_bytes
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: Stream near count capacity or projected byte limit

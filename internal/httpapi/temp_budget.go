@@ -30,6 +30,14 @@ func tempLimit(key string, fallback int64) (int64, error) {
 // Reserve the maximum bytes before opening a file. The volume must also have
 // enough free space for outstanding reservations and the operator's margin.
 func reserveTemp(bytes int64) (string, func(), error) {
+	for {
+		root, release, err := tryReserveTemp(bytes)
+		if bytes <= 0 || !errors.Is(err, errTempBudget) || !evictWaitingSource() {
+			return root, release, err
+		}
+	}
+}
+func tryReserveTemp(bytes int64) (string, func(), error) {
 	root := os.Getenv("TMPDIR")
 	if root == "" {
 		root = os.TempDir()

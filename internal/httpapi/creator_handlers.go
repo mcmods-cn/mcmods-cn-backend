@@ -844,27 +844,19 @@ func (s *Server) reviewCreatorClaim(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to record author claim approval")
 			return
 		}
-		closed, closeErr := tx.Query(r.Context(), `update creator_claims set status='rejected',review_note='another claim was approved',
-            reviewed_by=$2,reviewed_at=now() where creator_id=$1 and id<>$3 and status='pending' returning user_id,public_id`, creatorID, claims.Subject, claimID)
-		if closeErr != nil {
-			reviewReadError(w, closeErr, "competing claims")
+		_, err = tx.Exec(r.Context(), `with closed as (
+ update creator_claims set status='rejected',review_note='another claim was approved',
+ reviewed_by=$2,reviewed_at=now() where creator_id=$1 and id<>$3 and status='pending' returning user_id,public_id)
+ insert into nats_outbox(event_id,event_type,schema_version,subject,aggregate_type,aggregate_id,trace_id,payload,occurred_at,status,available_at,operation_id,delivery_id)
+ select gen_random_uuid()::text,'creator.claim.rejected',1,$4,'user',user_id::text,'',
+ jsonb_build_object('action','direct','kind','system','recipientId',user_id,'actorId',$2::bigint,'templateKey','creator_claim_rejected',
+ 'templateValues',jsonb_build_object('name',$5::text,'reason','another claim was approved'),
+ 'data',jsonb_build_object('creatorId',$6::text,'claimId',public_id,'targetLabel',$5::text,'url',$7::text)),
+ now(),'pending',now(),'creator-claim-rejected:'||public_id,gen_random_uuid()::text from closed order by user_id`,
+			creatorID, claims.Subject, claimID, notificationTaskCode, name, publicID, creatorPath(kind, publicID))
+		if err != nil {
+			reviewReadError(w, err, "competing claim notifications")
 			return
-		}
-		type competitor struct {
-			UserID int64
-			Claim  string
-		}
-		others, closeErr := pgx.CollectRows(closed, pgx.RowToStructByPos[competitor])
-		if closeErr != nil {
-			reviewReadError(w, closeErr, "competing claims")
-			return
-		}
-		for _, other := range others {
-			if err = enqueueTemplatedNotificationTx(r.Context(), tx, "creator.claim.rejected", other.UserID, claims.Subject, "creator_claim_rejected",
-				map[string]string{"name": name, "reason": "another claim was approved"}, map[string]any{"creatorId": publicID, "claimId": other.Claim, "targetLabel": name, "url": creatorPath(kind, publicID)}, ""); err != nil {
-				reviewReadError(w, err, "claim notification")
-				return
-			}
 		}
 	}
 	code := "creator_claim_approved"
@@ -1011,7 +1003,7 @@ func (s *Server) presignCreatorClaimAttachment(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "failed to load claim attachment")
 		return
 	}
-	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: file.ObjectKey})
+	s.presignOSSFileWithRequest(w, r, ossPresignRequest{ObjectKey: file.ObjectKey}, reviewTicketCheck(r, "creator.claim.review", reviewAttachmentLookup{Kind: reviewAttachmentForCreatorClaim, SubjectPublicID: claimID}, file))
 }
 
 // The current binding is already part of this editable creator. Retaining it

@@ -124,6 +124,29 @@ func TestContentReviewQueueScalesToOneHundredThousandPendingItemsIntegration(t *
 	}
 	t.Logf("execution_ms=%.3f revisions_examined=%.0f requests_examined=%.0f temp_read=%0.f temp_written=%.0f",
 		facts.ExecutionMS, facts.RevisionRowsExamined, facts.RequestRowsExamined, facts.TempReadBlocks, facts.TempWrittenBlocks)
+	for _, q := range []string{"", "perf-012 scale"} {
+		args[7] = q
+		for _, offset := range []int64{0, 99900} {
+			args[9] = offset
+			if err = pool.QueryRow(ctx, reviewItemsOnlyQuery(offset), args...).Scan(&itemsRaw); err != nil {
+				t.Fatal(err)
+			}
+			if err = json.Unmarshal(itemsRaw, &items); err != nil || len(items) != 100 || items[0].ID != fmt.Sprintf("q%08d", offset+1) {
+				t.Fatalf("filtered page offset %d: %v", offset, err)
+			}
+			if err = pool.QueryRow(ctx, `explain(analyze,buffers,format json) `+reviewItemsOnlyQuery(offset), args...).Scan(&rawPlan); err != nil {
+				t.Fatal(err)
+			}
+			f, err := reviewQueueScalePlanFacts(rawPlan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("page offset %d search %q plan %+v", offset, q, f)
+			if offset == 0 && q == "" && (f.RevisionRowsExamined > 5000 || f.RequestRowsExamined > 5000) {
+				t.Errorf("small page scanned the queue: %+v", f)
+			}
+		}
+	}
 }
 
 func TestContentReviewQueueScalesToOneMillionPendingItemsIntegration(t *testing.T) {

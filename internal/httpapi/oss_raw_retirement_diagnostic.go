@@ -20,16 +20,19 @@ type OSSRawRetirementDiagnostic struct {
 }
 
 type OSSRawRetirementFileDiagnostic struct {
-	PublicID      string     `json:"publicId"`
-	Status        string     `json:"status"`
-	ReceiptID     string     `json:"receiptId,omitempty"`
-	IntentStatus  string     `json:"intentStatus,omitempty"`
-	HoldReason    string     `json:"holdReason,omitempty"`
-	IssuedMaximum *time.Time `json:"issuedMaximum,omitempty"`
-	NextAttempt   *time.Time `json:"nextAttempt,omitempty"`
+	Role           string     `json:"role"`
+	KeyFingerprint string     `json:"keyFingerprint"`
+	Outcome        string     `json:"outcome"`
+	PublicID       string     `json:"publicId"`
+	Status         string     `json:"status"`
+	ReceiptID      string     `json:"receiptId,omitempty"`
+	IntentStatus   string     `json:"intentStatus,omitempty"`
+	HoldReason     string     `json:"holdReason,omitempty"`
+	IssuedMaximum  *time.Time `json:"issuedMaximum,omitempty"`
+	NextAttempt    *time.Time `json:"nextAttempt,omitempty"`
 }
 
-// Exact public IDs bound the read scope to at most100 files. This never infers
+// Exact public IDs bound the read scope to at most 100 files. This never infers
 // historical authority, contacts the provider, enqueues/deletes anything or
 // alters the seven-day active-file maintenance policy. A completed DB intent
 // is reported as DB state, not a claim about physical provider bytes.
@@ -60,7 +63,7 @@ func InspectOSSRawRetirements(ctx context.Context, pool *pgxpool.Pool, publicIDs
 		return report, err
 	}
 	rows, err := tx.Query(ctx, `with wanted as (select id,ord from unnest($1::text[]) with ordinality w(id,ord))
- select w.id,coalesce(file.status,''),receipts.n,coalesce(binding.id::text,''),cap.max_expires_at,coalesce(queue.status,''),queue.next_attempt_at,coalesce(queue.raw_hold_reason,''),
+ select w.id,roles.role,coalesce(encode(sha256(convert_to(roles.k,'UTF8')),'hex'),''),coalesce(queue.outcome,''),coalesce(file.status,''),receipts.n,coalesce(binding.id::text,''),cap.max_expires_at,coalesce(queue.status,''),queue.next_attempt_at,coalesce(queue.raw_hold_reason,''),
  coalesce(binding.file_endpoint<>'' and binding.bucket=file.bucket and binding.file_endpoint=file.endpoint and binding.stored_object_key=file.object_key
  and binding.owner_id=file.uploader_id and binding.logical_category=file.category and binding.source=file.source
  and binding.source_verified_sha256=file.sha256 and binding.source_verified_size_bytes=file.source_size_bytes
@@ -68,9 +71,10 @@ func InspectOSSRawRetirements(ctx context.Context, pool *pgxpool.Pool, publicIDs
  from wanted w left join oss_files file on file.public_id=w.id
  left join lateral(select count(*) n,min(id::text)::uuid id from oss_upload_byte_bindings where file_id=file.id and status='committed') receipts on true
  left join oss_upload_byte_bindings binding on binding.id=receipts.id and receipts.n=1 and file.status='deleted'
- left join oss_upload_capabilities cap on cap.bucket=binding.bucket and cap.endpoint=binding.endpoint and cap.object_key=binding.upload_object_key
- left join oss_object_deletion_outbox queue on queue.raw_upload_binding_id=binding.id and queue.oss_file_id=file.id and queue.bucket=binding.bucket and queue.endpoint=binding.endpoint and queue.object_key=binding.upload_object_key
- order by w.ord`, publicIDs)
+ cross join lateral(select coalesce(binding.raw_role,'source') role,binding.upload_object_key k,false legacy union all select 'source',a.source_key,true from oss_upload_maintenance_actions a where a.binding_id=binding.id and binding.raw_role='stored' and a.operation='promote' and a.state='promoted' and a.source_key<>a.target_key) roles
+ left join oss_upload_capabilities cap on cap.bucket=binding.bucket and cap.endpoint=binding.endpoint and cap.object_key=roles.k
+ left join oss_object_deletion_outbox queue on (case when roles.legacy then queue.legacy_source_binding_id else queue.raw_upload_binding_id end)=binding.id and queue.oss_file_id=file.id and queue.bucket=binding.bucket and queue.endpoint=binding.endpoint and queue.object_key=roles.k
+ order by w.ord,roles.legacy`, publicIDs)
 	if err != nil {
 		return report, err
 	}
@@ -80,7 +84,7 @@ func InspectOSSRawRetirements(ctx context.Context, pool *pgxpool.Pool, publicIDs
 		var status string
 		var count int
 		var exact, missingOwner bool
-		if err = rows.Scan(&entry.PublicID, &status, &count, &entry.ReceiptID, &entry.IssuedMaximum, &entry.IntentStatus, &entry.NextAttempt, &entry.HoldReason, &exact, &missingOwner); err != nil {
+		if err = rows.Scan(&entry.PublicID, &entry.Role, &entry.KeyFingerprint, &entry.Outcome, &status, &count, &entry.ReceiptID, &entry.IssuedMaximum, &entry.IntentStatus, &entry.NextAttempt, &entry.HoldReason, &exact, &missingOwner); err != nil {
 			return report, err
 		}
 		switch {

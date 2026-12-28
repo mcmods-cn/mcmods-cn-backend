@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	logShareChunkCursorVersion       = 2
+	logShareChunkCursorVersion       = 3
 	maxLogShareChunkRunes            = 32 << 10
 	maxLogShareChunkResponseBytes    = 256 << 10
 	maxLogShareMetadataResponseBytes = 256 << 10
@@ -80,14 +80,16 @@ type publicLogShareResponse struct {
 	Entries          []logShareEntryMetadata `json:"entries"`
 }
 
-func logShareChunkCursorScope(code string, entryIndex int) string {
+var errLogContentChanged = errors.New("log content changed")
+
+func logShareChunkCursorScope(code string, entryIndex int, checksum string) string {
 	material, _ := json.Marshal(struct {
 		Version    int    `json:"version"`
 		PublicCode string `json:"publicCode"`
 		EntryIndex int    `json:"entryIndex"`
 	}{logShareChunkCursorVersion, strings.TrimSpace(code), entryIndex})
 	digest := sha256.Sum256(material)
-	return hex.EncodeToString(digest[:16])
+	return hex.EncodeToString(digest[:16]) + "." + sha256Hex([]byte(checksum))
 }
 
 func encodeLogShareChunkCursor(scope string, offset int) string {
@@ -112,6 +114,14 @@ func decodeLogShareChunkCursor(raw, scope string) (int, error) {
 	var cursor logShareChunkCursor
 	if err = decoder.Decode(&cursor); err != nil {
 		return 0, errors.New("invalid log share chunk cursor")
+	}
+	if cursor.Version == 2 {
+		return 0, errLogContentChanged
+	}
+	entry, _, _ := strings.Cut(scope, ".")
+	previous, sum, ok := strings.Cut(cursor.Scope, ".")
+	if ok && len(sum) == sha256.Size*2 && entry == previous && cursor.Scope != scope {
+		return 0, errLogContentChanged
 	}
 	if ensureJSONEOF(decoder) != nil || cursor.Version != logShareChunkCursorVersion ||
 		cursor.Scope != scope || cursor.Offset%maxLogShareChunkRunes != 0 || cursor.Offset <= 0 || cursor.Offset > maxLogShareChunkOffset {
@@ -138,7 +148,7 @@ func (s *Server) loadLogShareRecord(ctx context.Context, code string, viewer sec
 	var record logShareRecord
 	var counts []byte
 	err := s.db.QueryRow(ctx, `select id,owner_user_id,source_file_id,comment_scope_id,public_code,source_type,left(title,200),left(original_name,512),status,
-		greatest(redaction_version,redaction_applied_version),redaction_counts,created_at,expires_at from log_shares where public_code=$1 and deleted_at is null`, code).
+		greatest(redaction_version,redaction_applied_version),redaction_counts,created_at,expires_at from log_shares where public_code=$1 and deleted_at is null and (source_file_id is null or exists(select from oss_files f where f.id=source_file_id and f.status='active' and f.scan_status<>'rejected'))`, code).
 		Scan(&record.ID, &record.OwnerID, &record.SourceFileID, &record.CommentScopeID, &record.PublicCode, &record.SourceType, &record.Title, &record.OriginalName,
 			&record.Status, &record.RedactionVersion, &counts, &record.CreatedAt, &record.ExpiresAt)
 	if err != nil {
@@ -264,8 +274,17 @@ func (s *Server) publicLogShareEntryContent(w http.ResponseWriter, r *http.Reque
 		writeLogShareReadError(w, err)
 		return
 	}
-	scope := logShareChunkCursorScope(code, entryIndex)
+	var checksum string
+	if err = s.db.QueryRow(r.Context(), `select e.checksum from log_share_entries e join log_shares s on s.id=e.log_share_id where s.public_code=$1 and e.entry_index=$2 and e.status='ready'`, code, entryIndex).Scan(&checksum); err != nil {
+		writeLogShareReadError(w, err)
+		return
+	}
+	scope := logShareChunkCursorScope(code, entryIndex, checksum)
 	offset, err := decodeLogShareChunkCursor(values.Get("cursor"), scope)
+	if errors.Is(err, errLogContentChanged) {
+		writeAPIError(w, 409, "LOG_SHARE_CHANGED", "reload metadata and restart reading", 0, nil)
+		return
+	}
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "LOG_SHARE_CHUNK_CURSOR_INVALID", "invalid log share chunk cursor", 0, nil)
 		return
@@ -275,9 +294,13 @@ func (s *Server) publicLogShareEntryContent(w http.ResponseWriter, r *http.Reque
  from log_shares share join log_share_entries entry on entry.log_share_id=share.id
  join log_share_chunks part on (part.log_share_id,part.entry_index,part.part)=(entry.log_share_id,entry.entry_index,$3)
  left join log_share_chunks following on (following.log_share_id,following.entry_index,following.part)=(part.log_share_id,part.entry_index,part.part+1)
-		where share.public_code=$1 and share.status='ready' and share.deleted_at is null and share.expires_at>now()
-		 and greatest(share.redaction_version,share.redaction_applied_version)>=$4 and entry.entry_index=$2 and entry.status='ready' and entry.sanitized_text is not null`,
-		code, entryIndex, offset/maxLogShareChunkRunes, logRedactionVersion).Scan(&raw)
+		where (share.source_file_id is null or exists(select from oss_files f where f.id=share.source_file_id and f.status='active' and f.scan_status<>'rejected')) and share.public_code=$1 and share.status='ready' and share.deleted_at is null and share.expires_at>now()
+		 and greatest(share.redaction_version,share.redaction_applied_version)>=$4 and entry.entry_index=$2 and entry.checksum=$5 and entry.status='ready' and entry.sanitized_text is not null`,
+		code, entryIndex, offset/maxLogShareChunkRunes, logRedactionVersion, checksum).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) && offset > 0 {
+		writeAPIError(w, 409, "LOG_SHARE_CHANGED", "reload metadata and restart reading", 0, nil)
+		return
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "日志不存在、已失效或条目不可读")
 		return

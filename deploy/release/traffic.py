@@ -3,11 +3,13 @@ import argparse
 import hashlib
 import http.client
 import ssl
+import socket
+import copy
 import json
 from pathlib import Path
 import time
 
-from common import Cluster, ROOT, ROLES, call, ready, require, pins
+from common import Cluster, ROOT, ROLES, call, ready, require, pins, digest, scaling
 
 
 def validate(proof, context, direction, now):
@@ -31,6 +33,8 @@ def capacity(cluster, target, archive):
             "minReplicas", desired.get("replicas", 1))
         dep = cluster.get(target, "deployment/" + role)
         require(ready(dep, minimum, template), "Stale destination " + target + "/" + role)
+        if ("HorizontalPodAutoscaler", role) in objects:
+            require(scaling(cluster.get(target, "horizontalpodautoscaler/" + role)), "Inactive HPA")
         service = "worker-metrics" if role == "worker" else role
         slices = json.loads(cluster.k(target, "get", "endpointslices", "-l",
                                       "kubernetes.io/service-name=" + service, "-o", "json"))
@@ -56,10 +60,17 @@ def capacity(cluster, target, archive):
         require(len(uids) == dep["spec"]["replicas"], "Insufficient endpoints for " + service)
 
 
-def gateway_probe(cluster, ns, domain):
+def gateway_probe(cluster, ns, domain, listener=None):
     # Dedicated per-zone validation listener forwards to the local edge even during maintenance.
     host = "probe-" + ns[-1] + "." + domain
     conn = http.client.HTTPSConnection(host, timeout=5, context=ssl.create_default_context())
+    if listener:
+        addresses = cluster.get(listener, "gateway/public")["status"]["addresses"]
+        require(addresses, "Missing gateway address")
+        conn = http.client.HTTPSConnection(domain, timeout=5, context=ssl.create_default_context())
+        # Keep TLS SNI, certificate verification and Host on the real public domain.
+        conn._create_connection = lambda addr, *args: socket.create_connection(
+            (addresses[0]["value"], addr[1]), *args)
     try:
         conn.request("GET", "/api/v1/minecraft/versions", headers={"Cache-Control": "no-cache"})
         response = conn.getresponse()
@@ -72,10 +83,23 @@ def gateway_probe(cluster, ns, domain):
         conn.close()
 
 
+def normalized(spec):
+    result = copy.deepcopy(spec)
+    for ref in result.get("parentRefs", []):
+        ref.setdefault("group", "gateway.networking.k8s.io")
+        ref.setdefault("kind", "Gateway")
+    for rule in result.get("rules", []):
+        for ref in rule.get("backendRefs", []):
+            ref.setdefault("weight", 1)
+            ref.setdefault("group", "")
+            ref.setdefault("kind", "Service")
+    return result
+
+
 def switch(args):
     cluster = Cluster(args, {})
     overlay = ROOT / "overlays" / ("failover-a-to-b" if args.mode == "failover" else args.environment)
-    objects = cluster.resources(call("kubectl", "kustomize", str(overlay)))
+    objects = cluster.resources(call("kubectl", "kustomize", str(overlay))) if args.mode == "maintenance" else []
     print("Traffic plan", args.context, args.mode, cluster.zones)
     active = args.mode != "maintenance"
     if active:
@@ -87,20 +111,33 @@ def switch(args):
         require(hashlib.sha256(raw).hexdigest() == proof["archiveSHA256"], "Unapproved deployment")
         archive = json.loads(raw)
         pins(archive["pins"])
+        objects = copy.deepcopy(archive["traffic"][args.mode])
+        require(proof.get("trafficSHA256") == digest([args.mode, objects]), "Unapproved traffic specification")
         require(archive["context"] == args.context and archive["zones"] == cluster.zones
                 and archive["clusterUID"] == proof["clusterUID"], "Archive scope mismatch")
     if not args.execute:
         return
     require(args.journal, "Supply --journal for traffic change receipts")
     with cluster.lock():
+        if active:
+            state = cluster.get(cluster.zones[0], "configmap/mcmods-release-lock")["data"]
+            require(state.get("current") == digest(archive), "Deployment is not current")
         changes = []
+        expected = {}
         for item in objects:
             ns = item["metadata"]["namespace"]
             if item["kind"] == "ReferenceGrant" and args.mode == "failover":
                 changes.insert(0, item)
             if item["kind"] != "HTTPRoute" or item["metadata"]["name"] != "site":
                 continue
+            if active:
+                current = cluster.get(ns, "httproute/site")
+                require(current["metadata"]["generation"] == proof["sourceGenerations"][ns], "Source route drift")
+                item["metadata"]["resourceVersion"] = current["metadata"]["resourceVersion"]
             if args.mode == "maintenance":
+                live = cluster.get(ns, "httproute/site")
+                item["metadata"]["resourceVersion"] = live["metadata"]["resourceVersion"]
+                item["spec"] = copy.deepcopy(live["spec"])
                 item["spec"]["rules"] = [{"backendRefs": [{"name": "edge", "port": 8082}]}]
             elif args.mode in ("failover", "failback") and ns != "mcmods-a":
                 continue
@@ -122,7 +159,9 @@ def switch(args):
             changes.append(item)
         require(any(x["kind"] == "HTTPRoute" for x in changes), "No route selected")
         for item in changes:
-            cluster.apply(item["metadata"]["namespace"], item, dry=True)
+            expected[id(item)] = cluster.apply(item["metadata"]["namespace"], item, dry=True)["spec"]
+            if active:
+                require(normalized(item["spec"]) == normalized(expected[id(item)]), "Unapproved route admission mutation")
         if active:
             cluster.receipt(proof, "traffic")
             require(proof["domain"] == "mcmods.cn", "Unexpected domain")
@@ -147,9 +186,20 @@ def switch(args):
             cluster.apply(ns, item)
             if item["kind"] == "HTTPRoute":
                 cluster.check_route(ns)
+            current = cluster.get(ns, item["kind"].lower() + "/" + item["metadata"]["name"])
+            require(current["spec"] == expected[id(item)], "Traffic spec changed")
+            if active and item["kind"] == "HTTPRoute":
+                gateway_probe(cluster, "mcmods-b" if args.mode == "failover" else ns, proof["domain"], ns)
         if args.mode == "failback":
             cluster.guard()
-            cluster.k("mcmods-b", "delete", "referencegrant/a-to-b", "--ignore-not-found")
+            grant = archive["traffic"]["failover"][0]
+            live = cluster.get("mcmods-b", "referencegrant/a-to-b")
+            require(live["spec"] == cluster.apply("mcmods-b", grant, dry=True)["spec"], "Grant drift")
+            cluster.k("mcmods-b", "delete", "--raw",
+                      "/apis/gateway.networking.k8s.io/v1beta1/namespaces/mcmods-b/referencegrants/a-to-b",
+                      "-f", "-", resource=dict(apiVersion="v1", kind="DeleteOptions",
+                                               preconditions=dict(uid=live["metadata"]["uid"],
+                                                                  resourceVersion=live["metadata"]["resourceVersion"])))
 
 
 if __name__ == "__main__":

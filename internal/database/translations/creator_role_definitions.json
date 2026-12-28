@@ -81,13 +81,13 @@
     "ru-RU": {"name": "Руководитель", "description": "Руководство командой"}
   },
   "contributor": {
-    "zh-CN": {"name": "贡献者", "description": "参与一般贡献，不获得项目访问权限"},
-    "zh-TW": {"name": "貢獻者", "description": "參與一般貢獻，未授予專案存取權"},
-    "ja-JP": {"name": "貢献者", "description": "一般的な貢献を行います。プロジェクトのアクセス権は付与されません。"},
-    "fr-FR": {"name": "Contributeur", "description": "Contribution générale sans droit d’accès au projet"},
-    "de-DE": {"name": "Mitwirkender", "description": "Allgemeine Mitarbeit ohne Projektzugriff"},
-    "es-ES": {"name": "Colaborador", "description": "Contribución general sin acceso al proyecto"},
-    "ru-RU": {"name": "Участник", "description": "Общий вклад без предоставления доступа к проекту"}
+    "zh-CN": {"name": "贡献者", "description": "普通贡献者。已获批的团队成员可继承团队的项目权限。"},
+    "zh-TW": {"name": "貢獻者", "description": "一般貢獻者。已核准的團隊成員可繼承團隊的專案權限。"},
+    "ja-JP": {"name": "貢献者", "description": "一般的な貢献者。承認されたチームメンバーはチームのプロジェクト権限を継承できます。"},
+    "fr-FR": {"name": "Contributeur", "description": "Contribution générale. Les membres approuvés peuvent hériter des droits de leur équipe sur les projets."},
+    "de-DE": {"name": "Mitwirkender", "description": "Allgemeine Mitarbeit. Bestätigte Mitglieder können die Projektberechtigungen ihres Teams erben."},
+    "es-ES": {"name": "Colaborador", "description": "Contribución general. Los miembros aprobados pueden heredar los permisos del equipo en los proyectos."},
+    "ru-RU": {"name": "Участник", "description": "Общий вклад. Утверждённые участники могут наследовать права команды на проекты."}
   },
   "maintainer": {
     "zh-CN": {"name": "维护者", "description": "维护软件并拥有项目访问权限"},

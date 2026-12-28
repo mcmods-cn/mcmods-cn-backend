@@ -155,19 +155,27 @@ func (s *Server) replayOSSQueueBatch(kind string) http.HandlerFunc {
 func (s *Server) adminOSSStorage(w http.ResponseWriter, r *http.Request) {
 	var summary json.RawMessage
 	err := s.db.QueryRow(r.Context(), `select jsonb_build_object(
- 'logicalBytes',(select coalesce(sum(size_bytes),0) from oss_files where status='active'),
- 'sealedBytes',coalesce(sum(
-  case when not exists(select from oss_object_deletion_outbox q where q.bucket=b.bucket and q.endpoint=b.endpoint and q.object_key=b.sealed_source_key and q.outcome='removed') then source_verified_size_bytes else 0 end+
-  case when stored_object_key<>sealed_source_key and not exists(select from oss_object_deletion_outbox q where q.bucket=b.bucket and q.endpoint=b.endpoint and q.object_key=b.stored_object_key and q.outcome='removed') then stored_verified_size_bytes else 0 end) filter(where status='committed'),0),
- 'pendingRawBytes',coalesce((select sum(p.source_verified_size_bytes) from oss_upload_byte_bindings p
- join oss_upload_maintenance_actions a on a.binding_id=p.id and a.operation='promote' and a.state='promoted' and a.source_key<>a.target_key
- where p.raw_role='stored' and p.status='committed' and not exists(select from oss_raw_retirements v where v.object_key=a.source_key and v.removed_at is not null)
- and not exists(select from oss_object_deletion_outbox q where q.legacy_source_binding_id=p.id and q.outcome='removed')),0)+coalesce(sum(case when raw_role='stored' then stored_verified_size_bytes else source_verified_size_bytes end) filter(where status='committed' and r.removed_at is null and not exists(select from oss_object_deletion_outbox q where q.raw_upload_binding_id=b.id and q.object_key=b.upload_object_key and q.outcome='removed')),0),
- 'candidateBytes',coalesce(sum(declared_size_bytes+case when stored_object_key<>sealed_source_key then coalesce(stored_verified_size_bytes,0) else 0 end) filter(where status in ('preparing','cleanup_pending')),0),
- 'oldestDueAt',min(lease_expires_at) filter(where status in ('cleanup_pending','discarded') and lease_expires_at<now()),
- 'holdCount',count(*) filter(where reconcile_hold<>''),'holds',(select coalesce(jsonb_agg(h),'[]') from
- (select id,reconcile_hold as reason,lease_expires_at as "nextAttemptAt" from oss_upload_byte_bindings where reconcile_hold<>'' order by lease_expires_at,id limit 100) h))
- from oss_upload_byte_bindings b left join oss_raw_retirements r on r.object_key=b.upload_object_key and r.binding_id=b.id`).Scan(&summary)
+  'observedAt',statement_timestamp(),'basis','database estimates, unversioned bucket','versionedBytes',0,
+ 'logicalBytes',coalesce(sum(bytes-waiting) filter(where role='stored'),0),
+ 'locations',(select coalesce(jsonb_agg(jsonb_build_object('locationId',c.loc,'reservedBytes',used_bytes,'limitBytes',limit_bytes,
+ 'providerBytes',provider_bytes,'untrackedBytes',untracked_bytes,'sizeConflicts',size_conflicts,'reconciledAt',completed_at)),'[]')
+ from oss_storage_capacity c left join oss_inventory_scan s using(loc)),
+ 'sealedBytes',coalesce(sum(bytes) filter(where role in ('source','stored')),0),
+ 'pendingRawBytes',coalesce(sum(bytes) filter(where role in ('raw','issued')),0),
+ 'issuedBytes',coalesce(sum(bytes) filter(where role='issued'),0),
+ 'pendingDeletionBytes',coalesce(sum(waiting),0),
+ 'multipartCeilingBytes',(select coalesce(sum(size_bytes),0) from oss_multipart_sessions where status not in ('completed','aborted')),
+ 'candidateBytes',coalesce(sum(bytes) filter(where role='candidate'),0),
+ 'oldestDueAt',(select min(lease_expires_at) from oss_upload_byte_bindings where status in ('discarded','cleanup_pending') and lease_expires_at<now()),
+ 'oldestDeletionDueAt',(select min(next_attempt_at) from oss_object_deletion_outbox where status='pending'),
+ 'oldestRawDueAt',(select min(next_attempt_at) from oss_object_deletion_outbox where status='pending' and coalesce(raw_upload_binding_id,legacy_source_binding_id) is not null),
+ 'oldestOrdinaryDueAt',(select min(next_attempt_at) from oss_object_deletion_outbox where status='pending' and coalesce(raw_upload_binding_id,legacy_source_binding_id) is null),
+ 'oldestMultipartDueAt',least((select min(expires_at) from oss_multipart_sessions where status='active'),(select min(next_attempt_at) from oss_multipart_sessions where status='cleanup_pending')),
+ 'oldestRawHoldAt',(select min(created_at) from oss_upload_intents where retirement_hold<>''),
+ 'holdCount',(select count(*) from oss_upload_byte_bindings where reconcile_hold<>''),
+ 'rawHolds',(select coalesce(jsonb_object_agg(retirement_hold,n),'{}') from (select retirement_hold,count(*) n from oss_upload_intents where retirement_hold<>'' group by retirement_hold) reasons),
+ 'holds',(select coalesce(jsonb_agg(h),'[]') from (select id,reconcile_hold as reason,lease_expires_at as "nextAttemptAt" from oss_upload_byte_bindings where reconcile_hold<>'' order by lease_expires_at,id limit 100) h))
+ from oss_storage_totals`).Scan(&summary)
 	if err != nil {
 		writeError(w, 500, "storage inventory unavailable")
 		return

@@ -62,6 +62,23 @@ func validStorageOrigin(origin, region, env string, api bool) bool {
 }
 
 func prepareOSSSettings(p *ossConfigPayload, old ossConfigPayload, env string) error {
+	if !validOSSRoot(p.Prefix) {
+		return errors.New("invalid OSS root")
+	}
+	p.environment = env
+	// Aliases come exclusively from the previously sealed setting.
+	p.DeliveryAliases = append([]string(nil), old.DeliveryAliases...)
+	if old.Enabled && old.PublicEndpoint != "" && normalizeOSSEndpoint(p.PublicEndpoint) != old.PublicEndpoint {
+		seen := false
+		for _, a := range p.DeliveryAliases {
+			if a == old.PublicEndpoint {
+				seen = true
+			}
+		}
+		if !seen {
+			p.DeliveryAliases = append(p.DeliveryAliases, old.PublicEndpoint)
+		}
+	}
 	if p.RestoreDefaultExtensions {
 		if len(p.AllowedExtensions) > 0 {
 			return errors.New("restoreDefaultExtensions conflicts with allowedExtensions")
@@ -172,4 +189,39 @@ func inspectBucketAccess(ctx context.Context, cfg ossConfigPayload, env string) 
 		view["reason"] = "anonymous_probe_inconclusive"
 	}
 	return view
+}
+
+// The display hostname is also used for persisted references. A separate
+// delivery origin must be explicitly attested as private by the operator.
+func validateStoredOrigin(cfg ossConfigPayload, env string) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	if !validOSSRoot(cfg.Prefix) || !validStorageOrigin(cfg.Endpoint, cfg.Region, env, true) || cfg.revision != [32]byte{} && !validStorageOrigin(cfg.PublicEndpoint, cfg.Region, env, false) {
+		return &OSSConfigError{"origin_policy_error", errInvalidOSSEndpoint}
+	}
+	return nil
+}
+func checkPrivateDelivery(cfg ossConfigPayload) error {
+	if cfg.PublicEndpoint == cfg.Endpoint {
+		return nil
+	}
+	for _, v := range strings.Split(os.Getenv("MCMODS_OSS_PRIVATE_ORIGINS"), ",") {
+		if strings.TrimSpace(v) != "" && normalizeOSSEndpoint(v) == cfg.PublicEndpoint {
+			return nil
+		}
+	}
+	return lifecycleViolation("unattested_delivery_origin")
+}
+func storagePolicyError(err error) string {
+	var v lifecycleViolation
+	if errors.As(err, &v) {
+		switch v {
+		case "unsafe", "versioned", "expiration", "unattested_delivery_origin":
+			return "unsafe_storage"
+		case "unknown":
+			return "storage_probe_unavailable"
+		}
+	}
+	return OSSFailureState(err)
 }

@@ -58,6 +58,7 @@ type minecraftLoaderSyncStatus struct {
 }
 
 type minecraftVersionConfig struct {
+	Revision       int64                       `json:"revision,omitempty"`
 	Versions       []minecraftVersionOption    `json:"versions"`
 	CommonVersions []string                    `json:"commonVersions"`
 	Loaders        []minecraftLoaderOption     `json:"loaders"`
@@ -112,6 +113,7 @@ func (s *Server) updateMinecraftVersions(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "request body is invalid")
 		return
 	}
+	payload.Revision = 0
 	config, err := normalizeMinecraftVersionDocument(payload)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -134,15 +136,12 @@ func (s *Server) updateMinecraftVersions(w http.ResponseWriter, r *http.Request)
 func (s *Server) syncMinecraftVersions(w http.ResponseWriter, r *http.Request) {
 	config, err := syncMinecraftVersionCatalog(r.Context(), s.db)
 	if err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, errMinecraftVersionConfigUnavailable) {
-			status = http.StatusInternalServerError
-		} else if errors.Is(err, errMinecraftVersionSyncInProgress) {
-			status = http.StatusConflict
-		}
-		writeError(w, status, err.Error())
+		status, code, message := minecraftSyncFailure(err)
+		slog.Error("Minecraft sync failed", "stage", code, "error_class", fmt.Sprintf("%T", err))
+		writeAPIError(w, status, code, message, 0, nil)
 		return
 	}
+	s.invalidateSettingsCache(r.Context())
 	writeJSON(w, http.StatusOK, config)
 }
 
@@ -503,4 +502,24 @@ func nextMinecraftVersionSync(now time.Time) time.Time {
 		next = next.AddDate(0, 0, 1)
 	}
 	return next
+}
+
+func validatePublicationVersions(ctx context.Context, tx pgx.Tx, values []string, limit int) error {
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock_shared($1)`, minecraftVersionSyncAdvisoryLockKey); err != nil {
+		return err
+	}
+	_, err := authoritativeMinecraftVersionCodes(ctx, tx, values, limit)
+	return err
+}
+
+func minecraftSyncFailure(err error) (int, string, string) {
+	var m *minecraftManifestFailure
+	switch {
+	case errors.Is(err, errMinecraftVersionSyncInProgress):
+		return 409, "MINECRAFT_SYNC_CONFLICT", "version settings changed or are busy, reload before retrying"
+	case errors.As(err, &m) || errors.Is(err, errMinecraftDiscovery):
+		return 502, "MINECRAFT_DISCOVERY_FAILED", "Minecraft version discovery failed"
+	default:
+		return 503, "MINECRAFT_STORAGE_UNAVAILABLE", "version settings are temporarily unavailable"
+	}
 }

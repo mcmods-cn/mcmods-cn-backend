@@ -100,7 +100,7 @@ func (s *Server) mirrorExternalImage(ctx context.Context, sourceURL string, uplo
 				return mirroredExternalImage{URL: ossStoredObjectURL(ossCfg, objectKey)}, nil
 			}
 		}
-		record, err := loadExternalImageRecord(ctx, s.db, ossCfg.Bucket, objectKey, options, uploaderID, false)
+		record, err := loadExternalImageRecord(ctx, s.db, ossCfg, objectKey, options, uploaderID, false)
 		if err != nil {
 			return mirroredExternalImage{}, iconBindingFailure(err)
 		}
@@ -158,7 +158,7 @@ func (s *Server) storeExternalImage(ctx context.Context, client *aliyunoss.Clien
 		return mirroredExternalImage{}, iconFailure("PROJECT_IMAGE_INVALID", "decode", err)
 	}
 	digest := sha256Hex(data)
-	objectKey := externalImageObjectKey(cfg.Prefix, options, uploaderID, digest, extension)
+	objectKey := externalImageObjectKey(ossRoleRoot(cfg, ossPrivate), options, uploaderID, digest, extension)
 	originalName := path.Base(sourceURL.Path)
 	if originalName == "." || originalName == "/" || originalName == "" {
 		originalName = digest + extension
@@ -175,7 +175,7 @@ func (s *Server) storeExternalImage(ctx context.Context, client *aliyunoss.Clien
 		return mirroredExternalImage{}, err
 	}
 	defer tx.Rollback(ioCtx)
-	record, err := loadExternalImageRecord(ioCtx, tx, cfg.Bucket, objectKey, options, uploaderID, true)
+	record, err := loadExternalImageRecord(ioCtx, tx, cfg, objectKey, options, uploaderID, true)
 	if err != nil {
 		return mirroredExternalImage{}, err
 	}
@@ -208,7 +208,7 @@ func (s *Server) storeExternalImage(ctx context.Context, client *aliyunoss.Clien
 		defer cancel()
 		_, _ = s.db.Exec(clean, `update oss_files set mirror_lease=null,mirror_deadline=null where id=$1 and mirror_lease=$2::uuid`, record.result.FileInternalID, token)
 	}()
-	put, err := client.PutObject(ioCtx, &aliyunoss.PutObjectRequest{
+	put, err := client.PutObject(ioCtx, &aliyunoss.PutObjectRequest{CacheControl: aliyunoss.Ptr("private, no-store"),
 		Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey),
 		ContentType: aliyunoss.Ptr(contentType), ContentLength: aliyunoss.Ptr(int64(len(data))),
 		ForbidOverwrite: aliyunoss.Ptr("true"), Body: bytes.NewReader(data),
@@ -219,18 +219,21 @@ func (s *Server) storeExternalImage(ctx context.Context, client *aliyunoss.Clien
 		if !errors.As(err, &service) || service.StatusCode != http.StatusConflict || service.Code != "FileAlreadyExists" {
 			return mirroredExternalImage{}, fmt.Errorf("upload external image to OSS: %w", err)
 		}
-		if err = record.verify(ioCtx, client, cfg, objectKey); err != nil {
-			return mirroredExternalImage{}, err
-		}
 	} else if put != nil && put.VersionId != nil {
 		record.version = *put.VersionId
+	}
+	if err = record.verify(ioCtx, client, cfg, objectKey); err != nil {
+		return mirroredExternalImage{}, err
 	}
 	final, err := s.db.Begin(ioCtx)
 	if err != nil {
 		return mirroredExternalImage{}, err
 	}
 	defer final.Rollback(ioCtx)
-	tag, err := final.Exec(ioCtx, `update oss_files set status='active',scan_status='clean',mirror_version=$3,mirror_lease=null,mirror_deadline=null,updated_at=now()
+	if err = s.lockOSSSettingsRevision(ioCtx, final, cfg); err != nil {
+		return mirroredExternalImage{}, err
+	}
+	tag, err := final.Exec(ioCtx, `update oss_files set status='active',scan_status='clean',stored_sha256=sha256,raster_digest=sha256,mirror_version=$3,mirror_lease=null,mirror_deadline=null,updated_at=now()
  where id=$1 and mirror_lease=$2::uuid and mirror_deadline>clock_timestamp() and status='pending' and scan_status='pending'
  and uploader_id=$4 and sha256=$5 and object_key=$6 and bucket=$7 and size_bytes=$8 and content_type=$9`, record.result.FileInternalID, token, record.version, uploaderID, digest, objectKey, cfg.Bucket, record.size, contentType)
 	if err != nil {
@@ -261,13 +264,16 @@ func (s *Server) reserveExternalImage(ctx context.Context, cfg ossConfigPayload,
 		return "", err
 	}
 	defer tx.Rollback(ctx)
+	if err = s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
+		return "", err
+	}
 	var key, previousID string
 	var expired bool
 	err = tx.QueryRow(ctx, `select file.object_key,file.public_id,file.status='deleted' and exists(
         select 1 from oss_object_deletion_outbox where bucket=file.bucket and endpoint=file.endpoint and object_key=file.object_key
         and oss_file_id=file.id and reason in ($7,$8))
         from oss_files file where file.bucket=$1 and file.category=$2 and file.source=$3 and file.uploader_id=$4
-        and file.sha256=$5 and file.size_bytes=$6 order by file.id desc limit 1`, cfg.Bucket, options.category, options.source, uploaderID, digest, size, externalImageExpiryReason, externalAdoptionExpiry).
+        and file.sha256=$5 and file.size_bytes=$6 and file.api_endpoint=$9 and file.region=$10 and file.use_cname=$11 and starts_with(file.object_key,$12) order by file.id desc limit 1`, cfg.Bucket, options.category, options.source, uploaderID, digest, size, externalImageExpiryReason, externalAdoptionExpiry, cfg.Endpoint, cfg.Region, cfg.UseCName, ossRoot(cfg.Prefix)+"/").
 		Scan(&key, &previousID, &expired)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -337,20 +343,20 @@ type reusableExternalImageRecord struct {
 	size         int64
 }
 
-func loadExternalImageRecord(ctx context.Context, query revisionQuery, bucket, objectKey string, options externalImageMirrorOptions, uploaderID int64, forImport bool) (reusableExternalImageRecord, error) {
+func loadExternalImageRecord(ctx context.Context, query revisionQuery, cfg ossConfigPayload, objectKey string, options externalImageMirrorOptions, uploaderID int64, forImport bool) (reusableExternalImageRecord, error) {
 	if uploaderID <= 0 || options.source == "" || options.category == "" {
 		return reusableExternalImageRecord{}, errUnsupportedExternalModIcon
 	}
 	statement := `select id,public_id,content_type,sha256,size_bytes,(status='pending'),mirror_version from oss_files
-        where object_key=$1 and category=$2 and source=$3 and uploader_id=$4 and bucket=$5
-          and (status='active' and scan_status in ('clean','trusted_generated')
+        where object_key=$1 and category=$2 and source=$3 and uploader_id=$4 and bucket=$5 and api_endpoint=$7 and region=$8 and use_cname=$9
+          and (status='active' and stored_sha256=sha256 and raster_digest=sha256 and scan_status in ('clean','trusted_generated')
                or $6 and status='pending' and scan_status='pending')
           and lower(split_part(content_type,';',1)) in ('image/png','image/jpeg','image/jpg','image/gif','image/webp')`
 	if forImport {
 		statement += " for update"
 	}
 	var record reusableExternalImageRecord
-	err := query.QueryRow(ctx, statement, objectKey, options.category, options.source, uploaderID, bucket, forImport).
+	err := query.QueryRow(ctx, statement, objectKey, options.category, options.source, uploaderID, cfg.Bucket, forImport, cfg.Endpoint, cfg.Region, cfg.UseCName).
 		Scan(&record.result.FileInternalID, &record.result.FilePublicID, &record.contentType, &record.storedSHA256, &record.size, &record.pending, &record.version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return reusableExternalImageRecord{}, errUnsupportedExternalModIcon
@@ -365,13 +371,6 @@ func loadExternalImageRecord(ctx context.Context, query revisionQuery, bucket, o
 }
 
 func (record *reusableExternalImageRecord) verify(ctx context.Context, client *aliyunoss.Client, cfg ossConfigPayload, objectKey string) error {
-	if !record.pending && record.version != "" && record.version != "null" {
-		head, err := client.HeadObject(ctx, &aliyunoss.HeadObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
-		if err == nil && head.VersionId != nil && *head.VersionId == record.version && head.ContentLength == record.size {
-			record.result.URL = ossStoredObjectURL(cfg, objectKey)
-			return nil
-		}
-	}
 	result, err := client.GetObject(ctx, &aliyunoss.GetObjectRequest{Bucket: aliyunoss.Ptr(cfg.Bucket), Key: aliyunoss.Ptr(objectKey)})
 	if err != nil {
 		return err

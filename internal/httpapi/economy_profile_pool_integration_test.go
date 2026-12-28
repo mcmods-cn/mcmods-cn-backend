@@ -30,7 +30,8 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 	cache := querycache.New(config.RedisConfig{})
 	defer cache.Close()
 	server := &Server{db: pool, cfg: config.Load(), cache: cache}
-	settings, err := server.sealSystemSetting(ossConfigPayload{Enabled: true, Bucket: "test", Region: "cn-hangzhou", Endpoint: "https://storage.invalid", AccessKeyID: "synthetic-key", AccessKeySecret: "synthetic-secret"})
+	t.Setenv("MCMODS_OSS_API_HOSTS", "storage.invalid")
+	settings, err := server.sealSystemSetting(ossConfigPayload{Enabled: true, Bucket: "test", Region: "cn-hangzhou", Endpoint: "https://storage.invalid", PublicEndpoint: "https://storage.invalid", AccessKeyID: "synthetic-key", AccessKeySecret: "synthetic-secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +58,7 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 	if _, err = pool.Exec(ctx, `insert into mods(project_code,slug,primary_name,review_status,submitted_by) values('poolmod01','poolmod','Pool mod','approved',$1)`, user); err != nil {
 		t.Fatal(err)
 	}
-	if err = pool.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status) values('test','','','images/pool.jpg','avatar','user','pool.jpg','image/jpeg',100,repeat('a',64),$1,'active','clean') returning id,public_id`, user).Scan(&fileID, &filePublicID); err != nil {
+	if err = pool.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status,stored_sha256,raster_digest) values('test','','','images/pool.jpg','avatar','user','pool.jpg','image/jpeg',100,repeat('a',64),$1,'active','clean',repeat('a',64),repeat('a',64)) returning id,public_id`, user).Scan(&fileID, &filePublicID); err != nil {
 		t.Fatal(err)
 	}
 	_, rules, err := server.resolveUserRootPermissions(ctx, user)
@@ -97,7 +98,7 @@ func TestOCT02EconomyAndProfileWritesUseOnePoolConnectionIntegration(t *testing.
 	t.Run("shop_list", func(t *testing.T) {
 		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		if _, err := server.loadShopItems(callCtx, false, user); err != nil || callCtx.Err() != nil {
+		if _, err := server.loadShopItems(callCtx, false, user, collectionWindow{Limit: 50}); err != nil || callCtx.Err() != nil {
 			t.Fatalf("single-connection shop list: %v/%v", err, callCtx.Err())
 		}
 	})

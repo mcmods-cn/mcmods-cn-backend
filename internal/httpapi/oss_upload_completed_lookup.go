@@ -68,7 +68,7 @@ func (s *Server) findCompletedOSSUpload(ctx context.Context, uploaderID int64, r
 // Callers use the fixed SQL table alias "file"; no request text enters SQL.
 const ossByteBindingCurrentFileProofSQL = `binding.status='committed'
           and binding.stored_object_key=file.object_key and binding.bucket=file.bucket
-          and binding.file_endpoint<>'' and binding.file_endpoint=file.endpoint
+          and binding.region=file.region and binding.use_cname=file.use_cname and binding.endpoint=file.api_endpoint and binding.file_endpoint<>'' and binding.file_endpoint=file.endpoint
           and binding.owner_id=file.uploader_id and binding.logical_category=file.category and binding.source=file.source
           and binding.source_verified_sha256=file.sha256 and binding.source_verified_size_bytes=file.source_size_bytes
           and binding.stored_verified_sha256=file.stored_sha256 and binding.stored_verified_size_bytes=file.size_bytes`
@@ -76,12 +76,13 @@ const ossCommittedSourceHashProofSQL = `exists(select 1 from oss_upload_byte_bin
           where binding.file_id=file.id and ` + ossByteBindingCurrentFileProofSQL + `)`
 
 type ossFileHashLookup struct {
-	Location      *ossConfigPayload
-	UploaderID    *int64
-	Category      string
-	Source        string
-	ScanStatuses  []string
-	RequireRaster bool
+	OriginalName, DeclaredType, Scope string
+	Location                          *ossConfigPayload
+	UploaderID                        *int64
+	Category                          string
+	Source                            string
+	ScanStatuses                      []string
+	RequireRaster                     bool
 	// RequireTrusted prevents an unscanned upload from becoming a public
 	// catalog image merely because its bytes match a later request.
 	RequireTrusted                bool
@@ -114,7 +115,11 @@ func (s *Server) findExistingOSSFileByHashExact(ctx context.Context, sha256 stri
 		args = append(args, lookup.Category)
 		query += fmt.Sprintf(` and category = $%d`, len(args))
 	}
-	if lookup.Source != "" {
+	if lookup.OriginalName != "" {
+		args = append(args, lookup.Scope, lookup.OriginalName, lookup.DeclaredType)
+		query += fmt.Sprintf(` and exists(select from oss_upload_intents i join oss_upload_byte_bindings binding on i.object_key=binding.upload_object_key and binding.file_id=file.id where i.state='adopted' and i.scope=$%d and i.original_name=$%d and i.content_type=$%d and i.transform_version=2 and binding.status='committed')`, len(args)-2, len(args)-1, len(args))
+	}
+	{
 		args = append(args, lookup.Source)
 		query += fmt.Sprintf(` and source = $%d`, len(args))
 	}

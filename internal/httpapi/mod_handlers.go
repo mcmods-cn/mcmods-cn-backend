@@ -410,10 +410,7 @@ var publicModCatalogFilter = `where (m.review_status='approved' or m.submitted_b
 	and (cardinality($12::text[])=0 or m.source_status=any($12::text[]))
 	and (cardinality($13::text[])=0 or m.license=any($13::text[]))
 	and (cardinality($14::text[])=0 or not exists(select 1 from unnest($14::text[]) requested(value) where not case requested.value
-		when 'gallery' then exists(select 1 from mod_gallery_images gallery where gallery.mod_id=m.id)
-		when 'downloads' then ` + catalogDownloadSourceSQL("mod", "m") + `
-		when 'reviewed' then m.review_status='approved'
-		else false end))
+		` + projectFeatureSQL("mod") + ` else false end))
 	and ($15::integer=0 or $15>0 and m.updated_at>=now()-make_interval(days=>$15)
 		or $15<0 and m.updated_at<now()-make_interval(days=>abs($15)))`
 

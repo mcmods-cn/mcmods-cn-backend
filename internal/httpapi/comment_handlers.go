@@ -356,19 +356,15 @@ func (s *Server) listTargetComments(w http.ResponseWriter, r *http.Request, targ
 		writeError(w, http.StatusInternalServerError, "读取评论权限失败")
 		return
 	}
-	nextCursor := ""
-	if hasMore && len(pageRows) > 0 {
-		last := pageRows[len(pageRows)-1]
-		nextCursor = encodeCommentRootPageCursor(commentRootPageCursor{
+	anchors := make(map[int64]string, len(pageRows))
+	for _, last := range pageRows {
+		anchors[last.id] = encodeCommentRootPageCursor(commentRootPageCursor{
 			Version: commentPageCursorVersion, Scope: scope, Sort: sortName, Pinned: last.pinnedAt != nil,
 			PinnedAt: last.pinnedAt, CreatedAt: last.createdAt, HotScore: last.hotScore,
 			DescendantCount: last.descendantCount, ID: last.id,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "target": target, "nextCursor": nextCursor,
-		"capabilities": map[string]bool{"canCreate": claimsAllow(claims, "comment.create") && !ownerBlocks},
-	})
+	writeCommentList(w, items, anchors, hasMore, map[string]any{"total": total, "target": target, "capabilities": map[string]bool{"canCreate": claimsAllow(claims, "comment.create") && !ownerBlocks}})
 }
 
 func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target commentTargetInfo) {
@@ -479,17 +475,21 @@ func (s *Server) createComment(w http.ResponseWriter, r *http.Request, target co
 	}
 	var existingID int64
 	var existingPublicID, existingStatus string
-	var existingTargetMatches bool
-	if err = tx.QueryRow(r.Context(), `select coalesce(existing.id,0),coalesce(existing.public_id,''),coalesce(existing.status,''),coalesce(
+	var existingTargetMatches, legacyReceipt bool
+	if err = tx.QueryRow(r.Context(), `select coalesce(existing.id,0),coalesce(existing.public_id,''),coalesce(existing.status,''),coalesce(existing.request_digest is null and existing.target_type=$3 and existing.target_id=$4 and existing.target_version_id is not distinct from $5,false),coalesce(
 		existing.target_type=$3::text and existing.target_id=$4::bigint
 		and existing.target_version_id is not distinct from $5::bigint and existing.request_digest=$6,false)
 		from (values (1)) seed(value) left join comments existing
 		  on existing.author_id=$1 and existing.idempotency_key=$2`,
-		claims.Subject, request.IdempotencyKey, target.Type, target.InternalID, target.VersionID, request.digest()).Scan(&existingID, &existingPublicID, &existingStatus, &existingTargetMatches); err != nil {
+		claims.Subject, request.IdempotencyKey, target.Type, target.InternalID, target.VersionID, request.digest()).Scan(&existingID, &existingPublicID, &existingStatus, &legacyReceipt, &existingTargetMatches); err != nil {
 		writeError(w, http.StatusInternalServerError, "发布评论失败")
 		return
 	}
 	if existingID > 0 {
+		if legacyReceipt {
+			writeAPIError(w, 409, "COMMENT_REPLAY_UNAVAILABLE", "原评论缺少请求摘要，请查看已有评论", 0, map[string]string{"commentId": existingPublicID})
+			return
+		}
 		if !existingTargetMatches {
 			writeAPIError(w, http.StatusConflict, "COMMENT_IDEMPOTENCY_SCOPE_CONFLICT", "幂等键已用于其他目标或不同的评论内容", 0, nil)
 			return
@@ -780,14 +780,13 @@ func (s *Server) commentReplies(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取回复失败")
 		return
 	}
-	nextCursor := ""
-	if hasMore && len(pageRows) > 0 {
-		last := pageRows[len(pageRows)-1]
-		nextCursor = encodeCommentReplyPageCursor(commentReplyPageCursor{
+	anchors := make(map[int64]string, len(pageRows))
+	for _, last := range pageRows {
+		anchors[last.id] = encodeCommentReplyPageCursor(commentReplyPageCursor{
 			Version: commentPageCursorVersion, Scope: scope, CreatedAt: last.createdAt, ID: last.id,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nextCursor})
+	writeCommentList(w, items, anchors, hasMore, map[string]any{})
 }
 
 func (s *Server) commentItem(w http.ResponseWriter, r *http.Request) {
@@ -1127,7 +1126,7 @@ func (s *Server) commentWatch(w http.ResponseWriter, r *http.Request) {
 	}
 	commentID := visible.ID
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		state, err := s.queryCommentWatch(r.Context(), claims.Subject, commentID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeJSON(w, http.StatusOK, commentWatchState{})
@@ -1307,11 +1306,7 @@ func (s *Server) myCommentWatches(w http.ResponseWriter, r *http.Request) {
 			WatchedReplies: value.watchedReplyCount, CreatedAt: value.createdAt, LastActivityAt: value.lastActivityAt,
 		})
 	}
-	nextCursor := ""
-	if hasMore && len(values) > 0 {
-		nextCursor = encodeCommentWatchPageCursor(*cursorFor(values[len(values)-1]))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nextCursor})
+	writeCommentWindow(w, items, hasMore, func(i int) string { return encodeCommentWatchPageCursor(*cursorFor(values[i])) })
 }
 
 func (request createCommentRequest) digest() []byte {

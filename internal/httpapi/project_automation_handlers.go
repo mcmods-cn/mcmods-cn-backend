@@ -236,11 +236,14 @@ func (s *Server) projectAutomation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "读取自动更新配置失败")
 			return
 		}
+		if err = recordAdminOperation(r, tx, "project.auto_update.configure", target.PublicID, 200, nil); err != nil {
+			writeError(w, 500, "failed to record admin operation")
+			return
+		}
 		if err = tx.Commit(r.Context()); err != nil {
 			writeError(w, 500, "提交自动更新配置失败")
 			return
 		}
-		s.writeAppLog(r.Context(), "admin_operation", "info", "project.auto_update.configure", target.PublicID, currentClaims(r).Subject, r, 200, 0, nil)
 		writeJSON(w, http.StatusOK, response)
 		return
 	}
@@ -503,11 +506,14 @@ func (s *Server) bindProjectAutomationSource(w http.ResponseWriter, r *http.Requ
 		reviewReadError(w, err, "automation runs")
 		return
 	}
+	if err = recordAdminOperation(r, tx, "project.external_source.bind", target.PublicID, 200, map[string]any{"source": request.SourceType}); err != nil {
+		writeError(w, 500, "failed to record admin operation")
+		return
+	}
 	if err = tx.Commit(r.Context()); err != nil {
 		writeError(w, 500, "保存来源失败")
 		return
 	}
-	s.writeAppLog(r.Context(), "admin_operation", "info", "project.external_source.bind", target.PublicID, currentClaims(r).Subject, r, 200, 0, map[string]string{"source": request.SourceType})
 	writeJSON(w, 200, map[string]any{"sourceType": request.SourceType, "externalProjectId": reference, "url": canonicalURL, "verified": true})
 }
 

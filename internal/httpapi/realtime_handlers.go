@@ -30,10 +30,11 @@ const (
 )
 
 type realtimeEvent struct {
-	ID     string `json:"id"`
-	Type   string `json:"type"`
-	Data   any    `json:"data,omitempty"`
-	Origin string `json:"origin,omitempty"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Data     any    `json:"data,omitempty"`
+	Origin   string `json:"origin,omitempty"`
+	Revision int64  `json:"revision,omitempty"`
 }
 
 // BeginDrain is safe before HTTP shutdown and on repeated signals.
@@ -56,18 +57,20 @@ func (s *Server) BeginDrain() {
 func (s *Server) Draining() bool { return s.draining.Load() }
 
 type realtimeHub struct {
-	streams  sync.WaitGroup
-	drain    context.Context
-	stop     context.CancelFunc
-	mu       sync.RWMutex
-	users    map[int64]map[chan realtimeEvent]*atomic.Bool
-	rejected atomic.Uint64
-	dropped  atomic.Uint64
+	streams   sync.WaitGroup
+	drain     context.Context
+	stop      context.CancelFunc
+	mu        sync.RWMutex
+	users     map[int64]map[chan realtimeEvent]*atomic.Bool
+	rejected  atomic.Uint64
+	dropped   atomic.Uint64
+	global    atomic.Int64
+	recovered chan struct{}
 }
 
 func newRealtimeHub() *realtimeHub {
 	drain, stop := context.WithCancel(context.Background())
-	return &realtimeHub{drain: drain, stop: stop, users: make(map[int64]map[chan realtimeEvent]*atomic.Bool)}
+	return &realtimeHub{drain: drain, stop: stop, recovered: make(chan struct{}), users: make(map[int64]map[chan realtimeEvent]*atomic.Bool)}
 }
 
 func (hub *realtimeHub) subscribe(userID int64) (<-chan realtimeEvent, func()) {
@@ -156,6 +159,11 @@ func (s *Server) admitStream() bool {
 }
 
 func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead {
+		setStreamHeaders(w)
+		w.WriteHeader(200)
+		return
+	}
 	if !supportsRealtimeFlush(w) {
 		writeError(w, http.StatusNotImplemented, "streaming is unavailable")
 		return
@@ -241,10 +249,7 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "streaming requires per-frame write deadlines")
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
+	setStreamHeaders(w)
 	channel, overflow, unsubscribe := s.realtime.subscribeStream(claims.Subject)
 	defer unsubscribe()
 	// The ordinary HTTP server limits an entire response to 30 seconds.
@@ -266,10 +271,19 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		return controller.SetWriteDeadline(time.Time{})
 	}
+	recovery := s.realtime.nextRecovery()
+	var observed inboxEpoch
+	if s.db != nil {
+		var valid bool
+		if observed, valid = s.checkStream(stream, claims); !valid {
+			return
+		}
+	}
 	if err := writeFrame(": connected\n\n"); err != nil {
 		return
 	}
-	heartbeat := time.NewTicker(20 * time.Second)
+	slot := rand.Int64N(20)
+	heartbeat := time.NewTimer(nextStreamHeartbeat(time.Now(), slot))
 	defer heartbeat.Stop()
 	renewal := time.NewTimer(realtimeRenewInterval())
 	defer renewal.Stop()
@@ -293,15 +307,30 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			renewal.Reset(realtimeRenewInterval())
 		case <-heartbeat.C:
-			if !s.realtimeSessionValid(r.Context(), claims, true) || !lease.Refresh(r.Context()) {
+			heartbeat.Reset(nextStreamHeartbeat(time.Now(), slot))
+			epoch, valid := s.checkStream(stream, claims)
+			if !valid || !lease.Refresh(r.Context()) {
 				return
 			}
 			frame := ": heartbeat\n\n"
-			if overflow.Swap(false) {
+			if overflow.Swap(false) || epoch != observed {
 				frame += realtimeResyncFrame
 			}
+			observed = epoch
 			if err := writeFrame("%s", frame); err != nil {
 				return
+			}
+		case <-recovery:
+			recovery = s.realtime.nextRecovery()
+			epoch, valid := s.checkStream(stream, claims)
+			if !valid {
+				return
+			}
+			if overflow.Swap(false) || epoch != observed {
+				if writeFrame("%s", realtimeResyncFrame) != nil {
+					return
+				}
+				observed = epoch
 			}
 		case event := <-channel:
 			frames := s.realtime.collectFrames(event, channel, overflow)
@@ -309,7 +338,16 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			// Validate after collecting, immediately before this single flush.
-			if !s.realtimeSessionValid(r.Context(), claims, true) || writeFrame("%s", frames) != nil {
+			epoch, valid := s.checkStream(stream, claims)
+			if !valid {
+				return
+			}
+			// Only advance both checkpoints when explicitly requesting a full
+			// refresh. An unrelated event cannot acknowledge a missed message.
+			if strings.Contains(frames, "event: sync.required\n") {
+				observed = epoch
+			}
+			if writeFrame("%s", frames) != nil {
 				return
 			}
 		}
@@ -336,7 +374,7 @@ batch:
 		if err != nil || strings.ContainsAny(event.ID+event.Type, "\r\n") {
 			hub.dropped.Add(1)
 		} else {
-			hint := event.Type == "notification.created" || event.Type == "notification.changed" || event.Type == "unread.changed"
+			hint := event.Type == "sync.required" || event.Type == "notification.created" || event.Type == "notification.changed" || event.Type == "unread.changed"
 			key := event.Type + "\x00" + string(raw)
 			if !hint || !seen[key] {
 				fmt.Fprintf(&frames, "id: %s\nevent: %s\ndata: %s\n\n", event.ID, event.Type, raw)
@@ -368,13 +406,11 @@ func (s *Server) realtimeSessionValid(ctx context.Context, claims security.Claim
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	var userID int64
-	var err error
 	if authoritative {
-		userID, err = readSessionSubject(checkCtx, s.db, claims, false, nil)
-	} else {
-		userID, err = s.resolveSessionSubject(checkCtx, claims, nil)
+		_, valid := s.checkStream(checkCtx, claims)
+		return valid
 	}
+	userID, err := s.resolveSessionSubject(checkCtx, claims, nil)
 	return err == nil && userID == claims.Subject
 }
 
@@ -428,6 +464,7 @@ func (s *Server) subscribeRealtimeBroadcast() {
 	// Register the definition even while realtime or NATS is disabled. The
 	// queue client retains it and stages the subscription on a later successful
 	// runtime reconfiguration or automatic startup recovery.
+	s.queue.OnBroadcastRecovery(s.realtime.signalRecovery)
 	err := s.queue.SubscribeBroadcast("user.*", func(_ context.Context, subject string, raw []byte) {
 		parts := strings.Split(subject, ".")
 		if len(parts) == 0 {
@@ -442,7 +479,11 @@ func (s *Server) subscribeRealtimeBroadcast() {
 			if event.Origin != "" && event.Origin == s.realtimeOriginID() {
 				return
 			}
-			s.realtime.publish(userID, event)
+			if userID == 0 && event.Type == "sync.required" {
+				s.realtime.notifyAll(event.Revision)
+			} else {
+				s.realtime.publish(userID, event)
+			}
 		}
 	})
 	if err != nil && !errors.Is(err, queue.ErrTaskDisabled) {
@@ -462,4 +503,70 @@ func (s *Server) realtimeHealth(status queue.Status) realtimeHealthStatus {
 		LocalReady: s.realtime != nil && !s.Draining(), BroadcastEnabled: status.Enabled && status.Realtime,
 		BroadcastReady: status.RealtimeReady, BroadcastRecovering: status.Recovering && status.Realtime,
 	}
+}
+
+func setStreamHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+}
+
+// Only send a fixed, payload-free hint on the global subject. A sender
+// cannot copy a recipient's notification data to other users.
+func (hub *realtimeHub) notifyAll(revision int64) {
+	if hub == nil {
+		return
+	}
+	for {
+		prior := hub.global.Load()
+		if revision <= prior {
+			return
+		}
+		if hub.global.CompareAndSwap(prior, revision) {
+			break
+		}
+	}
+	hub.fanout(globalInboxHint(revision))
+}
+func (hub *realtimeHub) fanout(event realtimeEvent) {
+	if hub == nil {
+		return
+	}
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	for _, streams := range hub.users {
+		for ch, overflow := range streams {
+			select {
+			case ch <- event:
+			default:
+				overflow.Store(true)
+				hub.dropped.Add(1)
+			}
+		}
+	}
+}
+func globalInboxHint(revision int64) realtimeEvent {
+	return realtimeEvent{ID: "global-" + strconv.FormatInt(revision, 10), Type: "sync.required", Data: struct{}{}, Revision: revision}
+}
+
+const globalInboxRevisionSQL = `select revision from unread_epochs where user_id=0`
+
+// Keep broker state changes out of user event queues. Closing the current
+// signal wakes every stream once and coalesces multiple reconnects.
+func (hub *realtimeHub) nextRecovery() <-chan struct{} {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	return hub.recovered
+}
+func (hub *realtimeHub) signalRecovery() {
+	if hub == nil {
+		return
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.recovered != nil {
+		close(hub.recovered)
+	}
+	hub.recovered = make(chan struct{})
 }

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"mcmods-cn-backend/internal/activity"
 	"mcmods-cn-backend/internal/security"
@@ -99,7 +98,7 @@ func (s *Server) submitCatalogEditorMutation(r *http.Request, snapshot catalogEd
 		if err != nil {
 			return result, err
 		}
-		if snapshot.Tag.MemberResourcePublicIDs == nil || (len(ids) > 0 || snapshot.Tag.MembersBaseline != "") && snapshot.Tag.MembersBaseline != tagMembersBaseline(publicID, ids) {
+		if snapshot.Tag.MemberResourcePublicIDs == nil || snapshot.Tag.MembersBaseline != tagMembersBaseline(publicID, ids) {
 			return result, errCatalogEditorConflict
 		}
 	}
@@ -266,11 +265,7 @@ func insertCatalogActivityTx(ctx context.Context, tx pgx.Tx, actorID int64, snap
 	} else if snapshot.Operation == "delete" {
 		actionID = activity.ActionDelete
 	}
-	var eventID string
-	err := tx.QueryRow(ctx, `insert into user_activity_events(user_id,action_id,object_type_id,object_route_id,markdown_added_bytes,occurred_at)
-		select $1,$2,$3,route.id,0,$5 from public_routes route where route.public_id=$4
-		returning id::text`, actorID, actionID, catalogActivityObjectType(snapshot.Kind), snapshot.PublicID, time.Now().UTC()).Scan(&eventID)
-	return eventID, err
+	return activity.RecordWithIDTx(ctx, tx, activity.Event{UserID: actorID, ActionID: actionID, ObjectTypeID: catalogActivityObjectType(snapshot.Kind), ObjectPublicID: snapshot.PublicID})
 }
 
 func appendCatalogPublishedReviewEventTx(ctx context.Context, tx pgx.Tx, requestID, actorID int64, note string, r *http.Request) error {
@@ -289,11 +284,40 @@ func appendCatalogPublishedReviewEventTx(ctx context.Context, tx pgx.Tx, request
 
 func publishCatalogEditorSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int64, raw []byte, actorID int64) error {
 	var snapshot catalogEditorSnapshot
-	if err := json.Unmarshal(raw, &snapshot); err != nil {
+	if err := decodeExactJSON(raw, &snapshot); err != nil {
 		return err
 	}
 	if err := hydrateCatalogEditorSnapshotTx(ctx, tx, &snapshot); err != nil {
 		return err
+	}
+	// Both submission and review already hold the tag entity lock. Activation
+	// and archival take that same lock for incoming AND outgoing observations.
+	if snapshot.Kind == "tag" && snapshot.Operation == "edit" {
+		if snapshot.Tag == nil || snapshot.Tag.MembersBaseline == "" {
+			return errCatalogEditorConflict
+		}
+		var fallback bool
+		if err := tx.QueryRow(ctx, `select published_revision_id is null from catalog_entities where id=$1 for update`, snapshot.EntityID).Scan(&fallback); err != nil {
+			return err
+		}
+		ids, err := tagEditIDs(ctx, tx, snapshot.EntityID, fallback)
+		if errors.Is(err, errTagEditLimit) {
+			return errCatalogEditorConflict
+		}
+		if err != nil {
+			return err
+		}
+		if snapshot.Tag.MembersBaseline != tagMembersBaseline(snapshot.PublicID, ids) {
+			return errCatalogEditorConflict
+		}
+	}
+	if snapshot.Operation != "delete" && snapshot.Kind == "recipe" && snapshot.Recipe != nil && snapshot.Recipe.ApplicableVersionIDs != nil {
+		if err := validatePublicationVersions(ctx, tx, *snapshot.Recipe.ApplicableVersionIDs, maxMinecraftVersions); err != nil {
+			if errors.Is(err, errInvalidMinecraftVersionCodes) || errors.Is(err, errUnknownMinecraftVersionCodes) {
+				return fmt.Errorf("%w: %w", errCatalogEditorConflict, err)
+			}
+			return err
+		}
 	}
 	var rasterScope ossRasterBindingScope
 	if snapshot.Kind == "resource" || snapshot.Kind == "recipe_template" {
@@ -358,22 +382,22 @@ func hydrateCatalogEditorSnapshotTx(ctx context.Context, tx pgx.Tx, snapshot *ca
 	}
 	if err := tx.QueryRow(ctx, `select id from catalog_entities where public_id=$1 and entity_type=$2`,
 		snapshot.PublicID, snapshot.Kind).Scan(&snapshot.EntityID); err != nil {
-		return errCatalogEditorReference
+		return catalogReferenceReadError(err)
 	}
 	if snapshot.Operation != "delete" && (snapshot.Kind == "recipe_template" || snapshot.Kind == "recipe") {
 		if strings.TrimSpace(snapshot.ParentPublicID) == "" {
 			return errCatalogEditorInvalid
 		}
-		if err := tx.QueryRow(ctx, `select id from catalog_entities
-			where public_id=$1 and entity_type='recipe_type' and status='active'`,
-			snapshot.ParentPublicID).Scan(&snapshot.ParentEntityID); err != nil {
-			return errCatalogEditorReference
+		parent, err := lookupRecipeParent(ctx, tx, 0, snapshot.ParentPublicID)
+		if err != nil {
+			return err
 		}
+		snapshot.ParentEntityID = parent.ID
 	}
 	if snapshot.OwnerModPublicID != "" {
 		var ownerModID int64
 		if err := tx.QueryRow(ctx, `select id from mods where project_code=$1`, snapshot.OwnerModPublicID).Scan(&ownerModID); err != nil {
-			return errCatalogEditorReference
+			return catalogReferenceReadError(err)
 		}
 		snapshot.OwnerModID = &ownerModID
 	}
@@ -502,7 +526,7 @@ func catalogHumanEditProvenance(existing string) string {
 
 func publishCatalogLocalizationSnapshotTx(ctx context.Context, tx pgx.Tx, revisionID int64, raw []byte, actorID int64) error {
 	var snapshot catalogLocalizationSnapshot
-	if err := json.Unmarshal(raw, &snapshot); err != nil {
+	if err := decodeExactJSON(raw, &snapshot); err != nil {
 		return err
 	}
 	locale, err := normalizeCatalogLocale(snapshot.Locale)
@@ -736,7 +760,7 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 	if err := tx.QueryRow(ctx, `select template.entity_id from recipe_layout_templates template
 		join catalog_entities entity on entity.id=template.entity_id
 		where entity.public_id=$1 and entity.status='active' and template.recipe_type_id=$2`, edit.TemplatePublicID, snapshot.ParentEntityID).Scan(&templateID); err != nil {
-		return errCatalogEditorReference
+		return catalogReferenceReadError(err)
 	}
 	slotRows, err := tx.Query(ctx, `select id,slot_key,role from recipe_template_slots where template_id=$1 order by id for share`, templateID)
 	if err != nil {
@@ -771,7 +795,7 @@ func publishCatalogRecipeTx(ctx context.Context, tx pgx.Tx, snapshot catalogEdit
 		var versionID, modID int64
 		if err = tx.QueryRow(ctx, `select id,mod_id from mod_content_versions where public_id=$1 and status='active'`,
 			edit.SourceVersionPublicID).Scan(&versionID, &modID); err != nil {
-			return errCatalogEditorReference
+			return catalogReferenceReadError(err)
 		}
 		sourceVersionID, sourceModID = versionID, modID
 	}
@@ -871,7 +895,7 @@ func validateCatalogSnapshotReferencesTx(ctx context.Context, tx pgx.Tx, snapsho
 			join catalog_entities entity on entity.id=template.entity_id
 			where entity.public_id=$1 and entity.status='active' and template.recipe_type_id=$2`,
 			snapshot.Recipe.TemplatePublicID, snapshot.ParentEntityID).Scan(&templateID); err != nil {
-			return errCatalogEditorReference
+			return catalogReferenceReadError(err)
 		}
 		rows, err := tx.Query(ctx, `select slot_key,role from recipe_template_slots where template_id=$1 order by id for share`, templateID)
 		if err != nil {
@@ -1077,4 +1101,26 @@ var errRevisionLookup = errors.New("revision lookup unavailable")
 
 func revisionLookupFailed(err error) bool {
 	return err != nil && !errors.Is(err, pgx.ErrNoRows) && !errors.Is(err, errInvalidRevisionPublicID)
+}
+
+func lookupRecipeParent(ctx context.Context, db minecraftVersionConfigQueryRower, id int64, publicID string) (catalogEditorEntity, error) {
+	var p catalogEditorEntity
+	err := db.QueryRow(ctx, `select id, public_id from catalog_entities where entity_type='recipe_type' and status='active'
+ and (($1::bigint>0 and id=$1) or ($1=0 and public_id=$2)) for share`, id, publicID).Scan(&p.ID, &p.PublicID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p, errCatalogEditorNotFound
+	}
+	if err != nil {
+		logCatalogEditorReadFailure("recipe type lookup", err)
+		return p, fmt.Errorf("%w: %w", errRevisionLookup, err)
+	}
+	return p, nil
+}
+
+func catalogReferenceReadError(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errCatalogEditorReference
+	}
+	logCatalogEditorReadFailure("catalog reference", err)
+	return fmt.Errorf("%w: %w", errRevisionLookup, err)
 }

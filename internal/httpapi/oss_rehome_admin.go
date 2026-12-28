@@ -89,7 +89,7 @@ func (s *Server) adminReplayOSSRehome(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	fail := func(err error) {
-		slog.Error("replay OSS rehome job", "id", publicID, "error", err)
+		slog.Error("replay OSS rehome job", "id", publicID, "class", classifyOSSDeletionFailure(err).class)
 		writeError(w, http.StatusInternalServerError, "failed to replay OSS rehome job")
 	}
 	tx, err := s.db.Begin(ctx)

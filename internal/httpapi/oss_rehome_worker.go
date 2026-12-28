@@ -76,7 +76,7 @@ func (worker *OSSRehomeWorker) drain(ctx context.Context) {
 		return
 	}
 	if _, err := worker.deadLetterExpiredBudget(ctx); err != nil {
-		log.Printf("dead-letter exhausted OSS rehome leases: %v", err)
+		log.Printf("dead-letter exhausted OSS rehome leases: %v", classifyOSSDeletionFailure(err).class)
 		return
 	}
 	for processed := 0; processed < ossRehomeBatchSize; processed++ {
@@ -88,7 +88,7 @@ func (worker *OSSRehomeWorker) drain(ctx context.Context) {
 			return
 		}
 		if err != nil {
-			log.Printf("claim OSS rehome job: %v", err)
+			log.Printf("claim OSS rehome job: %v", classifyOSSDeletionFailure(err).class)
 			return
 		}
 		runContext, cancel := context.WithTimeout(ctx, ossRehomeRunTimeout)
@@ -99,21 +99,21 @@ func (worker *OSSRehomeWorker) drain(ctx context.Context) {
 				return
 			}
 			if errors.Is(err, errOSSDeletionCredentialsUnavailable) || errors.Is(err, errOSSConfigurationUnavailable) {
-				if _, e := worker.server.db.Exec(ctx, liveOSSRehomeJobSQL+`update oss_rehome_jobs set status='queued',attempts=greatest(attempts-1,0),claimed_generation=null,lease_expires_at=null,locked_by='',next_attempt_at=now()+interval '5 minutes',failure_class='configuration',updated_at=now() where id in(select id from live_rehome_job)`, job.ID, job.LockToken); e != nil {
-					log.Printf("defer OSS rehome job %d: %v", job.ID, e)
+				if tag, e := worker.server.db.Exec(ctx, liveOSSRehomeJobSQL+`update oss_rehome_jobs set status='queued',attempts=greatest(attempts-1,0),claimed_generation=null,lease_expires_at=null,locked_by='',next_attempt_at=now()+interval '5 minutes',failure_class='configuration',updated_at=now() where id in(select id from live_rehome_job)`, job.ID, job.LockToken); e != nil || tag.RowsAffected() != 1 {
+					log.Printf("rehome configuration deferral lost lease for job %d", job.ID)
 				}
 				return
 			}
 			state, persistErr := worker.recordFailure(ctx, job, err)
 			if persistErr != nil {
-				log.Printf("persist OSS rehome failure for job %d: %v", job.ID, persistErr)
+				log.Printf("persist OSS rehome failure for job %d: %v", job.ID, classifyOSSDeletionFailure(persistErr).class)
 			} else if state == "dead" {
-				log.Printf("OSS rehome job %d entered dead state after attempt %d/%d: %v", job.ID, job.Attempts, job.MaxAttempts, err)
+				log.Printf("OSS rehome job %d entered dead state after attempt %d/%d: %v", job.ID, job.Attempts, job.MaxAttempts, classifyOSSDeletionFailure(err).class)
 			}
 			continue
 		}
 		if _, err = worker.complete(ctx, job); err != nil {
-			log.Printf("complete OSS rehome job %d: %v", job.ID, err)
+			log.Printf("complete OSS rehome job %d: %v", job.ID, classifyOSSDeletionFailure(err).class)
 		}
 	}
 }

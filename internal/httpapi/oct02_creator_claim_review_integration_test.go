@@ -39,7 +39,17 @@ func TestOCT02CreatorIdentityClaimRequiresIndependentReviewerIntegration(t *test
 	if state != "pending" || derived {
 		t.Fatalf("self-review changed claim=%s derivedaccess=%v", state, derived)
 	}
+	if _, err := f.db.Exec(f.ctx, `with competitors as (
+ insert into users(username,email,password_hash) select 'rival'||n, 'rival'||n||'@example.test','x' from generate_series(1,100)n returning id)
+ insert into creator_claims(creator_id,user_id,proof_markdown) select $1,id,'Rival' from competitors`, creatorID); err != nil {
+		t.Fatal(err)
+	}
 	review(f.reviewer, http.StatusOK)
+	var rejected int
+	if err := f.db.QueryRow(f.ctx, `select count(*) from creator_claims c join nats_outbox o on o.operation_id='creator-claim-rejected:'||c.public_id
+ where c.creator_id=$1 and c.status='rejected' and o.event_type='creator.claim.rejected' and o.payload->>'recipientId'=c.user_id::text and o.payload#>>'{data,claimId}'=c.public_id`, creatorID).Scan(&rejected); err != nil || rejected != 100 {
+		t.Fatal(rejected, err)
+	}
 	if err := f.db.QueryRow(f.ctx, `select exists(select 1 from effective_project_access where user_id=$1 and source_type='author_claim' and project_id=$2)`, f.userIDs[f.editor], f.modID).Scan(&derived); err != nil || !derived {
 		t.Fatalf("independent approved claim missing derivedaccess=%v err=%v", derived, err)
 	}

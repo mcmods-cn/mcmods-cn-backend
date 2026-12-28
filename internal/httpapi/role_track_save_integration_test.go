@@ -76,7 +76,7 @@ func TestRoleTrackUpdateRejectsAnEditForTheOldCodeIntegration(t *testing.T) {
 
 	levelPath := "/api/v1/admin/levels/config"
 	f.require(t, f.reviewer, http.MethodPut, levelPath, levelConfigPayload{
-		RoleTrackCode: renamed.Code, LevelThresholds: []int64{10, 20},
+		Version: 1, RoleTrackCode: renamed.Code, LevelThresholds: []int64{10, 20},
 	}, http.StatusOK)
 	referencedRename := renamed
 	referencedRename.Code = "referenced_rename"
@@ -108,7 +108,7 @@ func TestRoleTrackUpdateRejectsAnEditForTheOldCodeIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	configured := auditCompletionAsyncJSON(f, f.reviewer, http.MethodPut, levelPath, levelConfigPayload{
-		RoleTrackCode: other.Code, LevelThresholds: []int64{20, 40},
+		Version: 2, RoleTrackCode: other.Code, LevelThresholds: []int64{20, 40},
 	})
 	auditCompletionAwaitLocks(t, f, 1)
 	deleted := auditCompletionAsyncJSON(f, f.reviewer, http.MethodDelete, basePath+"/"+other.Code, nil)

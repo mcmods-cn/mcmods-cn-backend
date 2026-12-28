@@ -23,7 +23,7 @@ import (
 
 const (
 	embeddedIconImportMaxBytes      = int64(128 << 20)
-	embeddedIconImportBatch         = 250
+	embeddedIconImportBatch         = 32
 	iconRendererImportSource        = "iconrenderer"
 	letMeSeeSeeImportSource         = "letmeseesee"
 	irrImportSource                 = "irr"
@@ -276,7 +276,8 @@ func (s *Server) runEmbeddedCatalog(ctx context.Context, jobID, runToken, source
 		version.minecraft_versions,version.loaders,file.size_bytes
 		from catalog_import_jobs job join catalog_import_packages package on package.id=job.package_id
 		join mods mod on mod.id=job.mod_id join mod_content_versions version on version.id=job.target_version_id and version.mod_id=job.mod_id
-		left join oss_files file on file.id=package.archive_file_id where job.id=$1`, jobID).
+		join oss_files file on file.id=package.archive_file_id where job.id=$1 and job.run_token=$2 and job.status in ('validating','importing')
+ and file.status='active' and file.scan_status in ('pending','clean','trusted_generated') and file.source=$3 and file.uploader_id=job.created_by and file.sha256=package.sha256 and file.size_bytes<=$4`, jobID, runToken, source, embeddedIconImportMaxBytes).
 		Scan(&packageID, &modID, &createdBy, &targetVersionID, &targetVersionPublicID, &overwrite, &expectedHash, &sourceFileID,
 			&objectKey, &uniqueID, &minecraftVersions, &loaders, &archiveSize)
 	if err != nil {
@@ -287,6 +288,9 @@ func (s *Server) runEmbeddedCatalog(ctx context.Context, jobID, runToken, source
 	}
 	client, cfg, err := s.ossClient(ctx)
 	if err != nil {
+		return err
+	}
+	if err = checkCatalogLocation(ctx, s.db, cfg, sourceFileID, createdBy, objectKey); err != nil {
 		return err
 	}
 	archive, err := s.openCatalogSource(ctx, jobID, client, cfg.Bucket, objectKey, packageID, sourceFileID, expectedHash, archiveSize, embeddedIconImportMaxBytes)
@@ -556,7 +560,7 @@ func buildEmbeddedIconImport(ctx context.Context, cfg ossConfigPayload, uniqueID
 			iconCategory := ossProjectCategory("mod", uniqueID, "icons", registry, fmt.Sprint(size), revisionID)
 			media = append(media, modExportPNGMedia{
 				RevisionID: revisionID, AssetPath: assetPath, HasAlpha: pngHasAlpha(rendered),
-				ObjectKey: path.Join(ossObjectPrefix(cfg.Prefix, iconCategory), digest+".png"),
+				ObjectKey: path.Join(ossObjectPrefix(ossRoleRoot(cfg, ossPrivate), iconCategory), digest+".png"),
 				Digest:    digest, ByteLength: int64(len(rendered)), Width: config.Width, Height: config.Height,
 				Original: path.Base(assetPath),
 			})
@@ -641,6 +645,14 @@ func decodeEmbeddedIconPNG(encoded string) (image.Image, error) {
 	if config.Width <= 0 || config.Height <= 0 || config.Width > maxEmbeddedIconEdge || config.Height > maxEmbeddedIconEdge || pixels > maxEmbeddedIconDecodedPixels {
 		return nil, errors.New("icon dimensions are invalid")
 	}
+	if err = validateStaticPNG(data); err != nil {
+		return nil, err
+	}
+	release, e := reserveRaster(context.Background(), config.Width, config.Height, 0)
+	if e != nil {
+		return nil, e
+	}
+	defer release()
 	decoded, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil || format != "png" {
 		return nil, errors.New("icon is not a valid PNG")
@@ -678,6 +690,9 @@ func renderEmbeddedIconPNG(source image.Image, target int) ([]byte, error) {
 }
 
 func parseEmbeddedIconOreDictionary(value string) []string {
+	if len(value) > 32768 || strings.Count(value, ",") >= 256 {
+		return nil
+	}
 	value = strings.TrimSpace(value)
 	if value == "" || value == "[]" {
 		return []string{}

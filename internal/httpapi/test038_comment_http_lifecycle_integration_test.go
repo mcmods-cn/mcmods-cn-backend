@@ -111,9 +111,17 @@ func TestTEST038IdempotentCommentCannotBeReplayedIntoAnotherVisibleTargetFullHTT
 	if replayed.ID != root.ID {
 		t.Fatal("same-target retry did not preserve original comment")
 	}
+	if _, err := f.db.Exec(f.ctx, "update comments set request_digest=null where public_id=$1", root.ID); err != nil {
+		t.Fatal(err)
+	}
 	before := f.facts(t)
+	old := f.parallel(t, f.editor, []test038Operation{{http.MethodPost, "/api/v1/comment-targets/mod/" + f.otherModCode + "/comments", body}})[0]
+	if old.status != 409 || !strings.Contains(string(old.raw), "COMMENT_REPLAY_UNAVAILABLE") || !strings.Contains(string(old.raw), root.ID) {
+		t.Fatalf("legacy receipt: %d %s", old.status, old.raw)
+	}
+	f.unchanged(t, before)
 	row := f.parallel(t, f.editor, []test038Operation{{http.MethodPost, "/api/v1/comment-targets/mod/" + f.modCode + "/comments", body}})[0]
-	if row.status != 409 {
+	if row.status != 409 || !strings.Contains(string(row.raw), "COMMENT_IDEMPOTENCY_SCOPE_CONFLICT") || strings.Contains(string(row.raw), root.ID) {
 		t.Errorf("cross-target idempotent retry status=%d body=%s", row.status, row.raw)
 	}
 	f.unchanged(t, before)

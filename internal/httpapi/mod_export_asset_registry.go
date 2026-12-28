@@ -4,6 +4,7 @@ package httpapi
 // of public assets: only the purposes below may create derived asset rows.
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -147,8 +148,19 @@ func exportPurposeRetainsText(purpose exportAssetPurpose) bool {
 }
 
 func projectExportAsset(name string, data []byte, purpose exportAssetPurpose) ([]byte, error) {
+	if len(data) > 16<<20 {
+		return nil, exportAssetRegistrationError(purpose, name)
+	}
+	permit, e := reserveMedia(context.Background(), int64(len(data))*5+48<<20)
+	if e != nil {
+		return nil, e
+	}
+	defer permit()
 	if purpose == exportAssetOBJ || purpose == exportAssetMTL {
 		return projectExportWavefront(name, data, purpose)
+	}
+	if !boundedExportJSON(data) {
+		return nil, exportAssetRegistrationError(purpose, name)
 	}
 	if purpose == exportAssetNormalized && strings.HasSuffix(name, ".mesh.json") {
 		projected, _, err := projectExportBlockEntityMesh(name, data)

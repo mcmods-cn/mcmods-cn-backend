@@ -17,14 +17,17 @@ import (
 )
 
 type report struct {
-	StartedAt       time.Time `json:"startedAt"`
-	DurationSeconds int       `json:"durationSeconds"`
-	Samples         int       `json:"samples"`
-	MaxConnections  int       `json:"maxConnections"`
-	MaxActive       int       `json:"maxActive"`
-	MaxLockWaiters  int       `json:"maxLockWaiters"`
-	MaxSlowQueries  int       `json:"maxSlowQueries"`
-	Errors          int       `json:"errors"`
+	StartedAt              time.Time `json:"startedAt"`
+	DurationSeconds        int       `json:"durationSeconds"`
+	Samples                int       `json:"samples"`
+	MaxWorkloadConnections int       `json:"maxWorkloadConnections"`
+	MaxWorkloadActive      int       `json:"maxWorkloadActive"`
+	MaxSampleMillis        int64     `json:"maxSampleMillis"`
+	MaxConnections         int       `json:"maxConnections"`
+	MaxActive              int       `json:"maxActive"`
+	MaxLockWaiters         int       `json:"maxLockWaiters"`
+	MaxSlowQueries         int       `json:"maxSlowQueries"`
+	Errors                 int       `json:"errors"`
 }
 
 type observerPool interface {
@@ -96,9 +99,10 @@ func runLoadObserver(parent context.Context, runtime observerRuntime) error {
 	deadline := startedAt.Add(time.Duration(durationSeconds) * time.Second)
 	var samplingErr error
 	for runtime.now().Before(deadline) {
+		sampleStart := runtime.now()
 		var connections, active, waiting, slow int
 		err = pool.QueryRow(ctx, `select count(*),count(*) filter(where state='active'),count(*) filter(where wait_event_type='Lock'),
-			count(*) filter(where state='active' and query_start<now()-interval '1 second') from pg_stat_activity where datname=current_database()`).Scan(&connections, &active, &waiting, &slow)
+			count(*) filter(where pid<>pg_backend_pid() and state='active' and query_start<now()-interval '1 second') from pg_stat_activity where datname=current_database()`).Scan(&connections, &active, &waiting, &slow)
 		if err != nil {
 			result.Errors++
 			if samplingErr == nil {
@@ -106,6 +110,9 @@ func runLoadObserver(parent context.Context, runtime observerRuntime) error {
 			}
 		} else {
 			result.Samples++
+			result.MaxSampleMillis = max(result.MaxSampleMillis, runtime.now().Sub(sampleStart).Milliseconds())
+			result.MaxWorkloadConnections = max(result.MaxWorkloadConnections, connections-1)
+			result.MaxWorkloadActive = max(result.MaxWorkloadActive, active-1)
 			result.MaxConnections = max(result.MaxConnections, connections)
 			result.MaxActive = max(result.MaxActive, active)
 			result.MaxLockWaiters = max(result.MaxLockWaiters, waiting)

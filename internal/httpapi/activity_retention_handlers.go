@@ -261,6 +261,11 @@ func loadActivityRetentionConfig(ctx context.Context, db activityRetentionQuerye
 	return normalizeActivityRetentionConfig(*config)
 }
 
+const activityFromSQL = "event.occurred_at>="
+const activityToSQL = "event.occurred_at<"
+
+var errRetentionSuperseded = errors.New("automatic retention policy changed")
+
 func parseCleanupBoundary(value string) (*time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -396,10 +401,10 @@ func activityCleanupWhere(filter normalizedActivityCleanupFilter, firstPlacehold
 	}
 	add("event.occurred_at<$%d", filter.SnapshotBefore)
 	if filter.From != nil {
-		add("event.occurred_at>=$%d", *filter.From)
+		add(activityFromSQL+"$%d", *filter.From)
 	}
 	if filter.To != nil {
-		add("event.occurred_at<$%d", *filter.To)
+		add(activityToSQL+"$%d", *filter.To)
 	}
 	if len(filter.UserIDs) > 0 {
 		add("event.user_id=any($%d::bigint[])", filter.UserIDs)
@@ -757,7 +762,7 @@ func deleteActivityEventsInBatches(ctx context.Context, db activityCleanupTransa
  where setting.key=$1 and run.public_id=$2 and run.source='automatic' and run.status='running' for share of setting`, activityRetentionSettingKey, runID).Scan(&version); err != nil {
 				_ = tx.Rollback(ctx)
 				if errors.Is(err, pgx.ErrNoRows) {
-					return deleted, errors.New("automatic retention policy changed")
+					return deleted, errRetentionSuperseded
 				}
 				return deleted, err
 			}
@@ -800,7 +805,7 @@ func finalizeActivityCleanupRun(ctx context.Context, db activityRetentionQueryer
 		return 0, errors.New("invalid activity cleanup final status")
 	}
 	var deleted int64
-	err := db.QueryRow(ctx, `update activity_cleanup_runs set status=$2,finished_at=clock_timestamp(),confirmation_hash='',filters=filters-'eventIds',error_message=$3
+	err := db.QueryRow(ctx, `update activity_cleanup_runs set status=$2,retry_after=null,finished_at=clock_timestamp(),confirmation_hash='',filters=filters-'eventIds',error_message=$3
 		where public_id=$1 and status='running' returning deleted_count`, runID, status, message).Scan(&deleted)
 	return deleted, err
 }
@@ -923,9 +928,15 @@ func repairActivityCleanupRunsLocked(ctx context.Context, db *pgxpool.Conn) erro
  where id in(select id from expired)`); err != nil {
 		return err
 	}
-	rows, err := db.Query(ctx, `select public_id,source,matched_count,filters from activity_cleanup_runs
-		where status='running' and started_at<now()-interval '1 minute'
-		order by started_at,id limit 20`)
+	// Commit the retry time before resuming work. Even an interrupted
+	// final write cannot monopolize the next repair window.
+	rows, err := db.Query(ctx, `with due as (
+ select id from activity_cleanup_runs
+ where status='running' and started_at<now()-interval '1 minute'
+ and (retry_after is null or retry_after<=now())
+ order by coalesce(retry_after,started_at),id limit 20 for update skip locked
+ ) update activity_cleanup_runs r set retry_after=clock_timestamp()+interval '5 minutes'
+ from due where r.id=due.id returning r.public_id,r.source,r.matched_count,r.filters`)
 	if err != nil {
 		return fmt.Errorf("load activity cleanup audit repairs: %w", err)
 	}
@@ -971,7 +982,14 @@ func repairActivityCleanupRunsLocked(ctx context.Context, db *pgxpool.Conn) erro
 			continue
 		}
 		if _, err = deleteActivityEventsInBatches(ctx, db, run.id, filter); err != nil {
-			log.Printf("resume activity cleanup audit repair %s: %v", run.id, err)
+			if errors.Is(err, errRetentionSuperseded) {
+				if _, e := finalizeActivityCleanupRun(ctx, db, run.id, "failed", errRetentionSuperseded.Error()); e != nil {
+					log.Printf("close superseded cleanup %s: %v", run.id, e)
+				}
+			} else {
+				log.Printf("resume activity cleanup audit repair %s: %v", run.id, err)
+
+			}
 			continue
 		}
 		if _, err = finalizeActivityCleanupRun(ctx, db, run.id, "completed", ""); err != nil {

@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5"
-	"html"
 	"net/http"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"mcmods-cn-backend/internal/publication"
 )
 
 type userShowcaseItem struct {
@@ -268,18 +268,7 @@ func (s *Server) showcasePage(ctx context.Context, uid int64, section string, cu
 	return s.resolveShowcaseImages(ctx, items)
 }
 
-var (
-	summaryEmphasis = regexp.MustCompile(`(^|[[:space:]])_([^_\n]+)_([[:space:]]|$)`)
-	summaryLink     = regexp.MustCompile(`!?\[([^\]]*)\](?:\((?:[^()\n]|\([^()]*\))*\)|\[[^\]]*\])`)
-	summaryMarkup   = regexp.MustCompile("(?m)^[ \\t]*([#>+-]+|[0-9]+\\.)[ \\t]+|<[^>\\n]*>|[*~``]+|__|https?://[^\\s]+")
-)
-
-func markdownSummary(raw string) string {
-	text := summaryLink.ReplaceAllString(truncateUTF8(raw, 4096), "$1")
-	text = summaryEmphasis.ReplaceAllString(text, "$1$2$3")
-	text = html.UnescapeString(summaryMarkup.ReplaceAllString(text, ""))
-	return truncateUTF8(strings.Join(strings.Fields(text), " "), 180)
-}
+func markdownSummary(raw string) string { return publication.MarkdownSummary(raw) }
 
 // Blueprints and skins serve their media through routes that check the current
 // parent. Project and creator images use the stored raster binding policy.

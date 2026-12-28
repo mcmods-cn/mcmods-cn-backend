@@ -619,7 +619,7 @@ func normalizeCatalogTagEdit(edit *catalogTagEdit) error {
 		return err
 	}
 	edit.CanonicalID, err = canonicalCatalogString(edit.CanonicalID, 512)
-	if err != nil || len(edit.MemberResourcePublicIDs) > maxExportTagMemberCount {
+	if err != nil || len(edit.MemberResourcePublicIDs) > maxEditableTagMembers {
 		return errCatalogEditorInvalid
 	}
 	edit.DefaultLocale, edit.Localizations, err = normalizeCatalogLocalizations(edit.DefaultLocale, edit.Localizations)
@@ -628,7 +628,7 @@ func normalizeCatalogTagEdit(edit *catalogTagEdit) error {
 
 func (s *Server) catalogTagDetail(w http.ResponseWriter, r *http.Request) {
 	entity, err := s.catalogEditorEntityByPublicID(r.Context(), r.PathValue("publicId"), "tag")
-	if errors.Is(err, errCatalogEditorNotFound) || err == nil && entity.Status == "archived" && r.Method == http.MethodGet {
+	if errors.Is(err, errCatalogEditorNotFound) || err == nil && entity.Status == "archived" && isHTTPRead(r) {
 		writeError(w, http.StatusNotFound, "tag not found")
 		return
 	}
@@ -637,12 +637,12 @@ func (s *Server) catalogTagDetail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to read tag")
 		return
 	}
-	if r.Method == http.MethodGet && !s.requirePublicCatalogEntity(w, r, entity) {
+	if isHTTPRead(r) && !s.requirePublicCatalogEntity(w, r, entity) {
 		return
 	}
 
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		var registry, canonicalID string
 		if err = s.db.QueryRow(r.Context(), `select registry,canonical_id from catalog_tags where entity_id=$1`, entity.ID).Scan(&registry, &canonicalID); errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "tag not found")
@@ -686,7 +686,7 @@ func (s *Server) catalogTagDetail(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"publicId": entity.PublicID, "registry": registry, "canonicalId": canonicalID,
 			"defaultLocale": defaultLocale, "publishedRevisionId": publishedRevisionPublicID,
 			"reviewStatus": reviewStatus, "localizations": localizations,
-			"memberCount": page.count, "members": page.items, "limit": limit, "hasMore": page.next != "", "nextCursor": page.next})
+			"maxEditableMembers": maxEditableTagMembers, "memberCount": page.count, "members": page.items, "limit": limit, "hasMore": page.next != "", "nextCursor": page.next})
 	case http.MethodPut:
 		var edit catalogTagEdit
 		if decodeJSON(r, &edit) != nil {
@@ -740,7 +740,7 @@ func normalizeCatalogRecipeTypeEdit(edit *catalogRecipeTypeEdit) error {
 
 func (s *Server) catalogRecipeTypeDetail(w http.ResponseWriter, r *http.Request) {
 	entity, err := s.catalogEditorEntityByPublicID(r.Context(), r.PathValue("publicId"), "recipe_type")
-	if errors.Is(err, errCatalogEditorNotFound) || err == nil && entity.Status == "archived" && r.Method == http.MethodGet {
+	if errors.Is(err, errCatalogEditorNotFound) || err == nil && entity.Status == "archived" && isHTTPRead(r) {
 		writeError(w, http.StatusNotFound, "recipe type not found")
 		return
 	}
@@ -749,7 +749,7 @@ func (s *Server) catalogRecipeTypeDetail(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to read recipe type")
 		return
 	}
-	if r.Method == http.MethodGet && !s.requirePublicCatalogEntity(w, r, entity) {
+	if isHTTPRead(r) && !s.requirePublicCatalogEntity(w, r, entity) {
 		return
 	}
 
@@ -845,7 +845,7 @@ func (s *Server) catalogRecipeTemplates(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if r.Method == http.MethodGet && !s.requirePublicCatalogEntity(w, r, typeEntity) {
+	if isHTTPRead(r) && !s.requirePublicCatalogEntity(w, r, typeEntity) {
 		return
 	}
 
@@ -871,46 +871,49 @@ func (s *Server) catalogRecipeTemplates(w http.ResponseWriter, r *http.Request) 
 		writeCatalogMutationResult(w, result, submitErr)
 		return
 	}
-	rows, err := s.db.Query(r.Context(), `select entity.public_id,template.template_key,template.canvas_width,template.canvas_height,
-		template.image_scale,(select public_id from oss_files where id=template.background_file_id and status='active' and scan_status in ('clean','trusted_generated')),
-		(select revision.public_id from content_revisions revision where revision.id=entity.published_revision_id),
-		(select count(*)::int from recipe_template_slots slot where slot.template_id=template.entity_id),
-		coalesce(import_snapshot.id,''),coalesce(import_snapshot.revision_id,''),coalesce(import_snapshot.background_path,''),
-		coalesce(import_snapshot.background_contains_ingredients,false),coalesce(import_snapshot.coordinate_space,''),
-		coalesce(import_snapshot.image_pixels,'{}'::jsonb),coalesce(import_snapshot.content_rect,'{}'::jsonb)
-		from recipe_layout_templates template join catalog_entities entity on entity.id=template.entity_id
-		left join recipe_template_import_snapshots import_snapshot on import_snapshot.id=template.import_snapshot_id and template.background_file_id is null and exists(select from catalog_import_revisions revision where revision.id=import_snapshot.revision_id and `+publicImportRevisionSQL+`)
-		where template.recipe_type_id=$1 and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "recipe_template")+`
-		order by template.template_key`, typeEntity.ID)
+	limit, ok := parsePageLimit(r.URL.Query().Get("limit"), 50, 100)
+	cursor, err := decodeModExportPageCursor(r.URL.Query().Get("cursor"), typeEntity.PublicID, "templates")
+	if err != nil || !ok || cursor.Second != "" || cursor.First != "" && cursor.Ordinal < 1 {
+		writeError(w, 400, "invalid template pagination")
+		return
+	}
+	rows, err := s.db.Query(r.Context(), `with page as materialized (
+ select template.entity_id,entity.public_id,template.template_key,template.canvas_width,template.canvas_height,
+ template.image_scale,entity.published_revision_id from recipe_layout_templates template join catalog_entities entity on entity.id=template.entity_id
+ where template.recipe_type_id=$1 and entity.status='active' and entity.archived_at is null and `+publicCatalogEntitySQL("entity", "recipe_template")+`
+ and ($2='' or (template.template_key,template.entity_id)>($2,$3))
+ order by template.template_key,template.entity_id limit $4
+ ), counts as (select slot.template_id,count(*) n from recipe_template_slots slot join page on page.entity_id=slot.template_id group by slot.template_id)
+ select p.entity_id,p.public_id,p.template_key,p.canvas_width,p.canvas_height,p.image_scale,r.public_id,coalesce(counts.n,0)
+ from page p left join counts on counts.template_id=p.entity_id left join content_revisions r on r.id=p.published_revision_id
+ order by p.template_key,p.entity_id`, typeEntity.ID, cursor.First, cursor.Ordinal, limit+1)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read templates")
+		reviewReadError(w, err, "template page")
 		return
 	}
 	defer rows.Close()
 	items := []map[string]any{}
+	next := ""
 	for rows.Next() {
-		var publicID, key, importSnapshotID, importRevisionID, backgroundPath, coordinateSpace string
+		if len(items) == limit {
+			next = encodeModExportPageCursor(cursor)
+			break
+		}
+		var publicID string
 		var width, height, scale, count int
-		var backgroundContainsIngredients bool
-		var backgroundID sql.NullString
-		var revisionID sql.NullString
-		var imagePixels, contentRect []byte
-		if err = rows.Scan(&publicID, &key, &width, &height, &scale, &backgroundID, &revisionID, &count,
-			&importSnapshotID, &importRevisionID, &backgroundPath, &backgroundContainsIngredients, &coordinateSpace,
-			&imagePixels, &contentRect); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to decode templates")
+		var revisionID *string
+		if err = rows.Scan(&cursor.Ordinal, &publicID, &cursor.First, &width, &height, &scale, &revisionID, &count); err != nil {
+			reviewReadError(w, err, "template row")
 			return
 		}
-		backgroundURL, backgroundSource, source, importMetadata := projectTemplateBackground(publicID, revisionID.Valid, backgroundID.Valid, templateBackground{importSnapshotID, importRevisionID, backgroundPath, backgroundContainsIngredients, coordinateSpace, imagePixels, contentRect})
-		items = append(items, map[string]any{"publicId": publicID, "templateKey": key, "canvas": map[string]any{"width": width, "height": height, "imageScale": scale},
-			"backgroundFileId": nullableCatalogString(backgroundID), "backgroundUrl": backgroundURL, "backgroundSource": backgroundSource,
-			"publishedRevisionId": nullableCatalogString(revisionID), "slotCount": count, "source": source, "importMetadata": importMetadata})
+		items = append(items, map[string]any{"publicId": publicID, "templateKey": cursor.First, "publishedRevisionId": revisionID, "slotCount": count, "canvas": map[string]any{"width": width, "height": height, "imageScale": scale}})
 	}
+	rows.Close()
 	if err = rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read templates")
+		reviewReadError(w, err, "template page")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+	writeBoundedCatalogJSON(w, map[string]any{"items": items, "limit": limit, "nextCursor": next, "hasMore": next != ""})
 }
 
 func normalizeCatalogTemplateEdit(edit *catalogRecipeTemplateEdit) error {
@@ -929,7 +932,7 @@ func normalizeCatalogTemplateEdit(edit *catalogRecipeTemplateEdit) error {
 
 func (s *Server) catalogRecipeTemplateDetail(w http.ResponseWriter, r *http.Request) {
 	entity, err := s.catalogEditorEntityByPublicID(r.Context(), r.PathValue("publicId"), "recipe_template")
-	if errors.Is(err, errCatalogEditorNotFound) || err == nil && entity.Status == "archived" && r.Method == http.MethodGet {
+	if errors.Is(err, errCatalogEditorNotFound) || err == nil && entity.Status == "archived" && isHTTPRead(r) {
 		writeError(w, http.StatusNotFound, "recipe template not found")
 		return
 	}
@@ -948,7 +951,7 @@ func (s *Server) catalogRecipeTemplateDetail(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to read recipe template")
 		return
 	}
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		active, activeErr := s.catalogRecipeTypeIsActive(r.Context(), typeID)
 		if activeErr != nil {
 			logCatalogEditorReadFailure("recipe template parent activity", activeErr)
@@ -960,7 +963,7 @@ func (s *Server) catalogRecipeTemplateDetail(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	if r.Method == http.MethodGet && !s.requirePublicCatalogEntity(w, r, entity) {
+	if isHTTPRead(r) && !s.requirePublicCatalogEntity(w, r, entity) {
 		return
 	}
 
@@ -974,11 +977,12 @@ func (s *Server) catalogRecipeTemplateDetail(w http.ResponseWriter, r *http.Requ
 			writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
 			return
 		}
-		var typePublicID string
-		if err = s.db.QueryRow(r.Context(), `select public_id from catalog_entities where id=$1 and entity_type='recipe_type'`, typeID).Scan(&typePublicID); err != nil {
-			writeError(w, http.StatusNotFound, "recipe type not found")
+		parent, err := lookupRecipeParent(r.Context(), s.db, typeID, "")
+		if err != nil {
+			writeError(w, catalogEditorHTTPStatus(err), catalogEditorErrorMessage(err))
 			return
 		}
+		typePublicID := parent.PublicID
 		snapshot := catalogEditorSnapshot{Operation: "edit", Reason: edit.Reason, Kind: "recipe_template", EntityID: entity.ID,
 			PublicID: entity.PublicID, ParentEntityID: typeID, ParentPublicID: typePublicID,
 			DefaultLocale: edit.DefaultLocale, Localizations: edit.Localizations, Template: &edit}

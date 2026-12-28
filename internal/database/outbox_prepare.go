@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,9 +20,19 @@ func operatorInstall(ctx context.Context, pool *pgxpool.Pool, action schemaActio
 		return err
 	}
 	defer func() { result = errors.Join(result, DiscardSession(conn)) }()
+	started := time.Now()
 	if _, err = conn.Exec(ctx, `select set_config('search_path','public, pg_temp',false),set_config('IntervalStyle','postgres',false),
  set_config('quote_all_identifiers','off',false),pg_advisory_lock(hashtext('mcmods-cn-schema-migrations'))`); err != nil {
 		return err
+	}
+	slog.Info("operator schema lock acquired", "elapsed", time.Since(started))
+	if deadline, ok := ctx.Deadline(); ok {
+		// Index preparation runs outside the final transaction on this
+		// dedicated session, which is discarded before returning to the pool.
+		ms := min(int64(2147483647), max(int64(1), time.Until(deadline).Milliseconds()))
+		if _, err = conn.Exec(ctx, "select set_config('statement_timeout',$1,false)", fmt.Sprintf("%dms", ms)); err != nil {
+			return err
+		}
 	}
 	var installed bool
 	if err = conn.QueryRow(ctx, `select to_regclass('public.schema_metadata') is not null`).Scan(&installed); err != nil {
@@ -32,6 +43,22 @@ func operatorInstall(ctx context.Context, pool *pgxpool.Pool, action schemaActio
 		if err = conn.QueryRow(ctx, `select generation from schema_metadata where singleton`).Scan(&gen); err != nil {
 			return err
 		}
+		if gen >= 172 && gen < 179 {
+			if err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+				if gen < 176 {
+					var staged bool
+					if err := tx.QueryRow(ctx, "select to_regclass('public.operation_backfill') is not null").Scan(&staged); err != nil {
+						return err
+					}
+					if err := checkLegacyCatalog(ctx, tx, gen, staged); err != nil {
+						return err
+					}
+				}
+				return preflight181(ctx, tx, gen)
+			}); err != nil {
+				return err
+			}
+		}
 		if gen >= 172 && gen <= 176 {
 			if gen < 176 {
 				if err = prepareOperationColumns(ctx, conn, gen); err != nil {
@@ -39,6 +66,16 @@ func operatorInstall(ctx context.Context, pool *pgxpool.Pool, action schemaActio
 				}
 			}
 			if err = classifyLegacyDeliveries(ctx, conn, gen); err != nil {
+				return err
+			}
+		}
+		if gen >= 172 && gen < 181 {
+			if err = prepareSearch181(ctx, conn, gen); err != nil {
+				return err
+			}
+		}
+		if gen >= 172 && gen <= schemaGeneration && (action == installOrUpgrade || gen < 181) {
+			if err = prepareReceiptPages(ctx, conn, gen); err != nil {
 				return err
 			}
 		}
@@ -61,7 +98,7 @@ func checkLegacyCatalog(ctx context.Context, tx pgx.Tx, gen int, staged bool) er
 			return err
 		}
 	}
-	current, err := fingerprintCatalog(ctx, tx, "public", staged, staged)
+	current, err := sourceFingerprint181(ctx, tx, gen, staged, staged)
 	if err != nil {
 		return err
 	}
@@ -111,7 +148,7 @@ func prepareOperationColumns(ctx context.Context, c *pgxpool.Conn, gen int) erro
  add constraint dead_letter_events_operation_id_check check(operation_id<>'') not valid`); err != nil {
 			return err
 		}
-		fp, e := fingerprintCatalog(ctx, tx, "public", true, true)
+		fp, e := sourceFingerprint181(ctx, tx, gen, true, true)
 		if e != nil {
 			return e
 		}
@@ -178,7 +215,7 @@ func validateOperationColumn(ctx context.Context, c *pgxpool.Conn, gen int, tabl
 			" validate constraint operation_present, validate constraint "+pgx.Identifier{table + "_operation_id_check"}.Sanitize()); err != nil {
 			return err
 		}
-		fp, err := fingerprintCatalog(ctx, tx, "public", true, true)
+		fp, err := sourceFingerprint181(ctx, tx, gen, true, true)
 		if err != nil {
 			return err
 		}

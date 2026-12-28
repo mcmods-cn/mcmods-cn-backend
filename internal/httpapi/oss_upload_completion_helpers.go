@@ -73,7 +73,7 @@ func (s *Server) ossReceiptAccess(ctx context.Context, cfg ossConfigPayload, key
 	if !trustedOSSScanStatus(status) || source == "report_evidence" {
 		return ossObjectAccess{}, nil
 	}
-	return s.resolveOSSObjectAccessWithConfig(ctx, cfg, key, ossObjectAccessOptions{})
+	return s.resolveOSSObjectAccessWithConfig(ctx, cfg, key, ossObjectAccessOptions{ContentDisposition: "attachment"})
 }
 func (s *Server) completedOSSUploadResponse(ctx context.Context, cfg ossConfigPayload, file map[string]any) (map[string]any, error) {
 	objectKey := fmt.Sprint(file["objectKey"])
@@ -124,7 +124,9 @@ func (s *Server) attachCompletedOSSUploadAssociations(ctx context.Context, respo
 		if err != nil {
 			return err
 		}
+		response["coverDisposition"] = "staged"
 		if current {
+			response["coverDisposition"] = "bound"
 			response["blueprintId"] = coverPublicID
 		}
 		return nil

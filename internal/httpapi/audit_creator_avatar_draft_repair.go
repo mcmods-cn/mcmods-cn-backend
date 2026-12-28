@@ -210,8 +210,8 @@ func inspectAvatarDrafts(ctx context.Context, tx pgx.Tx, cfg ossConfigPayload, s
  from user_drafts draft join users actor on actor.id=draft.user_id and actor.public_id=$2 and actor.status='active'
  left join creators creator on creator.public_id=substr(draft.draft_key,9) and creator.kind in ('author','team') and creator.review_status='approved'
  left join content_revisions published on published.id=creator.published_revision_id
- left join oss_files file on file.id=creator.avatar_file_id and file.public_id=draft.payload->>'avatarFileId'
- where draft.public_id=any($1::text[]) and draft.kind='creator' and draft.submitted_at is null and draft.expires_at>clock_timestamp()`, ids, scope.OwnerPublicID)
+ left join oss_files file on file.id=creator.avatar_file_id and file.public_id=draft.payload->>'avatarFileId' and file.api_endpoint=$3 and file.region=$4 and file.use_cname=$5 and `+rasterReceiptSQL+`
+ where draft.public_id=any($1::text[]) and draft.kind='creator' and draft.submitted_at is null and draft.expires_at>clock_timestamp()`, ids, scope.OwnerPublicID, cfg.Endpoint, cfg.Region, cfg.UseCName)
 	if err != nil {
 		return nil, err
 	}

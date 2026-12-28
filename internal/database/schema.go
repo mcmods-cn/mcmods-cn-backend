@@ -2,7 +2,31 @@ package database
 
 import "strings"
 
+const outboxChecks181 = `constraint outbox_valid_claim check(status<>'publishing' or (locked_at is not null and btrim(locked_by)<>'')),
+ constraint outbox_valid_ack check((status='published')=(published_at is not null))`
+
 func schemaInstallationStatements() []string {
+	statements := generation180Baseline()
+	for i, q := range statements {
+		statements[i] = virtualExcerpts181(q)
+		if strings.HasPrefix(q, "create function catalog_search_grams(") {
+			statements[i] = grams181
+		}
+		if strings.HasPrefix(q, "create function catalog_import_names(") {
+			statements[i] = importNames181
+		}
+		if strings.HasPrefix(q, "create table if not exists nats_outbox (") {
+			statements[i] = strings.TrimSuffix(q, ")") + ", " + outboxChecks181 + ")"
+		}
+	}
+	for _, i := range serverModIndexes181 {
+		statements = append(statements, "create index "+i.name+" on "+i.definition)
+	}
+	return append(append(statements, generation181DDL()...), currentForeignKeyIndexes(), storage182, runtime183, community184)
+}
+
+// Released source for the last generation before the populated-data repairs.
+func generation180Baseline() []string {
 	statements := currentDomains()
 	statements = append(statements, projectWorkflowDDL()...)
 	statements = append(statements, catalogAndServerDDL()...)

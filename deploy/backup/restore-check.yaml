@@ -3,6 +3,7 @@ kind: Job
 metadata:
   name: restore-check
 spec:
+  ttlSecondsAfterFinished: 86400
   backoffLimit: 0
   activeDeadlineSeconds: 7200
   template:
@@ -78,6 +79,7 @@ kind: Job
 metadata:
   name: restore-queue
 spec:
+  ttlSecondsAfterFinished: 86400
   backoffLimit: 0
   activeDeadlineSeconds: 7200
   template:
@@ -151,6 +153,7 @@ kind: Job
 metadata:
   name: restore-objects
 spec:
+  ttlSecondsAfterFinished: 86400
   backoffLimit: 0
   activeDeadlineSeconds: 7200
   template:

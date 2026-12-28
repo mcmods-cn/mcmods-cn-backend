@@ -45,7 +45,7 @@ func TestAuditFixCMP003ProgressionAndProfileActivitySharesBusinessTransaction(t 
 	task.Name = "Updated atomic task"
 	recover(f.reviewer, http.MethodPut, "/api/v1/admin/tasks/"+created.PublicID, task, 200, activity.ActionEdit, activity.ObjectTask, "failed to persist progression activity")
 	recover(f.reviewer, http.MethodDelete, "/api/v1/admin/tasks/"+created.PublicID, nil, 200, activity.ActionDelete, activity.ObjectTask, "failed to persist progression activity")
-	recover(f.reviewer, http.MethodPut, "/api/v1/admin/levels/config", levelConfigPayload{LevelThresholds: []int64{}}, 200, activity.ActionEdit, activity.ObjectTask, "failed to persist progression activity")
+	recover(f.reviewer, http.MethodPut, "/api/v1/admin/levels/config", levelConfigPayload{Version: 1, LevelThresholds: []int64{}}, 200, activity.ActionEdit, activity.ObjectTask, "failed to persist progression activity")
 	var jobs int
 	if err := f.db.QueryRow(f.ctx, `select count(*) from level_recalculation_jobs where config_version=(select version from level_system_config where singleton) and status='queued'`).Scan(&jobs); err != nil || jobs != 1 {
 		t.Fatalf("current recalculation jobs=%d err=%v", jobs, err)
@@ -95,7 +95,7 @@ func TestAuditFixCMP003ProgressionAndProfileActivitySharesBusinessTransaction(t 
 			t.Fatalf("%s role=%s want=%s", direction, role, want)
 		}
 	}
-	recover(f.reviewer, http.MethodPut, "/api/v1/admin/config/profile", profileConfigPayload{SignatureMaxBytes: 512}, 200, activity.ActionEdit, activity.ObjectUser, "failed to persist profile activity")
+	recover(f.reviewer, http.MethodPut, "/api/v1/admin/config/profile", profileSettingInput(t, f, 512), 200, activity.ActionEdit, activity.ObjectUser, "failed to persist profile activity")
 	body := map[string]any{"signature": "Synthetic atomic signature", "timezone": "Europe/London", "messageReceive": false, "showOnlineStatus": false, "publicCardStatSlots": []string{"comment_count", "", "edit_count", "", "map_count", ""}}
 	raw := recover(f.editor, http.MethodPut, "/api/v1/users/me/profile-settings", body, 200, activity.ActionCreate, activity.ObjectUser, "failed to persist profile activity")
 	if !json.Valid(raw) {

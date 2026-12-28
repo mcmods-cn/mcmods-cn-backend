@@ -51,54 +51,27 @@ func TestOCT02MetricImagesReleaseRowsAndAuthorizeInOneBatchIntegration(t *testin
 		t.Fatal(err)
 	}
 	target := metricTarget{Type: "mod", InternalID: f.modID}
-	for _, kind := range []string{"editors", "developers", "recent avatars"} {
-		t.Run(kind, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(f.ctx, 2*time.Second)
-			defer cancel()
-			counter.queries.Store(0)
-			count := 0
-			switch kind {
-			case "editors":
-				items, err := s.loadMetricProjectEditors(ctx, target)
-				if err != nil {
-					t.Fatal(err)
-				}
-				count = len(items)
-				for _, item := range items {
-					if item.AvatarURL != "" {
-						t.Errorf("unauthorized avatar leaked %q", item.AvatarURL)
-					}
-				}
-			case "developers":
-				items, err := s.loadMetricDevelopers(ctx, target)
-				if err != nil {
-					t.Fatal(err)
-				}
-				count = len(items)
-				for _, item := range items {
-					if item.AvatarURL != "" {
-						t.Errorf("unauthorized avatar leaked %q", item.AvatarURL)
-					}
-				}
-			default:
-				items := make([]contentMetricActor, 100)
-				for i := range items {
-					items[i].AvatarURL = "https://images.example.invalid/private.png"
-				}
-				items, err = s.resolveMetricActorAvatars(ctx, items)
-				if err != nil {
-					t.Fatal(err)
-				}
-				count = len(items)
-				for _, item := range items {
-					if item.AvatarURL != "" {
-						t.Errorf("unauthorized avatar leaked %q", item.AvatarURL)
-					}
-				}
-			}
-			if count != 100 || counter.queries.Load() > 3 {
-				t.Fatalf("count=%d queries=%d, want100 and <=3", count, counter.queries.Load())
-			}
-		})
+	ctx, cancel := context.WithTimeout(f.ctx, 3*time.Second)
+	defer cancel()
+	counter.queries.Store(0)
+	page := collectionWindow{Limit: 100}
+	var response contentMetricsResponse
+	if response.Editors, err = s.metricProjectEditorRows(ctx, target, page); err != nil {
+		t.Fatal(err)
+	}
+	if response.Developers, err = s.metricDeveloperRows(ctx, target, page); err != nil {
+		t.Fatal(err)
+	}
+	response.RecentEditors = []contentMetricActor{{AvatarURL: "https://images.example.invalid/private.png"}}
+	if err = s.resolveMetricImages(ctx, &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Editors) != 100 || len(response.Developers) != 100 || counter.queries.Load() > 4 {
+		t.Fatalf("got %d, %d in %d statements", len(response.Editors), len(response.Developers), counter.queries.Load())
+	}
+	for i := range response.Editors {
+		if response.Editors[i].AvatarURL != "" || response.Developers[i].AvatarURL != "" || response.RecentEditors[0].AvatarURL != "" {
+			t.Fatal("unauthorized image")
+		}
 	}
 }

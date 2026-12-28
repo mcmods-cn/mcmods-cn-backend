@@ -187,20 +187,11 @@ func (s *Server) startConversation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) conversationMessages(w http.ResponseWriter, r *http.Request) {
-	conversationID, conversationPublicID, ok := s.pathConversationID(w, r)
+	conversationID, conversationPublicID, _, ok := s.requireConversation(w, r)
 	if !ok {
 		return
 	}
 	claims := currentClaims(r)
-	member, err := s.isConversationMember(r.Context(), conversationID, claims.Subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取私聊成员失败")
-		return
-	}
-	if !member {
-		writeError(w, http.StatusForbidden, "无权访问该私聊")
-		return
-	}
 	request, err := parseDirectMessagePageRequest(r.URL.Query(), claims.Subject, conversationID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "私聊消息分页参数不正确")
@@ -221,7 +212,7 @@ func (s *Server) conversationMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request) {
-	conversationID, conversationPublicID, ok := s.pathConversationID(w, r)
+	conversationID, conversationPublicID, recipientID, ok := s.requireConversation(w, r)
 	if !ok {
 		return
 	}
@@ -236,23 +227,6 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	claims := currentClaims(r)
-	var low, high int64
-	if err := s.db.QueryRow(r.Context(), `select user_low_id,user_high_id from direct_conversations where id=$1`, conversationID).Scan(&low, &high); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "私聊会话不存在")
-		} else {
-			writeError(w, http.StatusInternalServerError, "读取私聊成员失败")
-		}
-		return
-	}
-	if claims.Subject != low && claims.Subject != high {
-		writeError(w, http.StatusForbidden, "无权访问该私聊")
-		return
-	}
-	recipientID := low
-	if claims.Subject == low {
-		recipientID = high
-	}
 	key, ok := requiredRequestKey(w, r, request.IdempotencyKey)
 	if !ok {
 		return
@@ -303,29 +277,13 @@ func (s *Server) sendConversationMessage(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) updateConversationPresence(w http.ResponseWriter, r *http.Request) {
-	conversationID, _, ok := s.pathConversationID(w, r)
+	conversationID, _, _, ok := s.requireConversation(w, r)
 	if !ok {
 		return
 	}
 	claims := currentClaims(r)
-	member, err := s.isConversationMember(r.Context(), conversationID, claims.Subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取私聊成员失败")
-		return
-	}
-	if !member {
-		writeError(w, http.StatusForbidden, "无权访问该私聊")
-		return
-	}
 	s.cache.TouchChatPresence(r.Context(), claims.Subject, conversationID, 30*time.Second)
 	writeJSON(w, http.StatusOK, map[string]bool{"active": true})
-}
-
-func (s *Server) isConversationMember(ctx context.Context, conversationID, userID int64) (bool, error) {
-	var exists bool
-	err := s.db.QueryRow(ctx, `select exists(select 1 from direct_conversations
-		where id=$1 and (user_low_id=$2 or user_high_id=$2))`, conversationID, userID).Scan(&exists)
-	return exists, err
 }
 
 func orderedUserIDs(first, second int64) (int64, int64) {
@@ -335,19 +293,25 @@ func orderedUserIDs(first, second int64) (int64, int64) {
 	return second, first
 }
 
-func (s *Server) pathConversationID(w http.ResponseWriter, r *http.Request) (int64, string, bool) {
-	publicID := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
-	var internalID int64
-	err := s.db.QueryRow(r.Context(), `select id from direct_conversations where public_id=$1`, publicID).Scan(&internalID)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			writeError(w, http.StatusNotFound, "会话不存在")
-		} else {
-			writeError(w, http.StatusInternalServerError, "读取会话失败")
-		}
-		return 0, "", false
+// Resolve membership and the peer from the same row. All conversation
+// operations, including a presence heartbeat, share this authorization.
+func (s *Server) requireConversation(w http.ResponseWriter, r *http.Request) (int64, string, int64, bool) {
+	public := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
+	var id, low, high int64
+	err := s.db.QueryRow(r.Context(), `select id,user_low_id,user_high_id from direct_conversations where public_id=$1`, public).Scan(&id, &low, &high)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		writeError(w, 404, "会话不存在")
+	case err != nil:
+		writeError(w, 500, "读取私聊成员失败")
+	case currentClaims(r).Subject == low:
+		return id, public, high, true
+	case currentClaims(r).Subject == high:
+		return id, public, low, true
+	default:
+		writeError(w, 403, "无权访问该私聊")
 	}
-	return internalID, publicID, true
+	return 0, "", 0, false
 }
 
 func requireRecipientTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, uid int64) bool {
@@ -378,20 +342,11 @@ func loadRecipientTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, uid int6
 // Acknowledge exactly the rendered messages. Gaps (older pages, messages
 // delivered during rendering) must remain unread.
 func (s *Server) acknowledgeMessages(w http.ResponseWriter, r *http.Request) {
-	id, _, ok := s.pathConversationID(w, r)
+	id, _, _, ok := s.requireConversation(w, r)
 	if !ok {
 		return
 	}
 	user := currentClaims(r).Subject
-	member, err := s.isConversationMember(r.Context(), id, user)
-	if err != nil {
-		writeError(w, 500, "读取私聊成员失败")
-		return
-	}
-	if !member {
-		writeError(w, 403, "无权访问该私聊")
-		return
-	}
 	var req struct {
 		IDs []string `json:"messageIds"`
 	}
@@ -409,7 +364,7 @@ func (s *Server) acknowledgeMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	var changed int
 	var at time.Time
-	err = s.db.QueryRow(r.Context(), `with ack as (
+	err := s.db.QueryRow(r.Context(), `with ack as (
  update direct_messages set read_at=statement_timestamp() where conversation_id=$1 and recipient_id=$2
  and public_id=any($3::text[]) and read_at is null returning id)
  select count(*),statement_timestamp() from ack`, id, user, req.IDs).Scan(&changed, &at)

@@ -69,5 +69,14 @@ func persistExportTextAssets(ctx context.Context, tx pgx.Tx, rows []exportTextAs
 		on conflict(revision_id,asset_path) do nothing`); err != nil {
 		return fmt.Errorf("merge text asset imports: %w", err)
 	}
+	var conflict bool
+	if err := tx.QueryRow(ctx, `select exists(select from catalog_import_text_asset_stage s join catalog_import_text_assets a using(revision_id,asset_path)
+ where (a.asset_kind,a.content_type,a.sha256,a.byte_length) is distinct from
+ (s.asset_kind,s.content_type,encode(sha256(convert_to(coalesce(s.text_content,s.json_content::jsonb::text),'UTF8')),'hex'),octet_length(coalesce(s.text_content,s.json_content::jsonb::text))))`).Scan(&conflict); err != nil {
+		return err
+	}
+	if conflict {
+		return fmt.Errorf("conflicting catalog text asset replay")
+	}
 	return nil
 }

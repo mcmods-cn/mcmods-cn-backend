@@ -122,7 +122,7 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 	}
 	// Only these handlers can prove that the attempted mutation did not
 	// commit. All rate budgets and previously recorded successes remain intact.
-	if r.Pattern == updateCreatorRoute || project != nil && !replay {
+	if !replay {
 		input.ConditionalContent = &antiabuse.ContentReservation{}
 	}
 	input.VerifiedReplay = replay
@@ -156,7 +156,7 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 	if antiAbuseDecisionBlocks(decision.Outcome) {
 		// A challenge response never reaches a writer. The solved request must
 		// reacquire its own lease, including on a retry with a new form token.
-		if project != nil && decision.Outcome == antiabuse.Challenge && input.ConditionalContent != nil {
+		if decision.Outcome == antiabuse.Challenge && input.ConditionalContent != nil {
 			release(input.ConditionalContent)
 		}
 		status := http.StatusForbidden
@@ -187,6 +187,11 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 	if decision.Moderation {
 		r = r.WithContext(context.WithValue(r.Context(), antiAbuseModerationContextKey, true))
 	}
+	undo, err := s.antiAbuse.ReserveFingerprint(r.Context(), input, &decision)
+	if err != nil {
+		writeAPIError(w, 503, "anti_abuse_state_unavailable", "安全状态暂时不可用", 1, nil)
+		return
+	}
 	recorder := &antiAbuseResponseRecorder{ResponseWriter: w}
 	if reservation := input.ConditionalContent; reservation != nil {
 		recorder.onFailure = func(status int) {
@@ -202,6 +207,13 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 		input.ConditionalContent = nil
 	}
 	next.ServeHTTP(recorder, r)
+	if undo != nil && recorder.status >= 400 && recorder.status < 500 && (project == nil || !project.committing) && r.Context().Err() == nil {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if undo(ctx) != nil {
+			s.writeAppLog(ctx, "system", "warn", "anti_abuse_release_failed", action, claims.Subject, r, 0, 0, nil)
+		}
+	}
 	if !replay && recorder.status >= 200 && recorder.status < 400 {
 		s.antiAbuse.EnqueueSuccess(input, decision)
 	}

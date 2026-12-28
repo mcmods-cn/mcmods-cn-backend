@@ -40,19 +40,36 @@ func insertCatalogImportPackage(ctx context.Context, queryer catalogImportPackag
 	if input.Namespaces == nil {
 		input.Namespaces = []string{}
 	}
+	// Probe before the unique-index check. Even DO NOTHING waits on a
+	// concurrent non-key update, which can itself be waiting for this file.
+	// Both submission paths hold the source file FOR UPDATE until commit.
 	var packageID string
-	err := queryer.QueryRow(ctx, `insert into catalog_import_packages(
+	var same bool
+	err := queryer.QueryRow(ctx, `select id,sha256=$2 and archive_name=$3 and uploaded_by is not distinct from $4 from catalog_import_packages where archive_file_id=$1`,
+		input.ArchiveFileID, input.SHA256, input.ArchiveName, input.UploadedBy).Scan(&packageID, &same)
+	if err == nil {
+		if !same {
+			return "", errCatalogImportPackageSourceChanged
+		}
+		return packageID, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	err = queryer.QueryRow(ctx, `insert into catalog_import_packages(
 		id,sha256,archive_file_id,archive_name,schema_version,exporter_version,minecraft_version,loader,
 		manifest,namespaces,profile,uploaded_by)
 		values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12)
-		on conflict(archive_file_id) do update set archive_file_id=excluded.archive_file_id
-		where catalog_import_packages.sha256=excluded.sha256
-		  and catalog_import_packages.archive_name=excluded.archive_name
-		  and catalog_import_packages.uploaded_by is not distinct from excluded.uploaded_by
+		on conflict(archive_file_id) do nothing
 		returning id`,
 		input.ID, input.SHA256, input.ArchiveFileID, input.ArchiveName, input.SchemaVersion,
 		input.ExporterVersion, input.MinecraftVersion, input.Loader, manifest, input.Namespaces,
 		input.Profile, input.UploadedBy).Scan(&packageID)
+	// The caller holds the file lock. Never take a package write lock
+	// while waiting for an existing job leased by the staging worker.
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = queryer.QueryRow(ctx, `select id from catalog_import_packages where archive_file_id=$1 and sha256=$2 and archive_name=$3 and uploaded_by is not distinct from $4`, input.ArchiveFileID, input.SHA256, input.ArchiveName, input.UploadedBy).Scan(&packageID)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", errCatalogImportPackageSourceChanged
 	}

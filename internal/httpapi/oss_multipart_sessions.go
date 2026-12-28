@@ -100,7 +100,7 @@ func (s *Server) beginOSSMultipartSettlementWithRequest(ctx context.Context, own
 		}
 		return settlement, err
 	}
-	if action == "abort" && (uncertain || status == "completing") {
+	if action == "abort" && uncertain {
 		return settlement, errOSSMultipartSessionConflict
 	}
 	if (status == "completing" || status == "aborting") && leaseActive {
@@ -117,7 +117,7 @@ func (s *Server) beginOSSMultipartSettlementWithRequest(ctx context.Context, own
 		}
 	}
 	settlement.Token = "multipart-http:" + newExportID()
-	tag, err := tx.Exec(ctx, `update oss_multipart_sessions set merge_uncertain=($2='completing'),status=$2,locked_by=$3,
+	tag, err := tx.Exec(ctx, `update oss_multipart_sessions set status=$2,locked_by=$3,
 		lease_expires_at=now()+interval '2 minutes',last_error='',failure_class='',abort_activity_intent=$5::jsonb,updated_at=now()
 		where id=$1 and status=$4`, settlement.ID, processing, settlement.Token, status, intentRaw)
 	if err != nil {
@@ -149,17 +149,17 @@ func (s *Server) finishOSSMultipartSettlement(ctx context.Context, settlement os
 	var tag pgconn.CommandTag
 	var err error
 	if operationErr == nil {
-		query := fmt.Sprintf(`update oss_multipart_sessions set merge_uncertain=false,status=$3,locked_by='',lease_expires_at=null,
-			last_error='',failure_class='',%s=now(),updated_at=now() where id=$1 and locked_by=$2 and status='completing' and lease_expires_at>clock_timestamp()`, timeColumn)
+		query := fmt.Sprintf(lockedMultipartLeaseSQL+`update oss_multipart_sessions set merge_uncertain=false,status=$3,locked_by='',lease_expires_at=null,
+			last_error='',failure_class='',%s=now(),updated_at=now() where id=(select id from locked_session where lease_expires_at>clock_timestamp()) and locked_by=$2 and status='completing'`, timeColumn)
 		tag, err = s.db.Exec(ctx, query, settlement.ID, settlement.Token, status)
 	} else if action == "abort" {
 		decision := classifyOSSDeletionFailure(operationErr)
-		tag, err = s.db.Exec(ctx, `update oss_multipart_sessions set status='cleanup_pending',locked_by='',lease_expires_at=null,
-			next_attempt_at=now(),last_error=$3,failure_class=$4,updated_at=now() where id=$1 and locked_by=$2 and status='aborting' and lease_expires_at>clock_timestamp()`,
+		tag, err = s.db.Exec(ctx, lockedMultipartLeaseSQL+`update oss_multipart_sessions set status='cleanup_pending',locked_by='',lease_expires_at=null,
+			next_attempt_at=now(),last_error=$3,failure_class=$4,updated_at=now() where id=(select id from locked_session where lease_expires_at>clock_timestamp()) and locked_by=$2 and status='aborting'`,
 			settlement.ID, settlement.Token, truncateOSSDeletionError(operationErr), decision.class)
 	} else {
-		tag, err = s.db.Exec(ctx, `update oss_multipart_sessions set status='active',locked_by='',lease_expires_at=null,
-			last_error=$3,failure_class='',updated_at=now() where id=$1 and locked_by=$2 and status='completing' and lease_expires_at>clock_timestamp()`,
+		tag, err = s.db.Exec(ctx, lockedMultipartLeaseSQL+`update oss_multipart_sessions set status='active',locked_by='',lease_expires_at=null,
+			last_error=$3,failure_class='',updated_at=now() where id=(select id from locked_session where lease_expires_at>clock_timestamp()) and locked_by=$2 and status='completing'`,
 			settlement.ID, settlement.Token, truncateOSSDeletionError(operationErr))
 	}
 	if err != nil {
@@ -187,3 +187,8 @@ func writeOSSMultipartSettlementError(w http.ResponseWriter, err error) bool {
 	}
 	return true
 }
+
+// Materialize the row lock first. Even if another owner has not taken over,
+// a slow writer that has waited past its deadline cannot settle the session.
+const lockedMultipartLeaseSQL = `with locked_session as materialized(
+ select id,lease_expires_at from oss_multipart_sessions where id=$1 and locked_by=$2 for update) `

@@ -9,13 +9,15 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
-	"golang.org/x/sync/semaphore"
+	"mcmods-cn-backend/internal/lifecycle"
 
 	"mcmods-cn-backend/internal/config"
 )
 
 // A push subscription hands off work in arrival order. Settled workers exit
 // when the queue empties, including after a configuration swap.
+const maxEventBytes = 960 << 10
+
 type taskInbox struct {
 	mu      sync.Mutex
 	running int
@@ -33,7 +35,7 @@ func (inbox *taskInbox) enqueue(limit int, job func()) {
 	inbox.mu.Unlock()
 	go func() {
 		for {
-			job()
+			_ = lifecycle.Protect(func() error { job(); return nil })
 			inbox.mu.Lock()
 			if len(inbox.waiting) == 0 {
 				inbox.running--
@@ -75,17 +77,11 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 		limit = min(limit, c.options.MaxConcurrent)
 	}
 	// Broker policy must be identical across pods with different process limits.
-	window := min(64, max(2, task.MaxConcurrent*2))
-	pending := make(chan struct{}, window)
-	bytes := int64(nats.DefaultSubPendingBytesLimit)
-	if c.options.pendingBytes > 0 {
-		bytes = c.options.pendingBytes
-	}
-	byteBudget := semaphore.NewWeighted(bytes)
+
 	backoff := jetStreamBackoff(cfg.JetStream.AckWait, cfg.JetStream.MaxDeliver)
 	handle := func(msg *nats.Msg) {
 		if !gate.wait() {
-			_ = msg.NakWithDelay(jitteredRetryDelay(backoff[0]))
+			// Broker owns redelivery timing.
 			return
 		}
 		finish := c.beginDelivery(generation)
@@ -93,25 +89,27 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 			// Leave unaccepted deliveries unacknowledged for another worker.
 			return
 		}
-		select {
-		case pending <- struct{}{}:
-		default:
+		size := int64(msg.Size())
+		// Never wait holding an uncharged message. Leave unaccepted deliveries
+		// to the consumer BackOff policy, including during a generation swap.
+		if len(msg.Data) > maxEventBytes || size > c.options.pendingBytes || !c.admission.TryAcquire(size) {
 			finish()
-			_ = msg.NakWithDelay(jitteredRetryDelay(backoff[0]))
+			return
+		}
+		select {
+		case c.held <- struct{}{}:
+		default:
+			c.admission.Release(size)
+			finish()
 			return
 		}
 		stopProgress := c.keepDeliveryAlive(msg, min(backoff[0], 30*time.Minute), generation)
-		size := min(int64(msg.Size()), bytes)
-		releaseDelivery := func() {
-			stopProgress()
-			<-pending
-			finish()
-		}
+		releaseDelivery := func() { stopProgress(); <-c.held; c.admission.Release(size); finish() }
 		job := func() {
 			defer releaseDelivery()
-			defer byteBudget.Release(size)
+
 			if !c.isGenerationActive(generation) {
-				_ = msg.Nak()
+				// Retired generation.
 				return
 			}
 			payload, envelope, handleErr := UnwrapEvent(msg.Data)
@@ -131,7 +129,7 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 				})
 			}
 			if errors.Is(handleErr, ErrTaskDisabled) || errors.Is(handleErr, errDeliveryModeChanged) {
-				_ = msg.NakWithDelay(jitteredRetryDelay(backoff[0]))
+				// Broker owns redelivery timing.
 				return
 			}
 			if c.workCtx.Err() != nil {
@@ -154,7 +152,7 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 					}
 					letter := DeadLetter{
 						EventID: eventID, EventType: eventType, TaskCode: definition.taskCode,
-						FailureStage: "consumer:" + definition.taskCode, LastError: redactDiagnostic(handleErr.Error(), cfg),
+						FailureStage: "consumer:" + definition.taskCode, LastError: deliveryFailure(handleErr),
 						AggregateType: aggregateType, AggregateID: aggregateID,
 						Payload: msg.Data, Attempts: int(metadata.NumDelivered),
 					}
@@ -175,14 +173,6 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 					if err := msg.Term(); err != nil {
 						c.setGenerationError(generation, err)
 					}
-				} else {
-					attempt := 1
-					if metadata != nil {
-						attempt = int(metadata.NumDelivered)
-					}
-					if err := msg.NakWithDelay(jitteredRetryDelay(backoff[max(0, min(attempt-1, len(backoff)-1))])); err != nil {
-						c.setGenerationError(generation, err)
-					}
 				}
 				return
 			}
@@ -192,30 +182,9 @@ func (c *Client) subscribeTaskOn(conn *nats.Conn, js nats.JetStreamContext, cfg 
 				c.setGenerationError(generation, err)
 			}
 		}
-		// Never block nats.go's serial callback. Reserve before entering the
-		// handler FIFO so the byte deadline also fires while all slots are busy.
-		if byteBudget.TryAcquire(size) {
-			inbox.enqueue(limit, job)
-			return
-		}
-		wait, cancel := context.WithTimeout(c.workCtx, min(2*backoff[0], 30*time.Second))
-		go func() {
-			defer cancel()
-			if err := byteBudget.Acquire(wait, size); err != nil {
-				defer releaseDelivery()
-				if err := msg.NakWithDelay(jitteredRetryDelay(backoff[0])); err != nil {
-					c.setGenerationError(generation, err)
-				}
-				return
-			}
-			inbox.enqueue(limit, job)
-		}()
+		inbox.enqueue(limit, job)
 	}
-	durable := cleanDurable(task.QueueGroup)
-	err := c.bindPush(js, cfg.JetStream.Stream, nats.ConsumerConfig{
-		Durable: durable, DeliverGroup: task.QueueGroup, FilterSubject: fullSubject(cfg.SubjectPrefix, task.Subject),
-		MaxAckPending: window, AckPolicy: nats.AckExplicitPolicy, AckWait: backoff[0], MaxDeliver: cfg.JetStream.MaxDeliver, BackOff: backoff,
-	}, handle, gate)
+	err := c.bindPush(js, cfg.JetStream.Stream, durablePolicy(cfg, task), handle, gate)
 	if err != nil {
 		return err
 	}
@@ -250,6 +219,12 @@ func (c *Client) keepDeliveryAlive(msg *nats.Msg, ackWait time.Duration, generat
 		}
 	}()
 	return func() { close(stop); <-stopped }
+}
+
+func durablePolicy(cfg config.NATSConfig, task config.NATSTaskConfig) nats.ConsumerConfig {
+	backoff := jetStreamBackoff(cfg.JetStream.AckWait, cfg.JetStream.MaxDeliver)
+	return nats.ConsumerConfig{Durable: cleanDurable(task.QueueGroup), DeliverGroup: task.QueueGroup, FilterSubject: fullSubject(cfg.SubjectPrefix, task.Subject),
+		MaxAckPending: min(64, max(2, task.MaxConcurrent*2)), AckPolicy: nats.AckExplicitPolicy, AckWait: backoff[0], MaxDeliver: cfg.JetStream.MaxDeliver, BackOff: backoff}
 }
 
 func jetStreamBackoff(initial time.Duration, maxDeliver int) []time.Duration {

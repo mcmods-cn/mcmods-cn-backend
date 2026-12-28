@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 )
 
 type recipeRenderState struct {
@@ -217,6 +218,27 @@ func (s *Server) hydrateAuthoritativeRecipeRenderLayouts(ctx context.Context, re
 // hydrateRecipeRenderLayouts builds the API render model from normalized JEI
 // templates and bindings in header, slot and candidate batches for the current result page.
 func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[string]any) error {
+	return s.hydrateRecipeLayoutPage(ctx, recipes, exportRecipePage{})
+}
+
+var errRecipeLayoutBudget = fmt.Errorf("expanded recipe page exceeds row or byte limit")
+
+func (s *Server) hydrateRecipeLayoutPage(ctx context.Context, recipes []map[string]any, page exportRecipePage) error {
+	var rowLimit, altLimit *int
+	if page.alternativeLimit > 0 {
+		rowLimit = new(4097)
+		altLimit = new(page.alternativeLimit + 1)
+	}
+	wire := 0
+	withinBudget := func(rows pgx.Rows) bool {
+		if rowLimit == nil {
+			return true
+		}
+		for _, v := range rows.RawValues() {
+			wire += len(v)
+		}
+		return wire <= 4<<20
+	}
 	snapshotIDs := make([]string, 0, len(recipes))
 	states := make(map[string]*recipeRenderState, len(recipes))
 	for _, recipe := range recipes {
@@ -246,6 +268,10 @@ func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[s
 		return err
 	}
 	for rows.Next() {
+		if !withinBudget(rows) {
+			rows.Close()
+			return errRecipeLayoutBudget
+		}
 		var snapshotID, layoutKind, classificationSource string
 		var originKind, underlyingRecipeTypeID, sourceModID, sourceModVersion, sourceModIDSource, renderLocale string
 		var sourceTemplateID, backgroundPath, coordinateSpace string
@@ -331,12 +357,17 @@ func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[s
 		left join catalog_tags tag on tag.entity_id=binding.tag_id
 		left join catalog_entities tag_entity on tag_entity.id=tag.entity_id
 		where snapshot.id=any($1::text[])
-		order by snapshot.id,slot.ordinal`, snapshotIDs)
+		order by snapshot.id,slot.ordinal limit $2`, snapshotIDs, rowLimit)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	nslots := 0
 	for rows.Next() {
+		nslots++
+		if !withinBudget(rows) || rowLimit != nil && nslots >= *rowLimit {
+			return errRecipeLayoutBudget
+		}
 		var snapshotID, slotDatabaseID, sourceSlotID, role, bindingID, placeholderItem, itemTagEquivalent, semanticRole, roleSource, tagPublicID, tagRegistry, tagCanonicalID string
 		var coordinatesAvailable, ingredientPresent, clickable bool
 		var slotOrdinal int
@@ -416,13 +447,20 @@ func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[s
 	alternativeRows, err := s.db.Query(ctx, `select binding_id,alternative_index,raw_resource_id,amount,
 		ingredient_kind,ingredient_type,unique_id,nbt_snbt,chance_available,chance,chance_percent,
 		chance_comparator,chance_source,chance_text,chance_texts,chance_translation_key,chance_render_x,chance_render_y,byproduct
-		from recipe_import_binding_candidates where binding_id=any($1::text[])
-		order by binding_id,alternative_index`, bindingIDs)
+		from unnest($1::text[]) ids(id) cross join lateral(
+ select * from recipe_import_binding_candidates c where c.binding_id=ids.id
+ order by alternative_index limit $2 offset $3) alternatives
+ order by binding_id,alternative_index limit $4`, bindingIDs, altLimit, page.alternativeOffset, rowLimit)
 	if err != nil {
 		return err
 	}
 	defer alternativeRows.Close()
+	ncandidates := 0
 	for alternativeRows.Next() {
+		ncandidates++
+		if !withinBudget(alternativeRows) || rowLimit != nil && ncandidates >= *rowLimit {
+			return errRecipeLayoutBudget
+		}
 		var bindingID, resourceID, ingredientKind, ingredientType, uniqueID, nbtSNBT string
 		var chanceComparator, chanceSource, chanceText, chanceTranslationKey string
 		var alternativeIndex int
@@ -439,6 +477,13 @@ func (s *Server) hydrateRecipeRenderLayouts(ctx context.Context, recipes []map[s
 		slot := bindingStates[bindingID]
 		if slot == nil {
 			continue
+		}
+		if page.alternativeLimit > 0 {
+			existing, _ := slot["alternatives"].([]any)
+			if len(existing) >= page.alternativeLimit {
+				slot["nextAlternativeOffset"] = page.alternativeOffset + page.alternativeLimit
+				continue
+			}
 		}
 		alternative := map[string]any{}
 		alternative["alternative_index"] = alternativeIndex

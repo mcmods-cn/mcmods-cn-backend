@@ -63,7 +63,16 @@ func deliverReservedEmail(ctx context.Context, db *pgxpool.Pool, noticeID int64,
 		return mailer.ErrAcceptanceUnknown
 	}
 
-	sendErr := send()
+	// A panic after DATA is just as ambiguous as a lost acceptance reply.
+	// Keep the committed operation fence until explicit reconciliation.
+	sendErr := func() (outcome error) {
+		defer func() {
+			if recover() != nil {
+				outcome = mailer.ErrAcceptanceUnknown
+			}
+		}()
+		return send()
+	}()
 	if errors.Is(sendErr, mailer.ErrAcceptanceUnknown) {
 		return sendErr
 	}
@@ -175,7 +184,7 @@ func (s *Server) confirmEmailAccepted(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(ctx)
 	actor, err := resolveNATSWriter(ctx, tx, currentClaims(r))
 	if err != nil {
-		writeError(w, 403, "permission denied")
+		writeMailConfirmationActorError(w, err)
 		return
 	}
 	var matched string
@@ -210,4 +219,11 @@ func (s *Server) confirmEmailAccepted(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]string{"state": "smtp.accepted", "operationId": matched})
+}
+
+func writeMailConfirmationActorError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errNATSConfigWriteForbidden) {
+		err = errWritePermissionDenied
+	}
+	writeCurrentWriteActorFailure(w, err)
 }

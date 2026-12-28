@@ -117,7 +117,13 @@ func TestNormalizeAndValidateServerUpdateRequestReusesMetadataRules(t *testing.T
 }
 
 func TestCatalogModFiltersNormalizesAndDeduplicates(t *testing.T) {
-	filters := parseCatalogModFilters(" Example_Mod,example_mod,invalid:mod, second.mod ")
+	filters, ok := parseCatalogModFilters(" Example_Mod,example_mod, second.mod ")
+	if !ok {
+		t.Fatal("valid identifiers rejected")
+	}
+	if _, ok := parseCatalogModFilters("valid,invalid:mod"); ok {
+		t.Fatal("discarded invalid term")
+	}
 	if len(filters) != 2 || filters[0] != "example_mod" || filters[1] != "second.mod" {
 		t.Fatalf("unexpected filters: %#v", filters)
 	}

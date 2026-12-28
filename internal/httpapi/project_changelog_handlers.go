@@ -156,7 +156,7 @@ func (s *Server) projectChangelogItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := currentClaims(r)
-	entry, target, publishedRevisionID, err := s.loadProjectChangelogEditor(r.Context(), publicID, claims, r.Method == http.MethodGet)
+	entry, target, publishedRevisionID, err := s.loadProjectChangelogEditor(r.Context(), publicID, claims, isHTTPRead(r))
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "changelog not found")
 		return
@@ -165,7 +165,7 @@ func (s *Server) projectChangelogItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load changelog")
 		return
 	}
-	if r.Method == http.MethodGet {
+	if isHTTPRead(r) {
 		writeJSON(w, http.StatusOK, map[string]any{"target": target, "item": entry})
 		return
 	}

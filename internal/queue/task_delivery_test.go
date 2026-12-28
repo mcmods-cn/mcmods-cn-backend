@@ -157,6 +157,21 @@ func TestCandidateRollbackRetainsPeerAcknowledgedMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer js.DeleteStream(cfg.JetStream.Stream)
+	// An online PUT cannot provision a new durable topology. Exercise rollback
+	// after independent provisioning, with an already live generation.
+	err = client.ReconfigureWithPersistence(cfg, func(config.NATSConfig) error {
+		t.Fatal("migration reached persistence")
+		return nil
+	})
+	if !errors.Is(err, ErrMigrationRequired) || client.Status().Connected {
+		t.Fatalf("accepted unprovisioned durable revision: %v", err)
+	}
+	if err = client.Reconfigure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	client.mu.RLock()
+	original, generation := client.conn, client.generation
+	client.mu.RUnlock()
 	rejected := errors.New("synthetic settings persistence failure")
 	var ack *nats.PubAck
 	err = client.ReconfigureWithPersistence(cfg, func(config.NATSConfig) error {
@@ -166,7 +181,10 @@ func TestCandidateRollbackRetainsPeerAcknowledgedMessages(t *testing.T) {
 		}
 		return rejected
 	})
-	if !errors.Is(err, rejected) || client.Status().Connected {
+	client.mu.RLock()
+	unchanged := client.conn == original && client.generation == generation
+	client.mu.RUnlock()
+	if !errors.Is(err, rejected) || !client.Status().Connected || !unchanged {
 		t.Fatalf("candidate replaced active settings: %v", err)
 	}
 	got, err := js.GetMsg(ack.Stream, ack.Sequence, nats.Context(ctx))

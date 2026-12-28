@@ -167,7 +167,10 @@ type minecraftVersionTransactionStarter interface {
 }
 
 func saveSynchronizedMinecraftVersionConfig(ctx context.Context, db minecraftVersionTransactionStarter, config minecraftVersionConfig, artifacts []minecraftLoaderArtifactSnapshot) error {
-	normalized, catalogHash, err := normalizedMinecraftVersionCatalog(config)
+	return saveMinecraftSyncResult(ctx, db, &config, artifacts, nil)
+}
+func saveMinecraftSyncResult(ctx context.Context, db minecraftVersionTransactionStarter, config *minecraftVersionConfig, artifacts []minecraftLoaderArtifactSnapshot, expected *int64) error {
+	normalized, catalogHash, err := normalizedMinecraftVersionCatalog(*config)
 	if err != nil {
 		return err
 	}
@@ -193,6 +196,9 @@ func saveSynchronizedMinecraftVersionConfig(ctx context.Context, db minecraftVer
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockMinecraftSyncResult(ctx, tx, expected); err != nil {
+		return err
+	}
 	if err = upsertMinecraftVersionConfig(ctx, tx, string(raw)); err != nil {
 		return err
 	}
@@ -202,7 +208,35 @@ func saveSynchronizedMinecraftVersionConfig(ctx context.Context, db minecraftVer
 	if err = storeLoaderArtifacts(ctx, tx, catalogHash, validated); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err = tx.QueryRow(ctx, `select revision from system_settings where key=$1`, minecraftVersionsSettingKey).Scan(&normalized.Revision); err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	*config = normalized
+	return nil
+}
+
+func lockMinecraftSyncResult(ctx context.Context, tx pgx.Tx, expected *int64) error {
+	var locked bool
+	if err := tx.QueryRow(ctx, `select pg_try_advisory_xact_lock($1)`, minecraftVersionSyncAdvisoryLockKey).Scan(&locked); err != nil {
+		return err
+	}
+	if !locked {
+		return errMinecraftVersionSyncInProgress
+	}
+	if expected == nil {
+		return nil
+	}
+	var rev int64
+	if err := tx.QueryRow(ctx, `select coalesce((select revision from system_settings where key=$1),0)`, minecraftVersionsSettingKey).Scan(&rev); err != nil {
+		return err
+	}
+	if rev != *expected {
+		return errMinecraftVersionSyncInProgress
+	}
+	return nil
 }
 
 func storeLoaderArtifacts(ctx context.Context, tx pgx.Tx, hash string, items []minecraftLoaderArtifactSnapshot) error {
@@ -241,7 +275,7 @@ func pendingArtifactLoader(config minecraftVersionConfig, status minecraftLoader
 func refreshPendingArtifacts(ctx context.Context, db interface {
 	minecraftVersionTransactionStarter
 	minecraftVersionConfigQueryRower
-}, config minecraftVersionConfig) (minecraftVersionConfig, error) {
+}, config minecraftVersionConfig, baseline int64) (minecraftVersionConfig, error) {
 	hash, err := minecraftVersionCatalogHash(config)
 	if err != nil {
 		return config, err
@@ -293,6 +327,9 @@ func refreshPendingArtifacts(ctx context.Context, db interface {
 		return config, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockMinecraftSyncResult(ctx, tx, &baseline); err != nil {
+		return config, err
+	}
 	if err = storeLoaderArtifacts(ctx, tx, hash, items); err != nil {
 		return config, err
 	}

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
@@ -13,28 +14,47 @@ func (s *Server) userBlockList(w http.ResponseWriter, r *http.Request) {
 	pageSize := boundedInt(r.URL.Query().Get("pageSize"), 24, 1, 60)
 	offset := (page - 1) * pageSize
 
+	scope := fmt.Sprintf("blocks:%d:%d", claims.Subject, pageSize)
+	cursor, err := parseUserCursor(r.URL.Query().Get("cursor"), scope)
+	if err != nil || !cursor.At.IsZero() && (page != 1 || cursor.ID <= 0) {
+		writeError(w, 400, "invalid block cursor")
+		return
+	}
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		reviewReadError(w, err, "block list")
+		return
+	}
+	defer tx.Rollback(r.Context())
 	var total int64
-	if err := s.db.QueryRow(r.Context(), `select count(*)
+	if err := tx.QueryRow(r.Context(), `select count(*)
 		from user_blocks block
 		join users account on account.id=block.blocked_id
 		where block.blocker_id=$1 and account.status='active'`, claims.Subject).Scan(&total); err != nil {
 		writeError(w, http.StatusInternalServerError, "读取黑名单失败")
 		return
 	}
-	rows, err := s.db.Query(r.Context(), `select account.public_id,account.username,account.avatar_url,account.signature
+	rows, err := tx.Query(r.Context(), `select block.created_at,block.blocked_id,account.public_id,account.username,account.avatar_url,account.signature
 		from user_blocks block
 		join users account on account.id=block.blocked_id
 		where block.blocker_id=$1 and account.status='active'
-		order by block.created_at desc,block.blocked_id desc limit $2 offset $3`, claims.Subject, pageSize, offset)
+		and ($4::timestamptz is null or (block.created_at,block.blocked_id)<($4,$5))
+ order by block.created_at desc,block.blocked_id desc limit $2 offset $3`, claims.Subject, pageSize+1, offset, nullableCursorTime(cursor.At), cursor.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取黑名单失败")
 		return
 	}
 	defer rows.Close()
 	items := make([]userConnectionItem, 0)
+	var anchor userPageCursor
+	next := ""
 	for rows.Next() {
+		if len(items) == pageSize {
+			next = anchor.encode(scope)
+			break
+		}
 		var item userConnectionItem
-		if err = rows.Scan(&item.ID, &item.Username, &item.AvatarURL, &item.Signature); err != nil {
+		if err = rows.Scan(&anchor.At, &anchor.ID, &item.ID, &item.Username, &item.AvatarURL, &item.Signature); err != nil {
 			writeError(w, http.StatusInternalServerError, "读取黑名单失败")
 			return
 		}
@@ -45,12 +65,16 @@ func (s *Server) userBlockList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows.Close()
+	if err = tx.Commit(r.Context()); err != nil {
+		reviewReadError(w, err, "block list")
+		return
+	}
 	if err = s.resolveUserConnectionAvatars(r.Context(), items); err != nil {
 		writeError(w, http.StatusBadGateway, "生成用户头像访问链接失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items": items, "page": page, "pageSize": pageSize, "total": total,
+		"nextCursor": next, "hasMore": next != "", "items": items, "page": page, "pageSize": pageSize, "total": total,
 	})
 }
 

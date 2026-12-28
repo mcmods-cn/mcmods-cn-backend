@@ -87,6 +87,7 @@ func indexEmbeddedCatalog(ctx context.Context, r embeddedCatalogReader, source s
 		return withCatalogImportHint(fmt.Errorf("decode catalog JSON line %d: %w", lineNumber, err), fmt.Sprintf("Check the catalog JSON on line %d.", lineNumber))
 	}
 	seen := map[string]int{}
+	retained := 0
 	var raw []byte
 	for count := 1; ; count++ {
 		if err := context.Cause(ctx); err != nil {
@@ -150,6 +151,18 @@ func indexEmbeddedCatalog(ctx context.Context, r embeddedCatalogReader, source s
 		if err = json.Unmarshal(raw, &e); err != nil {
 			return nil, diagnostic(err)
 		}
+		if len(e.OreDictList) > 32768 || strings.Count(e.OreDictList, ",") >= 256 || len(e.Mod)+len(e.CreativeTabName)+len(e.IRREnglishName)+len(e.Type) > 4096 {
+			return nil, catalogImportInputMessage("icon metadata exceeds limit")
+		}
+		for _, v := range parseEmbeddedIconOreDictionary(e.OreDictList) {
+			if len(v) > 256 {
+				return nil, catalogImportInputMessage("dictionary value exceeds limit")
+			}
+		}
+		retained += 512 + len(e.RegisterName) + len(e.Type) + len(e.OreDictList) + len(e.Mod) + len(e.CreativeTabName) + len(e.IRREnglishName) + len(e.Name) + len(e.EnglishName)
+		if retained > 32<<20 {
+			return nil, catalogImportInputMessage("icon metadata budget exceeded")
+		}
 		normalizeEmbeddedEntry(&e, source)
 		if len(e.RegisterName) > 1024 || !validExportResourceID(e.RegisterName) {
 			return nil, withCatalogImportHint(fmt.Errorf("entry %d has invalid registerName %q", count, e.RegisterName), fmt.Sprintf("entry %d has invalid registerName", count))
@@ -164,6 +177,9 @@ func indexEmbeddedCatalog(ctx context.Context, r embeddedCatalogReader, source s
 		if i, ok := seen[key]; ok {
 			if source != irrImportSource {
 				return nil, catalogImportInputMessage(fmt.Sprintf("entry %d duplicates an earlier resource", count))
+			}
+			if len(index.entries[i].IRRVariants) >= 64 {
+				return nil, catalogImportInputMessage("too many entries for one icon")
 			}
 			index.entries[i].IRRVariants = append(index.entries[i].IRRVariants, irrCatalogVariant(e))
 		} else {

@@ -180,6 +180,7 @@ func TestTEST022ConversationMembershipPermissionsAndBlocksFullHTTPIntegration(t 
 	f.requireAt(t, 1, f.reviewer, http.MethodGet, path, nil, 403)
 	f.requireAt(t, 1, f.reviewer, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "foreign"}, 403)
 	f.requireAt(t, 1, f.reviewer, http.MethodPut, path+"/presence", nil, 403)
+	f.requireAt(t, 1, f.reviewer, http.MethodPost, path+"/read", map[string]any{"messageIds": []string{"aaaaaaaab"}}, 403)
 	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: "  "}, 400)
 	f.requireAt(t, 0, f.editor, http.MethodPost, path, sendDirectMessageRequest{IdempotencyKey: newExportID(), Body: strings.Repeat("界", 4001)}, 400)
 	f.unchanged(t, before)

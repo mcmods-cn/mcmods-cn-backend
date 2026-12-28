@@ -27,6 +27,7 @@ func (c *Cache) TouchUserPresence(ctx context.Context, userID int64, sessionHash
 	if ttl <= 0 {
 		ttl = 150 * time.Second
 	}
+	ttl = min(ttl, 15*time.Minute)
 	c.metrics.presenceWrites.Add(1)
 	c.presenceMu.Lock()
 	c.sessions.touch(presenceKey{userID, sessionHash}, now, now.Add(-ttl), c.dropSession)
@@ -50,9 +51,12 @@ func (c *Cache) TouchUserPresence(ctx context.Context, userID int64, sessionHash
 	_, err := c.redis.Eval(ctx, `
 redis.call('ZADD',KEYS[1],ARGV[1],ARGV[2])
 redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',ARGV[3])
+redis.call('ZREMRANGEBYRANK',KEYS[1],0,-65)
 redis.call('PEXPIRE',KEYS[1],ARGV[4])
 redis.call('ZADD',KEYS[2],ARGV[1],ARGV[5])
-redis.call('ZREMRANGEBYSCORE',KEYS[2],'-inf',ARGV[3])
+local expired=redis.call('ZRANGEBYSCORE',KEYS[2],'-inf',ARGV[3],'LIMIT',0,128)
+if #expired>0 then redis.call('ZREM',KEYS[2],unpack(expired)) end
+redis.call('ZREMRANGEBYRANK',KEYS[2],0,-100001)
 redis.call('PEXPIRE',KEYS[2],ARGV[4])
 return 1
 `, []string{userKey, globalKey}, now.UnixMilli(), sessionHash, now.Add(-ttl).UnixMilli(), (ttl * 2).Milliseconds(), userID).Result()
@@ -88,6 +92,7 @@ redis.call('ZREM',KEYS[1],ARGV[1])
 redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',ARGV[2])
 local newest=redis.call('ZREVRANGE',KEYS[1],0,0,'WITHSCORES')
 if #newest==0 then redis.call('ZREM',KEYS[2],ARGV[3]) else redis.call('ZADD',KEYS[2],newest[2],ARGV[3]) end
+redis.call('ZREMRANGEBYRANK',KEYS[2],0,-100001)
 return #newest
 `, []string{userKey, globalKey}, sessionHash, now.Add(-ttl).UnixMilli(), userID).Result()
 	c.recordRedisResult(started, err)
@@ -197,12 +202,29 @@ func (c *Cache) ChatPresence(ctx context.Context, userID int64) (int64, bool) {
 // A PostgreSQL snapshot may already include a committed change whose cache
 // notification is still in transit. Writers invalidate instead of adding a
 // delta to a snapshot with an unknown commit boundary.
+type unreadGeneration struct{}
+
+// LoadUnreadVersion pins each read to a PostgreSQL generation advanced in the
+// same transaction as the facts. DEL and local repairs are optimizations only.
+func (c *Cache) LoadUnreadVersion(ctx context.Context, userID int64, version string, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
+	if c == nil {
+		return loader(ctx)
+	}
+	if c.redis == nil || !c.cfg.UnreadCounterEnabled {
+		return c.loadUnreadTruth(ctx, loader)
+	}
+	return c.LoadUnread(context.WithValue(ctx, unreadGeneration{}, version), userID, loader)
+}
 func (c *Cache) LoadUnread(ctx context.Context, userID int64, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
 	if c == nil || userID <= 0 {
 		return loader(ctx)
 	}
+	if c.redis != nil && !c.cfg.UnreadCounterEnabled {
+		return c.loadUnreadTruth(ctx, loader)
+	}
+	version, _ := ctx.Value(unreadGeneration{}).(string)
 	leader := false
-	result, err := coalesce(ctx, &c.unreadGroup, strconv.FormatInt(userID, 10), func(ctx context.Context) (any, error) {
+	result, err := coalesce(ctx, &c.unreadGroup, strconv.FormatInt(userID, 10)+":"+version, func(ctx context.Context) (any, error) {
 		leader = true
 		return c.unreadSnapshot(ctx, userID, loader)
 	})
@@ -294,7 +316,7 @@ local epoch=redis.call('GET',KEYS[1])
 if not epoch then epoch=ARGV[1];redis.call('SET',KEYS[1],epoch) end
 local h=redis.call('HMGET',KEYS[2],'epoch','version','notifications','messages')
 if h[1]==epoch and h[2]=='2' and h[3] and h[4] then return {epoch,h[3],h[4]} end
-if ARGV[2]=='1' then redis.call('SET',KEYS[3],ARGV[3],'PX',10000) end
+if ARGV[2]=='1' and not redis.call('SET',KEYS[3],ARGV[3],'PX',12000,'NX') then return {epoch,'wait'} end
 return {epoch}`
 
 const commitUnread = `
@@ -312,6 +334,10 @@ func (c *Cache) unreadKeys(id int64) []string {
 
 func (c *Cache) sharedUnreadSnapshot(ctx context.Context, userID int64, loader func(context.Context) (UnreadSummary, error)) (UnreadSummary, error) {
 	keys := c.unreadKeys(userID)
+	if version, _ := ctx.Value(unreadGeneration{}).(string); version != "" {
+		keys[1] += ":v:" + version
+		keys[2] = fillKey(keys[1])
+	}
 	token, err := newRealtimeLeaseID()
 	if err != nil {
 		c.pauseQueries(nil)
@@ -321,6 +347,20 @@ func (c *Cache) sharedUnreadSnapshot(ctx context.Context, userID int64, loader f
 	start := time.Now()
 	data, err := c.redis.Eval(ctx, readUnread, keys, seed, loader != nil, token).StringSlice()
 	c.recordRedisResult(start, err)
+	for err == nil && len(data) == 2 {
+		if time.Since(start) >= 3*time.Second {
+			return c.loadUnreadTruth(ctx, loader)
+		}
+		select {
+		case <-ctx.Done():
+			return UnreadSummary{}, ctx.Err()
+		case <-time.After(35 * time.Millisecond):
+		}
+		data, err = c.redis.Eval(ctx, readUnread, keys, seed, true, token).StringSlice()
+	}
+	if err == nil && len(data) == 1 && loader != nil {
+		defer (&fillReservation{cache: c, key: keys[1], token: token}).release()
+	}
 	c.pauseQueries(err)
 	if err != nil {
 		if loader == nil {

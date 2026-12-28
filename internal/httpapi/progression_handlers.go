@@ -240,6 +240,10 @@ func (s *Server) updateLevelConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid level configuration")
 		return
 	}
+	if payload.Version <= 0 {
+		writeError(w, 400, "a positive level configuration version is required")
+		return
+	}
 	if payload.LevelThresholds == nil {
 		payload.LevelThresholds = []int64{}
 	}
@@ -285,8 +289,17 @@ func (s *Server) updateLevelConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	var configVersion int64
 	if err = tx.QueryRow(r.Context(), `update level_system_config set role_track_code=$1,
-		level_thresholds=$2,version=version+1,updated_by=$3,updated_at=now() where singleton
-		returning version`, track, payload.LevelThresholds, currentClaims(r).Subject).Scan(&configVersion); err != nil {
+		level_thresholds=$2,version=version+1,updated_by=$3,updated_at=now() where singleton and version=$4
+ returning version`, track, payload.LevelThresholds, currentClaims(r).Subject, payload.Version).Scan(&configVersion); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			var current levelConfigPayload
+			if err = tx.QueryRow(r.Context(), `select coalesce(role_track_code,''),level_thresholds,version from level_system_config where singleton`).Scan(&current.RoleTrackCode, &current.LevelThresholds, &current.Version); err != nil {
+				writeError(w, 503, "failed to read level configuration")
+				return
+			}
+			writeAPIError(w, 409, "LEVEL_CONFIG_CHANGED", "level configuration changed", 0, map[string]any{"current": current})
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to save level configuration")
 		return
 	}
@@ -599,20 +612,20 @@ func (s *Server) adminActivityEvents(w http.ResponseWriter, r *http.Request) {
 	var from time.Time
 	for _, name := range []string{"from", "to"} {
 		if raw := query.Get(name); query.Has(name) {
-			stamp, e := time.Parse(time.RFC3339, raw)
-			if e != nil || len(query[name]) != 1 {
+			stamp, e := parseCleanupBoundary(raw)
+			if e != nil || stamp == nil || len(query[name]) != 1 {
 				writeAPIError(w, 400, "ACTIVITY_TIME_INVALID", name+" 请填写含时区的 RFC3339 时间", 0, map[string]any{"field": name})
 				return
 			}
 			if name == "from" {
-				from = stamp
-				addCondition("event.occurred_at>=?", stamp)
+				from = *stamp
+				addCondition(activityFromSQL+"?", *stamp)
 			} else {
 				if !from.IsZero() && stamp.Before(from) {
 					writeAPIError(w, 400, "ACTIVITY_TIME_RANGE", "结束时间不能早于开始时间", 0, nil)
 					return
 				}
-				addCondition("event.occurred_at<=?", stamp)
+				addCondition(activityToSQL+"?", *stamp)
 			}
 		}
 	}
@@ -673,7 +686,7 @@ func validateTaskCondition(condition map[string]any) error {
 	if action == "" || objectType == "" || !stringIn(metric, "count", "markdown_bytes") || !integer || target <= 0 {
 		return errors.New("task condition requires action, objectType, metric and a positive target")
 	}
-	if activitycatalog.ActionID(action) == 0 {
+	if action == "view" || activitycatalog.ActionID(action) == 0 {
 		return errors.New("task condition action is unsupported")
 	}
 	if activitycatalog.ObjectTypeID(objectType) == 0 {

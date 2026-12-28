@@ -25,6 +25,11 @@ type stagedFileLogShare struct {
 func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, expiresAt time.Time, preview ...bool) ([]map[string]any, error) {
 	owner := currentClaims(r).Subject
 	items := make([]map[string]any, len(publicIDs))
+	permit, e := reserveMedia(r.Context(), 384<<20)
+	if e != nil {
+		return nil, e
+	}
+	defer permit()
 	prepared := make([]stagedFileLogShare, 0, len(publicIDs))
 	var directory string
 	var directoryInfo os.FileInfo
@@ -161,14 +166,12 @@ func (s *Server) createFileLogShareBatch(r *http.Request, publicIDs []string, ex
 	// All batches acquire source/unique-share locks in the same order, independent
 	// of input order. Result slots retain the caller's original order and aliases.
 	sort.SliceStable(prepared, func(i, j int) bool { return prepared[i].FileID < prepared[j].FileID })
-	// Size is bounded across the batch, and no filesystem reads occur after Begin.
+	// Retain only metadata. Verify one bounded entry immediately before insertion.
 	for i := range prepared {
 		p := &prepared[i]
-		loaded, err := p.loadEntries(r.Context())
-		if err != nil {
-			return nil, err
+		for j, path := range p.TextPaths {
+			p.Entries[j].stagePath = path
 		}
-		p.Entries = loaded
 		p.TextPaths = nil
 	}
 	tx, err := s.db.Begin(r.Context())

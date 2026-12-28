@@ -162,7 +162,7 @@ func storeLetter(ctx context.Context, db *pgxpool.Pool, dead DeadLetter) error {
 	if dead.Attempts > 2147483647 || len(dead.EventID) > 512 || len(dead.FailureStage) > 1024 || !utf8.Valid(dead.Payload) || bytes.IndexByte(dead.Payload, 0) >= 0 {
 		return ErrInvalidEventEnvelope
 	}
-	lastError := diagnostic.Text(dead.LastError, 1000)
+	lastError := safeDeliveryDetail(dead.LastError)
 	payload := dead.Payload
 	if !json.Valid(payload) {
 		if len(payload) > 4096 {
@@ -214,8 +214,8 @@ func (dispatcher *OutboxDispatcher) Start(ctx context.Context) <-chan struct{} {
 		defer work.Wait()
 		launch := func(deliver func() error) {
 			work.Go(func() {
-				if err := deliver(); err != nil && ctx.Err() == nil {
-					slog.Error("local outbox delivery failed", "module", "outbox", "error", err)
+				if err := lifecycle.Protect(deliver); err != nil && ctx.Err() == nil {
+					slog.Error("local outbox delivery failed", "module", "outbox", "error_code", deliveryFailure(err))
 				}
 			})
 		}
@@ -231,10 +231,10 @@ func (dispatcher *OutboxDispatcher) Start(ctx context.Context) <-chan struct{} {
 					continue
 				}
 				if err := dispatcher.reconcileExpired(ctx); err != nil && ctx.Err() == nil {
-					slog.Error("outbox reconciliation failed", "error", err)
+					slog.Error("outbox reconciliation failed", "error_code", deliveryFailure(err))
 				}
 				if _, err := dispatcher.dispatchAvailable(ctx, 64, launch); err != nil && ctx.Err() == nil {
-					slog.Error("outbox dispatch failed", "module", "outbox", "error", err)
+					slog.Error("outbox dispatch failed", "module", "outbox", "error_code", deliveryFailure(err))
 				}
 			}
 		}
@@ -308,7 +308,7 @@ func (dispatcher *OutboxDispatcher) recoverStale(ctx context.Context, limit int)
  status=case when consumed_at is null then 'failed' else 'published' end,
  published_at=case when consumed_at is not null then coalesce(published_at,consumed_at) end,
  check_after=null,locked_at=null,locked_by='',available_at=now(),updated_at=now()
-		where id in (select id from nats_outbox where status='publishing' and locked_at < now()-$1::interval
+		where status='publishing' and locked_at < now()-$1::interval and id in (select id from nats_outbox where status='publishing' and locked_at < now()-$1::interval
 		order by locked_at,id limit $2 for update skip locked)`, dispatcher.lease.String(), limit)
 	if err != nil {
 		return fmt.Errorf("recover stale outbox publishing leases: %w", err)
@@ -480,7 +480,7 @@ func classify(r outboxRecord, err error, local bool) settlement {
 			x.detail = errStreamBackpressure.Error()
 		}
 	default:
-		x.detail = diagnostic.Text(err.Error(), 1000)
+		x.detail = deliveryFailure(err)
 		x.state = "failed"
 		x.delay = jitteredRetryDelay(time.Second * time.Duration(1<<min(r.Attempts+1, 8)))
 		if r.Attempts+1 >= r.MaxAttempts {
@@ -559,4 +559,24 @@ func (d *OutboxDispatcher) settle(ctx context.Context, items []settlement) error
 		return fmt.Errorf("outbox lost publishing ownership: settled %d of %d", total, len(items))
 	}
 	return nil
+}
+
+func deliveryFailure(err error) string {
+	switch {
+	case errors.Is(err, ErrInvalidEventEnvelope):
+		return "invalid_envelope"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "delivery_timeout"
+	case errors.Is(err, context.Canceled):
+		return "delivery_canceled"
+	default:
+		return "delivery_failed"
+	}
+}
+func safeDeliveryDetail(value string) string {
+	switch value {
+	case "invalid_envelope", "delivery_timeout", "delivery_canceled", "maximum deliveries exceeded; missing committed receipt", "invalid recovery identity or unrepresentable payload":
+		return value
+	}
+	return "delivery_failed"
 }

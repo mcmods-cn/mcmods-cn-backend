@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -137,7 +138,7 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to resolve resource references")
 		return
 	}
-	localized, localizationErr := s.loadCatalogEntityLocalizations(r.Context(), publicID)
+	localized, localizationErr := s.loadCatalogLocalizationDescriptors(r.Context(), publicID)
 	if localizationErr != nil && !errors.Is(localizationErr, pgx.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, "failed to resolve entry localization")
 		return
@@ -149,6 +150,9 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		}
 		resolution := resolveContentLocale(primary, secondary, localized.DefaultLocale, available)
 		if content, ok := localized.Localizations[resolution.ResolvedLocale]; ok {
+			if !s.selectedLocalizationBody(w, r, localized, &content) {
+				return
+			}
 			response.Name = content.Name
 			response.Summary = content.Summary
 			response.ContentMarkdown = content.ContentMarkdown
@@ -262,7 +266,19 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	if registry == "items" || registry == "blocks" {
 		q := r.URL.Query()
-		page := exportRecipePage{limit: boundedLimit(q.Get("recipeLimit"), 100, 100), layouts: q.Get("includeLayouts") == "1"}
+		layouts := q.Get("includeLayouts") == "1"
+		maxRecipes := 100
+		if layouts {
+			maxRecipes = 20
+		}
+		limit, valid := parsePageLimit(q.Get("recipeLimit"), maxRecipes, maxRecipes)
+		alimit, validAlt := parsePageLimit(q.Get("alternativeLimit"), 16, 64)
+		offset, ok := parseBoundedOffset(q.Get("alternativeOffset"), 10000000)
+		if !ok || !valid || !validAlt {
+			writeError(w, 400, "invalid recipe expansion page")
+			return
+		}
+		page := exportRecipePage{limit: limit, layouts: layouts, alternativeLimit: alimit, alternativeOffset: offset}
 		page.produces, err = decodeModExportPageCursor(q.Get("recipesCursor"), revisionID, "recipes:"+publicID)
 		if err == nil {
 			page.uses, err = decodeModExportPageCursor(q.Get("usesCursor"), revisionID, "uses:"+publicID)
@@ -275,6 +291,10 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		response.RecipesHasMore, response.RecipesNextCursor = page.trim(&response.Recipes, page.produces)
 		response.UsesHasMore, response.UsesNextCursor = page.trim(&response.Uses, page.uses)
 		if err != nil {
+			if errors.Is(err, errRecipeLayoutBudget) {
+				writeAPIError(w, 422, "RECIPE_EXPANSION_LIMIT", "reduce recipeLimit or alternativeLimit", 0, nil)
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "failed to read entry recipes")
 			return
 		}
@@ -285,6 +305,12 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	if response.ContentLocale != "" {
 		w.Header().Set("Content-Language", response.ContentLocale)
+	}
+	if r.URL.Query().Get("includeLayouts") == "1" {
+		dedupeExportLayouts(response.Recipes, response.Uses)
+		w.Header().Set("X-Recipe-Layout-Version", "2")
+		writeLimitedPage(w, response, 8<<20)
+		return
 	}
 	writeJSON(w, http.StatusOK, response)
 }
@@ -368,9 +394,10 @@ func (s *Server) modExportRecipesForObject(ctx context.Context, revisionID strin
 }
 
 type exportRecipePage struct {
-	produces, uses modExportPageCursor
-	limit          int
-	layouts, exact bool
+	alternativeLimit, alternativeOffset int
+	produces, uses                      modExportPageCursor
+	limit                               int
+	layouts, exact                      bool
 }
 
 func (p exportRecipePage) trim(rows *[]any, cursor modExportPageCursor) (bool, string) {
@@ -437,7 +464,9 @@ func (s *Server) readExportRecipePage(ctx context.Context, revisionID string, re
 		}
 		recipe := map[string]any{"entityId": recipePublicID, "id": recipePublicID, "recipeId": sourceRecipeID, "type": recipeTypeID,
 			"recipeSnapshotId": snapshotID, "revisionId": sourceRevisionID}
-		decorations = append(decorations, recipe)
+		if page.layouts && (isProduced && len(produces) < page.limit || isUsed && len(uses) < page.limit) {
+			decorations = append(decorations, recipe)
+		}
 		if isProduced {
 			produces = append(produces, recipe)
 		}
@@ -451,12 +480,10 @@ func (s *Server) readExportRecipePage(ctx context.Context, revisionID string, re
 	if !page.layouts {
 		return produces, uses, nil
 	}
-	if err = s.hydrateRecipeRenderLayouts(ctx, decorations); err != nil {
+	if err = s.hydrateRecipeLayoutPage(ctx, decorations, page); err != nil {
 		return produces, uses, err
 	}
-	for _, recipe := range decorations {
-		recipe["jeiLayout"] = recipe["layout"]
-	}
+
 	if err = s.decorateRecipeResources(ctx, decorations, locale); err != nil {
 		return produces, uses, err
 	}
@@ -480,4 +507,24 @@ func optionalExportContentLocale(value string) (string, bool) {
 		return "", false
 	}
 	return value, true
+}
+
+func dedupeExportLayouts(produced, used []any) {
+	ids := map[string]bool{}
+	for _, v := range produced {
+		r := v.(map[string]any)
+		if r["layout"] != nil {
+			ids[r["entityId"].(string)] = true
+		}
+	}
+	for i, v := range used {
+		r := v.(map[string]any)
+		id := r["entityId"].(string)
+		if ids[id] {
+			r = maps.Clone(r)
+			delete(r, "layout")
+			r["layoutRef"] = id
+			used[i] = r
+		}
+	}
 }

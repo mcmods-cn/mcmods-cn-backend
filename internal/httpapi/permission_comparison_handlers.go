@@ -168,11 +168,12 @@ func (s *Server) comparePermissions(w http.ResponseWriter, r *http.Request) {
 			numeric[prefix] = true
 		}
 	}
+	li, ri := indexComparisonRules(left.Permissions), indexComparisonRules(right.Permissions)
 	values := map[string][2]int32{}
 	for i := range rows {
 		row := &rows[i]
-		row.LeftEffective = selectedPermissionRule(left.Permissions, row.Code)
-		row.RightEffective = selectedPermissionRule(right.Permissions, row.Code)
+		row.LeftEffective = li.match(row.Code)
+		row.RightEffective = ri.match(row.Code)
 		row.LeftAllowed = row.LeftEffective != nil && row.LeftEffective.Allow
 		row.RightAllowed = row.RightEffective != nil && row.RightEffective.Allow
 		prefix, _, _ := strings.Cut(row.Code, ".<num>")
@@ -182,7 +183,7 @@ func (s *Server) comparePermissions(w http.ResponseWriter, r *http.Request) {
 		if numeric[prefix] {
 			pair, seen := values[prefix]
 			if !seen {
-				pair = [2]int32{permissionRulesNumericValue(left.Permissions, prefix), permissionRulesNumericValue(right.Permissions, prefix)}
+				pair = [2]int32{li.numeric(prefix), ri.numeric(prefix)}
 				values[prefix] = pair
 			}
 			l, r := pair[0], pair[1]
@@ -207,20 +208,20 @@ func decoratePermissionComparisonRows(rows []permissionComparisonRow, catalog []
 	for _, row := range rows {
 		exact[row.Code] = nil
 	}
-	var templates []domain.Permission
+	templates := &permissionTemplateTrie{}
 	for i := range catalog {
 		node := &catalog[i]
 		if _, requested := exact[node.Code]; requested {
 			exact[node.Code] = node
 		}
 		if strings.ContainsAny(node.Code, "[<") {
-			templates = append(templates, *node)
+			templates.insert(node, i)
 		}
 	}
 	for index := range rows {
 		permission := exact[rows[index].Code]
 		if permission == nil {
-			permission = matchPermissionTemplate(rows[index].Code, templates)
+			permission = templates.match(rows[index].Code)
 		}
 		if permission == nil {
 			rows[index].Translations = domain.LocalizedTexts{}
@@ -292,4 +293,94 @@ func mergePermissionComparisonRows(left []security.PermissionRule, right []secur
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Code < rows[j].Code })
 	return rows
+}
+
+// Exact and ancestor wildcards are the only possible candidates. Preserve
+// encounter order on ties, including the two global grant spellings.
+type comparisonRules struct {
+	exact  map[string][]security.PermissionRule
+	leaves map[string][]security.PermissionRule
+}
+
+func indexComparisonRules(rules []security.PermissionRule) comparisonRules {
+	idx := comparisonRules{map[string][]security.PermissionRule{}, map[string][]security.PermissionRule{}}
+	for _, r := range rules {
+		key := r.Code
+		if key == "admin.*" {
+			key = "*"
+		}
+		idx.exact[key] = append(idx.exact[key], r)
+		if i := strings.LastIndexByte(key, '.'); i > 0 {
+			idx.leaves[key[:i]] = append(idx.leaves[key[:i]], r)
+		}
+	}
+	return idx
+}
+func (idx comparisonRules) candidates(code string) []security.PermissionRule {
+	result := append([]security.PermissionRule{}, idx.exact["*"]...)
+	for i, c := range code {
+		if c == '.' {
+			key := code[:i+1] + "*"
+			if key != "admin.*" && key != code {
+				result = append(result, idx.exact[key]...)
+			}
+		}
+	}
+	if code != "*" && code != "admin.*" {
+		result = append(result, idx.exact[code]...)
+	}
+	return result
+}
+func (idx comparisonRules) match(code string) *security.PermissionRule {
+	return selectedPermissionRule(idx.candidates(code), code)
+}
+func (idx comparisonRules) numeric(prefix string) int32 {
+	return permissionRulesNumericValue(append(idx.candidates(prefix), idx.leaves[prefix]...), prefix)
+}
+
+type permissionTemplateTrie struct {
+	next map[string]*permissionTemplateTrie
+	node *domain.Permission
+	rank int
+}
+
+func (t *permissionTemplateTrie) insert(p *domain.Permission, rank int) {
+	for part := range strings.SplitSeq(p.Code, ".") {
+		if _, ok := templateVariableName(part); ok {
+			part = ""
+		}
+		if t.next == nil {
+			t.next = map[string]*permissionTemplateTrie{}
+		}
+		if t.next[part] == nil {
+			t.next[part] = &permissionTemplateTrie{}
+		}
+		t = t.next[part]
+	}
+	if t.node == nil {
+		t.node, t.rank = p, rank
+	}
+}
+func (t *permissionTemplateTrie) match(code string) *domain.Permission {
+	parts := strings.Split(code, ".")
+	var best *domain.Permission
+	score, rank := -1, 0
+	var visit func(*permissionTemplateTrie, int, int)
+	visit = func(n *permissionTemplateTrie, i, literals int) {
+		if n == nil {
+			return
+		}
+		if i == len(parts) {
+			if n.node != nil && (literals > score || literals == score && n.rank < rank) {
+				best, score, rank = n.node, literals, n.rank
+			}
+			return
+		}
+		if parts[i] != "" {
+			visit(n.next[parts[i]], i+1, literals+1)
+		}
+		visit(n.next[""], i+1, literals)
+	}
+	visit(t, 0, 0)
+	return best
 }

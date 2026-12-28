@@ -24,21 +24,25 @@ type updateUserStatusRequest struct {
 }
 
 func (s *Server) getPermissionDefaults(w http.ResponseWriter, r *http.Request) {
-	payload, err := permissionDefaultsFromSettingsWithQueryer(r.Context(), s.db)
+	var payload permissionDefaultsPayload
+	rev, err := readRevisionedSetting(r.Context(), s.db, permissionDefaultsSettingKey, &payload)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "读取默认权限组失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, payload)
+	writeJSON(w, 200, revisionedSetting(normalizePermissionDefaults(payload), rev))
 }
 
 func (s *Server) updatePermissionDefaults(w http.ResponseWriter, r *http.Request) {
-	var payload permissionDefaultsPayload
-	if err := decodeJSON(r, &payload); err != nil {
+	var input struct {
+		permissionDefaultsPayload
+		ExpectedRevision *int64 `json:"expectedRevision"`
+	}
+	if err := decodeJSON(r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	payload = normalizePermissionDefaults(payload)
+	payload := normalizePermissionDefaults(input.permissionDefaultsPayload)
 	if payload.RegisteredRole != "" && payload.RegisteredRole == payload.BannedRole {
 		writeError(w, http.StatusBadRequest, "新注册用户权限组和封禁用户权限组不能相同")
 		return
@@ -66,26 +70,7 @@ func (s *Server) updatePermissionDefaults(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	raw, _ := json.Marshal(payload)
-	_, err = tx.Exec(
-		r.Context(),
-		`insert into system_settings (key, value, updated_by, updated_at)
-		 values ($1, $2::jsonb, $3, now())
-		 on conflict (key) do update
-		 set value = excluded.value, updated_by = excluded.updated_by, updated_at = now()`,
-		permissionDefaultsSettingKey,
-		string(raw),
-		currentClaims(r).Subject,
-	)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "保存默认权限组失败")
-		return
-	}
-	if err = tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "保存默认权限组失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, payload)
+	s.saveEditedSetting(w, r, tx, permissionDefaultsSettingKey, input.ExpectedRevision, payload, &permissionDefaultsPayload{})
 }
 
 func (s *Server) updateUserStatus(w http.ResponseWriter, r *http.Request) {

@@ -390,6 +390,9 @@ func (s *Server) createStickerPack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid sticker pack request")
 		return
 	}
+	if !validStickerOrder(w, request.SortOrder) {
+		return
+	}
 	request.Code = strings.ToLower(strings.TrimSpace(request.Code))
 	status, ok := normalizeStickerStatus(request.Status)
 	names, err := normalizeStickerTranslations(request.Translations)
@@ -439,6 +442,9 @@ func (s *Server) updateStickerPack(w http.ResponseWriter, r *http.Request) {
 	var request stickerPackMutation
 	if decodeJSON(r, &request) != nil {
 		writeError(w, 400, "invalid sticker pack request")
+		return
+	}
+	if !validStickerOrder(w, request.SortOrder) {
 		return
 	}
 	status, ok := normalizeStickerStatus(request.Status)
@@ -531,6 +537,9 @@ func (s *Server) mutateSticker(w http.ResponseWriter, r *http.Request, update bo
 	var request stickerMutation
 	if decodeJSON(r, &request) != nil {
 		writeError(w, 400, "invalid sticker request")
+		return
+	}
+	if !validStickerOrder(w, request.SortOrder) {
 		return
 	}
 	if !update {
@@ -978,7 +987,7 @@ func (s *Server) persistSanitizedStickerImage(ctx context.Context, image sticker
 	if err != nil {
 		return err
 	}
-	key := buildOSSObjectKeyForFile(cfg.Prefix, path.Join("stickers", "derived", packCode, code), code+extension)
+	key := buildOSSObjectKeyForFile(ossRoleRoot(cfg, ossPrivate), path.Join("stickers", "derived", packCode, code), code+extension)
 	_, err = s.storeGeneratedObject(ctx, client, cfg, key, code+extension, image.ContentType, image.SanitizedData, uploaderID, "sticker_derived", bind)
 	return err
 }
@@ -1004,6 +1013,11 @@ func sanitizeStickerImage(data []byte, declaredContentType string, limits config
 		if width <= 0 || height <= 0 || width > limits.MaxEdge || height > limits.MaxEdge || int64(width)*int64(height) > limits.MaxPixels {
 			return nil, 0, 0, errors.New("sticker dimensions exceed the safety limit")
 		}
+		release, e := reserveRaster(context.Background(), header.Width, header.Height, 0)
+		if e != nil {
+			return nil, 0, 0, e
+		}
+		defer release()
 		decoded, err := png.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, 0, 0, errors.New("PNG image is invalid or truncated")
@@ -1095,4 +1109,12 @@ func (s *Server) validateStickerOSSFile(ctx context.Context, publicID string, up
 	sanitizedDigest := sha256.Sum256(result.SanitizedData)
 	result.SHA256 = hex.EncodeToString(sanitizedDigest[:])
 	return result, nil
+}
+
+func validStickerOrder(w http.ResponseWriter, order int) bool {
+	if int(int32(order)) != order {
+		writeAPIError(w, 400, "STICKER_SORT_ORDER_INVALID", "sortOrder must be a signed 32-bit integer", 0, map[string]any{"field": "sortOrder"})
+		return false
+	}
+	return true
 }

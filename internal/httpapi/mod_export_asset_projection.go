@@ -313,9 +313,14 @@ func projectExportWavefront(name string, data []byte, purpose exportAssetPurpose
 	if !utf8.Valid(data) {
 		return nil, exportAssetRegistrationError(purpose, name)
 	}
-	lines := strings.Split(string(data), "\n")
+	lines := strings.SplitSeq(string(data), "\n")
+	lineCount := 0
 	var result strings.Builder
-	for _, line := range lines {
+	for line := range lines {
+		lineCount++
+		if len(line) > 65536 || lineCount > 500000 || result.Len() > 16<<20 {
+			return nil, exportAssetRegistrationError(purpose, name)
+		}
 		line, _, _ = strings.Cut(line, "#")
 		fields := strings.Fields(line)
 		if len(fields) == 0 {

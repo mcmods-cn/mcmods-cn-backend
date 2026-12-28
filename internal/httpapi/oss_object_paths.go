@@ -129,10 +129,17 @@ func ossCategoryFromObjectKey(objectKey, prefix string) string {
 
 func buildOSSObjectKeyForFile(prefix, category, originalName string) string {
 	extension := strings.ToLower(filepath.Ext(strings.TrimSpace(originalName)))
-	if len(extension) > 16 || extension == "." {
+	if !validOSSKey(category) {
+		return ""
+	}
+	if len(extension) > 16 || extension == "." || !validOSSKey("f"+extension) {
 		extension = ""
 	}
-	return path.Join(ossRoot(prefix), category, randomObjectName()+extension)
+	key := path.Join(ossRoot(prefix), category, randomObjectName()+extension)
+	if !validOSSKey(key) {
+		return ""
+	}
+	return key
 }
 
 func modExportMediaObjectCategory(projectPublicID, revisionID, assetPath string) string {
@@ -196,4 +203,64 @@ func sanitizeOSSAssetPath(value string) string {
 		return "asset"
 	}
 	return path.Join(cleaned...)
+}
+
+const ossKeyBytes = 1023
+const ossPrivate = "private/blob"
+
+func validOSSKey(key string) bool {
+	if len(key) == 0 || len(key) > ossKeyBytes || strings.HasPrefix(key, "/") || path.Clean(key) != key || key == "." || strings.Contains(key, "..") {
+		return false
+	}
+	for _, r := range key {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/_.-", r)) {
+			return false
+		}
+	}
+	return true
+}
+func validOSSRoot(root string) bool {
+	root = strings.Trim(root, " /")
+	if root == "" {
+		return true
+	}
+	if len(root) > 256 || !validOSSKey(root) || normalizeObjectPrefix(root) != strings.ToLower(root) || isOSSSealedObjectKey(root) {
+		return false
+	}
+	for _, v := range strings.Split(strings.ToLower(root), "/") {
+		if v == "v2" {
+			return false
+		}
+	}
+	return true
+}
+
+// Prefix ownership is permanent. The location hash is independent of credentials and the CDN.
+func ossRoleRoot(cfg ossConfigPayload, role string) string {
+	return path.Join(ossRoot(cfg.Prefix), "v2", storageLocation(cfg.Bucket, cfg.Endpoint), role)
+}
+
+// Compatibility view only. Always authorize using the full issued key and file identity.
+func ossBusinessKey(cfg ossConfigPayload, key string) string {
+	for _, role := range []string{"raw", "private/source", "private/evidence", ossPrivate, "private/shared", "exports"} {
+		if rest, ok := strings.CutPrefix(key, ossRoleRoot(cfg, role)+"/"); ok {
+			return ossRoot(cfg.Prefix) + "/" + rest
+		}
+	}
+	return key
+}
+func ossSealedKey(cfg ossConfigPayload, raw, id string) string {
+	dst := raw
+	if rest, ok := strings.CutPrefix(raw, ossRoleRoot(cfg, "raw")+"/"); ok {
+		role := "private/source"
+		if strings.HasPrefix(rest, "moderation/report-evidence/") {
+			role = "private/evidence"
+		}
+		dst = ossRoleRoot(cfg, role) + "/" + rest
+	}
+	return path.Join(path.Dir(dst), ossSealedUploadComponent, id, path.Base(dst))
+}
+func validOSSTicketKey(cfg ossConfigPayload, key string) bool {
+	sealed := ossSealedKey(cfg, key, strings.Repeat("a", 36))
+	return validOSSKey(key) && !isOSSSealedObjectKey(key) && validOSSKey(sealed) && validOSSKey(persistedModResourceRenderObjectKey(sealed)) && validOSSKey(persistedWebPObjectKey(sealed))
 }

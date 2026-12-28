@@ -77,11 +77,12 @@ type updateContentLocalizationPayload struct {
 }
 
 type enqueuedContentTranslation struct {
-	Shared            bool
-	taskID            int64
-	TaskUID           string
-	Status            string
-	CachedTranslation map[string]string
+	Shared             bool
+	taskID             int64
+	TaskUID            string
+	Status             string
+	CachedTranslation  map[string]string
+	CachedLocalization *catalogLocalizationPayload
 }
 
 type ownedLocalizationRouteKey struct{}
@@ -97,8 +98,7 @@ func (s *Server) catalogEntityContent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "publicId must be a 9-character mcmods.cn public ID")
 		return
 	}
-	full := r.URL.Query().Get("includeBodies") == "1"
-	entity, err := s.loadCatalogLocalizations(r.Context(), publicID, full)
+	entity, err := s.loadCatalogLocalizationDescriptors(r.Context(), publicID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "localized content subject does not exist")
 		return
@@ -146,14 +146,8 @@ func (s *Server) catalogEntityContent(w http.ResponseWriter, r *http.Request) {
 	}
 	if localized, ok := entity.Localizations[resolution.ResolvedLocale]; ok {
 		copy := localized
-		if !full {
-			err = s.db.QueryRow(r.Context(), `select content_markdown from content_localizations
-                where subject_id=$1 and subject_type=$2 and locale=$3 and revision_no=$4 and review_status='approved'`,
-				entity.EntityID, entity.EntityType, localized.Locale, localized.RevisionNo).Scan(&copy.ContentMarkdown)
-			if err != nil {
-				reviewReadError(w, err, "selected localization")
-				return
-			}
+		if !s.selectedLocalizationBody(w, r, entity, &copy) {
+			return
 		}
 		response.Localization = &copy
 	}
@@ -389,7 +383,7 @@ func (s *Server) requestCatalogContentTranslation(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, "targetLocale is required")
 		return
 	}
-	entity, err := s.loadCatalogEntityLocalizations(r.Context(), publicID)
+	entity, err := s.loadCatalogLocalizationDescriptors(r.Context(), publicID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "localized content subject does not exist")
 		return
@@ -403,6 +397,9 @@ func (s *Server) requestCatalogContentTranslation(w http.ResponseWriter, r *http
 		return
 	}
 	if existing, ok := entity.Localizations[request.TargetLocale]; ok {
+		if !s.selectedLocalizationBody(w, r, entity, &existing) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"cached": true, "localization": existing})
 		return
 	}
@@ -426,10 +423,17 @@ func (s *Server) requestCatalogContentTranslation(w http.ResponseWriter, r *http
 		writeError(w, http.StatusForbidden, "no daily AI token allowance is available")
 		return
 	}
+	if !s.selectedLocalizationBody(w, r, entity, &source) {
+		return
+	}
 	annotateActivity(r, 0, catalogActivityObjectType(entity.EntityType), publicID, 0)
 	task, err := s.enqueueCatalogContentTranslation(r.Context(), entity, source, request.TargetLocale, claims.Subject, limit, r)
 	if err != nil {
 		writeContentTranslationEnqueueError(w, publicID, err)
+		return
+	}
+	if task.CachedLocalization != nil {
+		writeJSON(w, 200, map[string]any{"cached": true, "localization": task.CachedLocalization})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -554,11 +558,7 @@ func loadVisibleLocalizationSubject(ctx context.Context, query databaseQuery, pu
 	return result, nil
 }
 
-func (s *Server) loadCatalogEntityLocalizations(ctx context.Context, publicID string) (catalogEntityLocalizationSet, error) {
-	return s.loadCatalogLocalizations(ctx, publicID, true)
-}
-
-func (s *Server) loadCatalogLocalizations(ctx context.Context, publicID string, full bool) (catalogEntityLocalizationSet, error) {
+func (s *Server) loadCatalogLocalizationDescriptors(ctx context.Context, publicID string) (catalogEntityLocalizationSet, error) {
 	result, err := loadVisibleLocalizationSubject(ctx, s.db, publicID)
 	if err != nil {
 		return result, err
@@ -569,13 +569,13 @@ func (s *Server) loadCatalogLocalizations(ctx context.Context, publicID string, 
 	}
 	result.DefaultLocale = normalizeContentLocale(result.DefaultLocale)
 	rows, err := s.db.Query(ctx, `
-		select localization.locale,localization.name,localization.summary,case when $3 then localization.content_markdown else '' end,
+		select localization.locale,localization.name,localization.summary,''::text,
 		       localization.provenance,localization.source_locale,localization.editable,localization.review_status,
 		       localization.revision_no,revision.public_id,localization.updated_at
 		from content_localizations localization
 		left join content_revisions revision on revision.id=localization.published_revision_id
 		where localization.subject_id=$1 and localization.subject_type=$2 and localization.review_status='approved'
-		order by localization.locale`, result.EntityID, result.EntityType, full)
+		order by localization.locale`, result.EntityID, result.EntityType)
 	if err != nil {
 		return result, err
 	}
@@ -721,6 +721,8 @@ func (s *Server) enqueueCatalogContentTranslation(
 	if target, ok := entity.Localizations[targetLocale]; ok {
 		payload["targetRevisionId"] = target.PublishedRevisionID
 	}
+
+	freezeAIBinding(payload, binding)
 	glossaryKey := freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	rawPayload, _ := json.Marshal(payload)
 	plan, err := planAITranslation(aiTaskContentTranslation, binding, model, rawPayload)
@@ -735,6 +737,24 @@ func (s *Server) enqueueCatalogContentTranslation(
 	defer tx.Rollback(ctx)
 	if _, err = tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, concurrencyKey); err != nil {
 		return enqueuedContentTranslation{}, err
+	}
+	// The content subject lock serializes publication even for a missing target.
+	locked, _, err := loadEditableContentSubjectTx(ctx, tx, entity.PublicID)
+	if err != nil {
+		return enqueuedContentTranslation{}, err
+	}
+	if locked.EntityID != entity.EntityID || locked.EntityType != entity.EntityType {
+		return enqueuedContentTranslation{}, errTranslationSourceChanged
+	}
+	cached, err := checkTranslationPlanTx(ctx, tx, entity, source, targetLocale)
+	if err != nil {
+		return enqueuedContentTranslation{}, err
+	}
+	if cached != nil {
+		if request != nil {
+			skipRequestActivity(request)
+		}
+		return enqueuedContentTranslation{Status: "cached", CachedLocalization: cached}, nil
 	}
 	var existing enqueuedContentTranslation
 	err = tx.QueryRow(ctx, `
@@ -935,3 +955,36 @@ type localePreference struct {
 }
 
 var localePreferenceFailures atomic.Uint64
+
+var errTranslationSourceChanged = errors.New("translation source changed")
+
+func (s *Server) selectedLocalizationBody(w http.ResponseWriter, r *http.Request, e catalogEntityLocalizationSet, l *catalogLocalizationPayload) bool {
+	err := s.db.QueryRow(r.Context(), `select content_markdown from content_localizations where subject_id=$1 and subject_type=$2 and locale=$3 and revision_no=$4 and review_status='approved'`, e.EntityID, e.EntityType, l.Locale, l.RevisionNo).Scan(&l.ContentMarkdown)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, 409, errTranslationSourceChanged.Error())
+		return false
+	}
+	if err != nil {
+		reviewReadError(w, err, "selected localization")
+		return false
+	}
+	return true
+}
+func checkTranslationPlanTx(ctx context.Context, tx pgx.Tx, e catalogEntityLocalizationSet, source catalogLocalizationPayload, target string) (*catalogLocalizationPayload, error) {
+	var item catalogLocalizationPayload
+	err := tx.QueryRow(ctx, `select l.locale,l.name,l.summary,l.content_markdown,l.provenance,l.source_locale,l.editable,l.review_status,l.revision_no,r.public_id,l.updated_at
+ from content_localizations l left join content_revisions r on r.id=l.published_revision_id
+ where l.subject_id=$1 and l.subject_type=$2 and l.locale=$3 and l.review_status='approved' for share of l`, e.EntityID, e.EntityType, target).Scan(&item.Locale, &item.Name, &item.Summary, &item.ContentMarkdown, &item.Provenance, &item.SourceLocale, &item.Editable, &item.ReviewStatus, &item.RevisionNo, &item.PublishedRevisionID, &item.UpdatedAt)
+	if err == nil {
+		return &item, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	var rev int64
+	err = tx.QueryRow(ctx, `select revision_no from content_localizations where subject_id=$1 and subject_type=$2 and locale=$3 and review_status='approved' for share`, e.EntityID, e.EntityType, source.Locale).Scan(&rev)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && rev != source.RevisionNo {
+		return nil, errTranslationSourceChanged
+	}
+	return nil, err
+}

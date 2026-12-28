@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgconn"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
@@ -20,6 +21,11 @@ func (m memberConflict) Unwrap() error { return errProjectBindingChanged }
 
 func writeProjectBindingConflict(w http.ResponseWriter, err error) bool {
 	if writeCreatorChoice(w, err) {
+		return true
+	}
+	var duplicates duplicateMembers
+	if errors.As(err, &duplicates) {
+		writeAPIError(w, 409, "DUPLICATE_MODPACK_MEMBERS", duplicates.Error(), 0, map[string]any{"positions": []int64(duplicates)})
 		return true
 	}
 	var member memberConflict
@@ -62,7 +68,9 @@ const proposedMembers = `with refs as materialized (
  coalesce(v->>'identifier','') identifier,coalesce(v->>'fileName','') filename,
  coalesce(v->>'modName','') mod_name,(v->>'clientRequired')::boolean client,(v->>'serverRequired')::boolean server
  from jsonb_array_elements(coalesce(nullif($1::jsonb,'null'),'[]')) with ordinality a(v,ord)
-)` + memberResolution
+)` + memberResolution + `, checked_members as materialized (
+ select *, count(*) over(partition by provider,project,version_id,filename,identifier,coalesce(target,0))>1 duplicate from resolved_members
+ )`
 
 const storedMemberRefs = `select e.id pos,'' code,e.provider,e.provider_project_id project,e.identifier from modpack_mods e where e.mod_id is null `
 
@@ -89,7 +97,7 @@ func syncModpackMembers(ctx context.Context, tx pgx.Tx, packID int64, members []
  and m.provider_version_id=r.version_id and m.file_name=r.filename and m.identifier=r.identifier
  and coalesce(m.mod_id,0)=coalesce(r.target,0))
  ), changed as (
- merge into modpack_mods m using resolved_members r
+ merge into modpack_mods m using (select * from checked_members where not duplicate) r
  on m.modpack_id=$2 and m.provider=r.provider and m.provider_project_id=r.project
  and m.provider_version_id=r.version_id and m.file_name=r.filename and m.identifier=r.identifier
  and coalesce(m.mod_id,0)=coalesce(r.target,0)
@@ -99,7 +107,7 @@ func syncModpackMembers(ctx context.Context, tx pgx.Tx, packID int64, members []
  mod_name,file_name,client_required,server_required,display_order)
  values($2,r.target,r.provider,r.project,r.version_id,r.identifier,r.mod_name,r.filename,r.client,r.server,r.pos)
  returning m.id
- ) select exists(select from resolved_members where conflict)`, members, packID).Scan(&invalid)
+ ) select exists(select from checked_members where conflict or duplicate)`, members, packID).Scan(&invalid)
 	if err != nil {
 		return err
 	}
@@ -136,15 +144,37 @@ func validateMemberTargets(ctx context.Context, tx pgx.Tx, members []modpackModP
 	if members == nil {
 		members = []modpackModPayload{}
 	}
-	var conflicts []int64
+	var conflicts, duplicates []int64
 	err := tx.QueryRow(ctx, proposedMembers+`, targets as materialized (
    select id from mods where id in (select target from resolved_members) and review_status='approved' order by id for share
- ) select array(select pos from resolved_members r where conflict or (target is not null and not exists(select from targets t where t.id=r.target)) order by pos)`, members).Scan(&conflicts)
+ ) select array(select pos from resolved_members r where conflict or (target is not null and not exists(select from targets t where t.id=r.target)) order by pos),array(select pos from checked_members where duplicate order by pos)`, members).Scan(&conflicts, &duplicates)
 	if err != nil {
 		return err
+	}
+	if len(duplicates) > 0 {
+		return duplicateMembers(duplicates)
 	}
 	if len(conflicts) > 0 {
 		return memberConflict(conflicts[0])
 	}
 	return nil
+}
+
+type duplicateMembers []int64
+
+func (d duplicateMembers) Error() string {
+	return "multiple modpack entries resolve to the same member"
+}
+func (d duplicateMembers) Unwrap() error { return errProjectBindingChanged }
+func uniqueConstraint(err error, name string) bool {
+	var e *pgconn.PgError
+	return errors.As(err, &e) && e.Code == "23505" && e.ConstraintName == name
+}
+func writeModpackStorageFailure(w http.ResponseWriter, err error, base bool) {
+	if base && errors.Is(err, pgx.ErrNoRows) || !base && uniqueConstraint(err, "modpacks_slug_key") {
+		writeAPIError(w, 409, "MODPACK_CONFLICT", "modpack address or revision changed", 0, nil)
+		return
+	}
+	logCatalogEditorReadFailure("modpack storage", err)
+	writeAPIError(w, 503, "MODPACK_STORAGE_UNAVAILABLE", "modpack storage temporarily unavailable", 0, nil)
 }

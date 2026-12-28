@@ -14,9 +14,14 @@ import (
 
 	"mcmods-cn-backend/internal/config"
 	"mcmods-cn-backend/internal/database"
+	"mcmods-cn-backend/internal/progression"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "-schema-info" {
+		fmt.Printf(`{"generation":%d,"definition":"%s"}`+"\n", database.SchemaGeneration(), database.SchemaDefinition())
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:])
 	stop()
@@ -34,8 +39,9 @@ func main() {
 func run(parent context.Context, args []string) error {
 	flags := flag.NewFlagSet("db-initialize", flag.ContinueOnError)
 	bootstrapAdmin := flags.Bool("bootstrap-admin", false, "create the initial administrator on a verified installation only. Run db-initialize separately to install or upgrade")
+	source := flags.Int("source-generation", -1, "require this installed generation before changing schema (zero for new database)")
 	verify := flags.Bool("verify", false, "check the installed schema in a read-only transaction without installing or upgrading")
-	timeout := flags.Duration("timeout", 2*time.Minute, "maximum time for connection, schema checks and data migration")
+	timeout := flags.Duration("timeout", 30*time.Minute, "maximum time for connection, schema checks and data migration")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -69,10 +75,16 @@ func run(parent context.Context, args []string) error {
 			return database.RedactedError("read baseline", err)
 		}
 	}
+	if *source >= 0 && generation != *source {
+		return errors.New("unapproved database source generation")
+	}
 	log.Printf("database generation %d, target %d", generation, database.SchemaGeneration())
 	switch {
 	case *verify:
 		err = database.VerifySchema(ctx, db)
+		if err == nil {
+			err = progression.VerifyPolicies(ctx, db)
+		}
 	case *bootstrapAdmin:
 		err = database.BootstrapInstalledAdmin(ctx, db)
 	default:

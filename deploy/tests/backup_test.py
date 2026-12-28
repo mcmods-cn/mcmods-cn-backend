@@ -58,7 +58,7 @@ class Backup(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(archive,"VAULT",self.root))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-        stack.enter_context(patch.dict(os.environ,dict(EXPECTED_GENERATION="180",MIN_FREE_BYTES="1")))
+        stack.enter_context(patch.dict(os.environ,dict(EXPECTED_GENERATION="180",MIN_FREE_BYTES="1",KEY_VERSION="v1",BACKUP_SCOPE="test")))
 
     def test_source_offline_version_identity_tombstone_and_integrity(self):
         b = self.source
@@ -139,4 +139,69 @@ class Backup(unittest.TestCase):
         self.assertTrue(marker.exists())
         with patch.dict(os.environ,OFFSITE_RECEIPTS_JSON=json.dumps({final.name:objects.file_sha(marker)})):
             archive.prune("pg",future)
-        self.assertFalse(final.exists())
+        self.assertTrue(final.exists())  # the last verified recovery point stays pinned
+
+    def test_trusted_ancestor_chain_and_deletion_only_interval(self):
+        def batch(day, name, records, parent=None):
+            path=self.root / f"objects-202601{day:02}T010000Z"
+            path.mkdir()
+            env={} if parent is None else dict(PARENT_ARCHIVE=parent.name,
+                PARENT_BATCH="f" if day==2 else "d1",PARENT_MANIFEST_SHA256=objects.file_sha(parent/"COMPLETE"))
+            with patch.dict(os.environ,env):
+                objects.backup_objects(self.source,path,"source","backup","",name,[records],delta=parent is not None)
+            manifest=dict(name=path.name,files={"index.jsonl":objects.file_sha(path/"index.jsonl")},
+                mapSHA256=objects.restore_objects(self.source,path,"backup",verify_bytes=False))
+            (path/"COMPLETE").write_text(json.dumps(manifest))
+            return path
+        full=batch(1,"f",[self.row|dict(IsLatest=True)])
+        child=batch(2,"d1",[self.row|dict(IsLatest=True,deleted=True,VersionId="gone")],full)
+        last=batch(3,"d2",[],child)
+        def digest(path):
+            return json.loads((path/"COMPLETE").read_text())["mapSHA256"]
+        self.assertNotEqual(digest(full),digest(child))
+        self.assertEqual(digest(child),digest(last))
+        self.assertEqual(objects.restore_objects(self.source,last,"backup"),(1,8))
+        (child/"COMPLETE").unlink()
+        with self.assertRaisesRegex(ValueError,"parent"):
+            objects.restore_objects(self.source,last,"backup")
+
+    def test_standalone_increment_rejected_even_when_empty(self):
+        (self.root/"index.jsonl").write_text(json.dumps(dict(batch="orphan",source="source",backup="backup",
+            prefix="",incremental=True,parent="missing")))
+        with self.assertRaisesRegex(ValueError,"parent"):
+            objects.restore_objects(self.source,self.root,"backup")
+
+    def test_active_pin_and_minimum_survive_retention(self):
+        dirs=[self.root / ("pg-2026010"+str(i)+"T000000Z") for i in (1,2,3)]
+        for d in dirs:
+            d.mkdir()
+            (d/"COMPLETE").write_text("verified")
+        with patch.dict(os.environ,OFFSITE_RECEIPTS_JSON=json.dumps({d.name:objects.file_sha(d/"COMPLETE") for d in dirs}),
+                        RESTORE_PINS_JSON=json.dumps([dirs[0].name])):
+            archive.prune("pg",time.time()+90*86400)
+        self.assertEqual([d.exists() for d in dirs],[True,False,True])
+
+    def test_set_requires_complete_matching_fence_and_scope(self):
+        for name in ("pg", "objects", "streams"):
+            folder = self.root / (name + "-20260704T050000Z")
+            folder.mkdir()
+            marker = folder / "COMPLETE"
+            good = dict(scope="primary", keyVersion=name+"-v2", freeze="approved")
+            if name != "streams":
+                marker.write_text(json.dumps(good))
+                archive.publish_set("20260704")
+                self.assertFalse(list(self.root.glob("set-*")))
+        for bad in (dict(scope="standby"), dict(freeze=None), dict(freeze="stale")):
+            marker.write_text(json.dumps(good | bad))
+            with self.assertRaisesRegex(ValueError, "boundaries"):
+                archive.publish_set("20260704")
+            self.assertFalse(list(self.root.glob("set-*")))
+        marker.write_text(json.dumps(good))
+        archive.publish_set("20260704")
+        receipt, = self.root.glob("set-*")
+        self.assertEqual(receipt.name, "set-" + objects.file_sha(receipt))
+        parts = json.loads(receipt.read_text())
+        self.assertEqual(set(parts), {"pg", "objects", "streams"})
+        for name, part in parts.items():
+            self.assertEqual(part["key"], name+"-v2")
+            self.assertEqual(part["sha256"], objects.file_sha(self.root/part["name"]/"COMPLETE"))

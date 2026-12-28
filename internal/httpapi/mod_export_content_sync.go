@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -39,11 +38,7 @@ func publishCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, revisionIDs []str
 	}
 	var incompatible, stale, partial bool
 	if err := tx.QueryRow(ctx, `select coalesce(bool_or(v.status<>'active' or v.mod_id<>r.mod_id or
- case when r.source_kind='mcmods_exporter' then
-  (cardinality(v.minecraft_versions)>0 and not r.minecraft_version=any(v.minecraft_versions)) or
-  (cardinality(v.loaders)>0 and not exists(select from unnest(v.loaders) l where lower(l)=lower(r.loader)))
- else array_to_string(v.minecraft_versions,', ')<>r.minecraft_version or
-  coalesce(nullif(array_to_string(v.loaders,', '),''),'unknown')<>r.loader end),true),
+ `+importEnvironmentMismatchSQL("v.minecraft_versions", "v.loaders")+`),true),
  coalesce(bool_or((r.baseline_captured and r.previous_revision_id is distinct from a.id) or coalesce(a.revision_no>=r.revision_no,false)
  or exists(select from mod_identifiers i where lower(i.identifier)=lower(r.source_namespace) and i.mod_id<>r.mod_id)),false),
  coalesce(bool_or(r.status='partial'),true)
@@ -58,6 +53,9 @@ func publishCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, revisionIDs []str
 	}
 	if stale {
 		return errImportBaseline
+	}
+	if err := lockImportTagsTx(ctx, tx, versionID, revisionIDs); err != nil {
+		return err
 	}
 	overwrite = overwrite && !partial
 	if _, err := tx.Exec(ctx, `update catalog_import_revisions i set previous_revision_id=a.id,baseline_captured=true
@@ -468,6 +466,21 @@ func ensureImportedContentSectionsTx(ctx context.Context, tx pgx.Tx, revisionIDs
 	if err != nil {
 		return fmt.Errorf("attach imported resources to content sections: %w", err)
 	}
+	// Import and patch share the same per-root editing bound. The version
+	// lock covers this validation as well as the preceding placement writes.
+	var tooLarge bool
+	if err = tx.QueryRow(ctx, `with recursive tree as (
+ select id,id root from mod_content_sections where version_id=$1 and parent_id is null and status='active'
+ union all select c.id,t.root from mod_content_sections c join tree t on t.id=c.parent_id where c.status='active')
+ select exists(select from tree t join mod_content_section_resources p on p.section_id=t.id and p.version_id=$1
+ join catalog_entities e on e.id=p.resource_id and e.status='active' and e.archived_at is null
+ join mod_resource_version_details d on d.resource_id=p.resource_id and d.version_id=p.version_id and d.status='active'
+ group by t.root having count(*)>$2)`, versionID, maxModContentResources).Scan(&tooLarge); err != nil {
+		return err
+	}
+	if tooLarge {
+		return errLayoutResourceLimit
+	}
 	return nil
 }
 
@@ -543,10 +556,28 @@ func checkedImportedContentSQLAlias(value string) string {
 }
 
 func insertModExportImportActivityTx(ctx context.Context, tx pgx.Tx, actorID int64, versionPublicID string) error {
-	_, err := tx.Exec(ctx, `insert into user_activity_events(user_id,action_id,object_type_id,object_route_id,occurred_at)
-		select nullif($1::bigint,0),$2,$3,route.id,$5
-		from mod_content_versions version
-		join public_routes route on route.entity_type='mod' and route.internal_id=version.mod_id
-		where version.public_id=$4`, actorID, activity.ActionUpload, activity.ObjectMod, versionPublicID, time.Now().UTC())
+	var modID int64
+	if err := tx.QueryRow(ctx, `select mod_id from mod_content_versions where public_id=$1`, versionPublicID).Scan(&modID); err != nil {
+		return err
+	}
+	_, err := activity.RecordWithIDTx(ctx, tx, activity.Event{UserID: actorID, ActionID: activity.ActionUpload, ObjectTypeID: activity.ObjectMod, ObjectEntityType: "mod", ObjectInternalID: modID})
 	return err
+}
+
+// Lock outgoing tags as well: a replacement may completely omit a tag.
+func lockImportTagsTx(ctx context.Context, tx pgx.Tx, versionID int64, incoming []string) error {
+	_, err := tx.Exec(ctx, `select e.id from catalog_entities e where e.id in (
+ select t.tag_id from tag_import_snapshots t join catalog_import_revisions r on r.id=t.revision_id
+ where r.target_version_id=$1 and (r.is_active or r.id=any($2::text[]))) order by e.id for no key update`, versionID, incoming)
+	return err
+}
+
+// The exporter names one environment. The other importers snapshot the
+// entire ordered set, including the sentinel used when there is no loader.
+func importEnvironmentMismatchSQL(games, loaders string) string {
+	return fmt.Sprintf(`case when r.source_kind='mcmods_exporter' then
+ (cardinality(%[1]s)>0 and not r.minecraft_version=any(%[1]s)) or
+ (cardinality(%[2]s)>0 and not exists(select from unnest(%[2]s) l where lower(l)=lower(r.loader)))
+ else array_to_string(%[1]s,', ') is distinct from r.minecraft_version or
+ coalesce(nullif(array_to_string(%[2]s,', '),''),'unknown')<>r.loader end`, games, loaders)
 }

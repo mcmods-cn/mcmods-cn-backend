@@ -71,6 +71,10 @@ func (s *Server) saveRoleTrack(w http.ResponseWriter, r *http.Request, currentCo
 	payload.Code = strings.ToLower(strings.TrimSpace(payload.Code))
 	payload.Name = strings.TrimSpace(payload.Name)
 	payload.Description = strings.TrimSpace(payload.Description)
+	if len(payload.Roles) > 256 {
+		writeError(w, 400, "权限组线路最多允许 256 个权限组")
+		return
+	}
 	payload.Roles = normalizeCodes(payload.Roles)
 	if !roleTrackCodePattern.MatchString(payload.Code) || payload.Name == "" {
 		writeError(w, http.StatusBadRequest, "线路代码或名称不正确")
@@ -126,23 +130,16 @@ func (s *Server) saveRoleTrack(w http.ResponseWriter, r *http.Request, currentCo
 		}
 		return
 	}
-	for position, role := range payload.Roles {
-		tag, err := tx.Exec(
-			r.Context(),
-			`insert into permission_role_track_roles (track_code, role_id, position)
-			 select $1, id, $3 from roles where code = $2 and status = 'active'`,
-			payload.Code,
-			role,
-			position,
-		)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "保存线路权限组失败")
-			return
-		}
-		if tag.RowsAffected() == 0 {
-			writeError(w, http.StatusBadRequest, "权限组不存在: "+role)
-			return
-		}
+	tag, err := tx.Exec(r.Context(), `insert into permission_role_track_roles(track_code,role_id,position)
+ select $1,r.id,requested.pos-1 from unnest($2::text[]) with ordinality requested(code,pos)
+ join roles r using(code) where r.status='active' order by requested.pos`, payload.Code, payload.Roles)
+	if err != nil {
+		writeError(w, 500, "保存线路权限组失败")
+		return
+	}
+	if tag.RowsAffected() != int64(len(payload.Roles)) {
+		writeError(w, 400, "权限组不存在或未启用")
+		return
 	}
 	if _, ok := requireCurrentWritePermission(w, r, tx, "permission.write"); !ok {
 		return

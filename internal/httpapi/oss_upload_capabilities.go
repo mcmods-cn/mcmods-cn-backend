@@ -81,6 +81,9 @@ func (s *Server) recordResumedOSSUploadCapability(r *http.Request, cfg ossConfig
 	if err = s.lockOSSSettingsRevision(ctx, tx, cfg); err != nil {
 		return err
 	}
+	if _, err = currentUploadLimits(r, tx, req.scope, req.Category, req.SizeBytes); err != nil {
+		return err
+	}
 	actor := currentClaims(r).Subject
 	if err = lockOSSOriginalUploadKeyTx(ctx, tx, cfg, key); err != nil {
 		return err

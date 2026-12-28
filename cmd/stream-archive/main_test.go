@@ -73,6 +73,25 @@ func TestSnapshotAndRestoreWithRealJetStream(t *testing.T) {
 			t.Fatal("wrong sequence accepted")
 		}
 	}
+	// Each individual snapshot passes its before/after check. The write to
+	// the first stream while starting the second invalidates the whole pair.
+	dir := t.TempDir()
+	captured := 0
+	err = archivePair(js, []string{"TASK", "TASK_DLQ"}, true, func(name string) error {
+		if name == "TASK_DLQ" {
+			if _, e := js.Publish("TASK.events", []byte("late write")); e != nil {
+				return e
+			}
+		}
+		if e := snapshot(nc, js, dir, name, true); e != nil {
+			return e
+		}
+		captured++
+		return nil
+	})
+	if err == nil || captured != 2 || err.Error() != "frozen stream pair changed" {
+		t.Fatalf("cross-stream freeze: captured=%d err=%v", captured, err)
+	}
 }
 
 func TestMovingSnapshotUsesCapturedSequenceAndBoundedACK(t *testing.T) {

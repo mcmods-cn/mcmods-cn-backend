@@ -141,20 +141,28 @@ func (s *Server) deleteSystemNotification(w http.ResponseWriter, r *http.Request
 		_, err = tx.Exec(ctx, `delete from broadcast_email_fanouts where notification_id=$1`, id)
 	}
 	if err == nil {
-		err = tx.QueryRow(ctx, `update broadcast_mail_status set cancelled_at=clock_timestamp() where notification_id=$1 returning enqueued`, id).Scan(&queued)
+		err = tx.QueryRow(ctx, `update broadcast_mail_status set cancelled_at=clock_timestamp() where notification_id=$1 returning enqueued,accepted_archived`, id).Scan(&queued, &accepted)
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = nil
 		}
 	}
 	if err == nil && queued > 0 {
+		var liveAccepted int64
 		err = tx.QueryRow(ctx, `select count(*) filter(where p.event_type='accepted'),count(*) filter(where p.event_type in ('reconcile_required','smtp.attempt'))
- from broadcast_mail_operations o join processed_events p on p.consumer='notification.email' and p.event_id=o.operation_id where o.notification_id=$1`, id).Scan(&accepted, &unknown)
+ from broadcast_mail_operations o join processed_events p on p.consumer='notification.email' and p.event_id=o.operation_id where o.notification_id=$1`, id).Scan(&liveAccepted, &unknown)
+		accepted += liveAccepted
+	}
+	var revision int64
+	if err == nil {
+		err = tx.QueryRow(ctx, globalInboxRevisionSQL).Scan(&revision)
 	}
 	if err != nil || tx.Commit(ctx) != nil {
 		writeError(w, 500, "删除系统通知失败")
 		return
 	}
 	s.cache.BumpUnreadEpoch(ctx)
+	s.realtime.notifyAll(revision)
+	publishUserBroadcast(s.queue, 0, globalInboxHint(revision))
 	writeJSON(w, 200, map[string]any{"deleted": true, "emailCancelled": true, "enqueued": queued, "accepted": accepted, "inFlightOrUnknown": unknown, "notAcceptedOrSkipped": queued - accepted - unknown})
 }
 
@@ -221,7 +229,18 @@ func (s *Server) markAllNotificationsRead(w http.ResponseWriter, r *http.Request
 
 func (s *Server) unreadSummary(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
-	summary, err := s.cache.LoadUnread(r.Context(), claims.Subject, func(ctx context.Context) (querycache.UnreadSummary, error) {
+	load := s.cache.LoadUnread
+	if s.cfg.SharedMode() || s.cfg.NATS.Enabled {
+		var version string
+		if err := s.db.QueryRow(r.Context(), `select coalesce((select revision from unread_epochs where user_id=0),0)::text||'-'||coalesce((select revision from unread_epochs where user_id=$1),0)::text`, claims.Subject).Scan(&version); err != nil {
+			writeError(w, 503, "failed to validate unread version")
+			return
+		}
+		load = func(ctx context.Context, id int64, loader func(context.Context) (querycache.UnreadSummary, error)) (querycache.UnreadSummary, error) {
+			return s.cache.LoadUnreadVersion(ctx, id, version, loader)
+		}
+	}
+	summary, err := load(r.Context(), claims.Subject, func(ctx context.Context) (querycache.UnreadSummary, error) {
 		items, loadErr := loadUnreadTruth(ctx, s.db, unreadTruthInternalUsersSQL, []int64{claims.Subject})
 		if loadErr != nil {
 			return querycache.UnreadSummary{}, loadErr
@@ -337,6 +356,8 @@ func (s *Server) translateNotification(w http.ResponseWriter, r *http.Request) {
 		"targetLocale":   req.TargetLocale,
 		"items":          []map[string]string{{"key": "title", "text": title}, {"key": "body", "text": body}},
 	}
+
+	freezeAIBinding(payload, binding)
 	freezeTranslationGlossary(payload, cfg.Translation.Glossary)
 	rawPayload, _ := json.Marshal(payload)
 	plan, err := planAITranslation(aiTaskNotificationTranslation, binding, model, rawPayload)

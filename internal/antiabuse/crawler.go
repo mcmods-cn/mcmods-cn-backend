@@ -3,6 +3,7 @@ package antiabuse
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -15,6 +16,8 @@ import (
 )
 
 type botRule struct {
+	network    *net.IPNet
+	address    *net.IP
 	Kind       string     `json:"kind"`
 	Matcher    string     `json:"matcher"`
 	SecretHash string     `json:"secretHash"`
@@ -26,6 +29,7 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+var dnsSlots = make(chan struct{}, 16)
 var dnsLookups singleflight.Group
 var crawlerDNSCache = struct {
 	sync.Mutex
@@ -65,7 +69,7 @@ func (s *Service) ClassifyCrawler(ctx context.Context, ip, userAgent, botToken s
 		default:
 			continue
 		}
-		if !ruleMatches(rule.Matcher, ip, userAgentLower) {
+		if !rule.matches(ip, userAgentLower) {
 			continue
 		}
 		if rule.ExpiresAt != nil {
@@ -159,7 +163,16 @@ func (s *Service) botRules(ctx context.Context) ([]botRule, error) {
 	if s.db == nil {
 		return nil, nil
 	}
+	s.botMu.Lock()
+	defer s.botMu.Unlock()
+	if time.Now().Before(s.botUntil) {
+		return s.prepared, nil
+	}
 	key, err := s.policyKey(ctx, botRulesCacheKey)
+	if err == nil && key == s.botVersion {
+		s.botUntil = time.Now().Add(250 * time.Millisecond)
+		return s.prepared, nil
+	}
 	if err != nil {
 		s.botRuleLoadFailed.Add(1)
 		return nil, err
@@ -180,7 +193,28 @@ func (s *Service) botRules(ctx context.Context) ([]botRule, error) {
 		s.botRuleLoadFailed.Add(1)
 		return nil, err
 	}
+	if len(values) > 4096 {
+		return nil, fmt.Errorf("bot rule inventory exceeds limit")
+	}
+	for i := range values {
+		r := &values[i]
+		r.Matcher = strings.ToLower(strings.TrimSpace(r.Matcher))
+		_, r.network, _ = net.ParseCIDR(r.Matcher)
+		if address := net.ParseIP(r.Matcher); address != nil {
+			r.address = &address
+		}
+	}
+	s.prepared, s.botVersion, s.botUntil = values, key, time.Now().Add(250*time.Millisecond)
 	return values, nil
+}
+func (r botRule) matches(ip, ua string) bool {
+	if r.network != nil {
+		return r.network.Contains(net.ParseIP(ip))
+	}
+	if r.address != nil {
+		return r.address.Equal(net.ParseIP(ip))
+	}
+	return strings.Contains(ua, r.Matcher)
 }
 
 type botRuleQueryer interface {
@@ -190,7 +224,7 @@ type botRuleQueryer interface {
 func loadBotRules(ctx context.Context, queryer botRuleQueryer) ([]botRule, error) {
 	rows, err := queryer.Query(ctx, `select kind,matcher,secret_hash,expires_at from anti_abuse_bot_rules
 		where enabled and (expires_at is null or expires_at>now())
-		order by case when kind in ('blocked_bot','ip_block') then 0 when kind='ip_allow' then 1 else 2 end, id`)
+		order by case when kind in ('blocked_bot','ip_block') then 0 when kind='ip_allow' then 1 else 2 end, id limit 4097`)
 	if err != nil {
 		return nil, err
 	}
@@ -200,6 +234,9 @@ func loadBotRules(ctx context.Context, queryer botRuleQueryer) ([]botRule, error
 		var value botRule
 		if err = rows.Scan(&value.Kind, &value.Matcher, &value.SecretHash, &value.ExpiresAt); err != nil {
 			return nil, err
+		}
+		if len(values) >= 4096 || len(value.Matcher) > 1024 {
+			return nil, fmt.Errorf("bot rule inventory exceeds limit")
 		}
 		values = append(values, value)
 	}
@@ -272,6 +309,12 @@ func (s *Service) verifySearchEngineDNS(ctx context.Context, ip string, suffixes
 	}
 }
 func (s *Service) lookupCrawler(ctx context.Context, ip string, suffixes []string, cacheKey string, now time.Time) bool {
+	select {
+	case dnsSlots <- struct{}{}:
+		defer func() { <-dnsSlots }()
+	default:
+		return false
+	}
 	lookupCtx, cancel := context.WithTimeout(ctx, s.cfg.DNSLookupTimeout)
 	defer cancel()
 	hosts, err := s.resolver.LookupAddr(lookupCtx, ip)

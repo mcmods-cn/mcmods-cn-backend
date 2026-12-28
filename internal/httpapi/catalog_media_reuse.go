@@ -60,7 +60,7 @@ func (s *Server) retireCatalogMedia(ctx context.Context, c *pgxpool.Conn) error 
  where not r.is_active and not r.retain_media and r.status in ('rejected','superseded') and r.retired_at<now()-interval '30 days'
  and not exists(select from mod_resource_version_details d where m.oss_file_id in(d.icon_file_id,d.icon_small_file_id,d.render_file_id))
  and not exists(select from recipe_layout_templates t where t.background_file_id=m.oss_file_id)
- and not exists(select from catalog_media_holds h where h.file_id=m.oss_file_id)
+ and not exists(select from catalog_resource_definitions where m.oss_file_id in(icon_file_id,render_file_id)) and not exists(select from catalog_media_holds h where h.file_id=m.oss_file_id)
  order by r.retired_at,r.id,m.asset_path limit 100 for update of r,m skip locked)
  delete from catalog_import_media m using expired e where (m.revision_id,m.asset_path)=(e.revision_id,e.asset_path)`); err != nil {
 			return err
@@ -69,7 +69,7 @@ func (s *Server) retireCatalogMedia(ctx context.Context, c *pgxpool.Conn) error 
  where f.status='active' and (exists(select from catalog_media_keys k where k.file_id=f.id) or exists(select from catalog_import_job_artifacts a where a.oss_file_id=f.id and a.status='active')) and not exists(select from mod_resource_version_details d where f.id in(d.icon_file_id,d.icon_small_file_id,d.render_file_id))
  and not exists(select from recipe_layout_templates where background_file_id=f.id)
  and not exists(select from catalog_import_media where oss_file_id=f.id)
- and not exists(select from catalog_media_holds where file_id=f.id)
+ and not exists(select from catalog_resource_definitions where f.id in(icon_file_id,render_file_id)) and not exists(select from catalog_media_holds where file_id=f.id)
  order by f.id limit 50 for update of f skip locked`)
 		if err != nil {
 			return err
@@ -79,6 +79,11 @@ func (s *Server) retireCatalogMedia(ctx context.Context, c *pgxpool.Conn) error 
 			return err
 		}
 		for _, id := range ids {
+			if used, e := hasOSSOwner(ctx, tx, id); e != nil {
+				return e
+			} else if used {
+				continue
+			}
 			if _, err = tx.Exec(ctx, `update catalog_import_job_artifacts set status='abandoned',updated_at=now() where oss_file_id=$1 and status='active'`, id); err != nil {
 				return err
 			}

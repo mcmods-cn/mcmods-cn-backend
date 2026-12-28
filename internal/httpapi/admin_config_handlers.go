@@ -161,7 +161,7 @@ func (s *Server) adminConfig(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		profile = normalizeProfileConfig(profile)
 	}
-	add("profile", profile, err)
+	add("profile", revisionedSetting(profile, stored[profileConfigSettingKey].Revision), err)
 	ygg, err := s.decodeYggdrasilRuntime(read(yggdrasilSettingKey))
 	if err != nil {
 		status["yggdrasil"] = "unavailable"

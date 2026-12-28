@@ -35,6 +35,12 @@ func lifecycleDiagnostic(err error) (string, string) {
 	var network net.Error
 	switch {
 	case errors.As(err, &violation):
+		if storagePolicyError(err) == "unsafe_storage" {
+			return string(violation), "存储必须为私有、未开启版本控制、无自动过期规则，且已确认分发域名安全"
+		}
+		if violation == "unknown" {
+			return "probe_unavailable", "无法确认存储访问权限或版本状态"
+		}
 		return string(violation), "请启用覆盖存储根目录且无筛选条件的未完成分片清理规则，期限为 1–7 天"
 	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Timeout():
 		return "timeout", "生命周期查询超时，请检查网络后重试"

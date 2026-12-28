@@ -475,6 +475,10 @@ func (s *Server) updateNATSConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err = s.cfg.ValidateNATSTransport(payload); err != nil {
+		writeAPIError(w, 400, "NATS_CONFIG_INVALID", err.Error(), 0, nil)
+		return
+	}
 	raw, err := s.sealSystemSetting(payload)
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "NATS_SETTINGS_UNAVAILABLE", "NATS settings are temporarily unavailable", 0, nil)

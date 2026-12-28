@@ -39,7 +39,15 @@ func (b *providerBreakers) begin(origin string) (func(bool, bool), error) {
 	return b.beginRequest(origin, false)
 }
 
+// AI request deadlines start after admission. Only failures (including
+// actual deadline expiry) count, against the same origin circuit.
+func (b *providerBreakers) beginAI(origin string) (func(bool, bool), error) {
+	return b.beginWithLatencyPolicy(origin, false)
+}
 func (b *providerBreakers) beginRequest(origin string, download bool) (func(bool, bool), error) {
+	return b.beginWithLatencyPolicy(origin, !download)
+}
+func (b *providerBreakers) beginWithLatencyPolicy(origin string, countSlow bool) (func(bool, bool), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
@@ -80,7 +88,7 @@ func (b *providerBreakers) beginRequest(origin string, download bool) (func(bool
 		}
 		ended := b.now()
 		c.lastUsed = ended
-		if failed || (!download && ended.Sub(now) >= providerSlow) {
+		if failed || (countSlow && ended.Sub(now) >= providerSlow) {
 			c.failures++
 			if c.failures >= providerFailures {
 				c.openUntil = ended.Add(providerCooldown)

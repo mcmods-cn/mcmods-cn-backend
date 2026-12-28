@@ -40,6 +40,10 @@ const (
 )
 
 type Service struct {
+	botMu             sync.Mutex
+	botVersion        string
+	prepared          []botRule
+	botUntil          time.Time
 	cfg               config.AntiAbuseConfig
 	db                *pgxpool.Pool
 	cache             *querycache.Cache
@@ -246,7 +250,7 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decisi
 	}
 
 	policy := policyFor(settings, input.Action, trust, input.RateLimitPercent)
-	if !challengePassed {
+	{
 		limit, limitRule := s.applyLimits(ctx, input, policy, ip, device, session)
 		if limit.Unavailable {
 			// Infrastructure failures must not count as a user's abuse event.
@@ -285,8 +289,7 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decisi
 	normalized := NormalizeContent(duplicateFingerprintContent(input))
 	fingerprint := deriveContent(input, normalized)
 	defer func() { result.fingerprint = fingerprint }()
-	checkDuplicate := !challengePassed || input.ConditionalContent != nil && input.Action == "review.submit"
-	if !input.VerifiedReplay && checkDuplicate && normalized != "" && len([]rune(normalized)) >= 3 {
+	if !input.VerifiedReplay && normalized != "" && len([]rune(normalized)) >= 3 {
 		duplicateScore, duplicateRules, exactDuplicate, duplicateErr := s.duplicateRisk(ctx, input, normalized, ipHash, settings, fingerprint)
 		var rejection *querycache.RateLimitError
 		if errors.As(duplicateErr, &rejection) {
@@ -738,6 +741,25 @@ func (s *Service) discardRiskEvents() {
 	}
 }
 
+// ReserveFingerprint writes the enforcement fact before handing off to a writer.
+// Ambiguous commits keep the fact. A known rejection can release only its own row.
+// The asynchronous event queue has no authority over duplicate enforcement.
+func (s *Service) ReserveFingerprint(ctx context.Context, in Evaluation, d *Decision) (func(context.Context) error, error) {
+	if !s.Enabled() || in.VerifiedReplay || !contentAction(in.Action) || d.fingerprint.exact == "" {
+		return nil, nil
+	}
+	var id int64
+	err := s.db.QueryRow(ctx, `insert into anti_abuse_content_fingerprints(user_id,action,object_key,exact_hash,simhash,ip_hash)
+ values($1,$2,$3,$4,$5,$6) returning id`, in.UserID, in.Action, ObjectKey(in.ObjectKey), d.fingerprint.exact, int64(d.fingerprint.sim), s.privateHash("ip", in.IP)).Scan(&id)
+	if err != nil {
+		return nil, err
+	}
+	d.fingerprint.exact = ""
+	return func(ctx context.Context) error {
+		_, err := s.db.Exec(ctx, `delete from anti_abuse_content_fingerprints where id=$1 and event_id is null`, id)
+		return err
+	}, nil
+}
 func (s *Service) RecordSuccess(ctx context.Context, input Evaluation, decision Decision) error {
 	prepareRecord(&input, &decision)
 	return s.recordSuccess(ctx, input, decision)
@@ -916,6 +938,10 @@ func (s *Service) InvalidateBotRules(ctx context.Context) {
 	if s == nil || s.cache == nil {
 		return
 	}
+	s.botMu.Lock()
+	s.botUntil = time.Time{}
+	s.botVersion = ""
+	s.botMu.Unlock()
 	s.cache.Delete(ctx, botRulesCacheKey)
 }
 
@@ -1276,10 +1302,17 @@ func prepareRecord(input *Evaluation, decision *Decision) {
 	if !decision.fingerprint.ready {
 		decision.fingerprint = deriveContent(*input, NormalizeContent(duplicateFingerprintContent(*input)))
 	}
-	input.Content = ""
-	input.ChallengeProof = ""
-	input.FormToken = ""
-	input.Honeypot = ""
+	bounded := func(v string, n int) string { return strings.Clone(truncate(v, n)) }
+	*input = Evaluation{UserID: input.UserID, Action: bounded(input.Action, 96), ObjectKey: bounded(ObjectKey(input.ObjectKey), 256), ObjectType: bounded(input.ObjectType, 80), IP: bounded(input.IP, 64), DeviceID: bounded(input.DeviceID, 512), SessionID: bounded(input.SessionID, 256), RequestID: bounded(input.RequestID, 128), Now: input.Now}
+	rules := make([]string, min(len(decision.Rules), 32))
+	for i := range rules {
+		rules[i] = bounded(decision.Rules[i], 96)
+	}
+	decision.Rules = rules
+	decision.Challenge = nil
+	decision.Message = ""
+	decision.Code = bounded(decision.Code, 96)
+	decision.restrictionSource = bounded(decision.restrictionSource, 128)
 }
 
 func firstString(values []string) string {

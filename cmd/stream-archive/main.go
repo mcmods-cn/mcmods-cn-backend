@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"time"
 
@@ -243,6 +244,10 @@ func run() error {
 		return err
 	}
 	streams := []string{stream, stream + "_DLQ"}
+	frozen := os.Getenv("FROZEN") == "true" && !recovering
+	if frozen && (os.Getenv("FREEZE_RECEIPT") == "" || os.Getenv("BACKUP_SCOPE") == "") {
+		return errors.New("missing recovery fence")
+	}
 	if recovering {
 		for _, name := range streams {
 			if _, err := js.StreamInfo(name); !errors.Is(err, nats.ErrStreamNotFound) {
@@ -250,18 +255,41 @@ func run() error {
 			}
 		}
 	}
-	for _, name := range streams {
+	return archivePair(js, streams, frozen, func(name string) error {
 		if recovering {
-			err = restore(nc, js, os.Args[2], name)
-		} else {
-			err = snapshot(nc, js, os.Args[2], name, os.Getenv("FROZEN") == "true")
+			return restore(nc, js, os.Args[2], name)
 		}
-		if err != nil {
+		return snapshot(nc, js, os.Args[2], name, frozen)
+	})
+}
+
+func archivePair(js nats.JetStreamContext, streams []string, frozen bool, capture func(string) error) error {
+	initial := map[string]observation{}
+	if frozen {
+		for _, name := range streams {
+			before, err := observe(js, name)
+			if err != nil {
+				return err
+			}
+			initial[name] = before
+		}
+	}
+	for _, name := range streams {
+		if err := capture(name); err != nil {
 			return fmt.Errorf("stream %s: %w", name, err)
+		}
+	}
+	if frozen {
+		for _, name := range streams {
+			after, e := observe(js, name)
+			if e != nil || !reflect.DeepEqual(after, initial[name]) {
+				return errors.New("frozen stream pair changed")
+			}
 		}
 	}
 	return nil
 }
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

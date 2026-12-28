@@ -57,6 +57,13 @@ func TestEmailReservationSuppressesDuplicateAndUncertainSendsIntegration(t *test
 	if err := deliverNotificationEmail(ambiguous, pool, send); !errors.Is(err, mailer.ErrAcceptanceUnknown) || calls.Load() != 2 {
 		t.Fatalf("unknown outcome sent again: calls=%d err=%v", calls.Load(), err)
 	}
+	panicked := queue.WithEventID(ctx, "owned-panic")
+	if err := deliverNotificationEmail(panicked, pool, func() error { panic("lost DATA reply") }); !errors.Is(err, mailer.ErrAcceptanceUnknown) {
+		t.Fatal(err)
+	}
+	if err := deliverNotificationEmail(panicked, pool, send); !errors.Is(err, mailer.ErrAcceptanceUnknown) || calls.Load() != 2 {
+		t.Fatal("replayed ambiguous SMTP operation")
+	}
 	retry := queue.WithEventID(ctx, "owned-rejected")
 	denied := errors.New("synthetic explicit SMTP refusal")
 	if err := deliverNotificationEmail(retry, pool, func() error { calls.Add(1); return denied }); !errors.Is(err, denied) {
