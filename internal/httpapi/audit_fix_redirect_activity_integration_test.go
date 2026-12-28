@@ -64,8 +64,8 @@ func TestAuditFixCMP003PreparedDownloadRedirectActivityBeforeCapabilityIntegrati
 				var task string
 				// Explicit typed ready-artifact fixture; this HTTP download test does not
 				// claim the real favorite-export producer/worker generated the task row.
-				if err := f.db.QueryRow(f.ctx, `insert into favorite_modpack_export_tasks(owner_user_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,loader_version,status,stage,collection_item_count,exported_mod_count,final_file_count,result_file_id,expires_at)
-     select $1,'auditcol1','Owned artifact','audit.1','1.21.1','fabric','0.16.14','ready','completed',1,1,1,id,now()+interval '1 hour' from oss_files where public_id=$2 returning public_id`, f.userIDs[f.editor], completed.ID).Scan(&task); err != nil {
+				if err := f.db.QueryRow(f.ctx, `insert into favorite_modpack_export_tasks(owner_user_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,loader_version,status,stage,collection_item_count,exported_mod_count,final_file_count,result_file_id,result_sha256,result_file_size,expires_at)
+     select $1,'auditcol1','Owned artifact','audit.1','1.21.1','fabric','0.16.14','ready','completed',1,1,1,id,stored_sha256,size_bytes,now()+interval '1 hour' from oss_files where public_id=$2 returning public_id`, f.userIDs[f.editor], completed.ID).Scan(&task); err != nil {
 					t.Fatal(err)
 				}
 				path = "/api/v1/users/me/modpack-exports/" + task + "/download"

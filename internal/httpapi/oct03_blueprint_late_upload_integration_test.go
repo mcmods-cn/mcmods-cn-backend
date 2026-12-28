@@ -23,7 +23,9 @@ type oct03DeletionCompletePause struct {
 }
 
 func (pause *oct03DeletionCompletePause) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.Contains(data.SQL, "update oss_object_deletion_outbox set") && strings.Contains(data.SQL, "status='completed'") {
+	// Pause before settleLease locks the row. Once locked the late PUT
+	// cannot reclaim it, and the injected ALTER TABLE cannot proceed.
+	if data.SQL == "select id from oss_object_deletion_outbox where id=$1 for update" {
 		pause.once.Do(func() {
 			close(pause.reached)
 			select {
@@ -65,12 +67,15 @@ func testOCT03LateBlueprintUpload(t *testing.T, scenario string) {
 		t.Fatal(err)
 	}
 	started, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
+	var startedOnce, releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	var storageMu sync.Mutex
 	objects := make(map[string][]byte)
 	puts, deletes := 0, 0
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if servePrivateBucketProbe(w, r) {
+			return
+		}
 		key := strings.TrimPrefix(r.URL.Path, "/test036-owned/")
 		switch r.Method {
 		case http.MethodPut:
@@ -82,7 +87,7 @@ func testOCT03LateBlueprintUpload(t *testing.T, scenario string) {
 			storageMu.Lock()
 			puts++
 			storageMu.Unlock()
-			close(started)
+			startedOnce.Do(func() { close(started) })
 			// The delete completes before this already accepted request writes.
 			<-release
 			storageMu.Lock()
@@ -90,6 +95,17 @@ func testOCT03LateBlueprintUpload(t *testing.T, scenario string) {
 			storageMu.Unlock()
 			w.Header().Set("ETag", `"oct03-owned-late-upload"`)
 			w.WriteHeader(200)
+		case http.MethodGet, http.MethodHead:
+			storageMu.Lock()
+			raw, ok := objects[key]
+			storageMu.Unlock()
+			if !ok {
+				writeMissingTestObject(w)
+				return
+			}
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(raw)
+			}
 		case http.MethodDelete:
 			storageMu.Lock()
 			delete(objects, key)
@@ -112,7 +128,7 @@ func testOCT03LateBlueprintUpload(t *testing.T, scenario string) {
 	if _, err = f.db.Exec(f.ctx, `update system_settings set value=$1::jsonb where key='oss.aliyun'`, sealed); err != nil {
 		t.Fatal(err)
 	}
-	key := blueprintArtifactObjectKey(cfg.Prefix, ossBlueprintReleaseCategory(upload.publicID, "normalized"), job.id, job.attempts, blueprintArtifactNormalized, "json")
+	key := blueprintArtifactObjectKey(ossRoleRoot(cfg, ossPrivate), ossBlueprintReleaseCategory(upload.publicID, "normalized"), job.id, job.attempts, blueprintArtifactNormalized, "json")
 	type uploadResult struct {
 		artifact blueprintArtifact
 		err      error

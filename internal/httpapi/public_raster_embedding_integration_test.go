@@ -156,7 +156,7 @@ func TestPublicRasterEmbeddingMatchesAnonymousAuthorizationIntegration(t *testin
 	file := func(key, mime string) int64 {
 		t.Helper()
 		var id int64
-		err := pool.QueryRow(ctx, `insert into oss_files(bucket,endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status) values($1,$2,$3,'project','user','fixture.png',$4,$5,$6,$7,'active','clean') returning id`, ossCfg.Bucket, ossCfg.Endpoint, key, mime, raster.Len(), fmt.Sprintf("%x", sha256.Sum256(raster.Bytes())), owner.id).Scan(&id)
+		err := pool.QueryRow(ctx, `insert into oss_files(region,api_endpoint,use_cname,stored_sha256,raster_digest,bucket,endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status) values('cn-test',$2,true,$6,$6,$1,$2,$3,'project','user','fixture.png',$4,$5,$6,$7,'active','clean') returning id`, ossCfg.Bucket, ossCfg.Endpoint, key, mime, raster.Len(), fmt.Sprintf("%x", sha256.Sum256(raster.Bytes())), owner.id).Scan(&id)
 		if err != nil {
 			rasterEmbeddingFatal(t, "file", err)
 		}
@@ -328,7 +328,7 @@ func TestPublicRasterEmbeddingMatchesAnonymousAuthorizationIntegration(t *testin
 	assertResponse(legacy.iconPath, "", false, 404, "same-site")
 	unsafe := makeProject("mod", "approved", provider.URL+"/images/not-image.html", false, unsafeFile)
 	assertResponse(unsafe.iconPath, owner.token, true, 404, "same-site")
-	assertResponse(unsafe.galleryPath, "", false, 415, "same-site")
+	assertResponse(unsafe.galleryPath, "", false, 404, "same-site")
 	exec(`update oss_files set status='deleted' where id=$1`, publicFile)
 	assertResponse(publicProjects[0].iconPath, "", false, 404, "same-site")
 	assertResponse(publicProjects[0].galleryPath, "", false, 404, "same-site")

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -55,32 +56,44 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 	}
 	changedPayload = append(changedPayload, '\n')
 	var providerMu sync.Mutex
-	providerGets, providerPuts, providerDeletes := 0, 0, 0
+	objects := make(map[string][]byte)
+	sourceGets, providerPuts, providerDeletes := 0, 0, 0
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		providerMu.Lock()
-		switch request.Method {
-		case http.MethodGet:
-			providerGets++
-		case http.MethodPut:
-			providerPuts++
-		case http.MethodDelete:
-			providerDeletes++
+		if servePrivateBucketProbe(response, request) {
+			return
 		}
-		providerMu.Unlock()
+		providerMu.Lock()
+		defer providerMu.Unlock()
+		key := strings.TrimPrefix(request.URL.Path, "/catalog-test")
 		switch request.Method {
-		case http.MethodGet:
-			payload := providerPayload
-			if strings.Contains(request.URL.Path, "/test008/retry-") {
-				payload = changedPayload
+		case http.MethodGet, http.MethodHead:
+			payload, ok := objects[key]
+			if !ok {
+				writeMissingTestObject(response)
+				return
 			}
-			response.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			if request.Method == http.MethodGet && strings.HasSuffix(key, ".json") {
+				sourceGets++
+			}
+			response.Header().Set("Content-Length", fmt.Sprint(len(payload)))
 			response.Header().Set("ETag", `"test008-source"`)
-			response.WriteHeader(http.StatusOK)
-			_, _ = response.Write(payload)
+			if request.Method == http.MethodGet {
+				_, _ = response.Write(payload)
+			}
 		case http.MethodPut:
+			payload, err := io.ReadAll(request.Body)
+			if err != nil {
+				t.Errorf("PUT body: %v", err)
+				response.WriteHeader(500)
+				return
+			}
+			providerPuts++
+			objects[key] = payload
 			response.Header().Set("ETag", `"test008-derived"`)
 			response.WriteHeader(http.StatusOK)
 		case http.MethodDelete:
+			providerDeletes++
+			delete(objects, key)
 			response.WriteHeader(http.StatusNoContent)
 		default:
 			response.WriteHeader(http.StatusMethodNotAllowed)
@@ -133,16 +146,21 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 	if !automationScopedPermission(actor, "project.edit", projectCode) || claimsAllow(actor, "admin.*") || claimsAllow(actor, "content.no-review") {
 		t.Fatal("fixture needs only persisted exact project edit permission")
 	}
-	objectKey := "mcmods/test008/source-" + nonce + ".json"
+	rawKey, attempt := ossRoleRoot(ossConfig, "raw")+"/test008/source-"+nonce+".json", newExportID()
+	objectKey := ossSealedKey(ossConfig, rawKey, attempt)
 	category := ossModImportCategory(projectCode, iconRendererImportSource, "catalog")
 	if err = pool.QueryRow(ctx, `insert into oss_files(
-		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
+		api_endpoint,use_cname,source_hash_verified,stored_sha256,bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
 		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-		values($1,$2,$3,$4,$5,$6,'catalog.json','catalog.json','application/json',$7,$7,$8,$9,'active','clean')
+		values($2,true,true,$8,$1,$10,$3,$4,$5,$6,'catalog.json','catalog.json','application/json',$7,$7,$8,$9,'active','clean')
 		returning id,public_id`, ossConfig.Bucket, ossConfig.Endpoint, ossConfig.Region, objectKey, category,
-		iconRendererImportSource, len(providerPayload), providerSHA, actorID).Scan(&sourceFileID, &sourceFilePublicID); err != nil {
+		iconRendererImportSource, len(providerPayload), providerSHA, actorID, ossConfig.displayEndpoint()).Scan(&sourceFileID, &sourceFilePublicID); err != nil {
 		t.Fatal(err)
 	}
+	providerMu.Lock()
+	objects["/"+objectKey] = providerPayload
+	providerMu.Unlock()
+	seedTestUploadReceipt(t, ctx, pool, sourceFileID, rawKey, attempt)
 
 	requestBody := fmt.Sprintf(`{"ossFileId":%q,"targetVersionPublicId":%q,"source":"iconrenderer"}`,
 		sourceFilePublicID, versionPublicID)
@@ -202,7 +220,7 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 		t.Fatal(err)
 	}
 	providerMu.Lock()
-	gets, puts := providerGets, providerPuts
+	gets, puts := sourceGets, providerPuts
 	providerMu.Unlock()
 	if jobStatus != "ready" || sourceStatus != "deleted" || artifactCount != 3 || activeArtifacts != 3 || derivedFiles != 3 ||
 		sourceDeletions != 1 || gets != 1 || puts != 3 {
@@ -322,15 +340,20 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 			t.Fatal(err)
 		}
 		digest := sha256Hex(payload)
+		rawKey, attempt := ossRoleRoot(ossConfig, "raw")+"/test008/"+label+"-"+nonce+".json", newExportID()
 		if err := pool.QueryRow(ctx, `insert into oss_files(
-		bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
+		api_endpoint,use_cname,source_hash_verified,stored_sha256,bucket,endpoint,region,object_key,category,source,original_name,source_original_name,
 		content_type,size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-		select bucket,endpoint,region,$2,category,source,original_name,source_original_name,
+		select api_endpoint,use_cname,true,$4,bucket,endpoint,region,$2,category,source,original_name,source_original_name,
 			content_type,$3,$3,$4,uploader_id,'active','clean'
 		from oss_files where id=$1 and status='deleted' returning id`,
-			sourceFileID, "mcmods/test008/"+label+"-"+nonce+".json", len(payload), digest).Scan(&nextSource); err != nil {
+			sourceFileID, ossSealedKey(ossConfig, rawKey, attempt), len(payload), digest).Scan(&nextSource); err != nil {
 			t.Fatal(err)
 		}
+		providerMu.Lock()
+		objects["/"+ossSealedKey(ossConfig, rawKey, attempt)] = payload
+		providerMu.Unlock()
+		seedTestUploadReceipt(t, ctx, pool, nextSource, rawKey, attempt)
 		if _, err := pool.Exec(ctx, `insert into catalog_import_packages(
 		id,sha256,archive_file_id,archive_name,schema_version,exporter_version,minecraft_version,loader,
 		manifest,namespaces,profile,uploaded_by)
@@ -377,7 +400,7 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 		t.Fatal(err)
 	}
 	providerMu.Lock()
-	gets, puts = providerGets, providerPuts
+	gets, puts = sourceGets, providerPuts
 	providerMu.Unlock()
 	if failedStatus != "failed" || abandoned != 3 || deleted != 3 || deletionJobs != 3 || staging != 0 || gets != 2 || puts != 6 {
 		t.Fatalf("failed job/artifacts/files/deletions/staging/provider=%s/%d/%d/%d/%d/%dGET/%dPUT",
@@ -418,7 +441,7 @@ func TestTEST008EmbeddedCatalogHTTPOutboxOSSWorkerLifecycleIntegration(t *testin
 	}
 	providerMu.Lock()
 	defer providerMu.Unlock()
-	if providerGets != 3 || providerPuts != 6 || providerDeletes != 5 {
-		t.Fatalf("unexpected provider requests after reuse: %d GET, %d PUT, %d DELETE", providerGets, providerPuts, providerDeletes)
+	if sourceGets != 3 || providerPuts != 6 || providerDeletes != 5 {
+		t.Fatalf("unexpected provider requests after reuse: %d GET, %d PUT, %d DELETE", sourceGets, providerPuts, providerDeletes)
 	}
 }

@@ -67,8 +67,8 @@ func TestAdminAuthorizationDatabaseFailuresAreNotEditableEmptyDataIntegration(t 
 	if rolesResponse.Code != http.StatusOK {
 		t.Fatalf("large role catalog status=%d body=%s", rolesResponse.Code, rolesResponse.Body.String())
 	}
-	if got := counter.queries.Load(); got != 2 {
-		t.Fatalf("large role catalog used %d queries; want 2", got)
+	if got := counter.queries.Load(); got != 6 {
+		t.Fatalf("large role catalog used %d queries; want 6 (transaction, role page, grants, revision and dictionary)", got)
 	}
 
 	var roleID, permissionID int64
@@ -91,7 +91,7 @@ func TestAdminAuthorizationDatabaseFailuresAreNotEditableEmptyDataIntegration(t 
 
 	response := httptest.NewRecorder()
 	server.permissionCatalog(response, httptest.NewRequest(http.MethodGet, "/api/v1/admin/permissions", nil).WithContext(ctx))
-	if response.Code != http.StatusInternalServerError {
+	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("permission catalog status=%d body=%s", response.Code, response.Body.String())
 	}
 	if _, err = readRole(ctx, pool, "broken_read"); err == nil {

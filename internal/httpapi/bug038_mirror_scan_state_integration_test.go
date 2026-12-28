@@ -78,13 +78,13 @@ func TestBUG038RejectedMirrorFailsRunAndCanBeRescannedIntegration(t *testing.T) 
 	}
 	var ossID int64
 	var ossPublicID string
-	if err = pool.QueryRow(ctx, `insert into oss_files(object_key,category,source,original_name,content_type,size_bytes,source_size_bytes,sha256,status,scan_status)
-		values($1,'project/download/automated','project_auto_update','bug038.jar','application/java-archive',128,128,$2,'quarantined','rejected')
-		returning id,public_id`, fmt.Sprintf("bug038/%d/bug038.jar", stamp), "sha-bug038-file").Scan(&ossID, &ossPublicID); err != nil {
+	if err = pool.QueryRow(ctx, `insert into oss_files(api_endpoint,endpoint,region,use_cname,bucket,stored_sha256,object_key,category,source,original_name,content_type,size_bytes,source_size_bytes,sha256,status,scan_status)
+		values('https://oss.example.test','https://public.example.test','cn-test',true,'bug038-bucket',$2,$1,'project/download/automated','project_auto_update','bug038.jar','application/java-archive',128,128,$2,'quarantined','rejected')
+		returning id,public_id`, fmt.Sprintf("bug038/%d/bug038.jar", stamp), sha256Hex([]byte("bug038-file"))).Scan(&ossID, &ossPublicID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `insert into mirrored_project_files(project_route_id,source_type,external_file_id,file_sha256,byte_size,oss_file_id,status,metadata)
-		values($1,'modrinth',$2,$3,128,$4,'scanning',$5::jsonb)`, routeID, providerFile.ID, "sha-bug038-file", ossID, metadata); err != nil {
+		values($1,'modrinth',$2,$3,128,$4,'scanning',$5::jsonb)`, routeID, providerFile.ID, sha256Hex([]byte("bug038-file")), ossID, metadata); err != nil {
 		t.Fatal(err)
 	}
 
@@ -101,6 +101,7 @@ func TestBUG038RejectedMirrorFailsRunAndCanBeRescannedIntegration(t *testing.T) 
 		t.Errorf("rejected mirror status=%q, want failed", mirrorStatus)
 	}
 
+	t.Setenv("MCMODS_OSS_API_HOSTS", "oss.example.test")
 	ossConfig := ossConfigPayload{
 		Enabled: true, Region: "cn-test", Endpoint: "https://oss.example.test", PublicEndpoint: "https://public.example.test",
 		Bucket: "bug038-bucket", AccessKeyID: "bug038-key", AccessKeySecret: "bug038-secret", UseCName: true, Prefix: "mcmods",

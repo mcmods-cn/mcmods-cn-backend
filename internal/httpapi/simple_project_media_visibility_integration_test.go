@@ -43,7 +43,7 @@ func TestSimpleProjectCacheAndGalleryTrustIntegration(t *testing.T) {
 			t.Fatal("viewer-specific response may enter shared cache")
 		}
 	})
-	if err := pool.QueryRow(ctx, `insert into oss_files(endpoint,bucket,object_key,original_name,content_type,size_bytes,uploader_id,status,scan_status) values('https://storage.invalid','fixture','audit/parent.png','audit.png','image/png',1,$1,'active','clean') returning id`, ownerID).Scan(&fileID); err != nil {
+	if err := pool.QueryRow(ctx, `insert into oss_files(stored_sha256,raster_digest,endpoint,bucket,object_key,original_name,content_type,size_bytes,uploader_id,status,scan_status) values(repeat('a',64),repeat('a',64),'https://storage.invalid','fixture','audit/parent.png','audit.png','image/png',1,$1,'active','clean') returning id`, ownerID).Scan(&fileID); err != nil {
 		t.Fatal(err)
 	}
 	var galleryID string

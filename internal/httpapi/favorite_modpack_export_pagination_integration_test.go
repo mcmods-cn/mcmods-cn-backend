@@ -64,20 +64,25 @@ func TestFavoriteExportHistoryTraversesEveryTaskWithStableKeysetsIntegration(t *
 		t.Fatal(err)
 	}
 	createdAt := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	var results []int64
+	for range 50 {
+		results = append(results, seedExportResult(t, ctx, pool, ownerID))
+	}
 	if _, err = pool.Exec(ctx, `insert into favorite_modpack_export_tasks(
-		owner_user_id,collection_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,status,created_at)
+		owner_user_id,collection_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,status,created_at,result_file_id,result_sha256,expires_at)
 		select $1,$2,(select public_id from favorite_collections where id=$2),'Pack '||value,'version-'||value,'1.21.1','fabric',
-			case when value%3=0 then 'ready' when value%3=1 then 'failed' else 'pending' end,$3
-		from generate_series(1,150) value`, ownerID, collectionID, createdAt); err != nil {
+			case when value%3=0 then 'ready' when value%3=1 then 'failed' else 'pending' end,$3,case when value%3=0 then ($4::bigint[])[value/3] end,case when value%3=0 then repeat('a',64) else '' end,case when value%3=0 then now()+interval '1 day' end
+		from generate_series(1,150) value`, ownerID, collectionID, createdAt, results); err != nil {
 		t.Fatal(err)
 	}
 	var otherCollectionID int64
 	if err = pool.QueryRow(ctx, `insert into favorite_collections(user_id,name) values($1,'Other') returning id`, otherOwnerID).Scan(&otherCollectionID); err != nil {
 		t.Fatal(err)
 	}
+	otherFile := seedExportResult(t, ctx, pool, otherOwnerID)
 	if _, err = pool.Exec(ctx, `insert into favorite_modpack_export_tasks(
-		owner_user_id,collection_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,status,created_at)
-		values($1,$2,(select public_id from favorite_collections where id=$2),'Foreign pack','foreign-version','1.21.1','fabric','ready',$3)`, otherOwnerID, otherCollectionID, createdAt); err != nil {
+		owner_user_id,collection_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,status,created_at,result_file_id,result_sha256,expires_at)
+		values($1,$2,(select public_id from favorite_collections where id=$2),'Foreign pack','foreign-version','1.21.1','fabric','ready',$3,$4,repeat('a',64),now()+interval '1 day')`, otherOwnerID, otherCollectionID, createdAt, otherFile); err != nil {
 		t.Fatal(err)
 	}
 	var ownerTaskCount int
@@ -178,7 +183,7 @@ func TestFavoriteExportHistoryUsesBoundedIndexesAtMillionTasksIntegration(t *tes
 	insert into favorite_modpack_export_tasks
 	select value,'task-'||value,case when value%10=0 then 43 else 42 end,1,'perf041c1','Pack','v1','1.21.1','fabric','0.16.0',false,1,
 		case value%6 when 0 then 'pending' when 1 then 'processing' when 2 then 'ready' when 3 then 'failed' when 4 then 'expired' else 'cancelled' end,
-		0,0,0,0,0,0,0,'','',timestamp with time zone '2026-01-01 00:00:00+00'+value*interval '1 microsecond',null,null
+		0,0,0,0,0,0,0,'','',timestamp with time zone '2026-01-01 00:00:00+00'+value*interval '1 microsecond',null,case when value%6=2 then now()+interval '1 day' end
 	from generate_series(1,1000000) value;
 	analyze favorite_collections; analyze favorite_modpack_export_tasks`); err != nil {
 		t.Fatal(err)
@@ -220,4 +225,14 @@ func TestFavoriteExportHistoryUsesBoundedIndexesAtMillionTasksIntegration(t *tes
 		}
 		t.Logf("%s million-task page: %s\n%s", name, duration, planText)
 	}
+}
+
+func seedExportResult(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ownerID int64) int64 {
+	t.Helper()
+	var id int64
+	if err := pool.QueryRow(ctx, `insert into oss_files(object_key,source,uploader_id,sha256,stored_sha256,status,scan_status)
+ values('exports/'||gen_random_uuid()::text||'.mrpack','favorite_modpack_export',$1,repeat('a',64),repeat('a',64),'active','trusted_generated') returning id`, ownerID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }

@@ -3,18 +3,22 @@ package httpapi
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	xwebp "golang.org/x/image/webp"
 	"image/png"
 	"net/http"
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	xwebp "golang.org/x/image/webp"
 
 	"mcmods-cn-backend/internal/activity"
 )
@@ -229,56 +233,59 @@ func TestAuditCMP003OSSConcurrentCompletionHasOneIntentAndHashesOutsidePoolHTTPI
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.server.db = pool
-	defer func() { f.server.db = f.db; pool.Close() }()
-	original := f.provider.Config.Handler
-	ready := make(chan struct{}, 2)
+	t.Cleanup(pool.Close)
+	f.origin = uploadTestReplica(t, f, pool)
+	ready := make(chan struct{})
+	var once sync.Once
 	release := make(chan struct{})
-	f.provider.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+ticket.ObjectKey) {
-			ready <- struct{}{}
+	barrier := func(r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/"+ossSealedUploadComponent+"/") {
+			once.Do(func() { close(ready) })
 			select {
 			case <-release:
 			case <-r.Context().Done():
 				return
 			}
 		}
-		original.ServeHTTP(w, r)
-	})
+	}
+	f.store.requestBarrier.Store(&barrier)
+
 	var prior int
 	if err := f.db.QueryRow(f.ctx, `select count(*) from activity_event_outbox where user_id=$1 and action_id=$2 and object_type_id=$3`, f.userIDs[f.editor], activity.ActionUpload, activity.ObjectFile).Scan(&prior); err != nil {
 		t.Fatal(err)
 	}
 	first := auditAccessStartHTTP(f.test013Fixture, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion())
-	second := auditAccessStartHTTP(f.test013Fixture, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion())
-	for i := 0; i < 2; i++ {
-		select {
-		case <-ready:
-		case <-f.ctx.Done():
-			close(release)
-			t.Fatal("both actual source-hash GETs did not reach the controlled barrier")
+	select {
+	case <-ready:
+	case r := <-first:
+		t.Fatalf("completion bypassed private verification GET: %d %v", r.status, r.err)
+	case <-f.ctx.Done():
+		t.Fatal("verification did not start")
+	}
+	// The active preparation owns the lease. A second caller cannot
+	// reserve another private copy until that attempt expires.
+	func() {
+		defer close(release)
+		raw := auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 409)
+		if !strings.Contains(string(raw), "OSS_PREPARING") {
+			t.Fatal("wrong concurrent completion conflict")
 		}
-	}
-	if pool.Stat().AcquiredConns() != 0 {
-		close(release)
-		t.Fatalf("hash validation held transaction connections=%d", pool.Stat().AcquiredConns())
-	}
-	close(release)
-	statuses := map[int]int{}
-	for _, done := range []<-chan auditAccessHTTPResult{first, second} {
-		select {
-		case result := <-done:
-			if result.err != nil {
-				t.Fatal(result.err)
+		// Acquire both slots together while the GET is paused. Allow
+		// background bookkeeping from the 409 response to finish.
+		check, cancel := context.WithTimeout(f.ctx, 2*time.Second)
+		defer cancel()
+		for range config.MaxConns {
+			conn, err := pool.Acquire(check)
+			if err != nil {
+				t.Fatalf("verification held pool connections: %v", err)
 			}
-			statuses[result.status]++
-		case <-f.ctx.Done():
-			t.Fatal("concurrent completions did not finish")
+			defer conn.Release()
 		}
+	}()
+	if r := <-first; r.err != nil || r.status != 201 {
+		t.Fatalf("first completion: %d %v", r.status, r.err)
 	}
-	if statuses[201] != 1 || statuses[200] != 1 {
-		t.Fatalf("concurrent completion statuses=%v", statuses)
-	}
+	auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 200)
 	var files, intents int
 	var bytes int64
 	if err := f.db.QueryRow(f.ctx, `select (select count(*) from oss_files file join oss_upload_byte_bindings binding on binding.file_id=file.id where binding.upload_object_key=$1 and binding.status='committed'),(select count(*) from activity_event_outbox where user_id=$2 and action_id=$3 and object_type_id=$4),(select active_stored_bytes from oss_user_quota_usage where user_id=$2)`, ticket.ObjectKey, f.userIDs[f.editor], activity.ActionUpload, activity.ObjectFile).Scan(&files, &intents, &bytes); err != nil || files != 1 || intents != prior+1 || bytes != int64(len(raw)) {

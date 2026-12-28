@@ -124,6 +124,14 @@ func favoriteExportPageSQL(request favoriteExportPageRequest) (string, []any) {
 		where task.owner_user_id=$1`
 	arguments := []any{request.OwnerUserID}
 	if request.Status != "all" {
+		// Narrow the index scan by stored status. A ready task may have
+		// expired since the last sweep, so use the same effective status
+		// for both filtering and projection.
+		if request.Status == "expired" {
+			query += " and task.status in ('ready','expired')"
+		} else {
+			query += " and task.status=$2"
+		}
 		query += " and " + exportHistoryStatusSQL + "=$2"
 		arguments = append(arguments, request.Status)
 	}

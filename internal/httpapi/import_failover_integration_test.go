@@ -100,7 +100,7 @@ func TestSurvivingReplicaRecoversImportsAndFencesOldAttemptsIntegration(t *testi
 		t.Fatal(err)
 	}
 	close(resume)
-	if err = <-done; err != nil {
+	if err = <-done; !errors.Is(err, errMetadataAttemptLost) {
 		t.Fatal(err)
 	}
 	if err = f.server.renewMetadataImport(ctx, metadata, 1); err == nil {

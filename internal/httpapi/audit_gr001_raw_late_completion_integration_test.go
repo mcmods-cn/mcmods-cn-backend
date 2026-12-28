@@ -23,19 +23,11 @@ func TestAuditGR001DeletedOriginalFencesAlreadyCopiedAndNewHTTPCompletionIntegra
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(unblock)
+	defer unblock()
 	var copies atomic.Int64
-	original := f.provider.Config.Handler
-	f.provider.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	barrier := func(r *http.Request) {
 		if r.Method == http.MethodPut && r.Header.Get("x-oss-copy-source") != "" {
-			switch copies.Add(1) {
-			case 1:
-				select {
-				case <-entered:
-				case <-r.Context().Done():
-					return
-				}
-			case 2:
+			if copies.Add(1) == 1 {
 				close(entered)
 				select {
 				case <-release:
@@ -44,8 +36,9 @@ func TestAuditGR001DeletedOriginalFencesAlreadyCopiedAndNewHTTPCompletionIntegra
 				}
 			}
 		}
-		original.ServeHTTP(w, r)
-	})
+	}
+	f.store.requestBarrier.Store(&barrier)
+
 	type result struct {
 		status int
 		body   []byte
@@ -56,10 +49,17 @@ func TestAuditGR001DeletedOriginalFencesAlreadyCopiedAndNewHTTPCompletionIntegra
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := make(chan struct{})
-	for range 2 {
+
+	for index := range 2 {
+		if index == 1 {
+			select {
+			case <-entered:
+			case <-f.ctx.Done():
+				t.Fatal("first private copy did not start")
+			}
+			expirePreparation(t, f, ticket.ObjectKey)
+		}
 		go func() {
-			<-start
 			r, e := http.NewRequestWithContext(f.ctx, http.MethodPost, f.origin.URL+"/api/v1/users/me/oss/uploads/complete", bytes.NewReader(requestBytes))
 			if e != nil {
 				done <- result{err: e}
@@ -77,7 +77,7 @@ func TestAuditGR001DeletedOriginalFencesAlreadyCopiedAndNewHTTPCompletionIntegra
 			done <- result{response.StatusCode, body, e}
 		}()
 	}
-	close(start)
+
 	var first result
 	select {
 	case first = <-done:
@@ -100,10 +100,9 @@ func TestAuditGR001DeletedOriginalFencesAlreadyCopiedAndNewHTTPCompletionIntegra
 	case <-f.ctx.Done():
 		t.Fatal("late copied completion did not return")
 	}
-	// The already-committed logical upload identity is examined before final
-	// adoption. Its now-deleted file reaches this precise existing conflict.
-	if late.err != nil || late.status != 409 || !bytes.Contains(late.body, []byte("此上传已使用不同文件信息完成")) {
-		t.Fatalf("late actual HTTP completion did not reach exact terminal-identity409: status%d transportError=%v", late.status, late.err != nil)
+	// The abandoned attempt cannot reclaim its expired preparation lease.
+	if late.err != nil || late.status != 409 || !bytes.Contains(late.body, []byte("上传确认已过期")) {
+		t.Fatalf("late copy did not hit the lease fence: status=%d err=%v", late.status, late.err)
 	}
 	auditOSSAssertFailureOnlyCompensatesOwnCandidates(t, f, before)
 	var files, active, rawIntents, abandoned int
@@ -122,7 +121,7 @@ func TestAuditGR001DeletedOriginalFencesAlreadyCopiedAndNewHTTPCompletionIntegra
 	if err = f.db.QueryRow(f.ctx, `select count(*) from oss_upload_byte_bindings where upload_object_key=$1`, ticket.ObjectKey).Scan(&receipts); err != nil || receipts != 2 {
 		t.Fatal("new retired completion reserved another attempt")
 	}
-	t.Log("Two real completion requests crossed deterministic private-copy barrier; first201 then ordinaryDELETE; precise late identity409 preserved all business rows and only compensated its own unadopted UUID key; subsequent prepare410 zero new effects. One initial raw PUT, no overwrite/aging.")
+	t.Log("A new leader adopted after expiry. Retirement fenced the stalled private copy and a fresh retry.")
 }
 
 func TestAuditGR001FinalAdoptChecksRetirementAfterEarlierVerifiedCopyIntegration(t *testing.T) {
@@ -177,6 +176,7 @@ func TestAuditGR001FinalAdoptChecksRetirementAfterEarlierVerifiedCopyIntegration
 		t.Fatalf("matching unretired private byte proof failed positive final-adoption control: %v", err)
 	}
 	f.unchanged(t, before)
+	expirePreparation(t, f, ticket.ObjectKey)
 	auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201)
 	auditOSSRequire(t, f, f.editor, http.MethodDelete, "/api/v1/users/me/files", map[string]any{"objectKey": ticket.ObjectKey}, 200)
 	before = f.facts(t)
@@ -187,5 +187,14 @@ func TestAuditGR001FinalAdoptChecksRetirementAfterEarlierVerifiedCopyIntegration
 	var preparing bool
 	if err = f.db.QueryRow(f.ctx, `select status='preparing' and file_id is null from oss_upload_byte_bindings where id=$1::uuid`, candidate.ID).Scan(&preparing); err != nil || !preparing {
 		t.Fatal("late rejected final adoption changed its original candidate")
+	}
+}
+
+// A second preparation may take over only after the first lease expires.
+func expirePreparation(t *testing.T, f test037Fixture, key string) {
+	t.Helper()
+	tag, err := f.db.Exec(f.ctx, `update oss_upload_byte_bindings set lease_expires_at=clock_timestamp()-interval '1 second' where upload_object_key=$1 and status='preparing' and lease_expires_at>clock_timestamp()`, key)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("expire one preparation: %d %v", tag.RowsAffected(), err)
 	}
 }

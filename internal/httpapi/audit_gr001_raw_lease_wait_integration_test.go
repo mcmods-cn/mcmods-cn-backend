@@ -24,7 +24,7 @@ func TestAuditGR001RawLeaseRechecksDBClockAfterUnmodifiedRowWaitIntegration(t *t
 			job := ossDeletionJob{Bucket: f.cfg.Bucket, Endpoint: f.cfg.Endpoint, Region: f.cfg.Region, UseCName: true, ObjectKey: ticket.ObjectKey, LockToken: "owned-raw-lease-" + randomCatalogPublicID(), Attempts: 1, MaxAttempts: 12}
 			// Simulate the tail of a worker's ordinary five-minute lease. The row
 			// stays unchanged while the application blocks past this real DB time.
-			if err := f.db.QueryRow(f.ctx, `update oss_object_deletion_outbox set status='processing',attempts=1,locked_by=$2,locked_at=clock_timestamp()-make_interval(secs=>$3)+interval '2 seconds' where object_key=$1 and raw_upload_binding_id is not null returning id,oss_file_id,raw_upload_binding_id::text`, ticket.ObjectKey, job.LockToken, int(ossDeletionLeaseTimeout/time.Second)).Scan(&job.ID, &job.FileID, &job.RawUploadBindingID); err != nil {
+			if err := f.db.QueryRow(f.ctx, `update oss_object_deletion_outbox set status='processing',remote_started_at=case when $4 then clock_timestamp() end,attempts=1,locked_by=$2,locked_at=clock_timestamp()-make_interval(secs=>$3)+interval '2 seconds' where object_key=$1 and raw_upload_binding_id is not null returning id,oss_file_id,raw_upload_binding_id::text`, ticket.ObjectKey, job.LockToken, int(ossDeletionLeaseTimeout/time.Second), operation == "complete").Scan(&job.ID, &job.FileID, &job.RawUploadBindingID); err != nil {
 				t.Fatal(err)
 			}
 			observerCfg := f.db.Config().Copy()

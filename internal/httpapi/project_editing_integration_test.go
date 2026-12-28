@@ -167,8 +167,8 @@ func TestW10RevisionSummaryImageRecheckAndRejectionIntegration(t *testing.T) {
 	f.execProject(t, `update mods set review_status='pending' where id=$1`, f.modID)
 	f.execProject(t, `insert into mod_identifiers(mod_id,identifier,is_primary)values($1,'outcome',true)`, f.modID)
 	var file string
-	if err := f.db.QueryRow(f.ctx, `insert into oss_files(bucket,endpoint,object_key,uploader_id,status,scan_status,content_type,source)
- values('w10','https://oss.test','photo.png',$1,'active','clean','image/png','user')returning public_id`, f.userIDs[f.editor]).Scan(&file); err != nil {
+	if err := f.db.QueryRow(f.ctx, `insert into oss_files(stored_sha256,raster_digest,bucket,endpoint,object_key,uploader_id,status,scan_status,content_type,source)
+ values(repeat('a',64),repeat('a',64),'w10','https://oss.test','photo.png',$1,'active','clean','image/png','user')returning public_id`, f.userIDs[f.editor]).Scan(&file); err != nil {
 		t.Fatal(err)
 	}
 	snapshot := revisionOutcomeInput()

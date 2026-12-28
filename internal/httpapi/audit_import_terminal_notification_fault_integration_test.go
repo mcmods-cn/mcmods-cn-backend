@@ -52,7 +52,21 @@ func TestAuditCMP003FailureAndStalledNotificationIntentsAreAtomicIntegration(t *
 			if mode == "worker-failure" {
 				err = f.server.failModExportJob(job.ID, runToken, "import_failed", failure)
 			} else if mode == "stalled-worker" {
-				err = f.server.recoverStaleModExportJobs(f.ctx)
+				// The sweeper isolates each attempt in a savepoint. Its only durable
+				// change on a notification error is the retry marker and heartbeat.
+				if err = f.server.recoverStaleModExportJobs(f.ctx); err != nil {
+					t.Fatal(err)
+				}
+				if f.number(t, `select count(*) from catalog_import_jobs where id=$1 and error_code='recovery_retry' and run_token=$2 and status in ('validating','importing')`, job.ID, runToken) != 1 {
+					t.Fatal("missing retry marker for failed notification")
+				}
+				after := auditImportTerminalFacts(t, f)
+				delete(after, "catalog_import_jobs")
+				delete(before, "catalog_import_jobs")
+				auditFixRequireProjectFactsUnchanged(t, before, after)
+				if _, err = f.db.Exec(f.ctx, `update catalog_import_jobs set heartbeat_at=now()-interval '6 minutes' where id=$1`, job.ID); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				var updated bool
 				updated, err = f.server.markStalledModExportJob(f.ctx, job.ID, f.modID, f.userIDs[f.editor])
@@ -60,11 +74,13 @@ func TestAuditCMP003FailureAndStalledNotificationIntentsAreAtomicIntegration(t *
 					t.Fatal("stalled fact committed while notification intent unavailable")
 				}
 			}
-			var pgerr *pgconn.PgError
-			if !errors.As(err, &pgerr) || pgerr.Code != "XX001" || pgerr.ConstraintName != "audit_terminal_notification_intent" {
-				t.Fatalf("terminal path reached unrelated failure: %v", err)
+			if mode != "stalled-worker" {
+				var pgerr *pgconn.PgError
+				if !errors.As(err, &pgerr) || pgerr.Code != "XX001" || pgerr.ConstraintName != "audit_terminal_notification_intent" {
+					t.Fatalf("terminal path reached unrelated failure: %v", err)
+				}
+				auditFixRequireProjectFactsUnchanged(t, before, auditImportTerminalFacts(t, f))
 			}
-			auditFixRequireProjectFactsUnchanged(t, before, auditImportTerminalFacts(t, f))
 			if mode == "stalled-http" {
 				raw := f.require(t, f.editor, "GET", path, nil, 500)
 				if !strings.Contains(string(raw), "Failed to inspect the import job") {

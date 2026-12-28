@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,8 +191,8 @@ func TestFavoriteExportOrphanRecoverySerializesWithPublication(t *testing.T) {
 	pool, ownerID := newPostgresUserFixture(t, ctx, "favorite-file-publication")
 	worker := NewFavoriteModpackExportWorker(config.Load(), pool, nil)
 	var fileID int64
-	if err := pool.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,source,status,scan_status,created_at)
-		values('test','https://oss.example.test','test-region','old.mrpack','favorite_modpack_export','active','trusted_generated',now()-interval '2 days') returning id`).Scan(&fileID); err != nil {
+	if err := pool.QueryRow(ctx, `insert into oss_files(sha256,stored_sha256,size_bytes,uploader_id,bucket,endpoint,region,object_key,source,status,scan_status,created_at)
+		values(repeat('a',64),repeat('a',64),10,$1,'test','https://oss.example.test','test-region','old.mrpack','favorite_modpack_export','active','trusted_generated',now()-interval '2 days') returning id`, ownerID).Scan(&fileID); err != nil {
 		t.Fatal(err)
 	}
 	var taskID string
@@ -210,7 +211,7 @@ func TestFavoriteExportOrphanRecoverySerializesWithPublication(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, err := worker.finalizeFavoriteExportArtifact(ctx, taskID, "holder", fileID, 10, "fixture", time.Now().Add(time.Hour))
+		_, err := worker.finalizeFavoriteExportArtifact(ctx, taskID, "holder", fileID, 10, strings.Repeat("a", 64), time.Now().Add(time.Hour))
 		result <- err
 	}()
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -247,8 +248,9 @@ func TestFavoriteExportOrphanRecoverySerializesWithPublication(t *testing.T) {
 		where task.public_id=$1`, taskID).Scan(&readyWithActiveArtifact); err != nil || !readyWithActiveArtifact {
 		t.Errorf("published task with active generated artifact = %v, %v", readyWithActiveArtifact, err)
 	}
-	if _, err = pool.Exec(ctx, "delete from oss_files where id=$1", fileID); err != nil {
-		t.Fatal(err)
+	// A ready report must keep its artifact until expiry.
+	if _, err = pool.Exec(ctx, "delete from oss_files where id=$1", fileID); err == nil {
+		t.Fatal("ready report lost its artifact")
 	}
 	if _, err = pool.Exec(ctx, `update favorite_modpack_export_tasks set expires_at=now()-interval '1 second' where public_id=$1`, taskID); err != nil {
 		t.Fatal(err)
@@ -257,7 +259,7 @@ func TestFavoriteExportOrphanRecoverySerializesWithPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	var expiredAndNotified bool
-	if err = pool.QueryRow(ctx, `select status='expired' and result_file_id is null and exists(
+	if err = pool.QueryRow(ctx, `select status='expired' and exists(select from oss_files where id=result_file_id and status='deleted') and exists(
 		select 1 from nats_outbox where payload->>'templateKey'='modpack_export_expired' and payload#>>'{data,taskId}'=$1
 	) from favorite_modpack_export_tasks where public_id=$1`, taskID).Scan(&expiredAndNotified); err != nil || !expiredAndNotified {
 		t.Fatalf("history expired and notified after file removal = %v, %v", expiredAndNotified, err)

@@ -172,7 +172,10 @@ func (c *Client) bindPush(js nats.JetStreamContext, stream string, policy nats.C
 	if err != nil {
 		return err
 	}
-	if err = sub.SetPendingLimits(min(policy.MaxAckPending, 16), 2<<20); err != nil {
+	// nats.go counts the active callback as pending until it returns.
+	// AckSync can release the next delivery before then, including when
+	// the durable has MaxAckPending=1. Keep one slot for that handoff.
+	if err = sub.SetPendingLimits(min(policy.MaxAckPending+1, 16), 2<<20); err != nil {
 		_ = sub.Unsubscribe()
 		return err
 	}

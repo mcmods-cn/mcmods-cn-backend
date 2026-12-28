@@ -207,7 +207,7 @@ func TestWaveCoverRevisionIntegration(t *testing.T) {
 	delete(reuse, "objectKey")
 	f.require(t, f.editor, "POST", waveSign, reuse, 200)
 	route := "/api/v1/blueprints/" + public
-	body := map[string]any{"title": "Custom cover", "coverFileId": file["id"], "expectedCoverFileId": "stale0000"}
+	body := map[string]any{"baseRevisionId": "", "title": "Custom cover", "coverFileId": file["id"], "expectedCoverFileId": "stale0000"}
 	f.require(t, f.editor, "PUT", route, body, 409)
 	review := defaultReviewConfig()
 	review.BlueprintCreate = true

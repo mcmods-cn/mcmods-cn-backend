@@ -42,6 +42,9 @@ func testOPS008SharedLogoLifecycle(t *testing.T, deletionFailureDelay time.Durat
 	puts, deletes := 0, 0
 	failDeletes := false
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if servePrivateBucketProbe(w, r) {
+			return
+		}
 		storageMu.Lock()
 		defer storageMu.Unlock()
 		switch r.Method {

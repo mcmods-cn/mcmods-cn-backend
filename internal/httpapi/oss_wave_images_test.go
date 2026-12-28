@@ -97,7 +97,7 @@ func TestWaveRenderReadBudgetIntegration(t *testing.T) {
 	_, file := auditOSS001UploadTransport(t, f, f.editor, "mod_resource:audit-gr-"+f.modCode+":minecraft.item:render", raw)
 	read := f.server.ossWrites.snapshot().ReadBytes[0] - before.ReadBytes[0]
 	t.Logf("render source=%d verified_read_bytes=%d", len(raw), read)
-	if file.ScanStatus != "clean" || file.StoredSHA256 != sha256Hex(raw) || read != 2*uint64(len(raw)) {
-		t.Fatalf("plain render should read input and verified sealed bytes exactly once each: %d bytes read, image size %d", read, len(raw))
+	if file.ScanStatus != "clean" || file.StoredSHA256 != sha256Hex(raw) || read != uint64(len(raw)) {
+		t.Fatalf("plain render should verify and reuse the same sealed buffer: %d bytes read, image size %d", read, len(raw))
 	}
 }

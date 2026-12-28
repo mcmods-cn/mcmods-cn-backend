@@ -38,6 +38,7 @@ func TestModRevisionIconFailurePreservesReceiptAndDistinguishesMissingComparison
 	f := newTEST013Fixture(t)
 	s := f.origin.Config.Handler.(*Server)
 	const objectKey = "fixture-mod-revision/approved.png"
+	t.Setenv("MCMODS_OSS_API_HOSTS", "oss.example.invalid")
 	cfg := ossConfigPayload{Enabled: true, Bucket: "test-revisions", Endpoint: "https://oss.example.invalid", Region: "cn-test", UseCName: true}
 	cfg.PublicEndpoint = cfg.Endpoint
 	sealed, err := s.sealSystemSetting(cfg)
@@ -48,8 +49,8 @@ func TestModRevisionIconFailurePreservesReceiptAndDistinguishesMissingComparison
 		on conflict(key) do update set value=excluded.value`, sealed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.db.Exec(f.ctx, `insert into oss_files(bucket,endpoint,object_key,uploader_id,source,status,scan_status,content_type)
-		values($1,$2,$3,$4,'user','active','clean','image/png')`, cfg.Bucket, cfg.Endpoint, objectKey, f.userIDs[f.editor]); err != nil {
+	if _, err = f.db.Exec(f.ctx, `insert into oss_files(api_endpoint,use_cname,stored_sha256,raster_digest,region,bucket,endpoint,object_key,uploader_id,source,status,scan_status,content_type)
+		values($2,true,repeat('a',64),repeat('a',64),'cn-test',$1,$2,$3,$4,'user','active','clean','image/png')`, cfg.Bucket, cfg.Endpoint, objectKey, f.userIDs[f.editor]); err != nil {
 		t.Fatal(err)
 	}
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.reviewer], "project.review")
@@ -95,7 +96,8 @@ func TestModRevisionComparisonPresentsChangedIconsFromVisibleSnapshotsIntegratio
 	s := f.origin.Config.Handler.(*Server)
 	const endpoint = "https://oss.example.invalid"
 	const prefix = "retired-mod-covers/"
-	cfg := ossConfigPayload{Enabled: true, Bucket: "icons", Endpoint: endpoint, Region: "cn-test", UseCName: true}
+	t.Setenv("MCMODS_OSS_API_HOSTS", "oss.example.invalid")
+	cfg := ossConfigPayload{AccessKeyID: "synthetic", AccessKeySecret: "synthetic", Enabled: true, Bucket: "icons", Endpoint: endpoint, PublicEndpoint: endpoint, Region: "cn-test", UseCName: true}
 	sealed, err := s.sealSystemSetting(cfg)
 	if err != nil {
 		t.Fatal(err)

@@ -165,12 +165,10 @@ func (s *Service) botRules(ctx context.Context) ([]botRule, error) {
 	}
 	s.botMu.Lock()
 	defer s.botMu.Unlock()
-	if time.Now().Before(s.botUntil) {
-		return s.prepared, nil
-	}
+	// Check the shared revision even inside a local cache window. Revoked
+	// allow rules must stop matching on every replica at commit.
 	key, err := s.policyKey(ctx, botRulesCacheKey)
 	if err == nil && key == s.botVersion {
-		s.botUntil = time.Now().Add(250 * time.Millisecond)
 		return s.prepared, nil
 	}
 	if err != nil {
@@ -204,7 +202,7 @@ func (s *Service) botRules(ctx context.Context) ([]botRule, error) {
 			r.address = &address
 		}
 	}
-	s.prepared, s.botVersion, s.botUntil = values, key, time.Now().Add(250*time.Millisecond)
+	s.prepared, s.botVersion = values, key
 	return values, nil
 }
 func (r botRule) matches(ip, ua string) bool {

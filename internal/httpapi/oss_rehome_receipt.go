@@ -248,6 +248,16 @@ func (worker *OSSDeletionWorker) restoreDeletedGalleryReceipt(ctx context.Contex
 		err = verifyOSSUploadedSourceBytes(ctx, client, cfg, b.StoredKey, storedSize, storedSHA)
 	}
 	if err != nil {
+		// Missing or changed copies are not proof of retirement. Persist
+		// the same hold as any other unverifiable terminal receipt.
+		if job.RawUploadBindingID != nil && (errors.Is(err, errOSSByteMismatch) || isOSSRawObjectAbsent(err)) {
+			hold, beginErr := worker.server.db.Begin(ctx)
+			if beginErr != nil {
+				return beginErr
+			}
+			defer hold.Rollback(ctx)
+			return deferOSSRawDeletionTx(ctx, hold, job, "raw_terminal_proof_unknown", nil)
+		}
 		return fmt.Errorf("hold gallery deletion until verified repair: %w", err)
 	}
 	tx, err = worker.server.db.Begin(ctx)

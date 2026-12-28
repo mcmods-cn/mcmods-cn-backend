@@ -52,7 +52,15 @@ func TestModRevisionHistoryPaginatesOneHundredThousandRowsIntegration(t *testing
 		values('history01','history-scale','History scale','approved',$1) returning id`, submitterID).Scan(&modID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `alter table content_revisions disable trigger trg_content_revisions_metrics`); err != nil {
+	if _, err = pool.Exec(ctx, `-- Exercise history reads on the real indexed tables without also
+-- building unrelated per-editor metrics and file references for each row.
+alter table pg_temp.content_revisions disable trigger trg_content_revisions_metrics;
+alter table pg_temp.content_revisions disable trigger metric_editor_revision;
+alter table pg_temp.content_revisions disable trigger oss_literal_change;
+alter table pg_temp.change_requests disable trigger metric_editor_request;
+alter table pg_temp.change_requests disable trigger trg_change_requests_metrics;
+alter table pg_temp.change_requests disable trigger trg_change_requests_daily_contribution;
+alter table pg_temp.change_requests disable trigger oss_literal_change`); err != nil {
 		t.Fatal(err)
 	}
 	fixtureStarted := time.Now()

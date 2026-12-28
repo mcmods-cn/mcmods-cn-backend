@@ -17,8 +17,8 @@ func TestOCT02CreatorAvatarReadsSettingsOnItsSingleConnectionTransactionIntegrat
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := fixture.Exec(ctx, `insert into users(id,username,email,password_hash) values(42,'avatar-actor','avatar@fixture.invalid','fixture');
-        insert into oss_files(id,public_id,uploader_id,object_key,original_name,content_type,size_bytes,status,scan_status,bucket,endpoint,region,sha256)
-        values(1,'c00000042',42,'avatar.png','avatar.png','image/png',12,'active','clean','images','https://images.example.invalid','cn-test',repeat('a',64))`); err != nil {
+        insert into oss_files(stored_sha256,raster_digest,id,public_id,uploader_id,object_key,original_name,content_type,size_bytes,status,scan_status,bucket,endpoint,region,sha256)
+        values(repeat('a',64),repeat('a',64),1,'c00000042',42,'avatar.png','avatar.png','image/png',12,'active','clean','images','https://images.example.invalid','cn-test',repeat('a',64))`); err != nil {
 		t.Fatal(err)
 	}
 	pc := fixture.Config()

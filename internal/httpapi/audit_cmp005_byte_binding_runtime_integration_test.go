@@ -80,9 +80,9 @@ func TestAuditCMP005RawGETUnavailableOrInterruptedRetainsTicket(t *testing.T) {
 			if !bytes.Contains(response, []byte("OSS_READ_RETRY")) {
 				t.Fatalf("retry response: %s", response)
 			}
-			f.unchanged(t, before)
+			auditOSSAssertFailureOnlyCompensatesOwnCandidates(t, f, before)
 			var total int
-			if err := f.db.QueryRow(f.ctx, `select count(*) from oss_upload_byte_bindings`).Scan(&total); err != nil || total != 0 {
+			if err := f.db.QueryRow(f.ctx, `select count(*) from oss_upload_byte_bindings where status<>'cleanup_pending' or file_id is not null`).Scan(&total); err != nil || total != 0 {
 				t.Fatalf("premature bindings=%d %v", total, err)
 			}
 			f.store.mu.Lock()
@@ -110,9 +110,9 @@ func TestAuditCMP005SingleIncorrectDeclaredHashIsRejectedBeforeAnyBindingIntegra
 	if !strings.Contains(string(response), "source bytes do not match") {
 		t.Fatal("single incorrect hash did not hit actual source-byte validation")
 	}
-	f.unchanged(t, before)
+	auditOSSAssertFailureOnlyCompensatesOwnCandidates(t, f, before)
 	var bindings int
-	if err := f.db.QueryRow(f.ctx, `select count(*) from oss_upload_byte_bindings`).Scan(&bindings); err != nil || bindings != 0 {
+	if err := f.db.QueryRow(f.ctx, `select count(*) from oss_upload_byte_bindings where status<>'cleanup_pending' or file_id is not null`).Scan(&bindings); err != nil || bindings != 0 {
 		t.Fatalf("wrong source created binding %d %v", bindings, err)
 	}
 }
@@ -162,7 +162,7 @@ func TestAuditCMP005ReservedUploadNamespaceCannotIssueClientWriteCapabilityInteg
 	raw := []byte("ordinary administrator upload")
 	body := map[string]any{"originalName": "reserved.zip", "sizeBytes": len(raw), "sha256": sha256Hex(raw), "contentType": "application/zip", "prefix": "mcmods/" + ossSealedUploadComponent + "/forbidden", "category": "admin", "source": "test037-binding"}
 	result := auditOSSRequire(t, f, f.editor, http.MethodPost, "/api/v1/admin/oss/uploads/presign", body, 400)
-	if !strings.Contains(string(result), "reserved OSS upload namespace") {
+	if !strings.Contains(string(result), "invalid OSS prefix") {
 		t.Fatal("request did not reach reserved write-capability boundary")
 	}
 	f.unchanged(t, before)

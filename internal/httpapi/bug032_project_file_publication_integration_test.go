@@ -13,61 +13,22 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-
-	"mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/database"
 )
 
 func TestBUG032ProjectFilePublicationFollowsScanLifecycleIntegration(t *testing.T) {
 	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
 		t.Skip("set MCMODS_RUN_DB_INTEGRATION=1 to verify scan-gated project-file publication")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	poolConfig, err := pgxpool.ParseConfig(config.Load().DB.ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	poolConfig.MaxConns = 1
-	poolConfig.MinConns = 1
-	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	if err = database.InstallEphemeralSchema(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if dropErr := database.DropEphemeralSchema(context.Background(), pool); dropErr != nil {
-			t.Errorf("drop ephemeral schema: %v", dropErr)
-		}
-	}()
-
-	userIDs := make([]int64, 2)
-	for index := range userIDs {
-		if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash,email_verified)
-			values($1,$2,'bug032',true) returning id`, fmt.Sprintf("bug032-%d-%d", time.Now().UnixNano(), index),
-			fmt.Sprintf("bug032-%d-%d@example.invalid", time.Now().UnixNano(), index)).Scan(&userIDs[index]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const projectID = "b032m0001"
-	var projectInternalID int64
-	if err = pool.QueryRow(ctx, `insert into mods(project_code,slug,primary_name,review_status,submitted_by)
-		values($1,'bug032-project','BUG032 project','approved',$2) returning id`, projectID, userIDs[0]).Scan(&projectInternalID); err != nil {
-		t.Fatal(err)
-	}
-	project := projectFileContext{
-		ProjectType: "mod", ProjectID: projectID, ProjectInternalID: projectInternalID,
-		SiteID: "bug032-project", ReviewStatus: "approved",
-	}
-	server := &Server{db: pool, cfg: config.Config{JWTSecret: "bug032-test-only-session-secret"}}
+	f := newTEST016FileFixture(t)
+	ctx, pool, server := f.ctx, f.db, f.server
+	projectInternalID := f.modID
+	project := projectFileContext{ProjectType: "mod", ProjectID: f.modCode, ProjectInternalID: projectInternalID, SiteID: "test013-mod", ReviewStatus: "approved"}
+	userIDs := []int64{f.userIDs[f.editor], f.userIDs[f.otherEditor]}
 	for _, id := range userIDs {
-		grantTEST044Permissions(t, ctx, pool, id, project.uploadPermission(), "oss.write")
+		grantTEST044Permissions(t, ctx, pool, id, project.uploadPermission(), "oss.write", "user.file.single_limit.64", "user.file.daily_limit.256", "user.file.total_limit.256")
 	}
-
-	pendingOSSID, pendingOSSPublicID := insertBUG032OSSFile(t, ctx, pool, project, userIDs[0], "pending.jar")
+	base := "/api/v1/projects/mod/" + f.modCode + "/files"
+	pendingOSSPublicID, _ := f.register(t, f.editor, base, "pending.jar")
 	pendingFileID := invokeBUG032ProjectFileCreate(t, ctx, server, project, userIDs[0], pendingOSSPublicID, "Pending release")
 	assertBUG032ProjectFileState(t, ctx, pool, pendingFileID, "processing")
 	if count := bug032ProjectFileEvents(t, ctx, pool, pendingFileID, "download_added"); count != 0 {
@@ -115,7 +76,7 @@ func TestBUG032ProjectFilePublicationFollowsScanLifecycleIntegration(t *testing.
 		t.Errorf("reactivated file publication generation=%d want 2", publicationGeneration)
 	}
 
-	rejectedOSSID, rejectedOSSPublicID := insertBUG032OSSFile(t, ctx, pool, project, userIDs[1], "rejected.jar")
+	rejectedOSSPublicID, _ := f.register(t, f.otherEditor, base, "rejected.jar")
 	rejectedFileID := invokeBUG032ProjectFileCreate(t, ctx, server, project, userIDs[1], rejectedOSSPublicID, "Rejected release")
 	invokeBUG032ScanTransition(t, ctx, server, userIDs[0], rejectedOSSPublicID, "rejected")
 	assertBUG032ProjectFileState(t, ctx, pool, rejectedFileID, "rejected")
@@ -137,8 +98,6 @@ func TestBUG032ProjectFilePublicationFollowsScanLifecycleIntegration(t *testing.
 		}
 	}
 
-	_ = pendingOSSID
-	_ = rejectedOSSID
 }
 
 func insertBUG032OSSFile(t *testing.T, ctx context.Context, pool *pgxpool.Pool, project projectFileContext, uploaderID int64, fileName string) (int64, string) {
@@ -159,7 +118,7 @@ func insertBUG032OSSFile(t *testing.T, ctx context.Context, pool *pgxpool.Pool, 
 func invokeBUG032ProjectFileCreate(t *testing.T, ctx context.Context, server *Server, project projectFileContext, actorID int64, ossPublicID, displayName string) string {
 	t.Helper()
 	body := fmt.Sprintf(`{"ossFileId":%q,"displayName":%q,"versionName":"1.0.0","releaseChannel":"release","gameVersions":["1.21.1"],"loaders":["fabric"]}`, ossPublicID, displayName)
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/projects/mod/b032m0001/files", bytes.NewBufferString(body))
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/projects/mod/"+project.ProjectID+"/files", bytes.NewBufferString(body))
 	request = request.WithContext(ctx)
 	token := mintTEST048Token(t, ctx, server.db, server.cfg, actorID)
 	request.Header.Set("Authorization", "Bearer "+token)

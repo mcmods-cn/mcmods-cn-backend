@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -51,7 +52,7 @@ func TestCatalogRecipeDefinitionRoundTripIntegration(t *testing.T) {
 	server := &Server{db: db}
 	requested := map[string]any{
 		"layoutKind": "exporter-specific",
-		"nested":     map[string]any{"flags": []any{true, false}, "level": float64(3)},
+		"nested":     map[string]any{"flags": []any{true, false}, "level": json.Number("3")},
 	}
 	edit := catalogRecipeEdit{
 		TemplatePublicID: "tpl234567",

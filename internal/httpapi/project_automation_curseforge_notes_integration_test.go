@@ -63,7 +63,11 @@ func TestCurseForgeChangelogRetainsPublishedRevisionWhenProviderUnavailableInteg
 	}
 	for _, unavailable := range []int32{1, 2} {
 		recheck(unavailable)
-		if _, code, err := worker.execute(f.ctx, job); err == nil || code != "external_service_unavailable" {
+		wantCode := "external_service_unavailable"
+		if unavailable == 2 {
+			wantCode = "invalid_release"
+		}
+		if _, code, err := worker.execute(f.ctx, job); err == nil || code != wantCode {
 			t.Errorf("unavailable changelog mode %d, code=%s, err=%v", unavailable, code, err)
 		}
 		after := f.detail(t, "", id, http.StatusOK)

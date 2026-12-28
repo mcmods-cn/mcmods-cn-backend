@@ -8,12 +8,11 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
-	"image"
-	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"reflect"
 	"sort"
 	"strconv"
@@ -47,6 +46,7 @@ type test037Store struct {
 	headSizeOverride                         atomic.Int64
 	objectReads                              atomic.Int64
 	shortReads, versioned, omitSourceVersion atomic.Bool
+	requestBarrier                           atomic.Pointer[func(*http.Request)]
 	lifecycleBarrier                         atomic.Pointer[func()]
 	putBarrier                               atomic.Pointer[func()]
 }
@@ -77,6 +77,9 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 	f.cfg.Bucket, f.cfg.Region = "test037-owned", "cn-test"
 	f.cfg.AccessKeyID, f.cfg.AccessKeySecret = "test037-synthetic-key", "test037-synthetic-secret"
 	f.provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if barrier := f.store.requestBarrier.Load(); barrier != nil {
+			(*barrier)(r)
+		}
 		key := strings.TrimPrefix(r.URL.Path, "/")
 		key = strings.TrimPrefix(key, "test037-owned/")
 		q := r.URL.Query()
@@ -295,6 +298,14 @@ func newTEST037FixtureWithBase(t *testing.T, base test013Fixture) test037Fixture
 				}
 				object.data = bytes.Clone(object.data)
 				f.store.objects[key] = object
+				// Completion verifies a private copy. Follow the selected input to that
+				// copy so read faults occur at the actual verification boundary.
+				if f.store.rawFailureKey == source {
+					f.store.rawFailureKey = key
+				}
+				if f.store.rawShortKey == source {
+					f.store.rawShortKey = key
+				}
 				w.Header().Set("Content-Type", "application/xml")
 				_, _ = io.WriteString(w, "<CopyObjectResult><LastModified>2026-10-01T00:00:00.000Z</LastModified><ETag>test037-owned</ETag></CopyObjectResult>")
 				return
@@ -1109,13 +1120,21 @@ func TestTEST037CompletedDeletionKeyReincarnationAndLateWorkerFullHTTPIntegratio
 
 func TestTEST037RehomeActualCopyQueueFailureAndRestartIntegration(t *testing.T) {
 	f := newTEST037Fixture(t)
-	var encoded bytes.Buffer
-	if err := png.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
-		t.Fatal(err)
-	}
-	raw := encoded.Bytes()
-	key := ossUserPrefix(f.cfg.Prefix, f.userIDs[f.editor]) + "/test037-rehome.png"
-	fileID, err := f.server.writeGeneratedOSSObject(f.ctx, key, "rehome.png", "image/png", raw, f.userIDs[f.editor], "test037-generated")
+	// Simulate a historical relocation. New galleries are aliases and
+	// never copy bytes. The repair worker restores the sealed receipt.
+	raw := []byte("owned historical gallery content")
+	ticket := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "rehome.txt", "text/plain", "gallery-test", raw)
+	f.put(t, ticket, raw)
+	receipt := decodeTEST022Data[map[string]any](t, f.require(t, f.editor, http.MethodPost, "/api/v1/users/me/oss/uploads/complete", ticket.completion(), 201))
+	sealed := receipt["objectKey"].(string)
+	category := ossProjectTextCategory("mod", f.modCode, f.modCode, "gallery")
+	key := path.Join(ossObjectPrefix(f.cfg.Prefix, category), "by-file", receipt["id"].(string)+".txt")
+	f.store.mu.Lock()
+	f.store.objects[key] = f.store.objects[sealed]
+	delete(f.store.objects, sealed)
+	f.store.mu.Unlock()
+	var fileID int64
+	err := f.db.QueryRow(f.ctx, `update oss_files set object_key=$1,category=$2 where object_key=$3 returning id`, key, category, sealed).Scan(&fileID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1134,7 +1153,7 @@ func TestTEST037RehomeActualCopyQueueFailureAndRestartIntegration(t *testing.T) 
 	if err = tx.Commit(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.db.Exec(f.ctx, "alter table oss_object_deletion_outbox add constraint test037_reject_rehome_source check(reason<>'mod-gallery-rehome') not valid"); err != nil {
+	if _, err = f.db.Exec(f.ctx, "alter table oss_object_deletion_outbox add constraint test037_reject_rehome_source check(reason<>'restored-gallery-receipt') not valid"); err != nil {
 		t.Fatal(err)
 	}
 	first := NewOSSRehomeWorker(f.server.cfg, f.db)
@@ -1175,7 +1194,7 @@ func TestTEST037RehomeActualCopyQueueFailureAndRestartIntegration(t *testing.T) 
 	if state, err = restarted.complete(f.ctx, current); err != nil || state != "completed" {
 		t.Fatalf("actual copy completion=%s err=%v", state, err)
 	}
-	if err = f.db.QueryRow(f.ctx, "select object_key from oss_files where id=$1", fileID).Scan(&persisted); err != nil || persisted == key {
+	if err = f.db.QueryRow(f.ctx, "select object_key from oss_files where id=$1", fileID).Scan(&persisted); err != nil || persisted != sealed {
 		t.Fatalf("new actual gallery reference=%s err=%v", persisted, err)
 	}
 	deletion := NewOSSDeletionWorker(f.server.cfg, f.db)

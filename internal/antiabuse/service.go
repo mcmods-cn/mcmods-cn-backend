@@ -43,7 +43,6 @@ type Service struct {
 	botMu             sync.Mutex
 	botVersion        string
 	prepared          []botRule
-	botUntil          time.Time
 	cfg               config.AntiAbuseConfig
 	db                *pgxpool.Pool
 	cache             *querycache.Cache
@@ -250,6 +249,18 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decisi
 	}
 
 	policy := policyFor(settings, input.Action, trust, input.RateLimitPercent)
+	if challengePassed && trust == "new" {
+		// A single-use proof completes a request that already consumed a
+		// slot. If trust scaling reduced a short window to one request,
+		// allow the answer within the original configured request limit.
+		base := policyFor(settings, input.Action, "normal", input.RateLimitPercent)
+		if policy.BurstLimit == 1 && base.BurstLimit > 1 {
+			policy.BurstLimit = 2
+		}
+		if policy.ObjectLimit == 1 && base.ObjectLimit > 1 {
+			policy.ObjectLimit = 2
+		}
+	}
 	{
 		limit, limitRule := s.applyLimits(ctx, input, policy, ip, device, session)
 		if limit.Unavailable {
@@ -289,7 +300,11 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decisi
 	normalized := NormalizeContent(duplicateFingerprintContent(input))
 	fingerprint := deriveContent(input, normalized)
 	defer func() { result.fingerprint = fingerprint }()
+	var claim ContentReservation
 	if !input.VerifiedReplay && normalized != "" && len([]rune(normalized)) >= 3 {
+		if input.ConditionalContent == nil {
+			input.ConditionalContent = &claim
+		}
 		duplicateScore, duplicateRules, exactDuplicate, duplicateErr := s.duplicateRisk(ctx, input, normalized, ipHash, settings, fingerprint)
 		var rejection *querycache.RateLimitError
 		if errors.As(duplicateErr, &rejection) {
@@ -313,6 +328,15 @@ func (s *Service) Evaluate(ctx context.Context, input Evaluation) (result Decisi
 			decision = Decision{Outcome: Moderation, Code: "moderation_required", Message: "提交已进入人工审核", RiskScore: score, Rules: compactStrings(rules), Moderation: true}
 		} else if challenge, challengeErr := s.createChallenge(ctx, input, sessionHash, ipHash); challengeErr == nil {
 			decision.Challenge = &challenge
+			// HTTP owns its supplied reservation. A direct caller has no
+			// middleware to release the challenge's provisional claim.
+			if input.ConditionalContent == &claim {
+				release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer cancel()
+				if err := claim.Release(release); err != nil {
+					s.signalFailures.Add(1)
+				}
+			}
 		} else {
 			decision = Decision{Outcome: Moderation, Code: "moderation_required", Message: "验证服务暂时不可用，提交已进入审核", RiskScore: score, Rules: append(compactStrings(rules), "challenge_issue_failed"), Moderation: true}
 		}
@@ -939,7 +963,6 @@ func (s *Service) InvalidateBotRules(ctx context.Context) {
 		return
 	}
 	s.botMu.Lock()
-	s.botUntil = time.Time{}
 	s.botVersion = ""
 	s.botMu.Unlock()
 	s.cache.Delete(ctx, botRulesCacheKey)

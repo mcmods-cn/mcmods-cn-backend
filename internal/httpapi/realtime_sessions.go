@@ -116,6 +116,13 @@ func (s *Server) validateStreams(ctx context.Context, batch []streamIdentity) {
 	}
 }
 
+// Admission just checked the session and acquired the lease. Stagger the
+// first renewal 10–20 seconds later. Whole-second slots round down by up
+// to a second, so use offsets 11 through 20 for jitter in [0,10).
+func initialStreamHeartbeatSlot(now time.Time, jitter int64) int64 {
+	return (now.Unix() + 11 + jitter) % 20
+}
+
 // Align streams to one of twenty heartbeat slots, so even independently
 // opened streams can share a query without a single synchronized burst.
 func nextStreamHeartbeat(now time.Time, slot int64) time.Duration {

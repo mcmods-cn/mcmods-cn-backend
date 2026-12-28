@@ -207,7 +207,7 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 		input.ConditionalContent = nil
 	}
 	next.ServeHTTP(recorder, r)
-	if undo != nil && recorder.status >= 400 && recorder.status < 500 && (project == nil || !project.committing) && r.Context().Err() == nil {
+	if undo != nil && recorder.status >= 400 && (recorder.status < 500 || project != nil) && (project == nil || !project.committing) && r.Context().Err() == nil {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()
 		if undo(ctx) != nil {

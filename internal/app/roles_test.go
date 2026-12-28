@@ -140,7 +140,16 @@ func TestWorkerPoolSaturationLeavesPrimaryAvailableIntegration(t *testing.T) {
 	}
 	cache := querycache.New(cfg.Redis)
 	defer cache.Close()
-	api := httpapi.NewWorkerServices(cfg, primary, nil, cache, nil, nil)
+	q := queue.New(ctx, cfg.NATS)
+	defer q.Close()
+	for _, task := range queue.DefaultTaskConfigs() {
+		if task.Enabled {
+			if err := q.SubscribeTask(task.Code, func(context.Context, []byte) error { return nil }); err != nil && !errors.Is(err, queue.ErrUnavailable) {
+				t.Fatal(err)
+			}
+		}
+	}
+	api := httpapi.NewWorkerServices(cfg, primary, q, cache, nil, nil)
 	tx, err := primary.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)

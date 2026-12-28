@@ -16,8 +16,8 @@ func TestOCT02RasterBindingHoldsDeletionUntilTransactionCompletesIntegration(t *
 	if err := pool.QueryRow(ctx, `insert into users(username,email,password_hash) values('raster-lock','raster-lock@example.invalid','unused') returning id`).Scan(&user); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
-	 values('synthetic','https://storage.invalid','cn-test','images/lock.png','avatar','user','lock.png','image/png',10,repeat('f',64),$1,'active','clean') returning id,public_id`, user).Scan(&file, &publicID); err != nil {
+	if err := pool.QueryRow(ctx, `insert into oss_files(stored_sha256,raster_digest,bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
+	 values(repeat('f',64),repeat('f',64),'synthetic','https://storage.invalid','cn-test','images/lock.png','avatar','user','lock.png','image/png',10,repeat('f',64),$1,'active','clean') returning id,public_id`, user).Scan(&file, &publicID); err != nil {
 		t.Fatal(err)
 	}
 	binding, err := pool.Begin(ctx)

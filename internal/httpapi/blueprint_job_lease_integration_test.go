@@ -538,7 +538,7 @@ func openBlueprintJobStateTestDB(t *testing.T) *pgxpool.Pool {
 		create unique index test_blueprint_jobs_active_operation on blueprint_jobs(blueprint_id,operation,target_format)
 			where status in ('queued','processing');
 		create temp table oss_files(
- sha256 text not null default repeat('a',64),stored_sha256 text not null default '',scan_status text not null default 'trusted_generated',
+ content_type text not null default 'application/json',raster_digest text not null default '',sha256 text not null default repeat('a',64),stored_sha256 text not null default '',scan_status text not null default 'trusted_generated',
 			id bigint primary key,object_key text not null unique,status text not null,bucket text not null default 'bucket',
 			endpoint text not null default 'public.example',region text not null default 'region',updated_at timestamptz not null default now());
 		create temp table blueprint_job_artifacts(

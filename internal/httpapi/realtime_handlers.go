@@ -282,8 +282,9 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	if err := writeFrame(": connected\n\n"); err != nil {
 		return
 	}
-	slot := rand.Int64N(20)
-	heartbeat := time.NewTimer(nextStreamHeartbeat(time.Now(), slot))
+	now := time.Now()
+	slot := initialStreamHeartbeatSlot(now, rand.Int64N(10))
+	heartbeat := time.NewTimer(nextStreamHeartbeat(now, slot))
 	defer heartbeat.Stop()
 	renewal := time.NewTimer(realtimeRenewInterval())
 	defer renewal.Stop()

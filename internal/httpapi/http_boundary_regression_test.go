@@ -100,7 +100,7 @@ func TestBoundaryPermissionCatalogRetryAndRoleArchive(t *testing.T) {
 func TestBoundaryAvatarMetadataAndStorageHealth(t *testing.T) {
 	f := newTEST039Fixture(t)
 	png := test039PNG(t, 64, 64, 31)
-	id := f.upload(t, f.editor, "verified.png", png)
+	id := f.uploadRaster(t, f.editor, "verified.png", "avatar", png)
 	var animated *bool
 	var digest string
 	if e := f.db.QueryRow(f.ctx, `select png_animated,png_checked_digest from oss_files where public_id=$1 and stored_sha256=png_checked_digest`, id).Scan(&animated, &digest); e != nil || animated == nil || *animated || len(digest) != 64 {

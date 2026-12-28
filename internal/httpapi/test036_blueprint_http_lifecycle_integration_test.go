@@ -114,6 +114,9 @@ func newTEST036Fixture(t *testing.T) test036Fixture {
 	f := test036Fixture{test013Fixture: newTEST013Fixture(t), mu: new(sync.Mutex), objects: make(map[string]test036Object), failGET: new(atomic.Bool), failPUT: new(atomic.Bool), corruptPUT: new(atomic.Bool), shortGET: new(atomic.Bool), copyRequests: &[]test036CopyRequest{}}
 	f.server = f.origin.Config.Handler.(*Server)
 	f.provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if servePrivateBucketProbe(w, r) {
+			return
+		}
 		if (r.Method == http.MethodGet && f.failGET.Load()) || (r.Method == http.MethodPut && f.failPUT.Load()) {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(503)
@@ -197,7 +200,7 @@ func newTEST036Fixture(t *testing.T) test036Fixture {
 		}
 		object, exists := f.objects[objectPath]
 		if !exists {
-			w.WriteHeader(404)
+			writeMissingTestObject(w)
 			return
 		}
 		if r.Method != http.MethodHead && r.Method != http.MethodGet {
@@ -809,7 +812,7 @@ func TestTEST036ExpiredLeaseRestartCompensatesActualUploadedArtifactIntegration(
 		t.Fatal(err)
 	}
 	cfg := f.server.ossConfigFromSettings(f.ctx)
-	oldKey := blueprintArtifactObjectKey(cfg.Prefix, ossBlueprintReleaseCategory(upload.publicID, "normalized"), job.id, job.attempts, blueprintArtifactNormalized, "json")
+	oldKey := blueprintArtifactObjectKey(ossRoleRoot(cfg, ossPrivate), ossBlueprintReleaseCategory(upload.publicID, "normalized"), job.id, job.attempts, blueprintArtifactNormalized, "json")
 	artifact, err := first.writePendingBlueprintArtifact(f.ctx, job.id, job.attempts, job.runToken, blueprintArtifactNormalized, ossBlueprintReleaseCategory(upload.publicID, "normalized"), "json", "blueprint.json", "application/json", normalized, job.createdBy, "blueprint_normalized")
 	if err != nil {
 		t.Fatal(err)

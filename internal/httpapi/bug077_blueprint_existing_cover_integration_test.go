@@ -28,9 +28,9 @@ func TestBlueprintExistingCoverIsAuthorizedByBindingNotEditorIntegration(t *test
 	defer pool.Close()
 	if _, err = pool.Exec(ctx, `create temporary table oss_files (like public.oss_files including all);
 		create temporary table blueprints (like public.blueprints including all);
-		insert into oss_files(id,public_id,object_key,original_name,content_type,size_bytes,uploader_id,status,scan_status) values
-			(770,'cover077a','blueprints/owner/cover-a.png','cover-a.png','image/png',128,700,'active','clean'),
-			(771,'cover077b','blueprints/owner/cover-b.png','cover-b.png','image/png',128,700,'active','clean');
+		insert into oss_files(stored_sha256,raster_digest,id,public_id,object_key,original_name,content_type,size_bytes,uploader_id,status,scan_status) values
+			(repeat('a',64),repeat('a',64),770,'cover077a','blueprints/owner/cover-a.png','cover-a.png','image/png',128,700,'active','clean'),
+			(repeat('a',64),repeat('a',64),771,'cover077b','blueprints/owner/cover-b.png','cover-b.png','image/png',128,700,'active','clean');
 		insert into blueprints(id,public_id,owner_id,title,description_markdown,source_format,status,review_status,cover_file_id,cover_object_key)
 			values(770,'bluep077a',700,'Original title','Original body','nbt','ready','approved',770,'blueprints/owner/cover-a.png')`); err != nil {
 		t.Fatal(err)

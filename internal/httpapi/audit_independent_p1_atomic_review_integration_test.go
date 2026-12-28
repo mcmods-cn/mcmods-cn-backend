@@ -182,6 +182,11 @@ func TestIndependentP1CONT001StaleBaselineConflictsWithoutPublication(t *testing
 				t.Fatal(err)
 			}
 			snapshot.Operation = "edit"
+			if snapshot.Tag != nil {
+				ids := []string{}
+				snapshot.Tag.MemberResourcePublicIDs = ids
+				snapshot.Tag.MembersBaseline = tagMembersBaseline(first.ObjectPublicID, ids)
+			}
 			if err := f.db.QueryRow(f.ctx, `select id from catalog_entities where public_id=$1`, first.ObjectPublicID).Scan(&snapshot.EntityID); err != nil {
 				t.Fatal(err)
 			}

@@ -18,10 +18,12 @@ func TestOPS008SiteLogoExpiryUsesPartialIndexInLargeOSSHistoryIntegration(t *tes
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	pool := newTEST018IsolatedDatabase(t, ctx)
+	// Populate the historical tail without queuing 100,000 independent
+	// inventory updates. Restore tracking before staging actual candidates.
 	t.Logf("schema generation %d with public-ID triggers", database.SchemaGeneration())
-	if _, err := pool.Exec(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,status,scan_status,created_at)
+	if _, err := pool.Exec(ctx, `alter table oss_files disable trigger oss_inventory_files; insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,status,scan_status,created_at)
 		select 'owned-plan','https://owned.invalid','cn-test','ops008/history/'||n,'site','project-icon','history.png','image/png',1,'active','trusted_generated',now()-interval '2 days'
-		from generate_series(1,100000) n`); err != nil {
+		from generate_series(1,100000) n; alter table oss_files enable trigger oss_inventory_files`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `insert into oss_files(bucket,endpoint,region,object_key,category,source,original_name,content_type,size_bytes,status,scan_status,created_at)

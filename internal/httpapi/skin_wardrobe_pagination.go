@@ -123,10 +123,9 @@ func decodeSkinWardrobePageCursor(raw, scope string) (*skinWardrobePageCursor, e
 }
 
 func skinWardrobePageSQL(request skinWardrobePageRequest) (string, []any) {
-	query := skinWardrobePageSelectSQL + `
-		join skin_wardrobe wardrobe on wardrobe.asset_id=asset.id`
-	where, arguments := skinWardrobeWhere(request)
-	query += " where " + strings.Join(where, " and ")
+	query := skinWardrobePageSelectSQL
+	where, arguments := skinWardrobeAssetWhere(request)
+	query += " where asset.id=wardrobe.asset_id and " + strings.Join(where, " and ") + " limit 1) detail on true where wardrobe.user_id=$1"
 	if request.Cursor != nil {
 		arguments = append(arguments, request.Cursor.AddedAt, request.Cursor.AssetID)
 		query += fmt.Sprintf(" and (wardrobe.added_at<$%d or (wardrobe.added_at=$%d and wardrobe.asset_id>$%d))",
@@ -138,15 +137,14 @@ func skinWardrobePageSQL(request skinWardrobePageRequest) (string, []any) {
 }
 
 func skinWardrobeCountSQL(request skinWardrobePageRequest) (string, []any) {
-	where, arguments := skinWardrobeWhere(request)
+	where, arguments := skinWardrobeAssetWhere(request)
 	return `select count(*) from skin_wardrobe wardrobe
 		join skin_assets asset on asset.id=wardrobe.asset_id
-		where ` + strings.Join(where, " and "), arguments
+		where wardrobe.user_id=$1 and ` + strings.Join(where, " and "), arguments
 }
 
-func skinWardrobeWhere(request skinWardrobePageRequest) ([]string, []any) {
+func skinWardrobeAssetWhere(request skinWardrobePageRequest) ([]string, []any) {
 	where := []string{
-		"wardrobe.user_id=$1",
 		"asset.status='active'",
 		"(asset.owner_id=$1 or (asset.review_status='approved' and asset.visibility in ('public','unlisted')))",
 	}

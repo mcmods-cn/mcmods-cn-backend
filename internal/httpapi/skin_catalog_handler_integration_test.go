@@ -46,7 +46,7 @@ func TestPublicSkinCatalogHandlerUsesTwoQueriesAndStableCursorIntegration(t *tes
 	if _, err = pool.Exec(ctx, `create temporary table users(
 		id bigint primary key,public_id text not null,username text not null);
 	create temporary table skin_texture_blobs(
-		hash text primary key,width integer not null,height integer not null,size_bytes bigint not null);
+		hash text primary key,oss_file_id bigint,width integer not null,height integer not null,size_bytes bigint not null);
 	create temporary table skin_assets(
 		id bigint primary key,public_id text not null,owner_id bigint not null,blob_hash text not null,
 		kind text not null,model text not null,display_name text not null,description text not null,tags text[] not null,
@@ -61,7 +61,7 @@ func TestPublicSkinCatalogHandlerUsesTwoQueriesAndStableCursorIntegration(t *tes
 		comment_count bigint not null,search_document tsvector not null);
 	insert into users values(1,'owner048','Owner');
 	insert into skin_texture_blobs
-	select md5(value::text)||md5('x'||value::text),64,64,1024 from generate_series(1,75) value;
+	select md5(value::text)||md5('x'||value::text),value,64,64,1024 from generate_series(1,75) value;`+fixtureTextureLocationsSQL+`
 	insert into skin_assets
 	select value,'s'||lpad(value::text,8,'0'),1,md5(value::text)||md5('x'||value::text),
 		case when value%2=0 then 'skin' else 'cape' end,'default','Texture '||value,'Description',array['catalog'],

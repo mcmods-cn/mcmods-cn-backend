@@ -149,7 +149,8 @@ func probeDueMinecraftServersWithProbe(ctx context.Context, db *pgxpool.Pool, pr
 	// Reserve before advancing next_probe_at. A stopped or saturated scheduler
 	// leaves unclaimed rows due for another worker.
 	end := time.Now().Add(8 * time.Second)
-	for remaining := 2000; remaining > 0 && lifecycle.CanClaim(ctx) && time.Now().Before(end); {
+	const claimBudget = 2000
+	for remaining := claimBudget; remaining > 0 && lifecycle.CanClaim(ctx) && time.Now().Before(end); {
 		limit := 0
 	reserve:
 		for limit < remaining && len(minecraftServerProbeSlots) < lifecycle.ProbeBudget(ctx) {
@@ -161,6 +162,11 @@ func probeDueMinecraftServersWithProbe(ctx context.Context, db *pgxpool.Pool, pr
 			}
 		}
 		if limit == 0 {
+			// Only this invocation signals completed. With no claimed work a
+			// saturated peer cannot wake us, so leave its rows due and return.
+			if remaining == claimBudget {
+				return
+			}
 			select {
 			case <-completed:
 				continue

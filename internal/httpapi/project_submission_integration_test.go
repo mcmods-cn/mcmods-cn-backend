@@ -90,6 +90,7 @@ func postTestProject(f test016FileFixture, actor, path string, body any, key, to
 		return 0, []byte(err.Error())
 	}
 	r.Header.Set("Authorization", "Bearer "+actor)
+	r.Header.Set("User-Agent", "Mozilla/5.0")
 	r.Header.Set("Idempotency-Key", key)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Anti-Abuse-Form", token)
@@ -117,7 +118,20 @@ func requireTestMod(t *testing.T, f test016FileFixture, mod createModRequest, ke
 
 func TestProjectSubmissionRetryAndReceiptIntegration(t *testing.T) {
 	f := submissionFixture(t)
+	// Isolate credential replay and receipt recovery from account-age and
+	// throughput limits, which have separate HTTP coverage.
+	f.execProject(t, "update users set email_verified=true, created_at=now()-interval '30 days' where id=$1", f.userIDs[f.editor])
 	protectSubmissions(t, &f)
+	settings, err := f.server.antiAbuse.Settings(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := settings.Policies["review.submit"]
+	policy.BurstLimit, policy.ObjectLimit = 20, 20
+	settings.Policies["review.submit"] = policy
+	if _, err = f.server.antiAbuse.SaveSettings(f.ctx, settings, f.userIDs[f.editor], false); err != nil {
+		t.Fatal(err)
+	}
 	const path = "/api/v1/mods"
 	token := func() string { return projectTestForm(t, f, path) }
 	var calls atomic.Int32
@@ -381,6 +395,9 @@ func TestWaveTwoAdminLifecycleAndFavoriteReadIntegration(t *testing.T) {
 	days.Store(21)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !r.URL.Query().Has("lifecycle") {
+			if servePrivateBucketProbe(w, r) {
+				return
+			}
 			w.WriteHeader(403)
 			return
 		}
@@ -393,6 +410,7 @@ func TestWaveTwoAdminLifecycleAndFavoriteReadIntegration(t *testing.T) {
 	cfg := original
 	cfg.EditRevision = ossEditRevision(original)
 	cfg.Endpoint = provider.URL
+	cfg.PublicEndpoint = provider.URL
 	cfg.AccessKeySecret = "secret-marker"
 	raw := f.require(t, f.editor, "PUT", path, cfg, 503)
 	if !bytes.Contains(raw, []byte(`"reason":"days"`)) || bytes.Contains(raw, []byte("secret-marker")) || f.server.ossConfigFromSettings(f.ctx).revision != original.revision {

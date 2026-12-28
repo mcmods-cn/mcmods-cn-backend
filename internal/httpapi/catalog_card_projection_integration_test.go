@@ -48,7 +48,14 @@ func TestCatalogCardHandlersBoundWorstCaseNestedDataIntegration(t *testing.T) {
 		from generate_series(1,100) value`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `insert into simple_project_localizations(project_id,locale,name,summary,body_markdown)
+	if _, err = pool.Exec(ctx, `-- Bulk fixture text contains no object references or stickers. Keep
+-- the application indexes and skip unrelated per-body projections.
+alter table pg_temp.simple_project_localizations disable trigger oss_literal_change;
+alter table pg_temp.simple_project_localizations disable trigger trg_sticker_ref_i_c1094822a9c2eb96;
+alter table pg_temp.simple_project_localizations disable trigger trg_search_simple_project_localizations_insert;
+alter table pg_temp.modpacks disable trigger oss_literal_change;
+alter table pg_temp.modpacks disable trigger trg_sticker_ref_i_217542441a696f73;
+insert into simple_project_localizations(project_id,locale,name,summary,body_markdown)
 		select project.id,language.locale,'PERF018 '||language.locale||' '||project.id,'summary '||language.locale,
 			repeat(md5(project.id::text||language.locale),32768)
 		from simple_projects project cross join (values

@@ -68,8 +68,8 @@ func TestStoredOSSImagesDoNotSignUnboundPrivateFilesIntegration(t *testing.T) {
 		insert into users(id,username,email,password_hash) values
 		(99280001,'private-image-owner','private-image-owner@example.invalid','test-only'),
 		(99280002,'private-image-other','private-image-other@example.invalid','test-only');
-		insert into oss_files(id,bucket,endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
-		values(99280003,'mcmods-test','https://oss.example.invalid','private/evidence.png','user/private','user',
+		insert into oss_files(stored_sha256,raster_digest,region,id,bucket,endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
+		values(repeat('a',64),repeat('a',64),'cn-hangzhou',99280003,'mcmods-test','https://oss.example.invalid','private/evidence.png','user/private','user',
 		'evidence.png','image/png',128,repeat('a',64),99280001,'active','clean');
 		insert into mods(id,project_code,slug,primary_name,review_status,submitted_by,icon_url)
 		values(99280004,'image0001','image-project','synthetic project','approved',99280002,'https://oss.example.invalid/private/evidence.png');
@@ -317,8 +317,8 @@ func TestStoredOSSImagesDoNotSignUnboundPrivateFilesIntegration(t *testing.T) {
 	if err != nil || !strings.Contains(strings.ToLower(access.URL), "x-oss-signature") {
 		t.Fatal("authorized private download signer changed")
 	}
-	if _, err = pool.Exec(ctx, `insert into oss_files(bucket,endpoint,api_endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
-		select 'mcmods-test','https://oss.example.invalid',$1,'private/page-'||n||'.png','user/private','user','page.png',
+	if _, err = pool.Exec(ctx, `insert into oss_files(stored_sha256,raster_digest,region,bucket,endpoint,api_endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
+		select repeat('a',64),repeat('a',64),'cn-hangzhou','mcmods-test','https://oss.example.invalid',$1,'private/page-'||n||'.png','user/private','user','page.png',
 		'image/png',128,repeat('a',64),99280001,'active','clean' from generate_series(1,100) n`, cfg.Endpoint); err != nil {
 		t.Fatal(err)
 	}

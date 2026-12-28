@@ -130,6 +130,21 @@ func TestF05StreamHintsBoundedAndPrivate(t *testing.T) {
 	}
 }
 
+func TestInitialStreamHeartbeatWindow(t *testing.T) {
+	for second := range int64(20) {
+		for _, ns := range []int64{0, 999999999} {
+			now := time.Unix(1700000000+second, ns)
+			for jitter := range int64(10) {
+				slot := initialStreamHeartbeatSlot(now, jitter)
+				delay := nextStreamHeartbeat(now, slot)
+				if delay < 10*time.Second || delay > 20*time.Second || nextStreamHeartbeat(now.Add(delay), slot) != 20*time.Second {
+					t.Fatalf("at %v with jitter %d got first heartbeat %v", now, jitter, delay)
+				}
+			}
+		}
+	}
+}
+
 func TestF05FailureMappingBeforeWrites(t *testing.T) {
 	for _, tc := range []struct {
 		err  error

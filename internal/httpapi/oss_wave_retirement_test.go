@@ -202,6 +202,7 @@ func TestWaveReferenceBatchAndAdoptionIntegration(t *testing.T) {
 
 func TestWaveFrozenWritesReleasedBeforeDeleteIntegration(t *testing.T) {
 	f, tk, _, plan := auditOSSByteRawFixture(t)
+	f.cfg = f.server.ossConfigFromSettings(f.ctx)
 	if _, err := f.db.Exec(f.ctx, `update oss_upload_capabilities set first_issued_at=now()-interval '4 days',last_issued_at=now()-interval '4 days',max_expires_at=now()-interval '2 hours' where object_key=$1`, tk.ObjectKey); err != nil {
 		t.Fatal(err)
 	}

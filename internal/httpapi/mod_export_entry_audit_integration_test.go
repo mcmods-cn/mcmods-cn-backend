@@ -193,7 +193,7 @@ func TestModExportEntryAndMetricVisibilityAuditIntegration(t *testing.T) {
 		}
 	})
 	t.Run("community resource filter and cover revalidate publication", func(t *testing.T) {
-		sealed, err := s.sealSystemSetting(ossConfigPayload{Enabled: true, Region: "cn-hangzhou", Endpoint: "https://storage.invalid", Bucket: "fixture", AccessKeyID: "test-only", AccessKeySecret: "test-only"})
+		sealed, err := s.sealSystemSetting(ossConfigPayload{Enabled: true, Region: "cn-hangzhou", PublicEndpoint: "https://storage.invalid", Endpoint: "https://oss-cn-hangzhou.aliyuncs.com", Bucket: "fixture", AccessKeyID: "test-only", AccessKeySecret: "test-only"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,8 +202,8 @@ func TestModExportEntryAndMetricVisibilityAuditIntegration(t *testing.T) {
 		}
 		var coverID, postID int64
 		var coverPublicID string
-		if err := pool.QueryRow(ctx, `insert into oss_files(object_key,bucket,endpoint,original_name,content_type,size_bytes,uploader_id,status,scan_status)
-			values('community/audit.png','fixture','https://storage.invalid','audit.png','image/png',64,$1,'active','pending') returning id,public_id`, actorID).Scan(&coverID, &coverPublicID); err != nil {
+		if err := pool.QueryRow(ctx, `insert into oss_files(region,api_endpoint,stored_sha256,raster_digest,object_key,bucket,endpoint,original_name,content_type,size_bytes,uploader_id,status,scan_status)
+			values('cn-hangzhou','https://oss-cn-hangzhou.aliyuncs.com',repeat('a',64),repeat('a',64),'community/audit.png','fixture','https://storage.invalid','audit.png','image/png',64,$1,'active','pending') returning id,public_id`, actorID).Scan(&coverID, &coverPublicID); err != nil {
 			t.Fatal(err)
 		}
 		if err := pool.QueryRow(ctx, `insert into community_posts(kind,category,author_id,title,source_locale,cover_file_id,review_status,published_at)
@@ -238,8 +238,8 @@ func TestModExportEntryAndMetricVisibilityAuditIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	t.Run("unpublished active snapshot cannot decorate public versions", func(t *testing.T) {
-		if _, err := pool.Exec(ctx, `update catalog_import_revisions set status='rejected' where id='entry-audit-revision'`); err != nil {
+	t.Run("unpublished snapshot cannot decorate public versions", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `update catalog_import_revisions set is_active=false,status='rejected' where id='entry-audit-revision'`); err != nil {
 			t.Fatal(err)
 		}
 		if got := requestEntry("&locale=en-US", "en-US"); got.Code != http.StatusForbidden {

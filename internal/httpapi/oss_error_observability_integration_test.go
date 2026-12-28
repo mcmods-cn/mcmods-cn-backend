@@ -39,7 +39,7 @@ func TestOSSReuseMetricsAndCleanupFailuresAreObservableIntegration(t *testing.T)
 	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
 	defer cancel()
 	server := &Server{db: pool, cfg: f.server.cfg}
-	lookup := ossFileHashLookup{UploaderID: int64Pointer(owner), ScanStatuses: []string{"clean"}}
+	lookup := ossFileHashLookup{Source: ticket.Source, UploaderID: int64Pointer(owner), ScanStatuses: []string{"clean"}}
 	file, found, err := server.findExistingOSSFileByHashExact(ctx, ticket.SHA256, ticket.SizeBytes, lookup)
 	if err != nil || !found || file["id"] != filePublicID {
 		t.Fatalf("healthy hash lookup = %#v/%v/%v", file, found, err)

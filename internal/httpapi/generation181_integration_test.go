@@ -54,7 +54,7 @@ func TestF01DataPaths(t *testing.T) {
  ('r','c',convert_to(repeat('x',1048577),'UTF8')),('r','d',convert_to('{}','UTF8'))`)
 	t.Run("editor snapshot stays consistent during rename", func(t *testing.T) {
 		exec(`insert into simple_projects(id,project_type,slug,primary_name,review_status) values(2001,'addon','before','Title','approved');
- insert into oss_files(id,object_key,original_name,scan_status,content_type) values(2002,'gallery-before','before.png','clean','image/png'),(2003,'gallery-after','after.png','clean','image/png');
+ insert into oss_files(stored_sha256,raster_digest,id,object_key,original_name,scan_status,content_type) values(repeat('a',64),repeat('a',64),2002,'gallery-before','before.png','clean','image/png'),(repeat('b',64),repeat('b',64),2003,'gallery-after','after.png','clean','image/png');
  insert into simple_project_gallery_images(project_id,oss_file_id) values(2001,2002)`)
 		for _, editor := range []bool{false, true} {
 			exec("update simple_projects set slug='before' where id=2001;update simple_project_gallery_images set oss_file_id=2002 where project_id=2001")

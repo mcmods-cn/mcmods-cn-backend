@@ -52,8 +52,8 @@ func TestBlueprintFileReceiptsKeepTheCurrentOriginalAndCoverIntegration(t *testi
 		f.put(t, ticket, raw.Bytes())
 		auditOSSInstallTransparentCoverConversion(t, f, ticket)
 		result := settle(ticket, 201)
-		if result["blueprintId"] != blueprint {
-			t.Fatalf("first completion did not bind cover: %#v", result)
+		if (result["blueprintId"] == blueprint) != (name == "first.png") {
+			t.Fatal("first cover association or existing cover protection failed")
 		}
 		return ticket, result["id"].(string)
 	}
@@ -82,7 +82,7 @@ func TestBlueprintFileReceiptsKeepTheCurrentOriginalAndCoverIntegration(t *testi
 			t.Errorf("current cover=%q want=%q err=%v", current, want, err)
 		}
 	}
-	assertCover(aID)
+
 	// Selecting an existing file explicitly is now a reviewed metadata edit.
 	selectCover := func(previous, next string) {
 		t.Helper()
@@ -107,6 +107,8 @@ func TestBlueprintFileReceiptsKeepTheCurrentOriginalAndCoverIntegration(t *testi
 			t.Fatal(err)
 		}
 	}
+
+	assertCover(aID)
 	selectCover(aID, bID)
 	assertCover(bID)
 	if old := settle(a, 200); old["blueprintId"] != nil || old["id"] != aID {
@@ -116,8 +118,8 @@ func TestBlueprintFileReceiptsKeepTheCurrentOriginalAndCoverIntegration(t *testi
 	if got := quota(); got != before {
 		t.Errorf("cover replay changed quota: %s -> %s", before, got)
 	}
-	if selected := reuse(a); selected["uploadRequired"] != false || selected["blueprintId"] != blueprint {
-		t.Fatalf("new cover selection failed: %#v", selected)
+	if selected := reuse(a); selected["uploadRequired"] != false || selected["blueprintId"] != nil {
+		t.Fatal("reusing a noncurrent cover must not rebind it")
 	}
 	assertCover(bID)
 	selectCover(bID, aID)

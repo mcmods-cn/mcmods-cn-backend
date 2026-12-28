@@ -61,13 +61,16 @@ func TestSEC034PrivateSkinProfilePrivacyMatrixIntegration(t *testing.T) {
 		var fileID int64
 		if err = pool.QueryRow(ctx, `insert into oss_files(
 			object_key,category,source,original_name,source_original_name,content_type,size_bytes,source_size_bytes,
-			sha256,uploader_id,status,scan_status)
-			values($1,$2,'minecraft_texture','sec034.png','sec034.png','image/png',128,128,$3,$4,'active','trusted_generated') returning id`,
+			bucket,region,api_endpoint,stored_sha256,sha256,uploader_id,status,scan_status)
+			values($1,$2,'minecraft_texture_derived','sec034.png','sec034.png','image/png',128,128,'skin-fixture','cn-hangzhou','https://oss-cn-hangzhou.aliyuncs.com',$3,$3,$4,'active','trusted_generated') returning id`,
 			"sec034/"+hash+".png", ossSharedSkinTextureCategory(), hash, ownerID).Scan(&fileID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = pool.Exec(ctx, `insert into skin_texture_blobs(hash,oss_file_id,object_key,width,height,size_bytes)
 			values($1,$2,$3,64,64,128)`, hash, fileID, "sec034/"+hash+".png"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = pool.Exec(ctx, `insert into skin_texture_locations(blob_hash,file_id) values($1,$2)`, hash, fileID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,7 +118,15 @@ func TestSEC034PrivateSkinProfilePrivacyMatrixIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	server := &Server{db: pool}
+	server := &Server{db: pool, cfg: config.Config{SettingsEncryptionKey: "sec034-test-only-32-byte-storage-setting"}}
+	const endpoint = "https://oss-cn-hangzhou.aliyuncs.com"
+	setting, err := server.sealSystemSetting(ossConfigPayload{Enabled: true, Bucket: "skin-fixture", Region: "cn-hangzhou", Endpoint: endpoint, PublicEndpoint: endpoint, AccessKeyID: "test", AccessKeySecret: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `insert into system_settings(key,value) values('oss.aliyun',$1) on conflict(key) do update set value=excluded.value`, setting); err != nil {
+		t.Fatal(err)
+	}
 	legacyPublicID := profilePublicIDs["legacy_public_private"]
 	for _, testCase := range []struct {
 		name        string
@@ -124,7 +135,7 @@ func TestSEC034PrivateSkinProfilePrivacyMatrixIntegration(t *testing.T) {
 	}{
 		{name: "anonymous", wantTexture: false},
 		{name: "unrelated authenticated viewer", viewerID: viewerID, wantTexture: false},
-		{name: "asset owner", viewerID: ownerID, wantTexture: true},
+		{name: "asset owner", viewerID: ownerID, wantTexture: false},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			profile, loadErr := server.loadPlayerProfileByPublicIDForViewer(ctx, legacyPublicID, testCase.viewerID)
@@ -135,6 +146,10 @@ func TestSEC034PrivateSkinProfilePrivacyMatrixIntegration(t *testing.T) {
 				t.Fatalf("private texture visible=%t want=%t for %s", got, testCase.wantTexture, testCase.name)
 			}
 		})
+	}
+	privateOwnerProfile, err := server.loadPlayerProfileByPublicIDForViewer(ctx, profilePublicIDs["private_private"], ownerID)
+	if err != nil || privateOwnerProfile.Skin == nil || privateOwnerProfile.Skin.TextureHash != privateHash {
+		t.Fatalf("owner cannot see their approved texture on private profile: %+v %v", privateOwnerProfile.Skin, err)
 	}
 	unlistedProfile, err := server.loadPlayerProfileByPublicIDForViewer(ctx, profilePublicIDs["legacy_unlisted_private"], viewerID)
 	if err != nil || unlistedProfile.Skin != nil {
@@ -167,8 +182,8 @@ func TestSEC034PrivateSkinProfilePrivacyMatrixIntegration(t *testing.T) {
 		t.Fatalf("pending public texture visible to unrelated viewer: skin=%v err=%v", pendingProfile.Skin, err)
 	}
 	pendingOwnerProfile, err := server.loadPlayerProfileByPublicIDForViewer(ctx, profilePublicIDs["public_public"], ownerID)
-	if err != nil || pendingOwnerProfile.Skin == nil || pendingOwnerProfile.Skin.TextureHash != publicHash {
-		t.Fatalf("pending texture was hidden from its owner: skin=%v err=%v", pendingOwnerProfile.Skin, err)
+	if err != nil || pendingOwnerProfile.Skin != nil {
+		t.Fatalf("pending texture leaked through a public profile to its owner: skin=%v err=%v", pendingOwnerProfile.Skin, err)
 	}
 	if _, err = pool.Exec(ctx, `update skin_assets set review_status='approved' where id=$1`, publicAssetID); err != nil {
 		t.Fatal(err)

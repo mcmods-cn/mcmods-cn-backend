@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgconn"
 	"net/http"
 	"strings"
 	"testing"
@@ -105,14 +107,16 @@ func TestResourceDetailsPreviewIsLimitedToTheRouteProjectIntegration(t *testing.
 	otherFixture := f
 	otherFixture.modID = f.otherModID
 	otherImport := oct02CInsertPublishedExportRevision(t, otherFixture, otherVersion.PublicID)
-	// Imports can project the shared identity into a version of another project.
+	// The composite owner key rejects a cross-project projection before it can leak.
 	inserted, err := f.db.Exec(f.ctx, `insert into mod_resource_version_details
 		(resource_id,version_id,projection_source,import_source_namespace,import_source_kind,import_revision_id)
 		select entity.id,version.id,'import','test013','game_export',$3 from catalog_entities entity
 		cross join mod_content_versions version where entity.public_id=$1 and version.public_id=$2`, resource.PublicID, otherVersion.PublicID, otherImport)
-	if err != nil || inserted.RowsAffected() != 1 {
-		t.Fatalf("fixture must contain another version's import projection: %v", err)
+	requireDetailOwnerViolation(t, err)
+	if inserted.RowsAffected() != 0 {
+		t.Fatal("invalid import detail persisted")
 	}
+
 	path := "/api/v1/mods/test013-mod/content-resources/" + resource.PublicID
 	check := func(token string, want ...string) {
 		t.Helper()
@@ -381,18 +385,13 @@ func TestOCT02CManualReferenceCannotSelectAnotherProjectsVersionIntegration(t *t
 	resource := f.resource(t, version.PublicID, section.PublicID, "test013:shared_reference", "minecraft.advancement", "advancement", map[string]any{})
 	f.review(t, resource, f.editor, "approved")
 	otherVersion := f.version(t, f.otherEditor, "test013-other", "Private observation")
-	// One canonical resource can have observations in multiple imported Mod
-	// versions while its manual binding still identifies the original owner.
-	if _, err := f.db.Exec(f.ctx, `insert into mod_resource_version_details(resource_id,version_id,definition,status)
+	// A manual association is subject to the same owner constraint.
+
+	_, err := f.db.Exec(f.ctx, `insert into mod_resource_version_details(resource_id,version_id,definition,status)
 		select entity.id,version.id,'{}'::jsonb,'active' from catalog_entities entity,mod_content_versions version
-		where entity.public_id=$1 and version.public_id=$2`, resource.PublicID, otherVersion.PublicID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.db.Exec(f.ctx, `insert into mod_resource_version_detail_localizations(resource_id,version_id,locale,name)
-		select entity.id,version.id,'en-US','Private cross-project observation' from catalog_entities entity,mod_content_versions version
-		where entity.public_id=$1 and version.public_id=$2`, resource.PublicID, otherVersion.PublicID); err != nil {
-		t.Fatal(err)
-	}
+		where entity.public_id=$1 and version.public_id=$2`, resource.PublicID, otherVersion.PublicID)
+	requireDetailOwnerViolation(t, err)
+
 	if _, err := f.db.Exec(f.ctx, `update mods set review_status='pending' where id=$1`, f.otherModID); err != nil {
 		t.Fatal(err)
 	}
@@ -407,5 +406,13 @@ func TestOCT02CManualReferenceCannotSelectAnotherProjectsVersionIntegration(t *t
 	source, exists := resolved[key]
 	if !exists || source.VersionPublicID != version.PublicID || source.Names["en-US"] == "Private cross-project observation" {
 		t.Fatalf("manual reference crossed its owner binding: source=%+v exists=%t", source, exists)
+	}
+}
+
+func requireDetailOwnerViolation(t *testing.T, err error) {
+	t.Helper()
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "23503" || pg.ConstraintName != "detail_version_owner" {
+		t.Fatalf("cross-project detail must violate the version owner constraint: %v", err)
 	}
 }

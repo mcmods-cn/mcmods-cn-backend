@@ -24,7 +24,7 @@ func TestMinecraftLoaderArtifactSnapshotsAreCatalogBoundAndOfflineReadable(t *te
 	if _, err = pool.Exec(ctx, `
 		create temp table system_settings(
 			key text primary key,
-			value jsonb not null,
+value jsonb not null,revision bigint not null default 1,
 			updated_at timestamptz not null default now()
 		) on commit preserve rows;
 		create temp table minecraft_loader_artifact_versions(

@@ -85,7 +85,7 @@ func TestPlayerProfileTextureAssemblyUsesConstantQueriesIntegration(t *testing.T
 		from generate_series(1,101) profile_number cross join generate_series(0,1) kind_number`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `insert into player_profile_textures(profile_id,kind,asset_id)
+	if _, err = pool.Exec(ctx, `create temporary table skin_texture_blobs as select distinct blob_hash as hash,dense_rank() over(order by blob_hash) as oss_file_id,64 as width,64 as height,128 as size_bytes from skin_assets;`+fixtureTextureLocationsSQL+`insert into player_profile_textures(profile_id,kind,asset_id)
 		select 1000+profile_number,case kind_number when 0 then 'skin' else 'cape' end,
 			100000+profile_number*2+kind_number
 		from generate_series(1,101) profile_number cross join generate_series(0,1) kind_number;

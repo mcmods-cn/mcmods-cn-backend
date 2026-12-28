@@ -314,7 +314,7 @@ func TestTEST027NATSHTTPConfigurationPersistenceAndFailureIsolationIntegration(t
 		offline := loaded
 		offline.Enabled = false
 		offline.JetStream.Enabled = false
-		if err := queueClient.ReconfigureWithPersistence(offline, func(config.NATSConfig) error { return nil }); err != nil {
+		if err := queueClient.Reconfigure(offline); err != nil {
 			t.Fatal(err)
 		}
 		put(t, disabled, http.StatusOK)

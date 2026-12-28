@@ -47,7 +47,7 @@ func TestAuditTEST036OwnedCopyProtocolPreservesActualBytesAndRejectsWrongTargets
 	if len(initialCopies) != 1 || initialCopies[0].Source != "/test036-owned/"+originalKey || initialCopies[0].Destination != "/"+sealedKey || initialCopies[0].ForbidOverwrite != "true" || initialCopies[0].BodyBytes != 0 || initialCopies[0].Bytes != len(raw) || initialCopies[0].SHA256 != sha256Hex(raw) {
 		t.Fatal("actual SDK copy did not use the exact source/private destination/overwrite contract")
 	}
-	newTarget := path.Join(path.Dir(originalKey), ossSealedUploadComponent, newExportID(), path.Base(originalKey))
+	newTarget := path.Join(path.Dir(path.Dir(sealedKey)), newExportID(), path.Base(originalKey))
 	beforeFacts := f.facts(t)
 	for _, tc := range []struct {
 		name, source, target, forbid string
@@ -56,7 +56,7 @@ func TestAuditTEST036OwnedCopyProtocolPreservesActualBytesAndRejectsWrongTargets
 		body                         string
 	}{
 		{"foreign-bucket", "/foreign-owned/" + originalKey, newTarget, "true", 400, "InvalidArgument", ""},
-		{"missing-source", "/test036-owned/" + path.Join(path.Dir(originalKey), "missing.nbt"), path.Join(path.Dir(originalKey), ossSealedUploadComponent, newExportID(), "missing.nbt"), "true", 404, "NoSuchKey", ""},
+		{"missing-source", "/test036-owned/" + path.Join(path.Dir(originalKey), "missing.nbt"), path.Join(path.Dir(path.Dir(sealedKey)), newExportID(), "missing.nbt"), "true", 404, "NoSuchKey", ""},
 		{"outside-private-attempt", "/test036-owned/" + originalKey, path.Join(path.Dir(originalKey), "unreserved.nbt"), "true", 400, "InvalidArgument", ""},
 		{"different-source-directory", "/test036-owned/" + originalKey, path.Join("foreign", ossSealedUploadComponent, newExportID(), path.Base(originalKey)), "true", 400, "InvalidArgument", ""},
 		{"overwrite-not-forbidden", "/test036-owned/" + originalKey, newTarget, "", 400, "InvalidArgument", ""},

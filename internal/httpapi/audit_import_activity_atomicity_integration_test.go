@@ -35,7 +35,14 @@ func auditImportActivityFailRecover(t *testing.T, f test013Fixture, method, path
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], true)
 	before := auditImportActivityFacts(t, f)
 	raw := f.require(t, f.editor, method, path, body, 500)
-	auditFixRequireSpecificActivityError(t, raw, "failed to persist import activity")
+	message := "failed to persist import activity"
+	if strings.HasSuffix(path, "/export-imports") {
+		message = "记录导入用户行为失败"
+	}
+	if strings.HasSuffix(path, "/catalog-imports") {
+		message = "failed to record catalog import activity"
+	}
+	auditFixRequireSpecificActivityError(t, raw, message)
 	auditFixRequireProjectFactsUnchanged(t, before, auditImportActivityFacts(t, f))
 	auditFixInjectActivityFailure(t, f, f.userIDs[f.editor], false)
 	raw = f.require(t, f.editor, method, path, body, want)

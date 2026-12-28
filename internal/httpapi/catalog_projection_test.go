@@ -367,9 +367,9 @@ func TestW13ResourceAssetFallback(t *testing.T) {
  insert into mods(id,project_code,slug,primary_name,review_status)values(71001,'waveasset','wave-art','Art','approved');
  insert into mod_content_versions(id,mod_id,label)values(71010,71001,'a'),(71011,71001,'b');
  insert into mod_resource_bindings(resource_id,mod_id) values(71000,71001);
- insert into oss_files(id,object_key,content_type,status,scan_status) values
- (71020,'wave/small.png','image/png','active','clean'),(71021,'wave/full.png','image/png','active','clean'),
- (71022,'wave/base.png','image/png','active','trusted_generated');
+ insert into oss_files(bucket,endpoint,api_endpoint,region,use_cname,stored_sha256,raster_digest,id,object_key,content_type,status,scan_status) values
+ ('test015-owned-proof','https://proof.example.invalid','https://proof.example.invalid','cn-test',true,repeat('a',64),repeat('a',64),71020,'wave/small.png','image/png','active','clean'),('test015-owned-proof','https://proof.example.invalid','https://proof.example.invalid','cn-test',true,repeat('a',64),repeat('a',64),71021,'wave/full.png','image/png','active','clean'),
+ ('test015-owned-proof','https://proof.example.invalid','https://proof.example.invalid','cn-test',true,repeat('a',64),repeat('a',64),71022,'wave/base.png','image/png','active','trusted_generated');
  insert into catalog_resource_definitions(resource_id,icon_file_id) values(71000,71022);
  insert into mod_resource_version_details(resource_id,version_id,icon_small_file_id,icon_file_id) values(71000,71010,71020,71021)`)
 	var resource, other string

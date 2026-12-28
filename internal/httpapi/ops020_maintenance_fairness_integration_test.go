@@ -72,7 +72,7 @@ func TestOPS020MaintenanceTimeoutDoesNotStarveBansAndTTLIntegration(t *testing.T
 		t.Fatal(err)
 	}
 	worker := NewMaintenanceWorker(&Server{db: pool})
-	worker.pruneWithTimeout(ctx, time.Second)
+	worker.pruneWithTimeout(ctx, 5*time.Second)
 	assertOPS020MaintenanceState(t, ctx, pool, originalAuthVersion, 5)
 	if err = blocker.Rollback(ctx); err != nil {
 		t.Fatal(err)

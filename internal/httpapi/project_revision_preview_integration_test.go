@@ -45,9 +45,9 @@ func TestProjectRevisionPreviewUsesExactReviewScopeAndTypedSnapshotIntegration(t
  (99380001,'preview-owner','preview-owner@example.invalid','test-only'),
  (99380002,'preview-reviewer','preview-reviewer@example.invalid','test-only'),
  (99380003,'preview-other','preview-other@example.invalid','test-only');
- insert into oss_files(bucket,endpoint,api_endpoint,region,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
-	values('preview-test','https://preview-storage.invalid','https://oss-cn-hangzhou.aliyuncs.com','cn-hangzhou','private/preview.png','user/private','user','preview.png','image/png',128,repeat('a',64),99380001,'active','clean'),
-	('preview-test','https://preview-storage.invalid','https://oss-cn-shanghai.aliyuncs.com','cn-shanghai','private/mismatched.png','user/private','user','mismatched.png','image/png',128,repeat('b',64),99380001,'active','clean')`); err != nil {
+ insert into oss_files(stored_sha256,raster_digest,bucket,endpoint,api_endpoint,region,object_key,category,source,original_name,content_type,size_bytes,sha256,uploader_id,status,scan_status)
+	values(repeat('a',64),repeat('a',64),'preview-test','https://preview-storage.invalid','https://oss-cn-hangzhou.aliyuncs.com','cn-hangzhou','private/preview.png','user/private','user','preview.png','image/png',128,repeat('a',64),99380001,'active','clean'),
+	(repeat('b',64),repeat('b',64),'preview-test','https://preview-storage.invalid','https://oss-cn-shanghai.aliyuncs.com','cn-shanghai','private/mismatched.png','user/private','user','mismatched.png','image/png',128,repeat('b',64),99380001,'active','clean')`); err != nil {
 		t.Fatal(err)
 	}
 	cfg := ossConfigPayload{Enabled: true, Region: "cn-hangzhou", Bucket: "preview-test", Endpoint: "https://oss-cn-hangzhou.aliyuncs.com", PublicEndpoint: "https://preview-storage.invalid", AccessKeyID: "synthetic-key", AccessKeySecret: "synthetic-test-secret"}

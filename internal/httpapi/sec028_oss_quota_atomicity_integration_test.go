@@ -26,8 +26,8 @@ func TestSEC028ConcurrentUploadSettlementsCannotOversubscribeIntegration(t *test
 		if err := settleUserOSSUploadQuotaTx(ctx, tx, userID, objectKey, 600, 600, limits); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `insert into oss_files(object_key,size_bytes,source_size_bytes,uploader_id,status)
-			values($1,600,600,$2,'active')`, objectKey, userID)
+		_, err := tx.Exec(ctx, `insert into oss_files(object_key,size_bytes,source_size_bytes,uploader_id,quota_owner,admitted_at,status)
+			values($1,600,600,$2,$2,now(),'active')`, objectKey, userID)
 		return err
 	}
 

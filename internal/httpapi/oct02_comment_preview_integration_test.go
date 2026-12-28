@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"os"
 	"testing"
@@ -19,7 +20,7 @@ func TestOCT02CommentListPreviewBoundsAndKeepsReplyExpansionIntegration(t *testi
 	if err != nil || (target.Hostname() != "127.0.0.1" && target.Hostname() != "localhost") {
 		t.Fatal("comment preview fixture requires isolated loopback database")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
@@ -102,8 +103,13 @@ func TestOCT02CommentListPreviewBoundsAndKeepsReplyExpansionIntegration(t *testi
 	if err != nil || len(page) != 66 || page[0].ID != second.PublicID || page[1].ID != root.PublicID || page[2].ID != child.PublicID || page[0].HasMoreReplies {
 		t.Fatalf("lost rank/fair preview, count=%d err=%v", len(page), err)
 	}
-	if _, err = tx.Exec(ctx, `update comments set depth=$2 where id=$1`, child.ID, maxCommentDepth); err != nil {
-		t.Fatal(err)
+	// Topology is immutable. Reach the boundary with real ancestors.
+	for depth := 2; depth <= maxCommentDepth; depth++ {
+		child, err = insertCommentTree(ctx, tx, targetInfo, authors[0], createCommentRequest{Body: "nested", Status: "published", ParentID: child.PublicID, IdempotencyKey: fmt.Sprintf("%s-depth-%d", key, depth)})
+		if err != nil {
+			t.Fatal(depth, err)
+		}
+
 	}
 	if _, err = insertCommentTree(ctx, tx, targetInfo, authors[0], createCommentRequest{Body: "over-depth", Status: "published", ParentID: child.PublicID, IdempotencyKey: key + "4"}); err != errCommentDepth {
 		t.Fatalf("depth limit returned %v", err)

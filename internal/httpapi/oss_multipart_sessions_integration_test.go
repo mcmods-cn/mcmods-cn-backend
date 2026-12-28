@@ -197,7 +197,9 @@ func TestOSSMultipartCleanupPlansUsePartialIndexesIntegration(t *testing.T) {
 		(200005,101,'b','e','r','dead-plan','upload-dead-plan','a','x',1,$1,'c','s','dead',12,12,now(),null,now()-interval '1 hour',now(),now())`, strings.Repeat("f", 64)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `analyze oss_multipart_sessions; set enable_seqscan=off`); err != nil {
+	if _, err := pool.Exec(ctx, `insert into oss_multipart_sessions(owner_id,bucket,endpoint,region,object_key,upload_id,original_name,content_type,size_bytes,sha256,category,source,status,expires_at)
+select 101,'b','e','r','live-'||n,'active-'||n,'a','x',1,repeat('a',64),'c','s','active',now()+interval '1 day' from generate_series(1,10000) n;
+analyze oss_multipart_sessions`); err != nil {
 		t.Fatal(err)
 	}
 	type planCase struct {

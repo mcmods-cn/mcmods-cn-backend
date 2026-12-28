@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/semaphore"
 	"mcmods-cn-backend/internal/activity"
 )
 
@@ -122,26 +123,19 @@ func TestAuditFixCMP003LogShareReverseBatchesUseSingleSlotsOutsideProviderIO(t *
 		t.Cleanup(pool.Close)
 		return pool
 	}
+	// These replicas normally have separate process-wide media budgets.
+	originalBudget := mediaWorkingSet
+	mediaWorkingSet = semaphore.NewWeighted(2 * mediaBytes)
+	t.Cleanup(func() { mediaWorkingSet = originalBudget })
 	one, two := makePool(), makePool()
-	f.server.db = one
-	otherServer := NewServer(f.ctx, f.server.cfg, two, nil, nil, nil, nil)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := otherServer.Shutdown(ctx); err != nil {
-			t.Error(err)
-		}
-		otherServer.cache.Close()
-	})
-	otherOrigin := httptest.NewServer(otherServer)
-	t.Cleanup(otherOrigin.Close)
-	handler := f.provider.Config.Handler
+	f.origin = uploadTestReplica(t, f, one)
+	otherOrigin := uploadTestReplica(t, f, two)
 	reached, release := make(chan struct{}), make(chan struct{})
 	var reads atomic.Int32
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
 	defer unblock()
-	f.provider.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	barrier := func(r *http.Request) {
 		if r.Method == http.MethodGet {
 			n := reads.Add(1)
 			if n == 2 {
@@ -155,8 +149,9 @@ func TestAuditFixCMP003LogShareReverseBatchesUseSingleSlotsOutsideProviderIO(t *
 				}
 			}
 		}
-		handler.ServeHTTP(w, r)
-	})
+	}
+	f.store.requestBarrier.Store(&barrier)
+
 	otherFixture := f.test013Fixture
 	otherFixture.origin = otherOrigin
 	start := make(chan struct{})
@@ -281,4 +276,20 @@ func TestAuditFixCMP003LogShareOccupiedSourceKeepsPartial207(t *testing.T) {
 			}
 		})
 	}
+}
+
+func uploadTestReplica(t *testing.T, f test037Fixture, pool *pgxpool.Pool) *httptest.Server {
+	t.Helper()
+	s := NewServer(f.ctx, f.server.cfg, pool, nil, nil, nil, nil)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+		s.cache.Close()
+	})
+	origin := httptest.NewServer(s)
+	t.Cleanup(origin.Close)
+	return origin
 }

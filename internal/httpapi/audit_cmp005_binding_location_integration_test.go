@@ -29,7 +29,7 @@ func TestAuditCMP005ReceiptSeparatesProviderAndDisplayEndpointAndRejectsLocation
 	if got := f.get(t, inspectPendingReceipt(t, f, file), 200); string(got) != string(raw) {
 		t.Fatal("distinct display endpoint broke the normal private provider read")
 	}
-	reused := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "same-location.zip", "application/zip", "test037-location", raw)
+	reused := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "location.zip", "application/zip", "test037-location", raw)
 	if reused.UploadRequired {
 		t.Fatal("distinct display endpoint lost normal verified hash reuse")
 	}

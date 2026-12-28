@@ -67,8 +67,8 @@ func TestShowcaseImagesUsePublicMediaRoutesIntegration(t *testing.T) {
 		key string
 		id  *int64
 	}{{coverKey, &coverFile}, {textureKey, &textureFile}} {
-		if err := f.db.QueryRow(f.ctx, `insert into oss_files(bucket,endpoint,object_key,source,status,scan_status,content_type)
-			values('example','https://storage.example.invalid',$1,'user','active','trusted_generated','image/png') returning id`, asset.key).Scan(asset.id); err != nil {
+		if err := f.db.QueryRow(f.ctx, `insert into oss_files(api_endpoint,size_bytes,stored_sha256,raster_digest,bucket,endpoint,object_key,source,status,scan_status,content_type)
+			values('https://storage.example.invalid',128,repeat('1a',32),repeat('1a',32),'example','https://storage.example.invalid',$1,case when $2 then 'minecraft_texture_derived' else 'user' end,'active','trusted_generated','image/png') returning id`, asset.key, asset.id == &textureFile).Scan(asset.id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -78,6 +78,9 @@ func TestShowcaseImagesUsePublicMediaRoutesIntegration(t *testing.T) {
 	}
 	hash := strings.Repeat("1a", 32)
 	if _, err := f.db.Exec(f.ctx, `insert into skin_texture_blobs(hash,oss_file_id,object_key,width,height,size_bytes) values($1,$2,$3,64,64,128)`, hash, textureFile, textureKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(f.ctx, `insert into skin_texture_locations(blob_hash,file_id) values($1,$2)`, hash, textureFile); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.db.QueryRow(f.ctx, `insert into skin_assets(owner_id,blob_hash,kind,display_name,visibility,review_status) values($1,$2,'skin','Example','public','approved') returning public_id`, owner, hash).Scan(&skin); err != nil {

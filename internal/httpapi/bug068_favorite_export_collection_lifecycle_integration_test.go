@@ -50,13 +50,14 @@ func TestDeletingFavoriteCollectionPreservesReportsAndCancelsActiveExportsIntegr
 		values('b068keep1',$1,'BUG-068 retained collection') returning id`, ownerID).Scan(&collectionID); err != nil {
 		t.Fatal(err)
 	}
+	resultFile := seedExportResult(t, ctx, pool, ownerID)
 	if _, err = pool.Exec(ctx, `insert into favorite_modpack_export_tasks(
 		public_id,owner_user_id,collection_id,collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,loader_version,
-		status,stage,lease_token,lease_expires_at,finished_at,expires_at) values
-		('b068pend1',$1,$2,'b068keep1','Pending report','v1','1.21.1','fabric','0.18.1','pending','queued','',null,null,null),
-		('b068proc1',$1,$2,'b068keep1','Processing report','v1','1.21.1','fabric','0.18.1','processing','building','active-lease',now()+interval '1 minute',null,null),
-		('b068ready',$1,$2,'b068keep1','Ready report','v1','1.21.1','fabric','0.18.1','ready','completed','',null,now(),now()+interval '1 day'),
-		('b068expr1',$1,$2,'b068keep1','Expired report','v1','1.21.1','fabric','0.18.1','expired','expired','',null,now(),now()-interval '1 day')`, ownerID, collectionID); err != nil {
+		status,stage,lease_token,lease_expires_at,finished_at,expires_at,result_file_id,result_sha256) values
+		('b068pend1',$1,$2,'b068keep1','Pending report','v1','1.21.1','fabric','0.18.1','pending','queued','',null,null,null,null,''),
+		('b068proc1',$1,$2,'b068keep1','Processing report','v1','1.21.1','fabric','0.18.1','processing','building','active-lease',now()+interval '1 minute',null,null,null,''),
+		('b068ready',$1,$2,'b068keep1','Ready report','v1','1.21.1','fabric','0.18.1','ready','completed','',null,now(),now()+interval '1 day',$3,repeat('a',64)),
+		('b068expr1',$1,$2,'b068keep1','Expired report','v1','1.21.1','fabric','0.18.1','expired','expired','',null,now(),now()-interval '1 day',null,'')`, ownerID, collectionID, resultFile); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `insert into favorite_modpack_export_items(task_id,source_project_type,

@@ -52,6 +52,7 @@ func newTEST015ServerFixture(t *testing.T) test015ServerFixture {
 	if _, err = f.db.Exec(f.ctx, `update system_settings set value=$2 where key=$1`, reviewConfigSettingKey, string(raw)); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("MCMODS_OSS_API_HOSTS", "proof.example.invalid")
 	ossCfg := defaultOSSConfig()
 	ossCfg.Enabled, ossCfg.UseCName = true, true
 	ossCfg.Bucket, ossCfg.Region = "test015-owned-proof", "cn-test"
@@ -77,12 +78,18 @@ func test015ProbeResult(address string) serverprobe.Result {
 func (f test015ServerFixture) proof(t *testing.T, token, status, scan string, sourceBytes int64) string {
 	t.Helper()
 	var id string
-	if err := f.db.QueryRow(f.ctx, `insert into oss_files(object_key,uploader_id,bucket,endpoint,region,original_name,
+	var fileID int64
+	cfg := f.server.ossConfigFromSettings(f.ctx)
+	rawKey, attempt := ossRoleRoot(cfg, "raw")+"/test015/proof/"+randomCatalogPublicID()+".txt", newExportID()
+	if err := f.db.QueryRow(f.ctx, `insert into oss_files(sha256,source_hash_verified,api_endpoint,use_cname,stored_sha256,object_key,uploader_id,bucket,endpoint,region,original_name,
 		content_type,size_bytes,source_size_bytes,status,scan_status)
-		values($1,$2,'test015-owned-proof','https://proof.example.invalid','cn-test','proof.txt','text/plain',100,$3,$4,$5)
-		returning public_id`, "test015/proof/"+randomCatalogPublicID()+".txt", f.userIDs[token], sourceBytes, status, scan).Scan(&id); err != nil {
+		values(repeat('a',64),true,'https://proof.example.invalid',true,repeat('a',64),$1,$2,'test015-owned-proof','https://proof.example.invalid','cn-test','proof.txt','text/plain',100,$3,$4,$5)
+		returning id,public_id`, ossSealedKey(cfg, rawKey, attempt), f.userIDs[token], sourceBytes, status, scan).Scan(&fileID, &id); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the byte proof valid for negative cases, so rejection must
+	// come from ownership, scanning, file state or the source size limit.
+	seedTestUploadReceipt(t, f.ctx, f.db, fileID, rawKey, attempt)
 	return id
 }
 
@@ -297,7 +304,7 @@ func TestTEST015ServerSubmissionProofPrivacyAndObjectPermissionsHTTPIntegration(
 		f.require(t, token, http.MethodPost, "/api/v1/servers/probe", map[string]string{"address": "127.0.0.1:25565"}, want)
 	}
 	before = f.serverFacts(t)
-	f.require(t, f.editor, http.MethodPost, "/api/v1/servers/probe", map[string]string{"address": "127.0.0.1:25565"}, 400)
+	f.require(t, f.editor, http.MethodPost, "/api/v1/servers/probe", map[string]string{"address": "127.0.0.1:25565"}, 422)
 	f.serverUnchanged(t, before)
 	if f.probes.Load() < 3 {
 		t.Fatal("HTTP submissions did not re-probe independently")

@@ -80,7 +80,14 @@ func TestReportEvidenceFileAndMetadataCommitTogetherAndRetryIntegration(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	presign := httptest.NewRequestWithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: 800}), http.MethodPost, "/api/v1/reports/evidence/uploads/presign", nil)
+	grantTEST044Permissions(t, ctx, pool, 800, "report.create")
+	claims, err := security.ParseToken(server.cfg.JWTSecret, mintTEST048Token(t, ctx, pool, server.cfg, 800))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims.Subject = 800
+	ctx = context.WithValue(ctx, claimsContextKey, claims)
+	presign := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/reports/evidence/uploads/presign", nil)
 	for _, key := range rawInputs {
 		intent := ossDirectUploadRequest{OriginalName: path.Base(key), ContentType: "text/plain", SizeBytes: int64(len(evidenceBody)), SHA256: sha, Category: "moderation/report-evidence/800", Source: "report_evidence"}
 		if err = server.persistOSSUploadTicket(presign, issued, intent, ossReportEvidenceScope, key, "", "", time.Now().Add(time.Minute), ossUserQuotaLimits{}, false); err != nil {
@@ -266,7 +273,7 @@ func invokeBUG080ReportEvidenceComplete(t *testing.T, ctx context.Context, serve
 			http.NotFound(w, r)
 			return
 		}
-		r = r.WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: 800}))
+		r = r.WithContext(ctx)
 		server.completeOSSDirectUploadWithScope(w, r, ossReportEvidenceScope)
 	}))
 	defer origin.Close()
@@ -446,10 +453,10 @@ func insertBUG080LegacyFile(t *testing.T, ctx context.Context, server *Server, c
 	var id int64
 	var publicID, before string
 	if err := server.db.QueryRow(ctx, `insert into oss_files(
-	 bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,
+	 api_endpoint,use_cname,bucket,endpoint,region,object_key,category,source,original_name,source_original_name,content_type,
 	 size_bytes,source_size_bytes,sha256,uploader_id,status,scan_status)
-	 values($1,$2,$3,$4,'moderation/report-evidence/800','report_evidence',$5,$5,'text/plain; charset=utf-8',$6,$6,$7,800,'active','pending')
-	 returning id,public_id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, key, path.Base(key), len(body), sha).Scan(&id, &publicID); err != nil {
+	 values($8,$9,$1,$2,$3,$4,'moderation/report-evidence/800','report_evidence',$5,$5,'text/plain; charset=utf-8',$6,$6,$7,800,'active','pending')
+	 returning id,public_id`, cfg.Bucket, cfg.displayEndpoint(), cfg.Region, key, path.Base(key), len(body), sha, cfg.Endpoint, cfg.UseCName).Scan(&id, &publicID); err != nil {
 		t.Fatal(err)
 	}
 	if err := server.db.QueryRow(ctx, `select to_jsonb(file)::text from oss_files file where id=$1 and not source_hash_verified and stored_sha256=''`, id).Scan(&before); err != nil {

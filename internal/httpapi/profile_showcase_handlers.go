@@ -281,9 +281,9 @@ func (s *Server) resolveShowcaseImages(ctx context.Context, items []userShowcase
 		switch {
 		case item.IconURL == "":
 		case item.EntityType == "blueprint":
-			urls[i] = blueprintCoverPath(item.PublicID, item.IconURL)
+			items[i].IconURL = blueprintCoverPath(item.PublicID, item.IconURL)
 		case item.EntityType == "skin":
-			urls[i] = skinTexturePath(item.IconURL)
+			items[i].IconURL = skinTexturePath(item.IconURL)
 		default:
 			urls[i] = item.IconURL
 		}
@@ -293,7 +293,9 @@ func (s *Server) resolveShowcaseImages(ctx context.Context, items []userShowcase
 		return nil, err
 	}
 	for i := range items {
-		items[i].IconURL = resolved[i]
+		if urls[i] != "" {
+			items[i].IconURL = resolved[i]
+		}
 	}
 	return items, nil
 }

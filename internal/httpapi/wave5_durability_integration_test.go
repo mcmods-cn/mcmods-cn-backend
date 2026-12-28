@@ -71,8 +71,8 @@ func TestEmailReconciliationBindsReservationAndSettlesOriginalOperationIntegrati
 	srv := &Server{db: db}
 	const op = "owned-mail-operation"
 	ctx = queue.WithOperationID(queue.WithEventID(ctx, "delivery-event"), op)
-	if _, err := db.Exec(ctx, `insert into nats_outbox(operation_id,event_id,delivery_id,event_type,subject,aggregate_type,aggregate_id,payload,status,check_after)
- values($1,'delivery-event','attempt-one','notification','notifications','test','1','{}','published',now())`, op); err != nil {
+	if _, err := db.Exec(ctx, `insert into nats_outbox(operation_id,event_id,delivery_id,event_type,subject,aggregate_type,aggregate_id,payload,status,published_at,check_after)
+ values($1,'delivery-event','attempt-one','notification','notifications','test','1','{}','published',now(),now())`, op); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -139,6 +139,13 @@ func TestNATSSurvivingReplicaReloadAndFleetExpiryIntegration(t *testing.T) {
 	cfg.NATS = queue.NormalizeConfig(config.NATSConfig{Enabled: true, URL: broker.ClientURL(), Username: "test027", Password: "test027-password", SubjectPrefix: "fleet", OutboxEnabled: true, JetStream: config.JetStreamConfig{Enabled: true, Stream: "TEST_FLEET", MaxBytes: 4 << 20, DeadLetterMaxBytes: 4 << 20}})
 	q := queue.New(ctx, cfg.NATS)
 	defer q.Close()
+	for _, task := range cfg.NATS.Tasks {
+		if task.Enabled {
+			if err := q.SubscribeTask(task.Code, func(context.Context, []byte) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	s := &Server{cfg: cfg, queue: q, db: db}
 	initial, err := database.ReadNATSConfig(ctx, db, cfg.NATS, cfg.SettingsEncryptionKey)
 	if err != nil {
@@ -181,7 +188,7 @@ func TestNATSSurvivingReplicaReloadAndFleetExpiryIntegration(t *testing.T) {
 		t.Fatalf("failed fleet %+v", fleet)
 	}
 	save(cfg.NATS)
-	if err = s.ReloadNATS(ctx); err != nil || q.Status().DispatchPaused {
+	if err = s.ReloadNATS(ctx); (err != nil && !errors.Is(err, queue.ErrUnavailable)) || q.Status().DispatchPaused {
 		t.Fatalf("poll convergence: %v", err)
 	}
 	if _, err = db.Exec(ctx, `insert into nats_instances(instance_id,role,desired_revision,applied_revision,state,failure_code,generation,connected,heartbeat_at)
@@ -190,7 +197,10 @@ func TestNATSSurvivingReplicaReloadAndFleetExpiryIntegration(t *testing.T) {
 	}
 	// Thaw reactivates the paused JetStream subscriptions asynchronously.
 	deadline := time.Now().Add(5 * time.Second)
-	for q.Status().Recovering && time.Now().Before(deadline) {
+	for !q.Status().DeliveryReady {
+		if time.Now().After(deadline) {
+			t.Fatal("JetStream deliveries did not resume after reload")
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	if err = s.ReloadNATS(ctx); err != nil {

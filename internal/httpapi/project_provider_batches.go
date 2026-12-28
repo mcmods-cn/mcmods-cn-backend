@@ -235,7 +235,7 @@ func (worker *ProjectAutomationWorker) forgeReleases(ctx context.Context, job pr
 	}
 	rows, err := worker.server.db.Query(ctx, `select file_id,coalesce(body,''),last_error from project_release_cache
  join unnest($2::text[],$3::text[]) as input(file_id,source_version) using(file_id,source_version)
- where source_key=$1 and next_check_at>now() and last_error=''`, key, ids, stamps)
+ where source_key=$1 and next_check_at>now()`, key, ids, stamps)
 	if err != nil {
 		return nil, err
 	}

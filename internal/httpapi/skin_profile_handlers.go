@@ -448,7 +448,10 @@ const skinAssetFromSQL = ` from skin_assets asset join users owner on owner.id=a
 
 const skinAssetSelectSQL = `select ` + skinAssetSelectColumnsSQL + skinAssetFromSQL
 
-const skinWardrobePageSelectSQL = `select wardrobe.added_at,` + skinAssetCoreSelectColumnsSQL + `true` + skinAssetFromSQL
+// Probe one asset per ordered wardrobe row. Keeping the trust checks
+// inside the lateral lookup lets the index stop at the page boundary.
+const skinWardrobePageSelectSQL = `select wardrobe.added_at,detail.* from skin_wardrobe wardrobe
+ join lateral (select ` + skinAssetCoreSelectColumnsSQL + `true` + skinAssetFromSQL
 
 func scanSkinAsset(row skinRowScanner) (skinAssetRecord, error) {
 	var record skinAssetRecord

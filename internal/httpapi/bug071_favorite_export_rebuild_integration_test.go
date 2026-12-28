@@ -52,11 +52,12 @@ func TestFavoriteExportOriginalSnapshotRebuildSurvivesDetachedCollectionIntegrat
 		t.Fatal(err)
 	}
 	var sourceTaskID string
+	resultFile := seedExportResult(t, ctx, pool, ownerID)
 	if err = pool.QueryRow(ctx, `insert into favorite_modpack_export_tasks(owner_user_id,collection_id,collection_public_id_snapshot,
 		pack_name,pack_version_id,minecraft_version,loader_type,loader_version,allow_compatible_only,status,stage,
-		collection_item_count,exported_mod_count,skipped_item_count,final_file_count,report_version,created_at)
-		values($1,$2,'b071hist1','BUG-071 history','original-version','1.21.1','fabric','0.16.14',true,'ready','completed',2,1,1,1,1,now()-interval '1 minute')
-		returning public_id`, ownerID, collectionID).Scan(&sourceTaskID); err != nil {
+		collection_item_count,exported_mod_count,skipped_item_count,final_file_count,report_version,created_at,result_file_id,result_sha256,expires_at)
+		values($1,$2,'b071hist1','BUG-071 history','original-version','1.21.1','fabric','0.16.14',true,'ready','completed',2,1,1,1,1,now()-interval '1 minute',$3,repeat('a',64),now()+interval '1 day')
+		returning public_id`, ownerID, collectionID, resultFile).Scan(&sourceTaskID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `insert into favorite_modpack_export_items(task_id,source_project_type,source_project_name_snapshot,

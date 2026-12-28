@@ -26,7 +26,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"mcmods-cn-backend/internal/config"
-	"mcmods-cn-backend/internal/security"
 )
 
 func TestOCT02ConvertedUploadRegistrationFailureReleasesQuotaConnectionIntegration(t *testing.T) {
@@ -41,10 +40,8 @@ func TestOCT02ConvertedUploadRegistrationFailureReleasesQuotaConnectionIntegrati
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	var actor int64
-	if err = pool.QueryRow(ctx, `insert into users(username,email,password_hash) values('cleanup-pool','cleanup-pool@example.invalid','synthetic') returning id`).Scan(&actor); err != nil {
-		t.Fatal(err)
-	}
+	claims := newCurrentWriteTestActor(t, ctx, pool, "cleanup-pool", "user.file.single_limit.64", "user.file.daily_limit.256", "user.file.total_limit.256")
+	actor := claims.Subject
 	var source bytes.Buffer
 	if err = png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 		t.Fatal(err)
@@ -68,6 +65,9 @@ func TestOCT02ConvertedUploadRegistrationFailureReleasesQuotaConnectionIntegrati
 	// The test must reach its specific PostgreSQL registration constraint rather
 	// than treating an earlier unsupported GET/hash error as that failure.
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if servePrivateBucketProbe(w, r) {
+			return
+		}
 		requestKey := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), "owned-cleanup/")
 		if r.Method == http.MethodPut && r.Header.Get("x-oss-copy-source") != "" {
 			if r.Header.Get("x-oss-copy-source") != "/owned-cleanup/"+key || !isOSSSealedObjectKey(requestKey) || path.Base(requestKey) != path.Base(key) {
@@ -144,7 +144,7 @@ func TestOCT02ConvertedUploadRegistrationFailureReleasesQuotaConnectionIntegrati
 	}
 	body, _ := json.Marshal(ossCompleteUploadRequest{ObjectKey: key, OriginalName: "synthetic.png", ContentType: "image/png", SizeBytes: int64(source.Len()), SHA256: hash, Category: "playground", Source: "playground"})
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/me/oss/uploads/complete", bytes.NewReader(body))
-	request = request.WithContext(context.WithValue(ctx, claimsContextKey, security.Claims{Subject: actor, PermissionRules: []security.PermissionRule{{Code: "user.file.single_limit.64", Allow: true}, {Code: "user.file.daily_limit.256", Allow: true}, {Code: "user.file.total_limit.256", Allow: true}}}))
+	request = request.WithContext(context.WithValue(ctx, claimsContextKey, claims))
 	issued, err := readOSSConfig(ctx, pool, server.cfg.SettingsEncryptionKey)
 	if err != nil {
 		t.Fatal(err)

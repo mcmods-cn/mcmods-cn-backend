@@ -108,7 +108,7 @@ func TestServerCatalogAuthoritativeIndexCursorAndMillionRowCardFetchIntegration(
 	})
 	searchClient.SetReady(true)
 	server := &Server{db: pool, search: searchClient}
-	path := "/api/v1/servers?q=forge&version=1.20.1,1.21.1&versionMode=all&mods=create,jei" +
+	path := "/api/v1/servers?q=forge&version=1.20.1,1.21.1&versionMode=all" +
 		"&tag=technology&language=zh-CN&modded=true&online=true&whitelist=false&onlineMode=true" +
 		"&excludeSiteId=s00000001&sort=heat&order=desc&limit=60"
 	first := loadServerCatalogScalePage(t, server, path)
@@ -119,13 +119,18 @@ func TestServerCatalogAuthoritativeIndexCursorAndMillionRowCardFetchIntegration(
 	if len(second.Items) != 60 || second.Items[0].ID != "s00500000" || second.Items[0].ID == first.Items[0].ID {
 		t.Fatalf("second indexed page=%+v first=%+v", second, second.Items)
 	}
+	// Mod filters require authoritative PostgreSQL matching even with a healthy index.
+	filtered := loadServerCatalogScalePage(t, server, path+"&mods=create,jei")
+	if len(filtered.Items) != 60 || filtered.Items[0].ID != "s01000000" {
+		t.Fatalf("filtered SQL page has %d items", len(filtered.Items))
+	}
 	requestLock.Lock()
 	if len(searchRequests) != 2 {
 		t.Fatalf("search requests=%d want 2", len(searchRequests))
 	}
 	firstFilter := searchRequests[0].Get("filter_by")
 	for _, expected := range []string{
-		"minecraft_versions:=`1.20.1`", "minecraft_versions:=`1.21.1`", "mods:=`create`", "mods:=`jei`",
+		"minecraft_versions:=`1.20.1`", "minecraft_versions:=`1.21.1`",
 		"public_id:!=`s00000001`", "modded:=true", "online:=true", "whitelist:=false", "online_mode:=true",
 	} {
 		if !strings.Contains(firstFilter, expected) {

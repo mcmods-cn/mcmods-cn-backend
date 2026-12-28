@@ -136,9 +136,14 @@ func TestW11SharedSourceAndMediaIntegration(t *testing.T) {
 	if err := f.db.QueryRow(f.ctx, `select id from catalog_import_revisions where job_id=$1`, a.ID).Scan(&first); err != nil {
 		t.Fatal(err)
 	}
+	// The retirement trigger preserves the first timestamp. Seed the
+	// historical dates before review makes retirement final.
+	if _, err = f.db.Exec(f.ctx, `update catalog_import_revisions set retired_at=now()-interval '31 days' where id in ($1,$2)`, first, rev); err != nil {
+		t.Fatal(err)
+	}
 	f.reviewGR(t, first, "rejected")
 	f.reviewGR(t, rev, "rejected")
-	if _, err = f.db.Exec(f.ctx, `update catalog_import_revisions set retired_at=now()-interval '31 days',retain_media=(id=$1)`, rev); err != nil {
+	if _, err = f.db.Exec(f.ctx, `update catalog_import_revisions set retain_media=(id=$1)`, rev); err != nil {
 		t.Fatal(err)
 	}
 	retire := func() {

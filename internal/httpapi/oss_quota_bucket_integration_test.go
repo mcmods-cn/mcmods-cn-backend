@@ -51,7 +51,9 @@ func TestOSSQuotaConcurrentReservationsCannotOversubscribeIntegration(t *testing
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if _, err = pool.Exec(ctx, `create table oss_user_quota_usage(
+	if _, err = pool.Exec(ctx, `create table oss_charged_usage(like public.oss_charged_usage including all);
+create table oss_daily_ingress(like public.oss_daily_ingress including all);
+create table oss_user_quota_usage(
 		user_id bigint primary key,active_source_bytes bigint not null default 0,active_stored_bytes bigint not null default 0,
 		reserved_source_bytes bigint not null default 0,reserved_stored_bytes bigint not null default 0,updated_at timestamptz not null default now());
 		create table oss_user_daily_quota_usage(
@@ -163,8 +165,8 @@ func TestOSSQuotaReservationSettlementTriggersAndRebuildIntegration(t *testing.T
 		t.Fatal(err)
 	}
 	var fileID int64
-	if err = tx.QueryRow(ctx, `insert into oss_files(object_key,size_bytes,source_size_bytes,uploader_id,status)
-		values('quota/key-a',550,600,$1,'active') returning id`, userID).Scan(&fileID); err != nil {
+	if err = tx.QueryRow(ctx, `insert into oss_files(object_key,size_bytes,source_size_bytes,uploader_id,quota_owner,admitted_at,status)
+		values('quota/key-a',550,600,$1,$1,now(),'active') returning id`, userID).Scan(&fileID); err != nil {
 		_ = tx.Rollback(ctx)
 		t.Fatal(err)
 	}
@@ -181,8 +183,8 @@ func TestOSSQuotaReservationSettlementTriggersAndRebuildIntegration(t *testing.T
 	}
 	assertOSSQuotaCounters(t, ctx, pool, userID, 0, 0, 0, 0)
 
-	if _, err = pool.Exec(ctx, `insert into oss_files(object_key,size_bytes,source_size_bytes,uploader_id,status)
-		values('quota/key-c',200,250,$1,'active')`, userID); err != nil {
+	if _, err = pool.Exec(ctx, `insert into oss_files(object_key,size_bytes,source_size_bytes,uploader_id,quota_owner,admitted_at,status)
+		values('quota/key-c',200,250,$1,$1,now(),'active')`, userID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `update oss_user_quota_usage set active_source_bytes=999,active_stored_bytes=999 where user_id=$1`, userID); err != nil {
@@ -200,7 +202,7 @@ func TestOSSQuotaReservationSettlementTriggersAndRebuildIntegration(t *testing.T
 	}
 	assertOSSQuotaCounters(t, ctx, pool, userID, 250, 200, 0, 0)
 	usage, err := loadUserOSSFileQuotaUsage(ctx, pool, userID)
-	if err != nil || usage.DailySourceUsed != 250 || usage.DailyStoredUsed != 200 ||
+	if err != nil || usage.DailySourceUsed != 850 || usage.DailyStoredUsed != 750 ||
 		usage.TotalSourceUsed != 250 || usage.TotalStoredUsed != 200 {
 		t.Fatalf("rebuilt quota API usage = (%+v, %v)", usage, err)
 	}
@@ -222,7 +224,11 @@ func TestOSSQuotaReadsIgnoreMillionFileHistoryIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if _, err = pool.Exec(ctx, `create temporary table oss_files(id bigint primary key);
+	if _, err = pool.Exec(ctx, `create temporary table oss_charged_usage(like public.oss_charged_usage including all);
+create temporary table oss_daily_ingress(like public.oss_daily_ingress including all);
+insert into oss_charged_usage values(42,700,500);
+insert into oss_daily_ingress values(42,(now() at time zone 'UTC')::date,300,200);
+create temporary table oss_files(id bigint primary key);
 		create temporary table oss_user_quota_usage(
 			user_id bigint primary key,active_source_bytes bigint,active_stored_bytes bigint,
 			reserved_source_bytes bigint,reserved_stored_bytes bigint);

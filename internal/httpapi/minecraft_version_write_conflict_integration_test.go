@@ -46,7 +46,11 @@ func TestMinecraftVersionManualUpdateConflictsWithInFlightSyncIntegration(t *tes
 	fetchStarted, releaseFetch := make(chan struct{}), make(chan struct{})
 	minecraftVersionHTTPClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.URL.String() == fabricGameVersionsURL {
-			close(fetchStarted)
+			select {
+			case <-fetchStarted:
+			default:
+				close(fetchStarted)
+			}
 			select {
 			case <-releaseFetch:
 			case <-ctx.Done():
@@ -77,7 +81,7 @@ func TestMinecraftVersionManualUpdateConflictsWithInFlightSyncIntegration(t *tes
 		t.Fatal(ctx.Err())
 	}
 
-	conflict := update("Custom Fabric", "1.20.4")
+	manual := update("Custom Fabric", "1.20.4")
 	duringSync, err := loadMinecraftVersionConfig(ctx, adminPool)
 	if err != nil {
 		t.Fatal(err)
@@ -85,17 +89,26 @@ func TestMinecraftVersionManualUpdateConflictsWithInFlightSyncIntegration(t *tes
 	close(releaseFetch)
 	released = true
 	<-syncComplete
-	if syncErr != nil {
-		t.Fatal(syncErr)
+	// Discovery releases the lock during network I/O. A successful manual
+	// write advances the revision, so the older result must lose at publication.
+	if manual.Code != http.StatusOK || duringSync.Loaders[0].Name != "Custom Fabric" || !errors.Is(syncErr, errMinecraftVersionSyncInProgress) {
+		t.Fatalf("manual status=%d name=%s stale sync=%v", manual.Code, duringSync.Loaders[0].Name, syncErr)
+	}
+	afterConflict, err := loadMinecraftVersionConfig(ctx, adminPool)
+	if err != nil || !reflect.DeepEqual(afterConflict, duringSync) {
+		t.Fatalf("stale sync overwrote manual edit: %v", err)
+	}
+	if response := update("Fabric", "1.20.1"); response.Code != http.StatusOK {
+		t.Fatal(response.Code)
+	}
+	if _, err = syncMinecraftVersionCatalog(ctx, syncPool); err != nil {
+		t.Fatal(err)
 	}
 	afterSync, err := loadMinecraftVersionConfig(ctx, adminPool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if conflict.Code != http.StatusConflict || duringSync.Loaders[0].Name != "Fabric" {
-		t.Errorf("concurrent update status=%d loader during sync=%q after sync=%q; want 409 with no saved edit",
-			conflict.Code, duringSync.Loaders[0].Name, afterSync.Loaders[0].Name)
-	}
+
 	if afterSync.LastSyncedAt == "" || afterSync.Loaders[0].Name != "Fabric" {
 		t.Fatalf("synchronized catalog was not published: %#v", afterSync)
 	}

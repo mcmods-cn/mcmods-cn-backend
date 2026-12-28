@@ -61,7 +61,8 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		}
 		return raw
 	}
-	sealedOSS, err := server.sealSystemSetting(ossConfigPayload{Enabled: true, Region: "cn-test", Endpoint: "https://oss.example.invalid", Bucket: "test048-only", AccessKeyID: "test048-key", AccessKeySecret: "test048-only-secret", UseCName: true, DownloadURLMode: ossDownloadModePresigned})
+	t.Setenv("MCMODS_OSS_API_HOSTS", "oss.example.invalid")
+	sealedOSS, err := server.sealSystemSetting(ossConfigPayload{Enabled: true, Region: "cn-test", Endpoint: "https://oss.example.invalid", PublicEndpoint: "https://oss.example.invalid", Bucket: "test048-only", AccessKeyID: "test048-key", AccessKeySecret: "test048-only-secret", UseCName: true, DownloadURLMode: ossDownloadModePresigned})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +219,7 @@ func TestTEST048GovernanceHTTPPermissionsConcurrencyAndTransactionsIntegration(t
 		worker := NewMaintenanceWorker(server)
 		worker.pruneReportEvidence(ctx)
 		assertCount(t, `select count(*) from report_evidence where public_id=$1 and status='deleted' and delete_attempts=1`, 1, evidence)
-		assertCount(t, `select count(*) from oss_files where object_key='test048/own.txt' and status='deleted'`, 1)
+		assertCount(t, `select count(*) from oss_files where object_key=(select object_key from report_evidence where public_id=$1) and status='deleted'`, 1, evidence)
 		if err = gate.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -449,11 +450,15 @@ func runTEST048ConcurrentRequests(t *testing.T, ctx context.Context, client *htt
 
 func newTEST048Evidence(t *testing.T, ctx context.Context, pool *pgxpool.Pool, uploaderID int64, suffix, scan string) string {
 	t.Helper()
-	key := "test048/" + suffix + ".txt"
-	if _, err := pool.Exec(ctx, `insert into oss_files(object_key,uploader_id,bucket,endpoint,region,size_bytes,source_size_bytes,scan_status)
-		values($1,$2,'test048-only','https://oss.example.invalid','test',1,1,'clean')`, key, uploaderID); err != nil {
+	cfg := ossConfigPayload{Bucket: "test048-only", Endpoint: "https://oss.example.invalid", Prefix: "mcmods"}
+	rawKey, attempt := ossRoleRoot(cfg, "raw")+"/moderation/report-evidence/"+fmt.Sprint(uploaderID)+"/"+suffix+".txt", newExportID()
+	key := ossSealedKey(cfg, rawKey, attempt)
+	var fileID int64
+	if err := pool.QueryRow(ctx, `insert into oss_files(object_key,uploader_id,bucket,endpoint,api_endpoint,region,use_cname,size_bytes,source_size_bytes,scan_status,source,sha256,stored_sha256,source_hash_verified)
+values($1,$2,'test048-only','https://oss.example.invalid','https://oss.example.invalid','cn-test',true,1,1,'clean','report_evidence',repeat('a',64),repeat('a',64),true) returning id`, key, uploaderID).Scan(&fileID); err != nil {
 		t.Fatal(err)
 	}
+	seedTestUploadReceipt(t, ctx, pool, fileID, rawKey, attempt)
 	var publicID string
 	if err := pool.QueryRow(ctx, `insert into report_evidence(uploader_id,object_key,original_name,content_type,byte_size,sha256,scan_status)
 		values($1,$2,'evidence.txt','text/plain',1,repeat('a',64),$3) returning public_id`, uploaderID, key, scan).Scan(&publicID); err != nil {

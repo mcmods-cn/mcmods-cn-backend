@@ -30,18 +30,18 @@ func TestAuditCMP005ActualSourceHashBeforeRegistrationFullHTTPIntegration(t *tes
 	if err := f.db.QueryRow(f.ctx, `select source_hash_verified from oss_files where public_id=$1`, file.ID).Scan(&verified); err != nil || !verified {
 		t.Fatalf("source verified=%v err=%v", verified, err)
 	}
-	reusable := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "audit-reuse.zip", "application/octet-stream", "audit-hash", raw)
+	reusable := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "audit-correct.zip", "application/octet-stream", "audit-hash", raw)
 	if reusable.UploadRequired {
 		t.Fatal("verified same-owner source was not reusable")
 	}
-	foreign := f.ticket(t, f.otherEditor, "/api/v1/users/me/oss/uploads/presign", "audit-foreign.zip", "application/octet-stream", "audit-hash", raw)
+	foreign := f.ticket(t, f.otherEditor, "/api/v1/users/me/oss/uploads/presign", "audit-correct.zip", "application/octet-stream", "audit-hash", raw)
 	if !foreign.UploadRequired {
 		t.Fatal("source hash reuse crossed ownership")
 	}
 	if _, err := f.db.Exec(f.ctx, `update oss_files set source_hash_verified=false where public_id=$1`, file.ID); err != nil {
 		t.Fatal(err)
 	}
-	legacy := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "audit-legacy.zip", "application/octet-stream", "audit-hash", raw)
+	legacy := f.ticket(t, f.editor, "/api/v1/users/me/oss/uploads/presign", "audit-correct.zip", "application/octet-stream", "audit-hash", raw)
 	if !legacy.UploadRequired {
 		t.Fatal("legacy hash assertion was trusted without byte evidence")
 	}

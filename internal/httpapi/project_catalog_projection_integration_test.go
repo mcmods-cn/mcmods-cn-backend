@@ -46,8 +46,8 @@ func TestProjectCatalogCardMetricsAndAvatarQueryBudgetIntegration(t *testing.T) 
 		select 'd'||lpad(n::text,8,'0'),'reviewcard-'||n,'Reviewcard '||n,case when n=4 then 'pending' else 'approved' end from generate_series(1,4)n;
 		insert into modpacks(slug,primary_name,review_status)
 		select 'reviewcard-'||n,'Reviewcard '||n,case when n=4 then 'pending' else 'approved' end from generate_series(1,4)n;
-		insert into oss_files(bucket,endpoint,api_endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,status,scan_status)
-		select 'mcmods-test','https://catalog.test.invalid','https://oss-cn-hangzhou.aliyuncs.com','avatars/a'||n||'.png','creator/avatar','user','a.png','image/png',128,repeat('a',64),'active','clean' from generate_series(1,8)n;
+		insert into oss_files(stored_sha256,raster_digest,region,bucket,endpoint,api_endpoint,object_key,category,source,original_name,content_type,size_bytes,sha256,status,scan_status)
+		select repeat('a',64),repeat('a',64),'cn-hangzhou','mcmods-test','https://catalog.test.invalid','https://oss-cn-hangzhou.aliyuncs.com','avatars/a'||n||'.png','creator/avatar','user','a.png','image/png',128,repeat('a',64),'active','clean' from generate_series(1,8)n;
 		insert into creators(kind,name,normalized_name,review_status,avatar_url,avatar_file_id)
 		select 'author',file.object_key,file.object_key,'approved','https://catalog.test.invalid/'||file.object_key,file.id from oss_files file where object_key like 'avatars/a%.png';
 		insert into content_creator_bindings(subject_type,subject_id,creator_id,status,display_order)

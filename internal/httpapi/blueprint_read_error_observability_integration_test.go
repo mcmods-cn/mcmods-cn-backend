@@ -67,14 +67,14 @@ func TestBlueprintDerivedReadFailuresAreObservableIntegration(t *testing.T) {
 		create temp table catalog_import_binary_assets(revision_id text not null,asset_path text not null);
 		create temp table catalog_import_media(revision_id text not null,asset_path text not null);
 		create temp table oss_upload_byte_bindings(file_id bigint,endpoint text,status text,owner_id bigint,bucket text,file_endpoint text,stored_object_key text,stored_verified_sha256 text,stored_verified_size_bytes bigint);create temp table oss_files(public_id text,bucket text,api_endpoint text,endpoint text,region text,stored_sha256 text,sha256 text,size_bytes bigint,uploader_id bigint,
-			id bigint primary key,object_key text not null,source text not null default '',content_type text not null,status text not null,scan_status text not null
+			raster_digest text,id bigint primary key,object_key text not null,source text not null default '',content_type text not null,status text not null,scan_status text not null
 		);
 		insert into users values(7,'arch019us','arch019-user','');
 		insert into blueprints values(
 			1,'arch019-blueprint',7,null,'ARCH-019 blueprint','','nbt','ready','approved','original/key','normalized/key','',null,
 			1,1,1,1,1,0,3700,'',now(),now()
 		);
-		alter table blueprints add column normalized_file_id bigint;insert into catalog_import_revisions values('arch019-revision',1,'minecraft','ready',true,now(),now());
+		alter table blueprints add column normalized_file_id bigint,add column published_revision_id bigint;insert into catalog_import_revisions values('arch019-revision',1,'minecraft','ready',true,now(),now());
 	`); err != nil {
 		t.Fatal(err)
 	}

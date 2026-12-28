@@ -11,7 +11,9 @@ import (
 func TestOCT02CProjectIconMutationRequiresAuthorizedRasterIntegration(t *testing.T) {
 	f := newTEST013Fixture(t)
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "project.create.*", "modpack.create")
+	t.Setenv("MCMODS_OSS_API_HOSTS", "oct02-storage.invalid")
 	cfg := defaultOSSConfig()
+	cfg.UseCName = true
 	cfg.Enabled, cfg.Region, cfg.Bucket = true, "cn-test", "oct02-c-test"
 	cfg.Endpoint, cfg.PublicEndpoint = "https://oct02-storage.invalid", "https://oct02-storage.invalid"
 	cfg.AccessKeyID, cfg.AccessKeySecret = "synthetic-test-id", "synthetic-test-secret"
@@ -36,8 +38,8 @@ func TestOCT02CProjectIconMutationRequiresAuthorizedRasterIntegration(t *testing
 		{"owner.txt", "text/plain", "clean", f.userIDs[f.editor]},
 		{"unscanned.png", "image/png", "pending", f.userIDs[f.editor]},
 	} {
-		if _, err = f.db.Exec(f.ctx, `insert into oss_files(object_key,bucket,endpoint,original_name,content_type,size_bytes,uploader_id,status,scan_status)
-			values($1,$2,$3,$1,$4,16,$5,'active',$6)`, file.key, cfg.Bucket, cfg.Endpoint, file.mime, file.actor, file.scan); err != nil {
+		if _, err = f.db.Exec(f.ctx, `insert into oss_files(api_endpoint,use_cname,stored_sha256,raster_digest,region,object_key,bucket,endpoint,original_name,content_type,size_bytes,uploader_id,status,scan_status)
+			values($3,true,repeat('a',64),repeat('a',64),'cn-test',$1,$2,$3,$1,$4,16,$5,'active',$6)`, file.key, cfg.Bucket, cfg.Endpoint, file.mime, file.actor, file.scan); err != nil {
 			t.Fatal(err)
 		}
 	}

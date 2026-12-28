@@ -447,7 +447,8 @@ func TestTEST013CrossVersionAndGlobalResourceHTTPBoundaries(t *testing.T) {
 	globalEdit.VersionPublicID, globalEdit.SectionPublicID = v2.PublicID, &s2.PublicID
 	second := f.submit(t, f.editor, http.MethodPost, "/api/v1/mods/test013-mod/content-resources", globalEdit, http.StatusCreated)
 	f.review(t, second, f.editor, "approved")
-	public := f.require(t, "", http.MethodGet, "/api/v1/mods/test013-mod/content-resources/"+globalPublicID, nil, http.StatusOK)
+	// The detail budget permits one selected version per response.
+	placements := map[string]string{}
 	var payload struct {
 		Data struct {
 			Details []struct {
@@ -456,15 +457,20 @@ func TestTEST013CrossVersionAndGlobalResourceHTTPBoundaries(t *testing.T) {
 			} `json:"details"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(public, &payload); err != nil {
-		t.Fatal(err)
-	}
-	placements := map[string]string{}
-	for _, detail := range payload.Data.Details {
-		placements[detail.Version] = detail.Section
+	for _, version := range []string{v1.PublicID, v2.PublicID} {
+		public := f.require(t, "", http.MethodGet, "/api/v1/mods/test013-mod/content-resources/"+globalPublicID+"?version="+version, nil, http.StatusOK)
+		if err := json.Unmarshal(public, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload.Data.Details) != 1 || payload.Data.Details[0].Version != version {
+			t.Fatalf("wrong selected placement for %s", version)
+		}
+		for _, detail := range payload.Data.Details {
+			placements[detail.Version] = detail.Section
+		}
 	}
 	if !reflect.DeepEqual(placements, map[string]string{v1.PublicID: s1.PublicID, v2.PublicID: s2.PublicID}) {
-		t.Fatalf("version placements leaked/missing: %s", public)
+		t.Fatalf("version placements leaked/missing: %v", placements)
 	}
 	patch := modContentLayoutPatch{VersionPublicID: v2.PublicID, RootSectionPublicID: s1.PublicID, DisplayMode: "compact", BaseRevisionID: &s1.RevisionID}
 	before = f.facts(t)
@@ -482,7 +488,7 @@ func TestTEST013CrossVersionAndGlobalResourceHTTPBoundaries(t *testing.T) {
 	f.unchanged(t, before)
 	removed := f.submit(t, f.editor, http.MethodDelete, "/api/v1/mods/test013-mod/content-resources/"+globalPublicID+"?version="+v1.PublicID, nil, http.StatusOK)
 	f.review(t, removed, f.editor, "approved")
-	public = f.require(t, "", http.MethodGet, "/api/v1/mods/test013-mod/content-resources/"+globalPublicID, nil, http.StatusOK)
+	public := f.require(t, "", http.MethodGet, "/api/v1/mods/test013-mod/content-resources/"+globalPublicID, nil, http.StatusOK)
 	if err := json.Unmarshal(public, &payload); err != nil {
 		t.Fatal(err)
 	}
