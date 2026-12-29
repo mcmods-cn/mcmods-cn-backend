@@ -34,12 +34,21 @@ func enqueueTemplatedNotificationTx(
 	})
 }
 
-func enqueueUserEmailTx(ctx context.Context, tx pgx.Tx, userID int64, subject, body string) error {
-	if userID <= 0 {
+func enqueueUserEmailTx(ctx context.Context, tx pgx.Tx, event notificationEvent) error {
+	if event.RecipientID <= 0 {
 		return nil
 	}
-	return enqueueNotificationTaskTx(ctx, tx, "notification.email.requested", "user", strconv.FormatInt(userID, 10), "", notificationEvent{
-		Action: "email", RecipientID: userID, Title: subject, Body: body,
+	// Keep the title/body snapshot for old consumers. Include only the public
+	// navigation fields needed by mail, never the full business event.
+	data := map[string]any{}
+	for _, key := range []string{"url", "targetLabel", "reviewStatus"} {
+		if value, ok := event.Data[key].(string); ok {
+			data[key] = value
+		}
+	}
+	return enqueueNotificationTaskTx(ctx, tx, "notification.email.requested", "user", strconv.FormatInt(event.RecipientID, 10), "", notificationEvent{
+		Action: "email", RecipientID: event.RecipientID, Title: event.Title, Body: event.Body,
+		Kind: event.Kind, SourceLocale: event.SourceLocale, TemplateKey: event.TemplateKey, TemplateValues: event.TemplateValues, Data: data,
 	})
 }
 

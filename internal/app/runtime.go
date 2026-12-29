@@ -283,7 +283,9 @@ func (r *applicationRuntime) registerWorkers(cfg config.Config, search *searchin
 	}
 	consumer("ai", httpapi.NewAIWorker(db, queueClient, cfg.SettingsEncryptionKey, cfg.SettingsEncryptionKeyPrevious).Start)
 	consumer("notifications", func(context.Context) error {
-		return httpapi.NewNotificationWorker(db, queueClient, r.cache, cfg.SMTP, cfg.SettingsEncryptionKey, cfg.SettingsEncryptionKeyPrevious).Start()
+		worker := httpapi.NewNotificationWorker(db, queueClient, r.cache, cfg.SMTP, cfg.SettingsEncryptionKey, cfg.SettingsEncryptionKeyPrevious)
+		worker.FrontendOrigin = cfg.FrontendOrigin
+		return worker.Start()
 	})
 	consumer("mod_export_import", httpapi.NewModExportWorker(cfg, db, queueClient).StartContext)
 	consumer("mod_metadata_import", httpapi.NewModMetadataImportWorker(cfg, db, queueClient).Start)

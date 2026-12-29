@@ -55,6 +55,7 @@ type loginRequest struct {
 type emailCodeRequest struct {
 	Email   string `json:"email"`
 	Purpose string `json:"purpose"`
+	Locale  string `json:"locale,omitempty"`
 }
 
 type emailLoginRequest struct {
@@ -291,6 +292,10 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
+	if strings.ContainsAny(req.Email, "\r\n") {
+		writeError(w, http.StatusBadRequest, "邮箱格式不正确")
+		return
+	}
 	req.Email = normalizeEmail(req.Email)
 	req.Purpose = strings.TrimSpace(req.Purpose)
 	if req.Purpose == "" {
@@ -340,13 +345,7 @@ func (s *Server) requestEmailCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	locale := mailLocale(r)
-	subject := verificationSubjects[req.Purpose].forLocale(locale)
-	body := fmt.Sprintf(verificationBody.forLocale(locale), code)
-	active, err := s.activeMailer(r.Context())
-	if err == nil {
-		err = active.Send(req.Email, subject, body)
-	}
+	err = s.sendVerificationMail(r.Context(), req.Email, mailLocale(r, req.Locale), req.Purpose, code)
 	remaining, settleErr := s.settleVerification(r.Context(), codeID, err == nil)
 	if err != nil || settleErr != nil || remaining < 1 {
 		deliveryFailures.Add(1)

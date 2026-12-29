@@ -1,6 +1,9 @@
 package httpapi
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 // Fixed order for short system labels. Unlike user content these are shipped
 // together, so a missing translation in a literal is a compile-time error.
@@ -27,35 +30,46 @@ func (s systemText) forLocale(locale string) string {
 	}
 }
 
-// Use the request language for anonymous mail. Looking up a recipient's
-// preferences here would allow account existence to influence the response.
-func mailLocale(r *http.Request) string {
-	locale := normalizeContentLocale(firstAcceptedContentLocale(r.Header.Get("Accept-Language")))
-	if !isEditableContentLocale(locale) {
-		return "zh-CN"
+// Mail follows the UI's eight languages. Content locales such as zh-HK
+// remain distinct elsewhere, including the translation editor.
+func normalizeMailLocale(raw string) string {
+	if !validContentLocaleTag(raw) {
+		return ""
 	}
-	return locale
+	tag := normalizeContentLocale(raw)
+	language, _, _ := strings.Cut(tag, "-")
+	switch language {
+	case "zh":
+		for _, part := range strings.Split(tag, "-")[1:] {
+			switch part {
+			case "Hant", "TW", "HK", "MO":
+				return "zh-TW"
+			case "Hans", "CN", "SG":
+				return "zh-CN"
+			}
+		}
+		return "zh-CN"
+	case "en", "ja", "fr", "de", "es", "ru":
+		return normalizeContentLocale(language)
+	}
+	return ""
 }
 
-var verificationSubjects = map[string]systemText{
-	"login":    {"Mcmods-cn 登录验证码", "Mcmods-cn 登入驗證碼", "Your Mcmods-cn sign-in code", "Mcmods-cn ログイン認証コード", "Votre code de connexion à Mcmods-cn", "Dein Anmeldecode für Mcmods-cn", "Tu código de acceso a Mcmods-cn", "Код для входа в Mcmods-cn"},
-	"register": {"Mcmods-cn 注册验证码（如已注册，请使用登录入口）", "Mcmods-cn 註冊驗證碼（若已註冊，請直接登入）", "Your Mcmods-cn registration code (already registered? Sign in instead)", "Mcmods-cn 登録用認証コード（登録済みの方はログインしてください）", "Code d’inscription à Mcmods-cn (déjà inscrit ? Connectez-vous)", "Registrierungscode für Mcmods-cn (schon registriert? Melde dich an)", "Código de registro en Mcmods-cn (si ya tienes cuenta, inicia sesión)", "Код регистрации в Mcmods-cn (если у вас уже есть аккаунт, войдите в него)"},
-	"reset":    {"Mcmods-cn 重设密码验证码", "Mcmods-cn 重設密碼驗證碼", "Your Mcmods-cn password reset code", "Mcmods-cn パスワード再設定用認証コード", "Code de réinitialisation de votre mot de passe Mcmods-cn", "Code zum Zurücksetzen deines Mcmods-cn-Passworts", "Código para restablecer tu contraseña de Mcmods-cn", "Код для сброса пароля Mcmods-cn"},
+// Never read a recipient's profile for an anonymous code request. A valid
+// explicit selection takes precedence over the browser's language list.
+func mailLocale(r *http.Request, payloadLocale ...string) string {
+	for _, value := range append([]string{r.Header.Get("X-MCMods-Locale")}, payloadLocale...) {
+		if locale := normalizeMailLocale(value); locale != "" {
+			return locale
+		}
+	}
+	if r.URL != nil {
+		if locale := normalizeMailLocale(r.URL.Query().Get("locale")); locale != "" {
+			return locale
+		}
+	}
+	return defaultString(bestAcceptedLocale(strings.Join(r.Header.Values("Accept-Language"), ","), normalizeMailLocale), "zh-CN")
 }
-
-var verificationBody = systemText{
-	"你的验证码是：%s\n\n验证码 10 分钟内有效。如果不是你本人操作，请忽略这封邮件。",
-	"您的驗證碼為 %s\n\n驗證碼在 10 分鐘內有效。若您未申請驗證碼，請忽略這封郵件。",
-	"Your verification code is %s.\n\nIt expires in 10 minutes. If you didn’t request this code, you can ignore this email.",
-	"認証コードは %s です。\n\n有効期限は 10 分です。心当たりがない場合は、このメールを破棄してください。",
-	"Votre code de vérification est %s.\n\nIl est valable 10 minutes. Si vous n’avez pas demandé ce code, ignorez cet e-mail.",
-	"Dein Bestätigungscode lautet %s.\n\nEr ist 10 Minuten gültig. Wenn du keinen Code angefordert hast, kannst du diese E-Mail ignorieren.",
-	"Tu código de verificación es %s.\n\nCaduca en 10 minutos. Si no lo has solicitado, puedes ignorar este correo.",
-	"Ваш код подтверждения — %s.\n\nОн действует 10 минут. Если вы не запрашивали код, проигнорируйте это письмо.",
-}
-
-var testMailSubject = systemText{"Mcmods-cn 邮件系统测试", "Mcmods-cn 郵件系統測試", "Mcmods-cn email test", "Mcmods-cn メール送信テスト", "Test de messagerie Mcmods-cn", "Mcmods-cn – E-Mail-Test", "Prueba de correo de Mcmods-cn", "Проверка почты Mcmods-cn"}
-var testMailBody = systemText{"这是一封来自后台管理界面的测试邮件。", "這是一封由管理後台寄出的測試郵件。", "This test email was sent from the admin console.", "管理画面から送信されたテストメールです。", "Ce message de test a été envoyé depuis l’interface d’administration.", "Diese Testnachricht wurde über die Verwaltungskonsole gesendet.", "Este correo de prueba se ha enviado desde el panel de administración.", "Это тестовое письмо отправлено из панели управления."}
 
 // Existing outbox payloads carry both original stage labels. Retain the
 // placeholders and localize only known system values, never user input.
@@ -79,10 +93,17 @@ func localizeNotificationValues(code, locale string, values map[string]string) {
 			}
 		}
 	case "mod_import_failure":
-		if values["error"] == "未知错误" {
-			values["error"] = systemText{"未知错误", "未知錯誤", "Unknown error", "不明なエラー", "Erreur inconnue", "Unbekannter Fehler", "Error desconocido", "Неизвестная ошибка"}.forLocale(locale)
+		if text, ok := importFailureReasons[values["error"]]; ok {
+			values["error"] = text.forLocale(locale)
+		}
+	case "blueprint_conversion_failure":
+		if text, ok := blueprintFailureReasons[values["error"]]; ok {
+			values["error"] = text.forLocale(locale)
 		}
 	case "modpack_export_failed":
+		if text, ok := exportFailureReasons[values["reason"]]; ok {
+			values["reason"] = text.forLocale(locale)
+		}
 		if values["stage"] == "processing" {
 			values["stage"] = systemText{"处理", "處理", "processing", "処理", "traitement", "Verarbeitung", "procesamiento", "обработка"}.forLocale(locale)
 		}

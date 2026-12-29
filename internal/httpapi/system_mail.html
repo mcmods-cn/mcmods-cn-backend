@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="{{.Locale}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="supported-color-schemes" content="light dark">
+  <title>{{.Heading}} · {{.Site}}</title>
+  <style>
+    @media only screen and (max-width: 560px) {
+      .outer { padding: 20px 12px !important; }
+      .inset { padding-left: 20px !important; padding-right: 20px !important; }
+      .heading { font-size: 24px !important; line-height: 32px !important; }
+      .brand { font-size: 16px !important; }
+      .pill { padding: 4px 8px !important; }
+      .detail { display: block !important; width: auto !important; text-align: left !important; }
+    }
+    @media (prefers-color-scheme: dark) {
+      .page { background: #101312 !important; }
+      .card { background: #171b1a !important; border-color: #353d3a !important; }
+      .accent { background: #6ad2a2 !important; }
+      .line { border-color: #353d3a !important; }
+      .ink { color: #f0f3f2 !important; }
+      .copy { color: #d6dfdb !important; }
+      .muted { color: #abb9b2 !important; }
+      .soft { background: #212725 !important; }
+      .pill, .code { color: #91e6bd !important; background: #1a392d !important; border-color: #335f4c !important; }
+      .link { color: #6ad2a2 !important; }
+      .button { background: #6ad2a2 !important; color: #0c2219 !important; }
+    }
+  </style>
+</head>
+<body class="page" style="margin:0;padding:0;background:#f4f7f5;-webkit-text-size-adjust:100%;font-family:Geist,Inter,-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',Arial,sans-serif;">
+<table role="presentation" class="page" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#f4f7f5" style="width:100%;table-layout:fixed;">
+  <tr><td class="outer" align="center" style="padding:56px 16px;">
+    <table role="presentation" class="card" align="center" width="560" cellspacing="0" cellpadding="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:560px;table-layout:fixed;border:1px solid #dfe6e2;border-radius:16px;border-spacing:0;overflow:hidden;background:#ffffff;color:#171b1a;word-wrap:break-word;overflow-wrap:anywhere;">
+      <tr><td class="accent" height="5" bgcolor="#146a4a" style="height:5px;background:#146a4a;font-size:0;line-height:0;">&nbsp;</td></tr>
+      <tr><td class="inset line" style="padding:24px 36px;border-bottom:1px solid #e6ebe8;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;table-layout:fixed;">
+          <tr>
+            <td width="44" valign="middle" style="width:44px;">
+              <table role="presentation" aria-hidden="true" width="34" cellspacing="0" cellpadding="0" border="0" bgcolor="#146a4a" style="border-radius:9px;background:#146a4a;">
+                <tr><td width="34" height="34" align="center" valign="middle" style="height:34px;width:34px;">
+                  <table role="presentation" width="20" cellspacing="0" cellpadding="0" border="0" style="table-layout:fixed;font-size:0;line-height:0;">
+                    <tr height="4"><td width="4" bgcolor="#ffffff"></td><td width="4"></td><td width="4"></td><td width="4"></td><td width="4" bgcolor="#ffffff"></td></tr>
+                    <tr height="4"><td colspan="2" bgcolor="#ffffff"></td><td></td><td colspan="2" bgcolor="#ffffff"></td></tr>
+                    <tr height="4"><td bgcolor="#ffffff"></td><td></td><td bgcolor="#a2edc6"></td><td></td><td bgcolor="#ffffff"></td></tr>
+                    <tr height="6"><td bgcolor="#ffffff"></td><td colspan="3"></td><td bgcolor="#ffffff"></td></tr>
+                  </table>
+                </td></tr>
+              </table>
+            </td>
+            <td class="ink brand" translate="no" align="left" valign="middle" style="font-size:19px;line-height:24px;font-weight:700;letter-spacing:-0.5px;color:#171b1a;">{{.Site}}</td>
+            <td align="right" valign="middle" style="width:44%;"><span class="pill" style="display:inline-block;padding:4px 11px;border-radius:30px;background:#e4f4eb;color:#146a4a;font-size:12px;line-height:18px;font-weight:600;text-align:center;">{{.Category}}</span></td>
+          </tr>
+        </table>
+      </td></tr>
+      <tr><td class="inset" align="left" style="padding:32px 36px 36px;">
+        <h1 class="ink heading" style="margin:0;font-size:27px;line-height:36px;letter-spacing:-0.6px;font-weight:700;color:#171b1a;text-wrap:balance;">{{.Heading}}</h1>
+        {{range .Paragraphs}}<p class="copy" style="margin:12px 0 0;font-size:16px;line-height:26px;color:#37443e;">{{.}}</p>
+        {{end}}
+        {{if .Code}}
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;">
+          <tr><td style="padding:24px 0 14px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+              <tr><td class="code" dir="ltr" translate="no" align="center" bgcolor="#e4f4eb" style="padding:20px 0 20px 8px;font-family:ui-monospace, SFMono-Regular, Consolas, monospace;font-size:32px;line-height:40px;letter-spacing:0.25em;font-weight:700;color:#146a4a;background:#e4f4eb;border:1px solid #b8decb;border-radius:10px;">{{.Code}}</td></tr>
+            </table>
+          </td></tr>
+          <tr><td align="center"><span class="soft muted" style="display:inline-block;padding:4px 12px;color:#46534d;background:#f0f3f1;border-radius:30px;font-size:13px;line-height:20px;font-weight:600;">{{.Expiry}}</span></td></tr>
+        </table>
+        <p class="muted" style="margin:24px 0 0;font-size:14px;line-height:23px;color:#535e59;">{{.Safety}}</p>
+        {{end}}
+        {{if .Details}}
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;table-layout:fixed;">
+          <tr><td style="padding-top:22px;">
+            <table width="100%" class="soft" cellspacing="0" cellpadding="0" border="0" bgcolor="#f4f7f5" style="width:100%;table-layout:fixed;padding:10px 16px;background:#f4f7f5;border-radius:10px;">
+              {{range .Details}}<tr>
+                <th scope="row" align="left" class="detail muted" style="width:35%;padding:6px 8px 6px 0;vertical-align:top;color:#535e59;font-weight:400;font-size:14px;line-height:21px;">{{.Label}}</th>
+                <td class="detail ink" align="right" style="padding:6px 0;font-size:14px;line-height:21px;font-weight:600;color:#171b1a;font-variant-numeric:tabular-nums;">{{.Value}}</td>
+              </tr>{{end}}
+            </table>
+          </td></tr>
+        </table>
+        {{end}}
+        {{if .ActionURL}}
+        <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+          <tr><td style="padding:26px 0 20px;">
+            <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+              <tr><td class="button" align="center" bgcolor="#146a4a" style="background:#146a4a;border-radius:8px;mso-padding-alt:13px 24px;">
+                <a class="button" href="{{.ActionURL}}" style="display:inline-block;padding:13px 24px;border-radius:8px;background:#146a4a;color:#ffffff;font-size:15px;line-height:20px;font-weight:600;text-decoration:none;">{{.ActionLabel}}</a>
+              </td></tr>
+            </table>
+          </td></tr>
+        </table>
+        <p class="muted" style="margin:0 0 4px;font-size:13px;line-height:20px;color:#535e59;">{{.LinkHint}}</p>
+        <a class="link" href="{{.ActionURL}}" style="font-size:13px;line-height:20px;color:#146a4a;word-break:break-all;text-decoration:underline;">{{.ActionURL}}</a>
+        {{end}}
+      </td></tr>
+      <tr><td class="inset line muted" align="left" style="padding:20px 36px 22px;border-top:1px solid #e6ebe8;font-size:13px;line-height:21px;color:#535e59;">
+        <strong translate="no" style="font-weight:600;">{{.Site}}</strong> &nbsp;·&nbsp; {{.Footer}}
+      </td></tr>
+    </table>
+  </td></tr>
+</table>
+</body>
+</html>

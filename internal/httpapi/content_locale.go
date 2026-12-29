@@ -270,6 +270,10 @@ func resolveContentLocale(primary, secondary, defaultLocale string, available []
 }
 
 func firstAcceptedContentLocale(header string) string {
+	return bestAcceptedLocale(header, normalizeContentLocale)
+}
+
+func bestAcceptedLocale(header string, normalize func(string) string) string {
 	bestLocale := ""
 	bestQuality := -1
 	for _, rawItem := range strings.Split(header, ",") {
@@ -299,7 +303,11 @@ func firstAcceptedContentLocale(header string) string {
 		if quality == 0 || quality <= bestQuality {
 			continue
 		}
-		bestLocale = normalizeContentLocale(rawLocale)
+		locale := normalize(rawLocale)
+		if locale == "" {
+			continue
+		}
+		bestLocale = locale
 		bestQuality = quality
 	}
 	return bestLocale
