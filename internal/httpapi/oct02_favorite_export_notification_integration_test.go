@@ -73,9 +73,9 @@ func TestOCT02FavoriteExportTerminalStateAndNotificationCommitTogetherIntegratio
 				collection_public_id_snapshot,pack_name,pack_version_id,minecraft_version,loader_type,loader_version,
 				status,stage,attempt_count,lease_token,lease_expires_at,collection_item_count,exported_mod_count,
 				failed_item_count,final_file_count,expires_at)
-				values($1,$2,'o2d12col1','Synthetic export','v1','1.21.1','fabric','0.16.14',$3,'building',3,
-				'oct02-lease',now()+interval '1 hour',1+$4,1,$4,1,now()-interval '1 minute')`,
-				scenario.taskID, ownerID, scenario.status, failedCount); err != nil {
+				values($1,$2,'o2d12col1','Synthetic export','v1','1.21.1','fabric','0.16.14','processing','building',3,
+				'oct02-lease',now()+interval '1 hour',1+$3,1,$3,1,now()-interval '1 minute')`,
+				scenario.taskID, ownerID, failedCount); err != nil {
 				t.Fatal(err)
 			}
 			var fileID int64
@@ -85,7 +85,10 @@ func TestOCT02FavoriteExportTerminalStateAndNotificationCommitTogetherIntegratio
 				t.Fatal(err)
 			}
 			if scenario.name == "expired" {
-				if _, err := pool.Exec(ctx, `update favorite_modpack_export_tasks set result_file_id=$2,
+				// The export_ready constraint requires the file and its digest
+				// in the same transition that makes the export downloadable.
+				if _, err := pool.Exec(ctx, `update favorite_modpack_export_tasks set status='ready',
+                    result_file_id=$2,result_file_size=1024,result_sha256=repeat('a',64),
                     stage='completed',lease_token='',lease_expires_at=null
 					where public_id=$1`, scenario.taskID, fileID); err != nil {
 					t.Fatal(err)

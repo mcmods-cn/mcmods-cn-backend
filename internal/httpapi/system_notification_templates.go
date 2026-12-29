@@ -6,7 +6,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "mod_import_success", Version: 1, Variables: []string{"name", "stage", "stageEn"}, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "模组资料处理完成", Body: "{name} 的资料处理完成，当前状态为{stage}。"},
 			"zh-TW": {Title: "模組資料處理完成", Body: "{name} 的資料已處理完畢，目前狀態為{stage}。"},
-			"en-US": {Title: "Mod import processed", Body: "{name} was processed. {stageEn}."},
+			"en-US": {Title: "Mod import complete", Body: "The import for {name} is complete. Current status: {stageEn}."},
 			"ja-JP": {Title: "Mod データの処理が完了しました", Body: "{name} の処理が完了しました。現在の状態は「{stageEn}」です。"},
 			"fr-FR": {Title: "Import du mod terminé", Body: "Les données de {name} ont été traitées. État actuel : {stageEn}."},
 			"de-DE": {Title: "Mod-Import abgeschlossen", Body: "Die Daten von {name} wurden verarbeitet. Aktueller Status: {stageEn}."},
@@ -14,9 +14,9 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 			"ru-RU": {Title: "Импорт мода завершён", Body: "Данные {name} обработаны. Текущий статус — {stageEn}."},
 		}},
 		{Code: "mod_import_partial", Version: 1, Variables: []string{"name", "skipped", "stage", "stageEn"}, Translations: map[string]localizedNotificationTemplate{
-			"zh-CN": {Title: "模组资料处理有警告", Body: "{name} 的资料处理跳过了 {skipped} 条翻译，当前状态为{stage}。"},
+			"zh-CN": {Title: "模组导入完成，部分翻译已跳过", Body: "导入 {name} 时跳过了 {skipped} 条翻译。当前状态为{stage}。"},
 			"zh-TW": {Title: "模組資料處理時出現警告", Body: "處理 {name} 時略過了 {skipped} 筆翻譯，目前狀態為{stage}。"},
-			"en-US": {Title: "Mod import warnings", Body: "{name} skipped {skipped} translations. {stageEn}."},
+			"en-US": {Title: "Mod imported with warnings", Body: "The import for {name} skipped {skipped} translations. Current status: {stageEn}."},
 			"ja-JP": {Title: "Mod データの処理中に警告が発生しました", Body: "{name} の処理で翻訳を {skipped} 件スキップしました。現在の状態は「{stageEn}」です。"},
 			"fr-FR": {Title: "Avertissements lors de l’import du mod", Body: "Import de {name} terminé avec des traductions ignorées ({skipped}). État actuel : {stageEn}."},
 			"de-DE": {Title: "Warnungen beim Mod-Import", Body: "Beim Import von {name} wurden {skipped} Übersetzungen übersprungen. Status: {stageEn}."},
@@ -26,7 +26,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "mod_import_review", Version: 1, Variables: []string{"name", "stage", "stageEn"}, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "模组资料审核完成", Body: "{name} 的资料审核结果为{stage}。"},
 			"zh-TW": {Title: "模組資料審核完成", Body: "{name} 的資料審核結果為{stage}。"},
-			"en-US": {Title: "Mod import reviewed", Body: "{name} review completed. {stageEn}."},
+			"en-US": {Title: "Mod review complete", Body: "The review of {name} is complete. Result: {stageEn}."},
 			"ja-JP": {Title: "Mod データの審査が完了しました", Body: "{name} の審査結果は「{stageEn}」です。"},
 			"fr-FR": {Title: "Examen des données du mod terminé", Body: "Résultat de l’examen de {name} : {stageEn}."},
 			"de-DE": {Title: "Mod-Daten geprüft", Body: "Ergebnis der Prüfung von {name}: {stageEn}."},
@@ -126,7 +126,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "creator_claim_approved", Version: 1, Variables: []string{"name"}, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "个人作者认领已通过", Body: "您对个人作者 {name} 的认领已通过审核。"},
 			"zh-TW": {Title: "個人作者身分認領通過", Body: "您認領作者「{name}」身分的申請已通過審核。"},
-			"en-US": {Title: "Personal author claim approved", Body: "Your claim for the personal author {name} was approved."},
+			"en-US": {Title: "Author profile claim approved", Body: "Your claim to the author profile for {name} was approved."},
 			"ja-JP": {Title: "作者本人の確認が完了しました", Body: "作者「{name}」の本人確認申請が承認されました。"},
 			"fr-FR": {Title: "Identité d’auteur confirmée", Body: "Votre demande de rattachement au profil d’auteur « {name} » a été approuvée."},
 			"de-DE": {Title: "Autorenprofil bestätigt", Body: "Dein Antrag auf Zuordnung des Autorenprofils „{name}“ wurde genehmigt."},
@@ -136,7 +136,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "creator_claim_rejected", Version: 1, Variables: []string{"name", "reason"}, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "个人作者认领未通过", Body: "您对个人作者 {name} 的认领未通过审核。原因：{reason}"},
 			"zh-TW": {Title: "個人作者身分認領未通過", Body: "您認領作者「{name}」身分的申請未通過審核。原因為{reason}"},
-			"en-US": {Title: "Personal author claim rejected", Body: "Your claim for the personal author {name} was rejected. Reason: {reason}"},
+			"en-US": {Title: "Author profile claim declined", Body: "Your claim to the author profile for {name} was declined. Reason: {reason}"},
 			"ja-JP": {Title: "作者本人の確認申請が却下されました", Body: "作者「{name}」の本人確認申請は承認されませんでした。理由は「{reason}」です。"},
 			"fr-FR": {Title: "Demande de rattachement refusée", Body: "Votre demande de rattachement au profil d’auteur « {name} » a été refusée. Motif : {reason}"},
 			"de-DE": {Title: "Zuordnung des Autorenprofils abgelehnt", Body: "Dein Antrag auf Zuordnung des Autorenprofils „{name}“ wurde abgelehnt. Grund: {reason}"},
@@ -166,7 +166,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "creator_claim_revoked", Version: 1, Variables: []string{"name", "reason"}, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "个人作者认领已撤销", Body: "您对个人作者 {name} 的已验证认领被撤销。原因：{reason}"},
 			"zh-TW": {Title: "個人作者身分認領已撤銷", Body: "您與作者「{name}」的身分連結已撤銷。原因為{reason}"},
-			"en-US": {Title: "Personal author claim revoked", Body: "Your verified claim for the personal author {name} was revoked. Reason: {reason}"},
+			"en-US": {Title: "Author profile claim revoked", Body: "Your verified link to the author profile for {name} was removed. Reason: {reason}"},
 			"ja-JP": {Title: "作者認証が取り消されました", Body: "作者「{name}」の本人認証が取り消されました。理由は「{reason}」です。"},
 			"fr-FR": {Title: "Rattachement du profil révoqué", Body: "Le rattachement vérifié au profil d’auteur « {name} » a été révoqué. Motif : {reason}"},
 			"de-DE": {Title: "Profilzuordnung aufgehoben", Body: "Die bestätigte Zuordnung zum Autorenprofil „{name}“ wurde aufgehoben. Grund: {reason}"},
@@ -176,7 +176,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "review_completed", Version: 1, Variables: []string{"name"}, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "项目审核已完成", Body: "您订阅的「{name}」审核已经完成。"},
 			"zh-TW": {Title: "專案審核已完成", Body: "您訂閱的「{name}」審核已完成。"},
-			"en-US": {Title: "Project review completed", Body: "The review you subscribed to for {name} has completed."},
+			"en-US": {Title: "Project review complete", Body: "The review you’re following for {name} is complete."},
 			"ja-JP": {Title: "プロジェクトの審査が完了しました", Body: "通知を希望した「{name}」の審査が完了しました。"},
 			"fr-FR": {Title: "Examen du projet terminé", Body: "L’examen de « {name} » que vous suiviez est terminé."},
 			"de-DE": {Title: "Projektprüfung abgeschlossen", Body: "Die von dir abonnierte Prüfung von „{name}“ ist abgeschlossen."},
@@ -184,14 +184,14 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 			"ru-RU": {Title: "Проверка проекта завершена", Body: "Проверка «{name}», на которую вы подписались, завершена."},
 		}},
 		{Code: "new_follower", Version: 1, Variables: []string{"actors", "count"}, Translations: map[string]localizedNotificationTemplate{
-			"zh-CN": {Title: "新增粉丝", Body: "{actors} 关注了你（共 {count} 位）。"},
-			"zh-TW": {Title: "有新的追蹤者", Body: "{actors} 開始追蹤您了，目前共 {count} 人追蹤。"},
-			"en-US": {Title: "New followers", Body: "{actors} followed you ({count} total)."},
-			"ja-JP": {Title: "新しいフォロワー", Body: "{actors} さんにフォローされました（合計 {count} 人）。"},
-			"fr-FR": {Title: "Nouveaux abonnés", Body: "Nouveaux abonnés : {actors}. Total : {count}."},
-			"de-DE": {Title: "Neue Follower", Body: "Neu dabei: {actors}. Follower insgesamt: {count}."},
-			"es-ES": {Title: "Nuevos seguidores", Body: "Nuevos seguidores: {actors}. Total: {count}."},
-			"ru-RU": {Title: "Новые подписчики", Body: "На вас подписались: {actors}. Всего подписчиков — {count}."},
+			"zh-CN": {Title: "新增 {count} 位粉丝", Body: "{actors} 关注了你。"},
+			"zh-TW": {Title: "新增 {count} 位追蹤者", Body: "{actors} 開始追蹤您了。"},
+			"en-US": {Title: "New followers ({count})", Body: "{actors} started following you."},
+			"ja-JP": {Title: "新しいフォロワー（{count} 人）", Body: "{actors} さんにフォローされました。"},
+			"fr-FR": {Title: "Nouveaux abonnés ({count})", Body: "Parmi vos nouveaux abonnés : {actors}."},
+			"de-DE": {Title: "Neue Follower ({count})", Body: "Neu dabei: {actors}."},
+			"es-ES": {Title: "Nuevos seguidores ({count})", Body: "Entre tus nuevos seguidores están {actors}."},
+			"ru-RU": {Title: "Новые подписчики ({count})", Body: "На вас подписались: {actors}."},
 		}},
 		{Code: "account_banned", Version: 1, Variables: nil, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "账号已被封禁", Body: "你的账号已受到封禁处罚，请在小黑屋记录中查看公开理由和期限。"},
@@ -206,7 +206,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "ban_released", Version: 1, Variables: nil, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "封禁已解除", Body: "你的账号封禁已解除，可以恢复正常使用。"},
 			"zh-TW": {Title: "帳號已解除停權", Body: "您的帳號已恢復正常使用。"},
-			"en-US": {Title: "Ban released", Body: "Your account ban has been released and normal access has been restored."},
+			"en-US": {Title: "Account access restored", Body: "Your ban has been lifted. You can use your account again."},
 			"ja-JP": {Title: "利用停止が解除されました", Body: "アカウントの利用停止が解除され、通常どおりご利用いただけます。"},
 			"fr-FR": {Title: "Suspension levée", Body: "La suspension de votre compte a été levée. Vous pouvez à nouveau utiliser le site normalement."},
 			"de-DE": {Title: "Kontosperre aufgehoben", Body: "Dein Konto ist wieder freigeschaltet. Du kannst es wie gewohnt nutzen."},
@@ -216,7 +216,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "report_resolved_valid", Version: 1, Variables: nil, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "举报处理完成", Body: "你提交的举报经审核成立，站务团队已完成相应处置。"},
 			"zh-TW": {Title: "檢舉已處理", Body: "經查證，您的檢舉成立，站務團隊已採取相應措施。"},
-			"en-US": {Title: "Report resolved", Body: "Your report was upheld and the moderation team completed the corresponding action."},
+			"en-US": {Title: "Report upheld", Body: "Our moderators confirmed the violation you reported and took action."},
 			"ja-JP": {Title: "通報への対応が完了しました", Body: "通報内容を確認し、運営チームが必要な措置を取りました。"},
 			"fr-FR": {Title: "Signalement traité", Body: "Votre signalement a été jugé fondé et l’équipe de modération a pris les mesures nécessaires."},
 			"de-DE": {Title: "Meldung bearbeitet", Body: "Deine Meldung war berechtigt. Das Moderationsteam hat die erforderlichen Maßnahmen ergriffen."},
@@ -226,7 +226,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 		{Code: "report_resolved_invalid", Version: 1, Variables: nil, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "举报处理完成", Body: "你提交的举报经审核未成立。"},
 			"zh-TW": {Title: "檢舉已處理", Body: "經審查，您的檢舉未成立。"},
-			"en-US": {Title: "Report resolved", Body: "Your report was reviewed and was not upheld."},
+			"en-US": {Title: "Report reviewed", Body: "Our moderators reviewed your report and could not confirm a violation."},
 			"ja-JP": {Title: "通報の確認が完了しました", Body: "通報内容を調査しましたが、違反は確認できませんでした。"},
 			"fr-FR": {Title: "Signalement traité", Body: "Après examen, votre signalement n’a pas été retenu."},
 			"de-DE": {Title: "Meldung bearbeitet", Body: "Bei der Prüfung deiner Meldung konnte kein Verstoß festgestellt werden."},
@@ -244,9 +244,9 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 			"ru-RU": {Title: "Материал скрыт", Body: "После проверки жалобы ваш материал скрыт. В публичном уведомлении не раскрываются личность заявителя и внутренние сведения о проверке."},
 		}},
 		{Code: "project_updated", Version: 1, Variables: []string{"project_name", "changed_sections"}, Translations: map[string]localizedNotificationTemplate{
-			"zh-CN": {Title: "关注的项目有新更新", Body: "{project_name} 更新了{changed_sections}。"},
+			"zh-CN": {Title: "你关注的项目有更新", Body: "{project_name} 更新了{changed_sections}。"},
 			"zh-TW": {Title: "您追蹤的專案有更新", Body: "{project_name} 更新了{changed_sections}。"},
-			"en-US": {Title: "A followed project was updated", Body: "{project_name} updated {changed_sections}."},
+			"en-US": {Title: "A project you follow has changed", Body: "{project_name} updated {changed_sections}."},
 			"ja-JP": {Title: "フォロー中のプロジェクトが更新されました", Body: "{project_name} の更新箇所：{changed_sections}。"},
 			"fr-FR": {Title: "Mise à jour d’un projet suivi", Body: "Rubriques mises à jour dans {project_name} : {changed_sections}."},
 			"de-DE": {Title: "Ein abonniertes Projekt wurde aktualisiert", Body: "Geänderte Bereiche in {project_name}: {changed_sections}."},
@@ -254,9 +254,9 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 			"ru-RU": {Title: "Обновление отслеживаемого проекта", Body: "В проекте {project_name} обновлены разделы: {changed_sections}."},
 		}},
 		{Code: "modpack_export_completed", Version: 1, Variables: []string{"pack_name", "minecraft_version", "loader", "exported", "dependencies", "skipped"}, Translations: map[string]localizedNotificationTemplate{
-			"zh-CN": {Title: "收藏夹整合包导出完成", Body: "{pack_name} 已导出完成。Minecraft {minecraft_version} / {loader}；成功 {exported} 个，自动依赖 {dependencies} 个，未导出 {skipped} 个。"},
+			"zh-CN": {Title: "整合包导出完成", Body: "{pack_name} 已导出，适用于 Minecraft {minecraft_version} / {loader}。\n共导出 {exported} 项，自动添加 {dependencies} 项依赖，跳过 {skipped} 项。"},
 			"zh-TW": {Title: "收藏集模組包匯出完成", Body: "{pack_name} 已匯出，適用於 Minecraft {minecraft_version} / {loader}。成功匯出 {exported} 項，自動加入 {dependencies} 項相依項目，略過 {skipped} 項。"},
-			"en-US": {Title: "Collection modpack export completed", Body: "{pack_name} is ready for Minecraft {minecraft_version} / {loader}: {exported} exported, {dependencies} dependencies, {skipped} skipped."},
+			"en-US": {Title: "Your modpack is ready", Body: "{pack_name} is ready for Minecraft {minecraft_version} / {loader}.\nExported: {exported}. Dependencies added: {dependencies}. Skipped: {skipped}."},
 			"ja-JP": {Title: "お気に入りの Mod パックを書き出しました", Body: "{pack_name}（Minecraft {minecraft_version} / {loader}）の書き出しが完了しました。成功 {exported} 件、自動追加した依存関係 {dependencies} 件、スキップ {skipped} 件。"},
 			"fr-FR": {Title: "Export du modpack des favoris terminé", Body: "{pack_name} est prêt pour Minecraft {minecraft_version} / {loader}. Éléments exportés : {exported}. Dépendances ajoutées : {dependencies}. Éléments ignorés : {skipped}."},
 			"de-DE": {Title: "Modpack aus Favoriten exportiert", Body: "{pack_name} ist für Minecraft {minecraft_version} / {loader} bereit. Exportiert: {exported}, automatisch hinzugefügte Abhängigkeiten: {dependencies}, übersprungen: {skipped}."},
@@ -264,14 +264,14 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 			"ru-RU": {Title: "Сборка из избранного экспортирована", Body: "Сборка {pack_name} готова для Minecraft {minecraft_version} / {loader}. Экспортировано: {exported}. Автоматически добавлено зависимостей: {dependencies}. Пропущено: {skipped}."},
 		}},
 		{Code: "modpack_export_completed_with_skips", Version: 1, Variables: []string{"pack_name", "minecraft_version", "loader", "exported", "dependencies", "skipped"}, Translations: map[string]localizedNotificationTemplate{
-			"zh-CN": {Title: "收藏夹整合包导出完成（存在未导出项目）", Body: "{pack_name} 已导出完成。Minecraft {minecraft_version} / {loader}；成功 {exported} 个，自动依赖 {dependencies} 个，未导出 {skipped} 个。请查看完整报告。"},
-			"zh-TW": {Title: "收藏集模組包已匯出，部分項目遭略過", Body: "{pack_name} 已匯出，適用於 Minecraft {minecraft_version} / {loader}。成功匯出 {exported} 項，自動加入 {dependencies} 項相依項目，略過 {skipped} 項。詳情請查看完整報告。"},
-			"en-US": {Title: "Collection modpack export completed with skipped items", Body: "{pack_name} is ready for Minecraft {minecraft_version} / {loader}: {exported} exported, {dependencies} dependencies, {skipped} skipped. Review the complete report."},
-			"ja-JP": {Title: "一部の項目を除いて Mod パックを書き出しました", Body: "{pack_name}（Minecraft {minecraft_version} / {loader}）の書き出しが完了しました。成功 {exported} 件、自動追加した依存関係 {dependencies} 件、スキップ {skipped} 件。詳細はレポートをご確認ください。"},
-			"fr-FR": {Title: "Modpack des favoris exporté avec des omissions", Body: "{pack_name} est prêt pour Minecraft {minecraft_version} / {loader}. Éléments exportés : {exported}. Dépendances ajoutées : {dependencies}. Éléments ignorés : {skipped}. Consultez le rapport complet."},
-			"de-DE": {Title: "Modpack aus Favoriten mit Auslassungen exportiert", Body: "{pack_name} ist für Minecraft {minecraft_version} / {loader} bereit. Exportiert: {exported}, automatisch hinzugefügte Abhängigkeiten: {dependencies}, übersprungen: {skipped}. Einzelheiten stehen im vollständigen Bericht."},
-			"es-ES": {Title: "Modpack de favoritos exportado con omisiones", Body: "{pack_name} está listo para Minecraft {minecraft_version} / {loader}. Elementos exportados: {exported}. Dependencias añadidas: {dependencies}. Elementos omitidos: {skipped}. Consulta el informe completo."},
-			"ru-RU": {Title: "Сборка из избранного экспортирована с пропусками", Body: "Сборка {pack_name} готова для Minecraft {minecraft_version} / {loader}. Экспортировано: {exported}. Автоматически добавлено зависимостей: {dependencies}. Пропущено: {skipped}. Подробности в полном отчёте."},
+			"zh-CN": {Title: "整合包已导出，部分项目已跳过", Body: "{pack_name} 已导出，适用于 Minecraft {minecraft_version} / {loader}。\n共导出 {exported} 项，自动添加 {dependencies} 项依赖，跳过 {skipped} 项。请查看导出报告了解原因。"},
+			"zh-TW": {Title: "模組包已匯出，部分項目已略過", Body: "{pack_name} 已匯出，適用於 Minecraft {minecraft_version} / {loader}。\n共匯出 {exported} 項，自動加入 {dependencies} 項相依項目，略過 {skipped} 項。詳情請查看匯出報告。"},
+			"en-US": {Title: "Modpack exported with warnings", Body: "{pack_name} is ready for Minecraft {minecraft_version} / {loader}.\nExported: {exported}. Dependencies added: {dependencies}. Skipped: {skipped}. Check the export report for details."},
+			"ja-JP": {Title: "一部の項目を除いて Mod パックを書き出しました", Body: "{pack_name}（Minecraft {minecraft_version} / {loader}）の書き出しが完了しました。\n書き出し成功 {exported} 件、依存関係の自動追加 {dependencies} 件、スキップ {skipped} 件。詳しくはレポートをご確認ください。"},
+			"fr-FR": {Title: "Modpack exporté avec des éléments ignorés", Body: "{pack_name} est prêt pour Minecraft {minecraft_version} / {loader}.\nÉléments exportés : {exported}. Dépendances ajoutées : {dependencies}. Éléments ignorés : {skipped}. Consultez le rapport pour en savoir plus."},
+			"de-DE": {Title: "Modpack exportiert, einige Einträge übersprungen", Body: "{pack_name} ist für Minecraft {minecraft_version} / {loader} bereit.\nExportiert: {exported}. Hinzugefügte Abhängigkeiten: {dependencies}. Übersprungen: {skipped}. Einzelheiten findest du im Exportbericht."},
+			"es-ES": {Title: "Se han omitido elementos al exportar el modpack", Body: "{pack_name} está listo para Minecraft {minecraft_version} / {loader}.\nElementos exportados: {exported}. Dependencias añadidas: {dependencies}. Elementos omitidos: {skipped}. Consulta el informe para más detalles."},
+			"ru-RU": {Title: "Сборка экспортирована с пропусками", Body: "Сборка {pack_name} готова для Minecraft {minecraft_version} / {loader}.\nЭкспортировано: {exported}. Добавлено зависимостей: {dependencies}. Пропущено: {skipped}. Подробности в отчёте об экспорте."},
 		}},
 		{Code: "modpack_export_failed", Version: 1, Variables: []string{"pack_name", "stage", "reason"}, Translations: map[string]localizedNotificationTemplate{
 			"zh-CN": {Title: "收藏夹整合包导出失败", Body: "{pack_name} 在 {stage} 阶段导出失败：{reason}"},
@@ -294,7 +294,7 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 			"ru-RU": {Title: "Срок скачивания сборки истёк", Body: "Срок хранения временного файла {pack_name} истёк. Отчёт об экспорте по-прежнему доступен."},
 		}},
 		{Code: "comment_reply", Version: 1, Variables: nil, Translations: map[string]localizedNotificationTemplate{
-			"zh-CN": {Title: "评论收到回复", Body: "打开评论查看回复"},
+			"zh-CN": {Title: "你的评论收到新回复", Body: "打开评论即可查看回复。"},
 			"zh-TW": {Title: "您的留言有新回覆", Body: "開啟留言即可查看回覆。"},
 			"en-US": {Title: "New reply to your comment", Body: "Open the comment to read the reply."},
 			"ja-JP": {Title: "コメントに返信が届きました", Body: "コメントを開いて返信をご確認ください。"},
@@ -304,9 +304,9 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 			"ru-RU": {Title: "Новый ответ на ваш комментарий", Body: "Откройте комментарий, чтобы прочитать ответ."},
 		}},
 		{Code: "comment_watch_reply", Version: 1, Variables: []string{"count"}, Translations: map[string]localizedNotificationTemplate{
-			"zh-CN": {Title: "插眼的评论有了 {count} 条新回复", Body: "打开评论查看回复"},
+			"zh-CN": {Title: "你关注的评论有 {count} 条新回复", Body: "打开评论即可查看新回复。"},
 			"zh-TW": {Title: "您追蹤的留言有 {count} 則新回覆", Body: "開啟留言即可查看回覆。"},
-			"en-US": {Title: "Replies to a watched comment ({count} new)", Body: "Open the comment to read the replies."},
+			"en-US": {Title: "New replies to a comment you’re watching ({count})", Body: "Open the comment to read the latest replies."},
 			"ja-JP": {Title: "ウォッチ中のコメントに新しい返信が {count} 件あります", Body: "コメントを開いて返信をご確認ください。"},
 			"fr-FR": {Title: "Nouvelles réponses au commentaire suivi ({count})", Body: "Ouvrez le commentaire pour lire les réponses."},
 			"de-DE": {Title: "Neue Antworten auf einen abonnierten Kommentar ({count})", Body: "Öffne den Kommentar, um die Antworten zu lesen."},
@@ -314,4 +314,32 @@ func defaultNotificationTemplateConfig() notificationTemplateConfig {
 			"ru-RU": {Title: "Новые ответы на отслеживаемый комментарий ({count})", Body: "Откройте комментарий, чтобы прочитать ответы."},
 		}},
 	}}
+}
+
+// Before localeFormat 2 the editor copied the source into untranslated slots.
+// Recognize the previous factory copy as well as today's, without treating a
+// customized source as a placeholder or rewriting an explicit translation.
+var legacyNotificationSources = map[[2]string]localizedNotificationTemplate{
+	{"mod_import_success", "en-US"}:                  {Title: "Mod import processed", Body: "{name} was processed. {stageEn}."},
+	{"mod_import_partial", "zh-CN"}:                  {Title: "模组资料处理有警告", Body: "{name} 的资料处理跳过了 {skipped} 条翻译，当前状态为{stage}。"},
+	{"mod_import_partial", "en-US"}:                  {Title: "Mod import warnings", Body: "{name} skipped {skipped} translations. {stageEn}."},
+	{"mod_import_review", "en-US"}:                   {Title: "Mod import reviewed", Body: "{name} review completed. {stageEn}."},
+	{"creator_claim_approved", "en-US"}:              {Title: "Personal author claim approved", Body: "Your claim for the personal author {name} was approved."},
+	{"creator_claim_rejected", "en-US"}:              {Title: "Personal author claim rejected", Body: "Your claim for the personal author {name} was rejected. Reason: {reason}"},
+	{"creator_claim_revoked", "en-US"}:               {Title: "Personal author claim revoked", Body: "Your verified claim for the personal author {name} was revoked. Reason: {reason}"},
+	{"review_completed", "en-US"}:                    {Title: "Project review completed", Body: "The review you subscribed to for {name} has completed."},
+	{"new_follower", "zh-CN"}:                        {Title: "新增粉丝", Body: "{actors} 关注了你（共 {count} 位）。"},
+	{"new_follower", "en-US"}:                        {Title: "New followers", Body: "{actors} followed you ({count} total)."},
+	{"ban_released", "en-US"}:                        {Title: "Ban released", Body: "Your account ban has been released and normal access has been restored."},
+	{"report_resolved_valid", "en-US"}:               {Title: "Report resolved", Body: "Your report was upheld and the moderation team completed the corresponding action."},
+	{"report_resolved_invalid", "en-US"}:             {Title: "Report resolved", Body: "Your report was reviewed and was not upheld."},
+	{"project_updated", "zh-CN"}:                     {Title: "关注的项目有新更新", Body: "{project_name} 更新了{changed_sections}。"},
+	{"project_updated", "en-US"}:                     {Title: "A followed project was updated", Body: "{project_name} updated {changed_sections}."},
+	{"modpack_export_completed", "zh-CN"}:            {Title: "收藏夹整合包导出完成", Body: "{pack_name} 已导出完成。Minecraft {minecraft_version} / {loader}；成功 {exported} 个，自动依赖 {dependencies} 个，未导出 {skipped} 个。"},
+	{"modpack_export_completed", "en-US"}:            {Title: "Collection modpack export completed", Body: "{pack_name} is ready for Minecraft {minecraft_version} / {loader}: {exported} exported, {dependencies} dependencies, {skipped} skipped."},
+	{"modpack_export_completed_with_skips", "zh-CN"}: {Title: "收藏夹整合包导出完成（存在未导出项目）", Body: "{pack_name} 已导出完成。Minecraft {minecraft_version} / {loader}；成功 {exported} 个，自动依赖 {dependencies} 个，未导出 {skipped} 个。请查看完整报告。"},
+	{"modpack_export_completed_with_skips", "en-US"}: {Title: "Collection modpack export completed with skipped items", Body: "{pack_name} is ready for Minecraft {minecraft_version} / {loader}: {exported} exported, {dependencies} dependencies, {skipped} skipped. Review the complete report."},
+	{"comment_reply", "zh-CN"}:                       {Title: "评论收到回复", Body: "打开评论查看回复"},
+	{"comment_watch_reply", "zh-CN"}:                 {Title: "插眼的评论有了 {count} 条新回复", Body: "打开评论查看回复"},
+	{"comment_watch_reply", "en-US"}:                 {Title: "Replies to a watched comment ({count} new)", Body: "Open the comment to read the replies."},
 }

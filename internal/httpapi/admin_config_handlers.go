@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -27,8 +28,9 @@ type mailConfigPayload struct {
 }
 
 type testMailRequest struct {
-	Draft *mailSettingsChange `json:"draft,omitempty"`
-	To    string              `json:"to"`
+	Draft  *mailSettingsChange `json:"draft,omitempty"`
+	To     string              `json:"to"`
+	Locale string              `json:"locale,omitempty"`
 }
 
 func (s *Server) adminFeatures() map[string]bool {
@@ -227,7 +229,8 @@ func (s *Server) sendTestMail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	if _, err := mailer.ParseMailbox(req.To); err != nil {
+	recipient, err := mailer.ParseMailbox(req.To)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "测试邮箱格式不正确")
 		return
 	}
@@ -250,8 +253,11 @@ func (s *Server) sendTestMail(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 400, "MAIL_DISABLED", "SMTP is disabled", 0, nil)
 		return
 	}
-	locale := mailLocale(r)
-	if err := active.Send(req.To, testMailSubject.forLocale(locale), testMailBody.forLocale(locale)); err != nil {
+	msg, err := smtpTestEmail(mailLocale(r, req.Locale), s.mailSiteName(r.Context()), recipient.Address, time.Now())
+	if err == nil {
+		err = active.SendMessage(r.Context(), req.To, msg, "")
+	}
+	if err != nil {
 		slog.Warn("send admin test email", "error", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "MAIL_DELIVERY_FAILED", "mail delivery failed", 0, nil)
 		return

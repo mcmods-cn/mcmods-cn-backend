@@ -45,6 +45,7 @@ type notificationEvent struct {
 }
 
 type NotificationWorker struct {
+	FrontendOrigin        string
 	mailMu                sync.Mutex
 	mailRevision          string
 	cachedMailer          mailer.Mailer
@@ -105,13 +106,6 @@ func (worker *NotificationWorker) handleEvent(ctx context.Context, raw []byte) e
 				return err
 			}
 			event.TemplateValues = map[string]string{"sender": sender, "preview": preview}
-		}
-		if event.TemplateKey != "" {
-			rendered, err := renderNotificationTemplate(ctx, worker.db, event.RecipientID, event.TemplateKey, event.TemplateValues)
-			if err != nil {
-				return err
-			}
-			event.Title, event.Body = rendered.Title, rendered.Body
 		}
 		return worker.dispatchEmail(ctx, event)
 	default:
@@ -246,7 +240,7 @@ func (worker *NotificationWorker) createDirectNotification(ctx context.Context, 
 		}
 	}
 	if event.SendEmail {
-		if err = enqueueUserEmailTx(ctx, tx, event.RecipientID, event.Title, event.Body); err != nil {
+		if err = enqueueUserEmailTx(ctx, tx, event); err != nil {
 			return err
 		}
 	}
@@ -474,7 +468,10 @@ func (worker *NotificationWorker) aggregateFollowerNotification(ctx context.Cont
 		return err
 	}
 	if sendMail {
-		if err := enqueueUserEmailTx(ctx, tx, event.RecipientID, rendered.Title, rendered.Body); err != nil {
+		if err := enqueueUserEmailTx(ctx, tx, notificationEvent{
+			RecipientID: event.RecipientID, Kind: "new_follower", Title: rendered.Title, Body: rendered.Body,
+			TemplateKey: rendered.Key, TemplateValues: rendered.Values, SourceLocale: rendered.Locale,
+		}); err != nil {
 			return err
 		}
 	}
@@ -568,16 +565,17 @@ func (worker *NotificationWorker) sendUserEmail(ctx context.Context, userID int6
 	return worker.dispatchEmail(ctx, notificationEvent{RecipientID: userID, Title: subject, Body: body})
 }
 func (worker *NotificationWorker) dispatchEmail(ctx context.Context, event notificationEvent) error {
-	userID, subject, body := event.RecipientID, event.Title, event.Body
+	userID := event.RecipientID
 	if userID <= 0 {
 		return nil
 	}
-	var email, revision string
+	var email, locale, site, revision string
 	var settings []byte
 	prior, active := worker.mailSnapshot()
 	err := worker.db.QueryRow(
 		ctx,
-		`select u.email,config.revision,case when config.revision<>$3 then config.value end
+		`select u.email,coalesce(u.preferred_ui_language,''),`+mailSiteNameSQL+`,
+         config.revision,case when config.revision<>$3 then config.value end
          from users u cross join (`+smtpSnapshotSQL+`) config
 		 join user_notification_settings s on s.user_id = u.id
 		 where u.id = $1 and u.status = 'active' and u.email_verified = true and s.email_enabled = true
@@ -585,19 +583,34 @@ func (worker *NotificationWorker) dispatchEmail(ctx context.Context, event notif
  where m.public_id=$2 and m.recipient_id=u.id and m.read_at is null and not exists(select from user_blocks
  where (blocker_id=m.sender_id and blocked_id=u.id) or (blocker_id=u.id and blocked_id=m.sender_id))))`,
 		userID, event.MessageID, prior,
-	).Scan(&email, &revision, &settings)
+	).Scan(&email, &locale, &site, &revision, &settings)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	locale = defaultString(normalizeMailLocale(locale), "zh-CN")
+	// Keep the localized snapshot unless the recipient changed language while
+	// it was queued. Direct messages are always rendered from the live preview.
+	hasSnapshot := event.SourceLocale == locale && event.Title != "" && event.Body != ""
+	if event.TemplateKey != "" && (event.TemplateKey == "direct_message_email" || !hasSnapshot) {
+		rendered, err := renderNotificationTemplate(ctx, worker.db, event.RecipientID, event.TemplateKey, event.TemplateValues)
+		if err != nil {
+			return err
+		}
+		event.Title, event.Body, event.TemplateValues = rendered.Title, rendered.Body, rendered.Values
+	}
 	return deliverReservedEmail(ctx, worker.db, event.NotificationID, func() error {
 		active, err := worker.resolveMailer(prior, active, revision, settings)
 		if err != nil {
 			return err
 		}
-		return active.SendEvent(ctx, email, subject, body, queue.OperationIDFromContext(ctx))
+		msg, err := notificationEmail(locale, site, worker.FrontendOrigin, event)
+		if err != nil {
+			return err
+		}
+		return active.SendMessage(ctx, email, msg, queue.OperationIDFromContext(ctx))
 	})
 }
 

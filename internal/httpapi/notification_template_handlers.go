@@ -135,7 +135,8 @@ func decodeTemplateDocument(raw []byte, repair *notificationTemplateConfig, deli
 					if locale == "zh-TW" {
 						source = "zh-CN"
 					}
-					if value == builtin.Translations[source] {
+					legacy, known := legacyNotificationSources[[2]string{item.Code, source}]
+					if value == builtin.Translations[source] || (known && value == legacy) {
 						delete(item.Translations, locale)
 					}
 				}
@@ -239,10 +240,7 @@ func renderNotificationTemplateForLocale(config notificationTemplateConfig, requ
 }
 
 func selectNotificationTemplateForLocale(config notificationTemplateConfig, requestedLocale, code string) (notificationTemplateDefinition, string, localizedNotificationTemplate, error) {
-	requestedLocale = normalizeContentLocale(requestedLocale)
-	if requestedLocale == "" {
-		requestedLocale = "zh-CN"
-	}
+	requestedLocale = defaultString(normalizeMailLocale(requestedLocale), "zh-CN")
 	definition := config.byCode[code]
 	if config.byCode == nil {
 		for _, item := range config.Templates {

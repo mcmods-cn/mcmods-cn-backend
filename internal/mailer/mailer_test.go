@@ -6,6 +6,7 @@ func TestParseMailboxRejectsHeaderInjection(t *testing.T) {
 	for _, value := range []string{
 		"user@example.com\r\nBcc: victim@example.com",
 		"user@example.com\nBcc: victim@example.com",
+		"=?UTF-8?Q?Test=0D=0AInjected?= <user@example.com>",
 		"",
 		"not-an-address",
 	} {

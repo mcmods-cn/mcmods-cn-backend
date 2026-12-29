@@ -66,7 +66,7 @@ type Server struct {
 	logShareBodyReads              chan struct{}
 }
 
-const corsAllowedHeaders = "Authorization, Content-Type, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token"
+const corsAllowedHeaders = "Authorization, Content-Type, Accept-Language, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token, X-MCMods-Locale"
 const corsExposedHeaders = "X-Request-ID, Retry-After, Link, X-Texture-Visibility, X-Has-More, X-Next-Cursor, X-Recipe-Layout-Version, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
 
 // NewWorkerServices provides business operations without HTTP middleware,
@@ -645,6 +645,7 @@ func (s *Server) adminSettingsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/admin/config/oss", s.requirePermission("oss.read", s.getOSSConfig))
 	s.mux.HandleFunc("PUT /api/v1/admin/config/oss", s.requirePermission("oss.write", s.updateOSSConfig))
 	s.mux.HandleFunc("POST /api/v1/admin/mail/test", s.requirePermission("mail.write", s.sendTestMail))
+	s.mux.HandleFunc("POST /api/v1/admin/config/mail/test", s.requirePermission("mail.write", s.sendTestMail))
 	s.mux.HandleFunc("GET /api/v1/admin/permissions", s.requirePermission("permission.read", s.permissionCatalog))
 
 }

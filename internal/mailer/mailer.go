@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"mime"
 	"net"
 	"net/mail"
 	"net/smtp"
@@ -68,6 +67,10 @@ func (m Mailer) Send(to string, subject string, body string) error {
 func DeliveryID(operation string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(operation))) }
 
 func (m Mailer) SendEvent(ctx context.Context, to, subject, body, eventID string) error {
+	return m.SendMessage(ctx, to, Message{Subject: subject, TextBody: body}, eventID)
+}
+
+func (m Mailer) SendMessage(ctx context.Context, to string, msg Message, eventID string) error {
 	if !m.Enabled() {
 		return fmt.Errorf("mail system is not configured")
 	}
@@ -79,29 +82,18 @@ func (m Mailer) SendEvent(ctx context.Context, to, subject, body, eventID string
 	if err != nil {
 		return fmt.Errorf("invalid recipient address: %w", err)
 	}
-	if strings.ContainsAny(subject, "\r\n") {
-		return errors.New("mail subject contains a line break")
+	message, err := msg.encode(fromAddress, toAddress, eventID, time.Now())
+	if err != nil {
+		return err
 	}
 	host := m.smtpHost()
 	addr := net.JoinHostPort(host, strconv.Itoa(m.Config.Port))
-	headers := []string{
-		fmt.Sprintf("From: %s", fromAddress.String()),
-		fmt.Sprintf("To: %s", toAddress.String()),
-		fmt.Sprintf("Subject: %s", mime.QEncoding.Encode("UTF-8", subject)),
-		"MIME-Version: 1.0",
-		`Content-Type: text/plain; charset="UTF-8"`,
-	}
-	if eventID != "" {
-		domain := fromAddress.Address[strings.LastIndexByte(fromAddress.Address, '@')+1:]
-		headers = append(headers, fmt.Sprintf("Message-ID: <mcmods.%s@%s>", DeliveryID(eventID), domain), "X-MCMods-Delivery-ID: "+DeliveryID(eventID))
-	}
-	message := strings.Join(headers, "\r\n") + "\r\n\r\n" + body
 
 	var auth smtp.Auth
 	if m.Config.Username != "" {
 		auth = smtp.PlainAuth("", m.Config.Username, m.Config.Password, host)
 	}
-	return sendSMTP(ctx, addr, host, auth, fromAddress.Address, []string{toAddress.Address}, []byte(message), m.Config.UseTLS)
+	return sendSMTP(ctx, addr, host, auth, fromAddress.Address, []string{toAddress.Address}, message, m.Config.UseTLS)
 }
 
 func ParseMailbox(value string) (*mail.Address, error) {
@@ -111,6 +103,9 @@ func ParseMailbox(value string) (*mail.Address, error) {
 	address, err := mail.ParseAddress(strings.TrimSpace(value))
 	if err != nil || strings.TrimSpace(address.Address) == "" {
 		return nil, errors.New("mailbox is malformed")
+	}
+	if strings.ContainsAny(address.Name+address.Address, "\r\n") {
+		return nil, errors.New("mailbox contains a line break")
 	}
 	return address, nil
 }
