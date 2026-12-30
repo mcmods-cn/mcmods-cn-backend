@@ -13,9 +13,12 @@ import (
 )
 
 type permissionComparisonOption struct {
-	Kind string `json:"kind"`
-	Code string `json:"code"`
-	Name string `json:"name"`
+	Kind                string                `json:"kind"`
+	Code                string                `json:"code"`
+	Name                string                `json:"name"`
+	Level               *int                  `json:"level,omitempty"`
+	ExperienceThreshold *int64                `json:"experienceThreshold,omitempty"`
+	Translations        domain.LocalizedTexts `json:"translations,omitempty"`
 }
 
 type permissionComparisonRequest struct {
@@ -54,8 +57,15 @@ type permissionComparisonRow struct {
 func (s *Server) permissionComparisonOptions(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.Query(
 		r.Context(),
-		`select code, coalesce(nullif(name, ''), code)
-		 from roles where status = 'active' order by weight desc, code`,
+		`with levels as (
+			select m.role_id,row_number() over(order by m.position)::int as level,c.level_thresholds
+			from level_system_config c join permission_role_track_roles m on m.track_code=c.role_track_code
+			where c.singleton
+		 )
+		 select r.code,coalesce(nullif(r.name,''),r.code),l.level,l.level_thresholds[l.level],
+		        case when l.level is not null then r.translations end
+		 from roles r left join levels l on l.role_id=r.id
+		 where r.status='active' order by r.weight desc,r.code`,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取权限组列表失败")
@@ -66,7 +76,7 @@ func (s *Server) permissionComparisonOptions(w http.ResponseWriter, r *http.Requ
 	for rows.Next() {
 		var option permissionComparisonOption
 		option.Kind = "role"
-		if err := rows.Scan(&option.Code, &option.Name); err != nil {
+		if err := rows.Scan(&option.Code, &option.Name, &option.Level, &option.ExperienceThreshold, &option.Translations); err != nil {
 			writeError(w, http.StatusInternalServerError, "读取权限组列表失败")
 			return
 		}

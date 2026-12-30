@@ -23,6 +23,8 @@ func auditFixEconomyConfigurationFacts(t *testing.T, f test013Fixture) map[strin
 func TestAuditFixCMP003EconomyConfigurationActivitySharesCurrencyShopAndPermissionTransaction(t *testing.T) {
 	f := newTEST013Fixture(t)
 	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.reviewer], "economy.write", "economy.read", "shop.write", "shop.read")
+	f.require(t, f.reviewer, http.MethodGet, "/api/v1/admin/shop/items", nil, 403)
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.reviewer], "admin.access")
 	recover := func(method, path string, body any, want int, action, object int16) []byte {
 		t.Helper()
 		prior := auditFixActivityIntentCount(t, f, f.reviewer, action, object)

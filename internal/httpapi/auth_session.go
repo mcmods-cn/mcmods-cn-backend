@@ -11,6 +11,19 @@ import (
 
 const authSessionCookieName = "mcmods_session"
 
+// Public pages can check for a session without turning an ordinary guest
+// visit into an HTTP error. Any supplied credential still requires validation.
+func allowGuestBootstrap(authenticated http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("optional") == "1" && !requestHasAuthToken(r) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		authenticated(w, r)
+	}
+}
+
 type issuedAuthSession struct {
 	token  string // only the HttpOnly cookie carries this credential
 	marker string

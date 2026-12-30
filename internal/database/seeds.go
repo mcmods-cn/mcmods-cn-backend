@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/mail"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -49,6 +50,7 @@ type seedUser struct {
 
 type seedRole struct {
 	Code        string
+	Parent      string
 	Name        string
 	Description string
 	Weight      int
@@ -58,7 +60,7 @@ type seedRole struct {
 
 const defaultRolesSettingKey = "permission.default_roles"
 
-var seedPermissions = []seedPermission{
+var seedPermissions = withMemberQuotas([]seedPermission{
 	{Code: "*", Module: "security", Name: "All permissions", Description: "Internal wildcard used by fail-closed security roles.", AccessType: "security"},
 	{Code: "admin.*", Module: "admin", Name: "All administration permissions", Description: "Grants access to every administration capability.", AccessType: "administration"},
 	{Code: "admin.access", Module: "admin", Name: "Access administration", Description: "Allows access to the administration console.", AccessType: "administration"},
@@ -236,12 +238,12 @@ var seedPermissions = []seedPermission{
 	{Code: "project.comment.pin.<projectID>", Module: "comment", Name: "Pin project comments", Description: "Variable permission; replace <projectID> with a project unique ID to pin its root comments.", AccessType: "moderation"},
 	{Code: "project.comment.role.developer.<projectID>", Module: "comment", Name: "Show verified project developer badge", Description: "Variable permission; controls the verified developer badge beside this project's comments.", AccessType: "read"},
 	{Code: "project.comment.role.editor.<projectID>", Module: "comment", Name: "Show project editor badge", Description: "Variable permission; controls the project editor badge beside this project's comments.", AccessType: "read"},
-}
+})
 
-var seedRoles = []seedRole{
+var seedRoles = append([]seedRole{
 	{
 		Code: "registered", Name: "Registered user", Description: "Default permissions granted to a registered account.", Weight: 10,
-		Permissions: []string{"comment.create", "comment.edit.own", "comment.delete.own", "comment.react", "comment.watch", "report.create", "report.view_own", "content.translate", "rating.create", "rating.read", "shop.read", "shop.purchase", "shop.use", "shop.project_heat_boost.purchase", "shop.project_heat_boost.use", "shop.server_heat_boost.purchase", "shop.server_heat_boost.use", "user.ai.daily_token_limit.20000", "user.draft.retention_seconds.2592000", "security.anti-abuse.rate_multiplier.100", "community.tutorial.create", "community.issue.create", "community.discussion.create", "modpack.create", "favorite.modpack_export", "favorite.modpack_export.view_own", "sticker.view", "project.follow", "project.follow.view_own", "creator.claim", "project.editor.apply"},
+		Permissions: slices.Concat(previousRegisteredGrants, additionalRegisteredGrants),
 	},
 	{
 		Code: "project_developer.[ProjectID]", Name: "Verified project developer", Description: "Project access normally derived from verified authorship; administrators may bind it explicitly for exceptional cases.", Weight: 100,
@@ -252,7 +254,7 @@ var seedRoles = []seedRole{
 		Permissions: []string{"project.edit.<projectID>", "project.review.<projectID>", "project.comment.role.editor.<projectID>"},
 	},
 	{Code: "banned", Name: "Banned account", Description: "High-priority fail-closed denial role applied without removing existing roles.", Weight: 2_000_000_000, Permissions: []string{"account.banned"}, Denials: []string{"*"}},
-}
+}, memberRoles...)
 
 var administratorSeed = seedUser{
 	Username: "admin",
@@ -298,11 +300,9 @@ var autobotSeed = seedUser{
 	},
 }
 
-// seedNewDatabase runs inside Initialize's schema transaction. A later boot
-// never re-applies account, role, permission or policy defaults.
-func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
+func insertSeedPermissions(ctx context.Context, tx pgx.Tx, permissions []seedPermission) error {
 	var codes, modules, names, descriptions, kinds []string
-	for _, p := range seedPermissions {
+	for _, p := range permissions {
 		if p.AccessType == "" {
 			return errors.New("missing permission type for " + p.Code)
 		}
@@ -314,18 +314,38 @@ func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
 	}
 	if _, err := tx.Exec(ctx, `insert into permissions(code,module,name,description,access_type,translations)
  select p.*, ($6::jsonb->p.code) || jsonb_build_object('en-US',jsonb_build_object('name',p.name,'description',p.description))
- from unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[]) p(code,module,name,description,access_type)`,
+ from unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[]) p(code,module,name,description,access_type)
+ on conflict(code) do nothing`,
 		codes, modules, names, descriptions, kinds, permissionTranslations); err != nil {
 		return err
 	}
-	var roles, titles, details, roleCodes, nodes []string
+	return nil
+}
+
+func insertSeedRoles(ctx context.Context, tx pgx.Tx, definitions []seedRole) error {
+	var roles, titles, details, parents []string
 	var weights []int
-	var grants []bool
-	for _, r := range seedRoles {
+	for _, r := range definitions {
 		roles = append(roles, r.Code)
 		titles = append(titles, r.Name)
 		details = append(details, r.Description)
 		weights = append(weights, r.Weight)
+		parents = append(parents, r.Parent)
+	}
+	if _, err := tx.Exec(ctx, `insert into roles(code,name,description,weight,parents,status,translations)
+ select r.code,r.name,r.description,r.weight,case when r.parent='' then '{}'::text[] else array[r.parent] end,
+ 'active', ($5::jsonb->r.code) || jsonb_build_object('en-US',jsonb_build_object('name',r.name,'description',r.description))
+ from unnest($1::text[],$2::text[],$3::text[],$4::int[],$6::text[]) r(code,name,description,weight,parent)`,
+		roles, titles, details, weights, roleTranslations, parents); err != nil {
+		return err
+	}
+	return insertSeedRoleGrants(ctx, tx, definitions)
+}
+
+func insertSeedRoleGrants(ctx context.Context, tx pgx.Tx, definitions []seedRole) error {
+	var roleCodes, nodes []string
+	var grants []bool
+	for _, r := range definitions {
 		for i, set := range [][]string{r.Permissions, r.Denials} {
 			for _, node := range set {
 				roleCodes = append(roleCodes, r.Code)
@@ -333,12 +353,6 @@ func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
 				grants = append(grants, i == 0)
 			}
 		}
-	}
-	if _, err := tx.Exec(ctx, `insert into roles(code,name,description,weight,status,translations)
- select r.*,'active', ($5::jsonb->r.code) || jsonb_build_object('en-US',jsonb_build_object('name',r.name,'description',r.description))
- from unnest($1::text[],$2::text[],$3::text[],$4::int[]) r(code,name,description,weight)`,
-		roles, titles, details, weights, roleTranslations); err != nil {
-		return err
 	}
 	tag, err := tx.Exec(ctx, `insert into role_permissions(role_id,permission_id,allow)
  select r.id,p.id,b.allowed from unnest($1::text[],$2::text[],$3::boolean[]) b(role_code,node,allowed)
@@ -348,6 +362,21 @@ func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
 	}
 	if tag.RowsAffected() != int64(len(nodes)) {
 		return errors.New("incomplete seed role bindings")
+	}
+	return nil
+}
+
+// seedNewDatabase runs inside Initialize's schema transaction. A later boot
+// never re-applies account, role, permission or policy defaults.
+func seedNewDatabase(ctx context.Context, tx pgx.Tx) error {
+	if err := insertSeedPermissions(ctx, tx, seedPermissions); err != nil {
+		return err
+	}
+	if err := insertSeedRoles(ctx, tx, seedRoles); err != nil {
+		return err
+	}
+	if err := installMemberTrack(ctx, tx, false); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx, `insert into system_settings(key,value,updated_at)
 		values($1,'{"registeredRole":"registered"}'::jsonb,now())`, defaultRolesSettingKey); err != nil {

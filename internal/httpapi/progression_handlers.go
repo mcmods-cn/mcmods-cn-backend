@@ -250,8 +250,8 @@ func (s *Server) updateLevelConfig(w http.ResponseWriter, r *http.Request) {
 	roleIDs := make([]int64, 0)
 	payload.RoleTrackCode = strings.TrimSpace(payload.RoleTrackCode)
 	for index, threshold := range payload.LevelThresholds {
-		if threshold <= 0 || (index > 0 && threshold <= payload.LevelThresholds[index-1]) {
-			writeError(w, http.StatusBadRequest, "level thresholds must be positive and strictly increasing")
+		if threshold < 0 || (index > 0 && threshold <= payload.LevelThresholds[index-1]) {
+			writeError(w, http.StatusBadRequest, "level thresholds must be nonnegative and strictly increasing")
 			return
 		}
 	}

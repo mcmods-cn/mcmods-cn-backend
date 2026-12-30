@@ -47,9 +47,17 @@ type publicUserCard struct {
 }
 
 type publicCardMetrics struct {
+	// Keep the v2 payload readable by older servers during a rolling deploy.
+	// Current readers only use Values from the cache.
 	Level  userLevelSummary `json:"level"`
 	Values map[string]int64 `json:"values"`
 }
+
+// XP and the configured thresholds change independently of profile revisions.
+// Read them with the account, even on a card cache hit.
+const userLevelColumns = `coalesce((select experience from user_experience where user_id=account.id),0),
+	coalesce((select total from user_lifetime_experience where user_id=account.id),0),
+	coalesce((select level_thresholds from level_system_config where singleton),'{}'::bigint[])`
 
 // Read the revision with the public slots. A failed Redis invalidation or
 // a concurrent fill cannot make a pre-commit card visible under a new revision.
@@ -92,9 +100,11 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 	var slots []string
 	var showOnline bool
 	var revision *int64
-	err := s.db.QueryRow(r.Context(), `select account.id,account.status,account.show_online_status,account.username,account.avatar_url,account.public_card_stat_slots,account.profile_revision_id
+	var thresholds []int64
+	err := s.db.QueryRow(r.Context(), `select account.id,account.status,account.show_online_status,account.username,account.avatar_url,account.public_card_stat_slots,account.profile_revision_id,`+userLevelColumns+`
 		from public_routes route join users account on account.id=route.internal_id
-		where route.public_id=$1 and route.entity_type='user'`, publicID).Scan(&userID, &status, &showOnline, &response.Username, &response.AvatarURL, &slots, &revision)
+		where route.public_id=$1 and route.entity_type='user'`, publicID).Scan(&userID, &status, &showOnline, &response.Username, &response.AvatarURL, &slots, &revision,
+		&response.Level.Experience, &response.Level.LifetimeExperience, &thresholds)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusBadRequest, "用户 ID 不正确")
 		return
@@ -107,12 +117,13 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "user not found")
 		return
 	}
+	response.Level.applyThresholds(thresholds)
 	loader := func(ctx context.Context) ([]byte, error) {
-		cached, loadErr := s.loadPublicCardMetrics(ctx, userID, slots)
+		values, loadErr := s.loadPublicCardStatisticValues(ctx, userID, slots)
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		return json.Marshal(cached)
+		return json.Marshal(publicCardMetrics{Level: response.Level, Values: values})
 	}
 	var raw []byte
 	// Visibility may change independently of the author's profile revision.
@@ -135,7 +146,6 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "failed to decode user card cache")
 		return
 	}
-	response.Level = cached.Level
 	response.Statistics = make([]*publicCardStatistic, 6)
 	for i, key := range slots[:min(len(slots), len(response.Statistics))] {
 		if value, ok := cached.Values[key]; ok {
@@ -156,28 +166,19 @@ func (s *Server) userCard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (s *Server) loadPublicCardMetrics(ctx context.Context, userID int64, slots []string) (publicCardMetrics, error) {
-	var metrics publicCardMetrics
-	var err error
-	metrics.Level, err = s.loadUserLevelSummary(ctx, userID)
-	if err != nil {
-		return metrics, err
-	}
-	metrics.Values, err = s.loadPublicCardStatisticValues(ctx, userID, slots)
-	return metrics, err
-}
-
 func (s *Server) loadUserLevelSummary(ctx context.Context, userID int64) (userLevelSummary, error) {
 	var result userLevelSummary
 	var thresholds []int64
-	err := s.db.QueryRow(ctx, `select coalesce(experience.experience,0),
-		coalesce((select total from user_lifetime_experience where user_id=account.id),0),
-		coalesce((select level_thresholds from level_system_config where singleton),'{}'::bigint[])
-		from users account left join user_experience experience on experience.user_id=account.id where account.id=$1`, userID).
+	err := s.db.QueryRow(ctx, `select `+userLevelColumns+` from users account where account.id=$1`, userID).
 		Scan(&result.Experience, &result.LifetimeExperience, &thresholds)
 	if err != nil {
 		return result, err
 	}
+	result.applyThresholds(thresholds)
+	return result, nil
+}
+
+func (result *userLevelSummary) applyThresholds(thresholds []int64) {
 	result.Level = progression.LevelForExperience(result.Experience, thresholds)
 	levelStart := int64(0)
 	if result.Level > 0 && result.Level-1 < len(thresholds) {
@@ -192,9 +193,9 @@ func (s *Server) loadUserLevelSummary(ctx context.Context, userID int64) (userLe
 			result.ProgressPercent = float64(result.ExperienceInLevel) * 100 / float64(span)
 		}
 	} else {
+		result.ExperienceToNextLevel = 0
 		result.ProgressPercent = 100
 	}
-	return result, nil
 }
 
 // Only constant SQL fragments are selectable. Aggregate related metrics

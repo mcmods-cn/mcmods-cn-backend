@@ -1483,5 +1483,1238 @@
     "de-DE": {"name": "Redaktionsabzeichen anzeigen", "description": "Darf das Redaktionsabzeichen neben Projektkommentaren anzeigen."},
     "es-ES": {"name": "Mostrar la insignia de editor", "description": "Permite mostrar la insignia de editor junto a los comentarios del proyecto."},
     "ru-RU": {"name": "Показывать значок редактора", "description": "Можно показывать значок редактора рядом с комментариями проекта."}
+  },
+  "user.file.single_limit.16": {
+    "zh-CN": {"name": "单文件大小 · 16 MiB", "description": "每个文件最多可上传 16 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 16 MiB", "description": "每個檔案最多可上傳 16 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 16 MiB", "description": "1 ファイルにつき 16 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 16 Mio", "description": "Envoyez des fichiers de 16 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 16 MiB", "description": "Lade Dateien mit jeweils bis zu 16 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 16 MiB", "description": "Sube archivos de hasta 16 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 16 МиБ", "description": "Загружайте файлы размером до 16 МиБ каждый."}
+  },
+  "user.file.daily_limit.64": {
+    "zh-CN": {"name": "每日上传 · 64 MiB", "description": "每天最多可上传 64 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 64 MiB", "description": "每天最多可上傳 64 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 64 MiB", "description": "1 日に合計 64 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 64 Mio", "description": "Envoyez jusqu’à 64 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 64 MiB", "description": "Lade täglich bis zu 64 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 64 MiB", "description": "Sube hasta 64 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 64 МиБ", "description": "Загружайте до 64 МиБ файлов в день."}
+  },
+  "user.file.total_limit.256": {
+    "zh-CN": {"name": "文件空间 · 256 MiB", "description": "上传文件的总存储空间为 256 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 256 MiB", "description": "上傳檔案的總儲存空間為 256 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 256 MiB", "description": "アップロードしたファイルを合計 256 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 256 Mio", "description": "Stockez jusqu’à 256 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 256 MiB", "description": "Speichere bis zu 256 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 256 MiB", "description": "Almacena hasta 256 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 256 МиБ", "description": "Храните до 256 МиБ загруженных файлов."}
+  },
+  "skin.library.limit.50": {
+    "zh-CN": {"name": "皮肤库 · 50 件", "description": "皮肤库最多可存放 50 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 50 件", "description": "外觀庫最多可存放 50 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 50 件", "description": "スキンとマントを合計 50 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 50 éléments", "description": "Gardez jusqu’à 50 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 50 Einträge", "description": "Bewahre bis zu 50 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 50 elementos", "description": "Guarda hasta 50 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 50 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 50."}
+  },
+  "skin.profile.limit.2": {
+    "zh-CN": {"name": "玩家档案 · 2 个", "description": "最多可创建 2 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 2 個", "description": "最多可建立 2 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 2 件", "description": "プレイヤープロフィールを 2 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 2", "description": "Créez jusqu’à 2 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 2", "description": "Erstelle bis zu 2 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 2", "description": "Crea hasta 2 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 2", "description": "Максимальное число игровых профилей — 2."}
+  },
+  "user.file.daily_limit.80": {
+    "zh-CN": {"name": "每日上传 · 80 MiB", "description": "每天最多可上传 80 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 80 MiB", "description": "每天最多可上傳 80 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 80 MiB", "description": "1 日に合計 80 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 80 Mio", "description": "Envoyez jusqu’à 80 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 80 MiB", "description": "Lade täglich bis zu 80 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 80 MiB", "description": "Sube hasta 80 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 80 МиБ", "description": "Загружайте до 80 МиБ файлов в день."}
+  },
+  "user.file.total_limit.320": {
+    "zh-CN": {"name": "文件空间 · 320 MiB", "description": "上传文件的总存储空间为 320 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 320 MiB", "description": "上傳檔案的總儲存空間為 320 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 320 MiB", "description": "アップロードしたファイルを合計 320 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 320 Mio", "description": "Stockez jusqu’à 320 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 320 MiB", "description": "Speichere bis zu 320 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 320 MiB", "description": "Almacena hasta 320 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 320 МиБ", "description": "Храните до 320 МиБ загруженных файлов."}
+  },
+  "user.file.single_limit.20": {
+    "zh-CN": {"name": "单文件大小 · 20 MiB", "description": "每个文件最多可上传 20 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 20 MiB", "description": "每個檔案最多可上傳 20 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 20 MiB", "description": "1 ファイルにつき 20 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 20 Mio", "description": "Envoyez des fichiers de 20 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 20 MiB", "description": "Lade Dateien mit jeweils bis zu 20 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 20 MiB", "description": "Sube archivos de hasta 20 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 20 МиБ", "description": "Загружайте файлы размером до 20 МиБ каждый."}
+  },
+  "user.file.daily_limit.96": {
+    "zh-CN": {"name": "每日上传 · 96 MiB", "description": "每天最多可上传 96 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 96 MiB", "description": "每天最多可上傳 96 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 96 MiB", "description": "1 日に合計 96 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 96 Mio", "description": "Envoyez jusqu’à 96 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 96 MiB", "description": "Lade täglich bis zu 96 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 96 MiB", "description": "Sube hasta 96 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 96 МиБ", "description": "Загружайте до 96 МиБ файлов в день."}
+  },
+  "user.file.total_limit.384": {
+    "zh-CN": {"name": "文件空间 · 384 MiB", "description": "上传文件的总存储空间为 384 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 384 MiB", "description": "上傳檔案的總儲存空間為 384 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 384 MiB", "description": "アップロードしたファイルを合計 384 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 384 Mio", "description": "Stockez jusqu’à 384 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 384 MiB", "description": "Speichere bis zu 384 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 384 MiB", "description": "Almacena hasta 384 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 384 МиБ", "description": "Храните до 384 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.25000": {
+    "zh-CN": {"name": "每日 AI 额度 · 25000 令牌", "description": "每天可使用 25000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 25000 權杖", "description": "每天可使用 25000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 25000", "description": "翻訳に 1 日 25000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 25000", "description": "Utilisez jusqu’à 25000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 25000", "description": "Nutze täglich bis zu 25000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 25000", "description": "Usa hasta 25000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 25000", "description": "Используйте до 25000 токенов ИИ в день для перевода."}
+  },
+  "skin.library.limit.75": {
+    "zh-CN": {"name": "皮肤库 · 75 件", "description": "皮肤库最多可存放 75 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 75 件", "description": "外觀庫最多可存放 75 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 75 件", "description": "スキンとマントを合計 75 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 75 éléments", "description": "Gardez jusqu’à 75 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 75 Einträge", "description": "Bewahre bis zu 75 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 75 elementos", "description": "Guarda hasta 75 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 75 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 75."}
+  },
+  "user.file.total_limit.512": {
+    "zh-CN": {"name": "文件空间 · 512 MiB", "description": "上传文件的总存储空间为 512 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 512 MiB", "description": "上傳檔案的總儲存空間為 512 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 512 MiB", "description": "アップロードしたファイルを合計 512 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 512 Mio", "description": "Stockez jusqu’à 512 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 512 MiB", "description": "Speichere bis zu 512 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 512 MiB", "description": "Almacena hasta 512 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 512 МиБ", "description": "Храните до 512 МиБ загруженных файлов."}
+  },
+  "user.draft.retention_seconds.3888000": {
+    "zh-CN": {"name": "草稿保留 · 45 天", "description": "自动保存的草稿可保留 45 天。"},
+    "zh-TW": {"name": "草稿保留 · 45 天", "description": "自動儲存的草稿可保留 45 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 45 日", "description": "自動保存した下書きを 45 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 45 jours", "description": "Conservez vos brouillons automatiques pendant 45 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 45 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 45 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 45 días", "description": "Conserva los borradores automáticos durante 45 días."},
+    "ru-RU": {"name": "Хранение черновиков · 45 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 45 дн."}
+  },
+  "skin.profile.limit.3": {
+    "zh-CN": {"name": "玩家档案 · 3 个", "description": "最多可创建 3 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 3 個", "description": "最多可建立 3 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 3 件", "description": "プレイヤープロフィールを 3 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 3", "description": "Créez jusqu’à 3 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 3", "description": "Erstelle bis zu 3 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 3", "description": "Crea hasta 3 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 3", "description": "Максимальное число игровых профилей — 3."}
+  },
+  "user.file.single_limit.24": {
+    "zh-CN": {"name": "单文件大小 · 24 MiB", "description": "每个文件最多可上传 24 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 24 MiB", "description": "每個檔案最多可上傳 24 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 24 MiB", "description": "1 ファイルにつき 24 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 24 Mio", "description": "Envoyez des fichiers de 24 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 24 MiB", "description": "Lade Dateien mit jeweils bis zu 24 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 24 MiB", "description": "Sube archivos de hasta 24 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 24 МиБ", "description": "Загружайте файлы размером до 24 МиБ каждый."}
+  },
+  "user.file.daily_limit.128": {
+    "zh-CN": {"name": "每日上传 · 128 MiB", "description": "每天最多可上传 128 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 128 MiB", "description": "每天最多可上傳 128 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 128 MiB", "description": "1 日に合計 128 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 128 Mio", "description": "Envoyez jusqu’à 128 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 128 MiB", "description": "Lade täglich bis zu 128 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 128 MiB", "description": "Sube hasta 128 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 128 МиБ", "description": "Загружайте до 128 МиБ файлов в день."}
+  },
+  "user.file.total_limit.640": {
+    "zh-CN": {"name": "文件空间 · 640 MiB", "description": "上传文件的总存储空间为 640 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 640 MiB", "description": "上傳檔案的總儲存空間為 640 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 640 MiB", "description": "アップロードしたファイルを合計 640 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 640 Mio", "description": "Stockez jusqu’à 640 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 640 MiB", "description": "Speichere bis zu 640 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 640 MiB", "description": "Almacena hasta 640 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 640 МиБ", "description": "Храните до 640 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.30000": {
+    "zh-CN": {"name": "每日 AI 额度 · 30000 令牌", "description": "每天可使用 30000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 30000 權杖", "description": "每天可使用 30000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 30000", "description": "翻訳に 1 日 30000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 30000", "description": "Utilisez jusqu’à 30000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 30000", "description": "Nutze täglich bis zu 30000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 30000", "description": "Usa hasta 30000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 30000", "description": "Используйте до 30000 токенов ИИ в день для перевода."}
+  },
+  "skin.library.limit.100": {
+    "zh-CN": {"name": "皮肤库 · 100 件", "description": "皮肤库最多可存放 100 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 100 件", "description": "外觀庫最多可存放 100 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 100 件", "description": "スキンとマントを合計 100 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 100 éléments", "description": "Gardez jusqu’à 100 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 100 Einträge", "description": "Bewahre bis zu 100 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 100 elementos", "description": "Guarda hasta 100 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 100 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 100."}
+  },
+  "security.anti-abuse.rate_multiplier.110": {
+    "zh-CN": {"name": "请求额度 · 110%", "description": "允许的请求次数为标准额度的 110%。"},
+    "zh-TW": {"name": "請求額度 · 110%", "description": "允許的請求次數為標準額度的 110%。"},
+    "ja-JP": {"name": "リクエスト枠 · 110%", "description": "標準の 110% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 110 %", "description": "Bénéficiez de 110 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 110 %", "description": "Das Anfragekontingent beträgt 110 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 110 %", "description": "Dispón del 110 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 110 %", "description": "Доступно 110 % от обычного лимита запросов."}
+  },
+  "user.file.total_limit.768": {
+    "zh-CN": {"name": "文件空间 · 768 MiB", "description": "上传文件的总存储空间为 768 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 768 MiB", "description": "上傳檔案的總儲存空間為 768 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 768 MiB", "description": "アップロードしたファイルを合計 768 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 768 Mio", "description": "Stockez jusqu’à 768 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 768 MiB", "description": "Speichere bis zu 768 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 768 MiB", "description": "Almacena hasta 768 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 768 МиБ", "description": "Храните до 768 МиБ загруженных файлов."}
+  },
+  "user.draft.retention_seconds.5184000": {
+    "zh-CN": {"name": "草稿保留 · 60 天", "description": "自动保存的草稿可保留 60 天。"},
+    "zh-TW": {"name": "草稿保留 · 60 天", "description": "自動儲存的草稿可保留 60 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 60 日", "description": "自動保存した下書きを 60 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 60 jours", "description": "Conservez vos brouillons automatiques pendant 60 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 60 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 60 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 60 días", "description": "Conserva los borradores automáticos durante 60 días."},
+    "ru-RU": {"name": "Хранение черновиков · 60 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 60 дн."}
+  },
+  "user.file.single_limit.32": {
+    "zh-CN": {"name": "单文件大小 · 32 MiB", "description": "每个文件最多可上传 32 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 32 MiB", "description": "每個檔案最多可上傳 32 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 32 MiB", "description": "1 ファイルにつき 32 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 32 Mio", "description": "Envoyez des fichiers de 32 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 32 MiB", "description": "Lade Dateien mit jeweils bis zu 32 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 32 MiB", "description": "Sube archivos de hasta 32 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 32 МиБ", "description": "Загружайте файлы размером до 32 МиБ каждый."}
+  },
+  "user.file.daily_limit.160": {
+    "zh-CN": {"name": "每日上传 · 160 MiB", "description": "每天最多可上传 160 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 160 MiB", "description": "每天最多可上傳 160 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 160 MiB", "description": "1 日に合計 160 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 160 Mio", "description": "Envoyez jusqu’à 160 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 160 MiB", "description": "Lade täglich bis zu 160 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 160 MiB", "description": "Sube hasta 160 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 160 МиБ", "description": "Загружайте до 160 МиБ файлов в день."}
+  },
+  "user.file.total_limit.896": {
+    "zh-CN": {"name": "文件空间 · 896 MiB", "description": "上传文件的总存储空间为 896 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 896 MiB", "description": "上傳檔案的總儲存空間為 896 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 896 MiB", "description": "アップロードしたファイルを合計 896 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 896 Mio", "description": "Stockez jusqu’à 896 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 896 MiB", "description": "Speichere bis zu 896 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 896 MiB", "description": "Almacena hasta 896 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 896 МиБ", "description": "Храните до 896 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.35000": {
+    "zh-CN": {"name": "每日 AI 额度 · 35000 令牌", "description": "每天可使用 35000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 35000 權杖", "description": "每天可使用 35000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 35000", "description": "翻訳に 1 日 35000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 35000", "description": "Utilisez jusqu’à 35000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 35000", "description": "Nutze täglich bis zu 35000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 35000", "description": "Usa hasta 35000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 35000", "description": "Используйте до 35000 токенов ИИ в день для перевода."}
+  },
+  "skin.library.limit.125": {
+    "zh-CN": {"name": "皮肤库 · 125 件", "description": "皮肤库最多可存放 125 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 125 件", "description": "外觀庫最多可存放 125 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 125 件", "description": "スキンとマントを合計 125 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 125 éléments", "description": "Gardez jusqu’à 125 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 125 Einträge", "description": "Bewahre bis zu 125 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 125 elementos", "description": "Guarda hasta 125 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 125 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 125."}
+  },
+  "skin.profile.limit.4": {
+    "zh-CN": {"name": "玩家档案 · 4 个", "description": "最多可创建 4 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 4 個", "description": "最多可建立 4 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 4 件", "description": "プレイヤープロフィールを 4 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 4", "description": "Créez jusqu’à 4 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 4", "description": "Erstelle bis zu 4 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 4", "description": "Crea hasta 4 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 4", "description": "Максимальное число игровых профилей — 4."}
+  },
+  "user.file.total_limit.1024": {
+    "zh-CN": {"name": "文件空间 · 1024 MiB", "description": "上传文件的总存储空间为 1024 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 1024 MiB", "description": "上傳檔案的總儲存空間為 1024 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 1024 MiB", "description": "アップロードしたファイルを合計 1024 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 1024 Mio", "description": "Stockez jusqu’à 1024 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 1024 MiB", "description": "Speichere bis zu 1024 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 1024 MiB", "description": "Almacena hasta 1024 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 1024 МиБ", "description": "Храните до 1024 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.120": {
+    "zh-CN": {"name": "请求额度 · 120%", "description": "允许的请求次数为标准额度的 120%。"},
+    "zh-TW": {"name": "請求額度 · 120%", "description": "允許的請求次數為標準額度的 120%。"},
+    "ja-JP": {"name": "リクエスト枠 · 120%", "description": "標準の 120% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 120 %", "description": "Bénéficiez de 120 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 120 %", "description": "Das Anfragekontingent beträgt 120 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 120 %", "description": "Dispón del 120 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 120 %", "description": "Доступно 120 % от обычного лимита запросов."}
+  },
+  "user.file.daily_limit.192": {
+    "zh-CN": {"name": "每日上传 · 192 MiB", "description": "每天最多可上传 192 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 192 MiB", "description": "每天最多可上傳 192 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 192 MiB", "description": "1 日に合計 192 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 192 Mio", "description": "Envoyez jusqu’à 192 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 192 MiB", "description": "Lade täglich bis zu 192 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 192 MiB", "description": "Sube hasta 192 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 192 МиБ", "description": "Загружайте до 192 МиБ файлов в день."}
+  },
+  "user.file.total_limit.1280": {
+    "zh-CN": {"name": "文件空间 · 1280 MiB", "description": "上传文件的总存储空间为 1280 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 1280 MiB", "description": "上傳檔案的總儲存空間為 1280 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 1280 MiB", "description": "アップロードしたファイルを合計 1280 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 1280 Mio", "description": "Stockez jusqu’à 1280 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 1280 MiB", "description": "Speichere bis zu 1280 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 1280 MiB", "description": "Almacena hasta 1280 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 1280 МиБ", "description": "Храните до 1280 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.40000": {
+    "zh-CN": {"name": "每日 AI 额度 · 40000 令牌", "description": "每天可使用 40000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 40000 權杖", "description": "每天可使用 40000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 40000", "description": "翻訳に 1 日 40000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 40000", "description": "Utilisez jusqu’à 40000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 40000", "description": "Nutze täglich bis zu 40000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 40000", "description": "Usa hasta 40000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 40000", "description": "Используйте до 40000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.6480000": {
+    "zh-CN": {"name": "草稿保留 · 75 天", "description": "自动保存的草稿可保留 75 天。"},
+    "zh-TW": {"name": "草稿保留 · 75 天", "description": "自動儲存的草稿可保留 75 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 75 日", "description": "自動保存した下書きを 75 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 75 jours", "description": "Conservez vos brouillons automatiques pendant 75 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 75 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 75 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 75 días", "description": "Conserva los borradores automáticos durante 75 días."},
+    "ru-RU": {"name": "Хранение черновиков · 75 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 75 дн."}
+  },
+  "skin.library.limit.150": {
+    "zh-CN": {"name": "皮肤库 · 150 件", "description": "皮肤库最多可存放 150 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 150 件", "description": "外觀庫最多可存放 150 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 150 件", "description": "スキンとマントを合計 150 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 150 éléments", "description": "Gardez jusqu’à 150 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 150 Einträge", "description": "Bewahre bis zu 150 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 150 elementos", "description": "Guarda hasta 150 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 150 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 150."}
+  },
+  "user.file.single_limit.40": {
+    "zh-CN": {"name": "单文件大小 · 40 MiB", "description": "每个文件最多可上传 40 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 40 MiB", "description": "每個檔案最多可上傳 40 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 40 MiB", "description": "1 ファイルにつき 40 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 40 Mio", "description": "Envoyez des fichiers de 40 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 40 MiB", "description": "Lade Dateien mit jeweils bis zu 40 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 40 MiB", "description": "Sube archivos de hasta 40 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 40 МиБ", "description": "Загружайте файлы размером до 40 МиБ каждый."}
+  },
+  "user.file.total_limit.1536": {
+    "zh-CN": {"name": "文件空间 · 1536 MiB", "description": "上传文件的总存储空间为 1536 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 1536 MiB", "description": "上傳檔案的總儲存空間為 1536 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 1536 MiB", "description": "アップロードしたファイルを合計 1536 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 1536 Mio", "description": "Stockez jusqu’à 1536 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 1536 MiB", "description": "Speichere bis zu 1536 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 1536 MiB", "description": "Almacena hasta 1536 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 1536 МиБ", "description": "Храните до 1536 МиБ загруженных файлов."}
+  },
+  "skin.profile.limit.5": {
+    "zh-CN": {"name": "玩家档案 · 5 个", "description": "最多可创建 5 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 5 個", "description": "最多可建立 5 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 5 件", "description": "プレイヤープロフィールを 5 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 5", "description": "Créez jusqu’à 5 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 5", "description": "Erstelle bis zu 5 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 5", "description": "Crea hasta 5 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 5", "description": "Максимальное число игровых профилей — 5."}
+  },
+  "security.anti-abuse.rate_multiplier.125": {
+    "zh-CN": {"name": "请求额度 · 125%", "description": "允许的请求次数为标准额度的 125%。"},
+    "zh-TW": {"name": "請求額度 · 125%", "description": "允許的請求次數為標準額度的 125%。"},
+    "ja-JP": {"name": "リクエスト枠 · 125%", "description": "標準の 125% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 125 %", "description": "Bénéficiez de 125 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 125 %", "description": "Das Anfragekontingent beträgt 125 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 125 %", "description": "Dispón del 125 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 125 %", "description": "Доступно 125 % от обычного лимита запросов."}
+  },
+  "user.file.daily_limit.224": {
+    "zh-CN": {"name": "每日上传 · 224 MiB", "description": "每天最多可上传 224 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 224 MiB", "description": "每天最多可上傳 224 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 224 MiB", "description": "1 日に合計 224 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 224 Mio", "description": "Envoyez jusqu’à 224 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 224 MiB", "description": "Lade täglich bis zu 224 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 224 MiB", "description": "Sube hasta 224 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 224 МиБ", "description": "Загружайте до 224 МиБ файлов в день."}
+  },
+  "user.file.total_limit.1792": {
+    "zh-CN": {"name": "文件空间 · 1792 MiB", "description": "上传文件的总存储空间为 1792 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 1792 MiB", "description": "上傳檔案的總儲存空間為 1792 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 1792 MiB", "description": "アップロードしたファイルを合計 1792 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 1792 Mio", "description": "Stockez jusqu’à 1792 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 1792 MiB", "description": "Speichere bis zu 1792 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 1792 MiB", "description": "Almacena hasta 1792 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 1792 МиБ", "description": "Храните до 1792 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.45000": {
+    "zh-CN": {"name": "每日 AI 额度 · 45000 令牌", "description": "每天可使用 45000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 45000 權杖", "description": "每天可使用 45000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 45000", "description": "翻訳に 1 日 45000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 45000", "description": "Utilisez jusqu’à 45000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 45000", "description": "Nutze täglich bis zu 45000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 45000", "description": "Usa hasta 45000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 45000", "description": "Используйте до 45000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.7776000": {
+    "zh-CN": {"name": "草稿保留 · 90 天", "description": "自动保存的草稿可保留 90 天。"},
+    "zh-TW": {"name": "草稿保留 · 90 天", "description": "自動儲存的草稿可保留 90 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 90 日", "description": "自動保存した下書きを 90 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 90 jours", "description": "Conservez vos brouillons automatiques pendant 90 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 90 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 90 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 90 días", "description": "Conserva los borradores automáticos durante 90 días."},
+    "ru-RU": {"name": "Хранение черновиков · 90 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 90 дн."}
+  },
+  "skin.library.limit.200": {
+    "zh-CN": {"name": "皮肤库 · 200 件", "description": "皮肤库最多可存放 200 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 200 件", "description": "外觀庫最多可存放 200 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 200 件", "description": "スキンとマントを合計 200 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 200 éléments", "description": "Gardez jusqu’à 200 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 200 Einträge", "description": "Bewahre bis zu 200 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 200 elementos", "description": "Guarda hasta 200 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 200 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 200."}
+  },
+  "user.file.single_limit.48": {
+    "zh-CN": {"name": "单文件大小 · 48 MiB", "description": "每个文件最多可上传 48 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 48 MiB", "description": "每個檔案最多可上傳 48 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 48 MiB", "description": "1 ファイルにつき 48 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 48 Mio", "description": "Envoyez des fichiers de 48 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 48 MiB", "description": "Lade Dateien mit jeweils bis zu 48 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 48 MiB", "description": "Sube archivos de hasta 48 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 48 МиБ", "description": "Загружайте файлы размером до 48 МиБ каждый."}
+  },
+  "user.file.daily_limit.256": {
+    "zh-CN": {"name": "每日上传 · 256 MiB", "description": "每天最多可上传 256 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 256 MiB", "description": "每天最多可上傳 256 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 256 MiB", "description": "1 日に合計 256 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 256 Mio", "description": "Envoyez jusqu’à 256 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 256 MiB", "description": "Lade täglich bis zu 256 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 256 MiB", "description": "Sube hasta 256 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 256 МиБ", "description": "Загружайте до 256 МиБ файлов в день."}
+  },
+  "user.file.total_limit.2048": {
+    "zh-CN": {"name": "文件空间 · 2048 MiB", "description": "上传文件的总存储空间为 2048 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 2048 MiB", "description": "上傳檔案的總儲存空間為 2048 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 2048 MiB", "description": "アップロードしたファイルを合計 2048 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 2048 Mio", "description": "Stockez jusqu’à 2048 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 2048 MiB", "description": "Speichere bis zu 2048 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 2048 MiB", "description": "Almacena hasta 2048 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 2048 МиБ", "description": "Храните до 2048 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.130": {
+    "zh-CN": {"name": "请求额度 · 130%", "description": "允许的请求次数为标准额度的 130%。"},
+    "zh-TW": {"name": "請求額度 · 130%", "description": "允許的請求次數為標準額度的 130%。"},
+    "ja-JP": {"name": "リクエスト枠 · 130%", "description": "標準の 130% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 130 %", "description": "Bénéficiez de 130 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 130 %", "description": "Das Anfragekontingent beträgt 130 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 130 %", "description": "Dispón del 130 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 130 %", "description": "Доступно 130 % от обычного лимита запросов."}
+  },
+  "user.file.total_limit.2304": {
+    "zh-CN": {"name": "文件空间 · 2304 MiB", "description": "上传文件的总存储空间为 2304 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 2304 MiB", "description": "上傳檔案的總儲存空間為 2304 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 2304 MiB", "description": "アップロードしたファイルを合計 2304 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 2304 Mio", "description": "Stockez jusqu’à 2304 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 2304 MiB", "description": "Speichere bis zu 2304 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 2304 MiB", "description": "Almacena hasta 2304 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 2304 МиБ", "description": "Храните до 2304 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.50000": {
+    "zh-CN": {"name": "每日 AI 额度 · 50000 令牌", "description": "每天可使用 50000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 50000 權杖", "description": "每天可使用 50000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 50000", "description": "翻訳に 1 日 50000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 50000", "description": "Utilisez jusqu’à 50000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 50000", "description": "Nutze täglich bis zu 50000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 50000", "description": "Usa hasta 50000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 50000", "description": "Используйте до 50000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.9072000": {
+    "zh-CN": {"name": "草稿保留 · 105 天", "description": "自动保存的草稿可保留 105 天。"},
+    "zh-TW": {"name": "草稿保留 · 105 天", "description": "自動儲存的草稿可保留 105 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 105 日", "description": "自動保存した下書きを 105 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 105 jours", "description": "Conservez vos brouillons automatiques pendant 105 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 105 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 105 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 105 días", "description": "Conserva los borradores automáticos durante 105 días."},
+    "ru-RU": {"name": "Хранение черновиков · 105 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 105 дн."}
+  },
+  "skin.library.limit.250": {
+    "zh-CN": {"name": "皮肤库 · 250 件", "description": "皮肤库最多可存放 250 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 250 件", "description": "外觀庫最多可存放 250 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 250 件", "description": "スキンとマントを合計 250 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 250 éléments", "description": "Gardez jusqu’à 250 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 250 Einträge", "description": "Bewahre bis zu 250 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 250 elementos", "description": "Guarda hasta 250 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 250 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 250."}
+  },
+  "skin.profile.limit.6": {
+    "zh-CN": {"name": "玩家档案 · 6 个", "description": "最多可创建 6 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 6 個", "description": "最多可建立 6 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 6 件", "description": "プレイヤープロフィールを 6 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 6", "description": "Créez jusqu’à 6 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 6", "description": "Erstelle bis zu 6 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 6", "description": "Crea hasta 6 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 6", "description": "Максимальное число игровых профилей — 6."}
+  },
+  "user.file.single_limit.64": {
+    "zh-CN": {"name": "单文件大小 · 64 MiB", "description": "每个文件最多可上传 64 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 64 MiB", "description": "每個檔案最多可上傳 64 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 64 MiB", "description": "1 ファイルにつき 64 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 64 Mio", "description": "Envoyez des fichiers de 64 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 64 MiB", "description": "Lade Dateien mit jeweils bis zu 64 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 64 MiB", "description": "Sube archivos de hasta 64 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 64 МиБ", "description": "Загружайте файлы размером до 64 МиБ каждый."}
+  },
+  "user.file.daily_limit.320": {
+    "zh-CN": {"name": "每日上传 · 320 MiB", "description": "每天最多可上传 320 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 320 MiB", "description": "每天最多可上傳 320 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 320 MiB", "description": "1 日に合計 320 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 320 Mio", "description": "Envoyez jusqu’à 320 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 320 MiB", "description": "Lade täglich bis zu 320 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 320 MiB", "description": "Sube hasta 320 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 320 МиБ", "description": "Загружайте до 320 МиБ файлов в день."}
+  },
+  "user.file.total_limit.2560": {
+    "zh-CN": {"name": "文件空间 · 2560 MiB", "description": "上传文件的总存储空间为 2560 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 2560 MiB", "description": "上傳檔案的總儲存空間為 2560 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 2560 MiB", "description": "アップロードしたファイルを合計 2560 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 2560 Mio", "description": "Stockez jusqu’à 2560 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 2560 MiB", "description": "Speichere bis zu 2560 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 2560 MiB", "description": "Almacena hasta 2560 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 2560 МиБ", "description": "Храните до 2560 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.140": {
+    "zh-CN": {"name": "请求额度 · 140%", "description": "允许的请求次数为标准额度的 140%。"},
+    "zh-TW": {"name": "請求額度 · 140%", "description": "允許的請求次數為標準額度的 140%。"},
+    "ja-JP": {"name": "リクエスト枠 · 140%", "description": "標準の 140% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 140 %", "description": "Bénéficiez de 140 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 140 %", "description": "Das Anfragekontingent beträgt 140 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 140 %", "description": "Dispón del 140 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 140 %", "description": "Доступно 140 % от обычного лимита запросов."}
+  },
+  "user.file.total_limit.3072": {
+    "zh-CN": {"name": "文件空间 · 3072 MiB", "description": "上传文件的总存储空间为 3072 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 3072 MiB", "description": "上傳檔案的總儲存空間為 3072 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 3072 MiB", "description": "アップロードしたファイルを合計 3072 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 3072 Mio", "description": "Stockez jusqu’à 3072 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 3072 MiB", "description": "Speichere bis zu 3072 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 3072 MiB", "description": "Almacena hasta 3072 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 3072 МиБ", "description": "Храните до 3072 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.60000": {
+    "zh-CN": {"name": "每日 AI 额度 · 60000 令牌", "description": "每天可使用 60000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 60000 權杖", "description": "每天可使用 60000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 60000", "description": "翻訳に 1 日 60000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 60000", "description": "Utilisez jusqu’à 60000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 60000", "description": "Nutze täglich bis zu 60000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 60000", "description": "Usa hasta 60000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 60000", "description": "Используйте до 60000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.10368000": {
+    "zh-CN": {"name": "草稿保留 · 120 天", "description": "自动保存的草稿可保留 120 天。"},
+    "zh-TW": {"name": "草稿保留 · 120 天", "description": "自動儲存的草稿可保留 120 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 120 日", "description": "自動保存した下書きを 120 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 120 jours", "description": "Conservez vos brouillons automatiques pendant 120 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 120 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 120 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 120 días", "description": "Conserva los borradores automáticos durante 120 días."},
+    "ru-RU": {"name": "Хранение черновиков · 120 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 120 дн."}
+  },
+  "skin.library.limit.300": {
+    "zh-CN": {"name": "皮肤库 · 300 件", "description": "皮肤库最多可存放 300 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 300 件", "description": "外觀庫最多可存放 300 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 300 件", "description": "スキンとマントを合計 300 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 300 éléments", "description": "Gardez jusqu’à 300 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 300 Einträge", "description": "Bewahre bis zu 300 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 300 elementos", "description": "Guarda hasta 300 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 300 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 300."}
+  },
+  "skin.profile.limit.7": {
+    "zh-CN": {"name": "玩家档案 · 7 个", "description": "最多可创建 7 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 7 個", "description": "最多可建立 7 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 7 件", "description": "プレイヤープロフィールを 7 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 7", "description": "Créez jusqu’à 7 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 7", "description": "Erstelle bis zu 7 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 7", "description": "Crea hasta 7 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 7", "description": "Максимальное число игровых профилей — 7."}
+  },
+  "user.file.daily_limit.384": {
+    "zh-CN": {"name": "每日上传 · 384 MiB", "description": "每天最多可上传 384 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 384 MiB", "description": "每天最多可上傳 384 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 384 MiB", "description": "1 日に合計 384 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 384 Mio", "description": "Envoyez jusqu’à 384 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 384 MiB", "description": "Lade täglich bis zu 384 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 384 MiB", "description": "Sube hasta 384 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 384 МиБ", "description": "Загружайте до 384 МиБ файлов в день."}
+  },
+  "user.file.total_limit.3584": {
+    "zh-CN": {"name": "文件空间 · 3584 MiB", "description": "上传文件的总存储空间为 3584 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 3584 MiB", "description": "上傳檔案的總儲存空間為 3584 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 3584 MiB", "description": "アップロードしたファイルを合計 3584 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 3584 Mio", "description": "Stockez jusqu’à 3584 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 3584 MiB", "description": "Speichere bis zu 3584 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 3584 MiB", "description": "Almacena hasta 3584 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 3584 МиБ", "description": "Храните до 3584 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.150": {
+    "zh-CN": {"name": "请求额度 · 150%", "description": "允许的请求次数为标准额度的 150%。"},
+    "zh-TW": {"name": "請求額度 · 150%", "description": "允許的請求次數為標準額度的 150%。"},
+    "ja-JP": {"name": "リクエスト枠 · 150%", "description": "標準の 150% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 150 %", "description": "Bénéficiez de 150 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 150 %", "description": "Das Anfragekontingent beträgt 150 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 150 %", "description": "Dispón del 150 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 150 %", "description": "Доступно 150 % от обычного лимита запросов."}
+  },
+  "user.file.single_limit.80": {
+    "zh-CN": {"name": "单文件大小 · 80 MiB", "description": "每个文件最多可上传 80 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 80 MiB", "description": "每個檔案最多可上傳 80 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 80 MiB", "description": "1 ファイルにつき 80 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 80 Mio", "description": "Envoyez des fichiers de 80 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 80 MiB", "description": "Lade Dateien mit jeweils bis zu 80 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 80 MiB", "description": "Sube archivos de hasta 80 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 80 МиБ", "description": "Загружайте файлы размером до 80 МиБ каждый."}
+  },
+  "user.file.total_limit.4096": {
+    "zh-CN": {"name": "文件空间 · 4096 MiB", "description": "上传文件的总存储空间为 4096 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 4096 MiB", "description": "上傳檔案的總儲存空間為 4096 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 4096 MiB", "description": "アップロードしたファイルを合計 4096 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 4096 Mio", "description": "Stockez jusqu’à 4096 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 4096 MiB", "description": "Speichere bis zu 4096 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 4096 MiB", "description": "Almacena hasta 4096 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 4096 МиБ", "description": "Храните до 4096 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.70000": {
+    "zh-CN": {"name": "每日 AI 额度 · 70000 令牌", "description": "每天可使用 70000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 70000 權杖", "description": "每天可使用 70000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 70000", "description": "翻訳に 1 日 70000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 70000", "description": "Utilisez jusqu’à 70000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 70000", "description": "Nutze täglich bis zu 70000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 70000", "description": "Usa hasta 70000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 70000", "description": "Используйте до 70000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.11664000": {
+    "zh-CN": {"name": "草稿保留 · 135 天", "description": "自动保存的草稿可保留 135 天。"},
+    "zh-TW": {"name": "草稿保留 · 135 天", "description": "自動儲存的草稿可保留 135 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 135 日", "description": "自動保存した下書きを 135 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 135 jours", "description": "Conservez vos brouillons automatiques pendant 135 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 135 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 135 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 135 días", "description": "Conserva los borradores automáticos durante 135 días."},
+    "ru-RU": {"name": "Хранение черновиков · 135 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 135 дн."}
+  },
+  "skin.library.limit.350": {
+    "zh-CN": {"name": "皮肤库 · 350 件", "description": "皮肤库最多可存放 350 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 350 件", "description": "外觀庫最多可存放 350 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 350 件", "description": "スキンとマントを合計 350 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 350 éléments", "description": "Gardez jusqu’à 350 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 350 Einträge", "description": "Bewahre bis zu 350 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 350 elementos", "description": "Guarda hasta 350 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 350 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 350."}
+  },
+  "skin.profile.limit.8": {
+    "zh-CN": {"name": "玩家档案 · 8 个", "description": "最多可创建 8 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 8 個", "description": "最多可建立 8 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 8 件", "description": "プレイヤープロフィールを 8 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 8", "description": "Créez jusqu’à 8 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 8", "description": "Erstelle bis zu 8 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 8", "description": "Crea hasta 8 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 8", "description": "Максимальное число игровых профилей — 8."}
+  },
+  "user.file.daily_limit.448": {
+    "zh-CN": {"name": "每日上传 · 448 MiB", "description": "每天最多可上传 448 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 448 MiB", "description": "每天最多可上傳 448 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 448 MiB", "description": "1 日に合計 448 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 448 Mio", "description": "Envoyez jusqu’à 448 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 448 MiB", "description": "Lade täglich bis zu 448 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 448 MiB", "description": "Sube hasta 448 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 448 МиБ", "description": "Загружайте до 448 МиБ файлов в день."}
+  },
+  "user.file.total_limit.4608": {
+    "zh-CN": {"name": "文件空间 · 4608 MiB", "description": "上传文件的总存储空间为 4608 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 4608 MiB", "description": "上傳檔案的總儲存空間為 4608 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 4608 MiB", "description": "アップロードしたファイルを合計 4608 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 4608 Mio", "description": "Stockez jusqu’à 4608 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 4608 MiB", "description": "Speichere bis zu 4608 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 4608 MiB", "description": "Almacena hasta 4608 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 4608 МиБ", "description": "Храните до 4608 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.160": {
+    "zh-CN": {"name": "请求额度 · 160%", "description": "允许的请求次数为标准额度的 160%。"},
+    "zh-TW": {"name": "請求額度 · 160%", "description": "允許的請求次數為標準額度的 160%。"},
+    "ja-JP": {"name": "リクエスト枠 · 160%", "description": "標準の 160% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 160 %", "description": "Bénéficiez de 160 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 160 %", "description": "Das Anfragekontingent beträgt 160 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 160 %", "description": "Dispón del 160 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 160 %", "description": "Доступно 160 % от обычного лимита запросов."}
+  },
+  "user.file.single_limit.96": {
+    "zh-CN": {"name": "单文件大小 · 96 MiB", "description": "每个文件最多可上传 96 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 96 MiB", "description": "每個檔案最多可上傳 96 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 96 MiB", "description": "1 ファイルにつき 96 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 96 Mio", "description": "Envoyez des fichiers de 96 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 96 MiB", "description": "Lade Dateien mit jeweils bis zu 96 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 96 MiB", "description": "Sube archivos de hasta 96 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 96 МиБ", "description": "Загружайте файлы размером до 96 МиБ каждый."}
+  },
+  "user.file.total_limit.5120": {
+    "zh-CN": {"name": "文件空间 · 5120 MiB", "description": "上传文件的总存储空间为 5120 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 5120 MiB", "description": "上傳檔案的總儲存空間為 5120 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 5120 MiB", "description": "アップロードしたファイルを合計 5120 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 5120 Mio", "description": "Stockez jusqu’à 5120 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 5120 MiB", "description": "Speichere bis zu 5120 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 5120 MiB", "description": "Almacena hasta 5120 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 5120 МиБ", "description": "Храните до 5120 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.80000": {
+    "zh-CN": {"name": "每日 AI 额度 · 80000 令牌", "description": "每天可使用 80000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 80000 權杖", "description": "每天可使用 80000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 80000", "description": "翻訳に 1 日 80000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 80000", "description": "Utilisez jusqu’à 80000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 80000", "description": "Nutze täglich bis zu 80000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 80000", "description": "Usa hasta 80000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 80000", "description": "Используйте до 80000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.12960000": {
+    "zh-CN": {"name": "草稿保留 · 150 天", "description": "自动保存的草稿可保留 150 天。"},
+    "zh-TW": {"name": "草稿保留 · 150 天", "description": "自動儲存的草稿可保留 150 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 150 日", "description": "自動保存した下書きを 150 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 150 jours", "description": "Conservez vos brouillons automatiques pendant 150 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 150 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 150 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 150 días", "description": "Conserva los borradores automáticos durante 150 días."},
+    "ru-RU": {"name": "Хранение черновиков · 150 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 150 дн."}
+  },
+  "skin.library.limit.400": {
+    "zh-CN": {"name": "皮肤库 · 400 件", "description": "皮肤库最多可存放 400 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 400 件", "description": "外觀庫最多可存放 400 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 400 件", "description": "スキンとマントを合計 400 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 400 éléments", "description": "Gardez jusqu’à 400 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 400 Einträge", "description": "Bewahre bis zu 400 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 400 elementos", "description": "Guarda hasta 400 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 400 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 400."}
+  },
+  "skin.profile.limit.9": {
+    "zh-CN": {"name": "玩家档案 · 9 个", "description": "最多可创建 9 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 9 個", "description": "最多可建立 9 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 9 件", "description": "プレイヤープロフィールを 9 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 9", "description": "Créez jusqu’à 9 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 9", "description": "Erstelle bis zu 9 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 9", "description": "Crea hasta 9 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 9", "description": "Максимальное число игровых профилей — 9."}
+  },
+  "user.file.daily_limit.512": {
+    "zh-CN": {"name": "每日上传 · 512 MiB", "description": "每天最多可上传 512 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 512 MiB", "description": "每天最多可上傳 512 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 512 MiB", "description": "1 日に合計 512 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 512 Mio", "description": "Envoyez jusqu’à 512 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 512 MiB", "description": "Lade täglich bis zu 512 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 512 MiB", "description": "Sube hasta 512 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 512 МиБ", "description": "Загружайте до 512 МиБ файлов в день."}
+  },
+  "user.file.total_limit.5632": {
+    "zh-CN": {"name": "文件空间 · 5632 MiB", "description": "上传文件的总存储空间为 5632 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 5632 MiB", "description": "上傳檔案的總儲存空間為 5632 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 5632 MiB", "description": "アップロードしたファイルを合計 5632 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 5632 Mio", "description": "Stockez jusqu’à 5632 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 5632 MiB", "description": "Speichere bis zu 5632 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 5632 MiB", "description": "Almacena hasta 5632 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 5632 МиБ", "description": "Храните до 5632 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.175": {
+    "zh-CN": {"name": "请求额度 · 175%", "description": "允许的请求次数为标准额度的 175%。"},
+    "zh-TW": {"name": "請求額度 · 175%", "description": "允許的請求次數為標準額度的 175%。"},
+    "ja-JP": {"name": "リクエスト枠 · 175%", "description": "標準の 175% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 175 %", "description": "Bénéficiez de 175 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 175 %", "description": "Das Anfragekontingent beträgt 175 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 175 %", "description": "Dispón del 175 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 175 %", "description": "Доступно 175 % от обычного лимита запросов."}
+  },
+  "user.file.single_limit.112": {
+    "zh-CN": {"name": "单文件大小 · 112 MiB", "description": "每个文件最多可上传 112 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 112 MiB", "description": "每個檔案最多可上傳 112 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 112 MiB", "description": "1 ファイルにつき 112 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 112 Mio", "description": "Envoyez des fichiers de 112 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 112 MiB", "description": "Lade Dateien mit jeweils bis zu 112 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 112 MiB", "description": "Sube archivos de hasta 112 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 112 МиБ", "description": "Загружайте файлы размером до 112 МиБ каждый."}
+  },
+  "user.file.total_limit.6144": {
+    "zh-CN": {"name": "文件空间 · 6144 MiB", "description": "上传文件的总存储空间为 6144 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 6144 MiB", "description": "上傳檔案的總儲存空間為 6144 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 6144 MiB", "description": "アップロードしたファイルを合計 6144 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 6144 Mio", "description": "Stockez jusqu’à 6144 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 6144 MiB", "description": "Speichere bis zu 6144 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 6144 MiB", "description": "Almacena hasta 6144 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 6144 МиБ", "description": "Храните до 6144 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.90000": {
+    "zh-CN": {"name": "每日 AI 额度 · 90000 令牌", "description": "每天可使用 90000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 90000 權杖", "description": "每天可使用 90000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 90000", "description": "翻訳に 1 日 90000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 90000", "description": "Utilisez jusqu’à 90000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 90000", "description": "Nutze täglich bis zu 90000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 90000", "description": "Usa hasta 90000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 90000", "description": "Используйте до 90000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.15552000": {
+    "zh-CN": {"name": "草稿保留 · 180 天", "description": "自动保存的草稿可保留 180 天。"},
+    "zh-TW": {"name": "草稿保留 · 180 天", "description": "自動儲存的草稿可保留 180 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 180 日", "description": "自動保存した下書きを 180 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 180 jours", "description": "Conservez vos brouillons automatiques pendant 180 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 180 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 180 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 180 días", "description": "Conserva los borradores automáticos durante 180 días."},
+    "ru-RU": {"name": "Хранение черновиков · 180 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 180 дн."}
+  },
+  "skin.library.limit.500": {
+    "zh-CN": {"name": "皮肤库 · 500 件", "description": "皮肤库最多可存放 500 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 500 件", "description": "外觀庫最多可存放 500 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 500 件", "description": "スキンとマントを合計 500 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 500 éléments", "description": "Gardez jusqu’à 500 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 500 Einträge", "description": "Bewahre bis zu 500 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 500 elementos", "description": "Guarda hasta 500 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 500 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 500."}
+  },
+  "skin.profile.limit.10": {
+    "zh-CN": {"name": "玩家档案 · 10 个", "description": "最多可创建 10 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 10 個", "description": "最多可建立 10 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 10 件", "description": "プレイヤープロフィールを 10 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 10", "description": "Créez jusqu’à 10 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 10", "description": "Erstelle bis zu 10 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 10", "description": "Crea hasta 10 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 10", "description": "Максимальное число игровых профилей — 10."}
+  },
+  "user.file.daily_limit.640": {
+    "zh-CN": {"name": "每日上传 · 640 MiB", "description": "每天最多可上传 640 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 640 MiB", "description": "每天最多可上傳 640 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 640 MiB", "description": "1 日に合計 640 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 640 Mio", "description": "Envoyez jusqu’à 640 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 640 MiB", "description": "Lade täglich bis zu 640 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 640 MiB", "description": "Sube hasta 640 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 640 МиБ", "description": "Загружайте до 640 МиБ файлов в день."}
+  },
+  "user.file.total_limit.7168": {
+    "zh-CN": {"name": "文件空间 · 7168 MiB", "description": "上传文件的总存储空间为 7168 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 7168 MiB", "description": "上傳檔案的總儲存空間為 7168 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 7168 MiB", "description": "アップロードしたファイルを合計 7168 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 7168 Mio", "description": "Stockez jusqu’à 7168 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 7168 MiB", "description": "Speichere bis zu 7168 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 7168 MiB", "description": "Almacena hasta 7168 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 7168 МиБ", "description": "Храните до 7168 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.185": {
+    "zh-CN": {"name": "请求额度 · 185%", "description": "允许的请求次数为标准额度的 185%。"},
+    "zh-TW": {"name": "請求額度 · 185%", "description": "允許的請求次數為標準額度的 185%。"},
+    "ja-JP": {"name": "リクエスト枠 · 185%", "description": "標準の 185% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 185 %", "description": "Bénéficiez de 185 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 185 %", "description": "Das Anfragekontingent beträgt 185 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 185 %", "description": "Dispón del 185 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 185 %", "description": "Доступно 185 % от обычного лимита запросов."}
+  },
+  "user.file.single_limit.128": {
+    "zh-CN": {"name": "单文件大小 · 128 MiB", "description": "每个文件最多可上传 128 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 128 MiB", "description": "每個檔案最多可上傳 128 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 128 MiB", "description": "1 ファイルにつき 128 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 128 Mio", "description": "Envoyez des fichiers de 128 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 128 MiB", "description": "Lade Dateien mit jeweils bis zu 128 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 128 MiB", "description": "Sube archivos de hasta 128 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 128 МиБ", "description": "Загружайте файлы размером до 128 МиБ каждый."}
+  },
+  "user.file.total_limit.8192": {
+    "zh-CN": {"name": "文件空间 · 8192 MiB", "description": "上传文件的总存储空间为 8192 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 8192 MiB", "description": "上傳檔案的總儲存空間為 8192 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 8192 MiB", "description": "アップロードしたファイルを合計 8192 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 8192 Mio", "description": "Stockez jusqu’à 8192 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 8192 MiB", "description": "Speichere bis zu 8192 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 8192 MiB", "description": "Almacena hasta 8192 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 8192 МиБ", "description": "Храните до 8192 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.100000": {
+    "zh-CN": {"name": "每日 AI 额度 · 100000 令牌", "description": "每天可使用 100000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 100000 權杖", "description": "每天可使用 100000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 100000", "description": "翻訳に 1 日 100000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 100000", "description": "Utilisez jusqu’à 100000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 100000", "description": "Nutze täglich bis zu 100000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 100000", "description": "Usa hasta 100000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 100000", "description": "Используйте до 100000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.18144000": {
+    "zh-CN": {"name": "草稿保留 · 210 天", "description": "自动保存的草稿可保留 210 天。"},
+    "zh-TW": {"name": "草稿保留 · 210 天", "description": "自動儲存的草稿可保留 210 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 210 日", "description": "自動保存した下書きを 210 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 210 jours", "description": "Conservez vos brouillons automatiques pendant 210 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 210 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 210 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 210 días", "description": "Conserva los borradores automáticos durante 210 días."},
+    "ru-RU": {"name": "Хранение черновиков · 210 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 210 дн."}
+  },
+  "skin.library.limit.600": {
+    "zh-CN": {"name": "皮肤库 · 600 件", "description": "皮肤库最多可存放 600 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 600 件", "description": "外觀庫最多可存放 600 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 600 件", "description": "スキンとマントを合計 600 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 600 éléments", "description": "Gardez jusqu’à 600 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 600 Einträge", "description": "Bewahre bis zu 600 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 600 elementos", "description": "Guarda hasta 600 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 600 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 600."}
+  },
+  "skin.profile.limit.12": {
+    "zh-CN": {"name": "玩家档案 · 12 个", "description": "最多可创建 12 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 12 個", "description": "最多可建立 12 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 12 件", "description": "プレイヤープロフィールを 12 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 12", "description": "Créez jusqu’à 12 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 12", "description": "Erstelle bis zu 12 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 12", "description": "Crea hasta 12 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 12", "description": "Максимальное число игровых профилей — 12."}
+  },
+  "user.file.daily_limit.768": {
+    "zh-CN": {"name": "每日上传 · 768 MiB", "description": "每天最多可上传 768 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 768 MiB", "description": "每天最多可上傳 768 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 768 MiB", "description": "1 日に合計 768 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 768 Mio", "description": "Envoyez jusqu’à 768 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 768 MiB", "description": "Lade täglich bis zu 768 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 768 MiB", "description": "Sube hasta 768 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 768 МиБ", "description": "Загружайте до 768 МиБ файлов в день."}
+  },
+  "user.file.total_limit.9216": {
+    "zh-CN": {"name": "文件空间 · 9216 MiB", "description": "上传文件的总存储空间为 9216 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 9216 MiB", "description": "上傳檔案的總儲存空間為 9216 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 9216 MiB", "description": "アップロードしたファイルを合計 9216 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 9216 Mio", "description": "Stockez jusqu’à 9216 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 9216 MiB", "description": "Speichere bis zu 9216 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 9216 MiB", "description": "Almacena hasta 9216 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 9216 МиБ", "description": "Храните до 9216 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.200": {
+    "zh-CN": {"name": "请求额度 · 200%", "description": "允许的请求次数为标准额度的 200%。"},
+    "zh-TW": {"name": "請求額度 · 200%", "description": "允許的請求次數為標準額度的 200%。"},
+    "ja-JP": {"name": "リクエスト枠 · 200%", "description": "標準の 200% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 200 %", "description": "Bénéficiez de 200 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 200 %", "description": "Das Anfragekontingent beträgt 200 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 200 %", "description": "Dispón del 200 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 200 %", "description": "Доступно 200 % от обычного лимита запросов."}
+  },
+  "user.file.single_limit.160": {
+    "zh-CN": {"name": "单文件大小 · 160 MiB", "description": "每个文件最多可上传 160 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 160 MiB", "description": "每個檔案最多可上傳 160 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 160 MiB", "description": "1 ファイルにつき 160 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 160 Mio", "description": "Envoyez des fichiers de 160 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 160 MiB", "description": "Lade Dateien mit jeweils bis zu 160 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 160 MiB", "description": "Sube archivos de hasta 160 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 160 МиБ", "description": "Загружайте файлы размером до 160 МиБ каждый."}
+  },
+  "user.file.total_limit.10240": {
+    "zh-CN": {"name": "文件空间 · 10240 MiB", "description": "上传文件的总存储空间为 10240 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 10240 MiB", "description": "上傳檔案的總儲存空間為 10240 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 10240 MiB", "description": "アップロードしたファイルを合計 10240 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 10240 Mio", "description": "Stockez jusqu’à 10240 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 10240 MiB", "description": "Speichere bis zu 10240 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 10240 MiB", "description": "Almacena hasta 10240 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 10240 МиБ", "description": "Храните до 10240 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.110000": {
+    "zh-CN": {"name": "每日 AI 额度 · 110000 令牌", "description": "每天可使用 110000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 110000 權杖", "description": "每天可使用 110000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 110000", "description": "翻訳に 1 日 110000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 110000", "description": "Utilisez jusqu’à 110000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 110000", "description": "Nutze täglich bis zu 110000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 110000", "description": "Usa hasta 110000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 110000", "description": "Используйте до 110000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.20736000": {
+    "zh-CN": {"name": "草稿保留 · 240 天", "description": "自动保存的草稿可保留 240 天。"},
+    "zh-TW": {"name": "草稿保留 · 240 天", "description": "自動儲存的草稿可保留 240 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 240 日", "description": "自動保存した下書きを 240 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 240 jours", "description": "Conservez vos brouillons automatiques pendant 240 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 240 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 240 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 240 días", "description": "Conserva los borradores automáticos durante 240 días."},
+    "ru-RU": {"name": "Хранение черновиков · 240 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 240 дн."}
+  },
+  "skin.library.limit.700": {
+    "zh-CN": {"name": "皮肤库 · 700 件", "description": "皮肤库最多可存放 700 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 700 件", "description": "外觀庫最多可存放 700 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 700 件", "description": "スキンとマントを合計 700 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 700 éléments", "description": "Gardez jusqu’à 700 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 700 Einträge", "description": "Bewahre bis zu 700 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 700 elementos", "description": "Guarda hasta 700 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 700 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 700."}
+  },
+  "skin.profile.limit.14": {
+    "zh-CN": {"name": "玩家档案 · 14 个", "description": "最多可创建 14 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 14 個", "description": "最多可建立 14 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 14 件", "description": "プレイヤープロフィールを 14 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 14", "description": "Créez jusqu’à 14 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 14", "description": "Erstelle bis zu 14 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 14", "description": "Crea hasta 14 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 14", "description": "Максимальное число игровых профилей — 14."}
+  },
+  "user.file.daily_limit.896": {
+    "zh-CN": {"name": "每日上传 · 896 MiB", "description": "每天最多可上传 896 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 896 MiB", "description": "每天最多可上傳 896 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 896 MiB", "description": "1 日に合計 896 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 896 Mio", "description": "Envoyez jusqu’à 896 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 896 MiB", "description": "Lade täglich bis zu 896 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 896 MiB", "description": "Sube hasta 896 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 896 МиБ", "description": "Загружайте до 896 МиБ файлов в день."}
+  },
+  "user.file.total_limit.11264": {
+    "zh-CN": {"name": "文件空间 · 11264 MiB", "description": "上传文件的总存储空间为 11264 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 11264 MiB", "description": "上傳檔案的總儲存空間為 11264 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 11264 MiB", "description": "アップロードしたファイルを合計 11264 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 11264 Mio", "description": "Stockez jusqu’à 11264 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 11264 MiB", "description": "Speichere bis zu 11264 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 11264 MiB", "description": "Almacena hasta 11264 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 11264 МиБ", "description": "Храните до 11264 МиБ загруженных файлов."}
+  },
+  "security.anti-abuse.rate_multiplier.210": {
+    "zh-CN": {"name": "请求额度 · 210%", "description": "允许的请求次数为标准额度的 210%。"},
+    "zh-TW": {"name": "請求額度 · 210%", "description": "允許的請求次數為標準額度的 210%。"},
+    "ja-JP": {"name": "リクエスト枠 · 210%", "description": "標準の 210% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 210 %", "description": "Bénéficiez de 210 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 210 %", "description": "Das Anfragekontingent beträgt 210 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 210 %", "description": "Dispón del 210 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 210 %", "description": "Доступно 210 % от обычного лимита запросов."}
+  },
+  "user.file.single_limit.192": {
+    "zh-CN": {"name": "单文件大小 · 192 MiB", "description": "每个文件最多可上传 192 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 192 MiB", "description": "每個檔案最多可上傳 192 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 192 MiB", "description": "1 ファイルにつき 192 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 192 Mio", "description": "Envoyez des fichiers de 192 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 192 MiB", "description": "Lade Dateien mit jeweils bis zu 192 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 192 MiB", "description": "Sube archivos de hasta 192 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 192 МиБ", "description": "Загружайте файлы размером до 192 МиБ каждый."}
+  },
+  "user.file.total_limit.12288": {
+    "zh-CN": {"name": "文件空间 · 12288 MiB", "description": "上传文件的总存储空间为 12288 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 12288 MiB", "description": "上傳檔案的總儲存空間為 12288 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 12288 MiB", "description": "アップロードしたファイルを合計 12288 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 12288 Mio", "description": "Stockez jusqu’à 12288 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 12288 MiB", "description": "Speichere bis zu 12288 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 12288 MiB", "description": "Almacena hasta 12288 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 12288 МиБ", "description": "Храните до 12288 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.120000": {
+    "zh-CN": {"name": "每日 AI 额度 · 120000 令牌", "description": "每天可使用 120000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 120000 權杖", "description": "每天可使用 120000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 120000", "description": "翻訳に 1 日 120000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 120000", "description": "Utilisez jusqu’à 120000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 120000", "description": "Nutze täglich bis zu 120000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 120000", "description": "Usa hasta 120000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 120000", "description": "Используйте до 120000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.23328000": {
+    "zh-CN": {"name": "草稿保留 · 270 天", "description": "自动保存的草稿可保留 270 天。"},
+    "zh-TW": {"name": "草稿保留 · 270 天", "description": "自動儲存的草稿可保留 270 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 270 日", "description": "自動保存した下書きを 270 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 270 jours", "description": "Conservez vos brouillons automatiques pendant 270 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 270 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 270 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 270 días", "description": "Conserva los borradores automáticos durante 270 días."},
+    "ru-RU": {"name": "Хранение черновиков · 270 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 270 дн."}
+  },
+  "skin.library.limit.800": {
+    "zh-CN": {"name": "皮肤库 · 800 件", "description": "皮肤库最多可存放 800 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 800 件", "description": "外觀庫最多可存放 800 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 800 件", "description": "スキンとマントを合計 800 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 800 éléments", "description": "Gardez jusqu’à 800 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 800 Einträge", "description": "Bewahre bis zu 800 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 800 elementos", "description": "Guarda hasta 800 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 800 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 800."}
+  },
+  "skin.profile.limit.16": {
+    "zh-CN": {"name": "玩家档案 · 16 个", "description": "最多可创建 16 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 16 個", "description": "最多可建立 16 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 16 件", "description": "プレイヤープロフィールを 16 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 16", "description": "Créez jusqu’à 16 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 16", "description": "Erstelle bis zu 16 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 16", "description": "Crea hasta 16 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 16", "description": "Максимальное число игровых профилей — 16."}
+  },
+  "security.anti-abuse.rate_multiplier.220": {
+    "zh-CN": {"name": "请求额度 · 220%", "description": "允许的请求次数为标准额度的 220%。"},
+    "zh-TW": {"name": "請求額度 · 220%", "description": "允許的請求次數為標準額度的 220%。"},
+    "ja-JP": {"name": "リクエスト枠 · 220%", "description": "標準の 220% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 220 %", "description": "Bénéficiez de 220 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 220 %", "description": "Das Anfragekontingent beträgt 220 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 220 %", "description": "Dispón del 220 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 220 %", "description": "Доступно 220 % от обычного лимита запросов."}
+  },
+  "user.file.daily_limit.1024": {
+    "zh-CN": {"name": "每日上传 · 1024 MiB", "description": "每天最多可上传 1024 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 1024 MiB", "description": "每天最多可上傳 1024 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 1024 MiB", "description": "1 日に合計 1024 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 1024 Mio", "description": "Envoyez jusqu’à 1024 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 1024 MiB", "description": "Lade täglich bis zu 1024 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 1024 MiB", "description": "Sube hasta 1024 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 1024 МиБ", "description": "Загружайте до 1024 МиБ файлов в день."}
+  },
+  "user.file.total_limit.13312": {
+    "zh-CN": {"name": "文件空间 · 13312 MiB", "description": "上传文件的总存储空间为 13312 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 13312 MiB", "description": "上傳檔案的總儲存空間為 13312 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 13312 MiB", "description": "アップロードしたファイルを合計 13312 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 13312 Mio", "description": "Stockez jusqu’à 13312 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 13312 MiB", "description": "Speichere bis zu 13312 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 13312 MiB", "description": "Almacena hasta 13312 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 13312 МиБ", "description": "Храните до 13312 МиБ загруженных файлов."}
+  },
+  "user.draft.retention_seconds.25920000": {
+    "zh-CN": {"name": "草稿保留 · 300 天", "description": "自动保存的草稿可保留 300 天。"},
+    "zh-TW": {"name": "草稿保留 · 300 天", "description": "自動儲存的草稿可保留 300 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 300 日", "description": "自動保存した下書きを 300 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 300 jours", "description": "Conservez vos brouillons automatiques pendant 300 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 300 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 300 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 300 días", "description": "Conserva los borradores automáticos durante 300 días."},
+    "ru-RU": {"name": "Хранение черновиков · 300 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 300 дн."}
+  },
+  "security.anti-abuse.rate_multiplier.230": {
+    "zh-CN": {"name": "请求额度 · 230%", "description": "允许的请求次数为标准额度的 230%。"},
+    "zh-TW": {"name": "請求額度 · 230%", "description": "允許的請求次數為標準額度的 230%。"},
+    "ja-JP": {"name": "リクエスト枠 · 230%", "description": "標準の 230% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 230 %", "description": "Bénéficiez de 230 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 230 %", "description": "Das Anfragekontingent beträgt 230 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 230 %", "description": "Dispón del 230 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 230 %", "description": "Доступно 230 % от обычного лимита запросов."}
+  },
+  "user.file.single_limit.224": {
+    "zh-CN": {"name": "单文件大小 · 224 MiB", "description": "每个文件最多可上传 224 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 224 MiB", "description": "每個檔案最多可上傳 224 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 224 MiB", "description": "1 ファイルにつき 224 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 224 Mio", "description": "Envoyez des fichiers de 224 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 224 MiB", "description": "Lade Dateien mit jeweils bis zu 224 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 224 MiB", "description": "Sube archivos de hasta 224 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 224 МиБ", "description": "Загружайте файлы размером до 224 МиБ каждый."}
+  },
+  "user.file.total_limit.14336": {
+    "zh-CN": {"name": "文件空间 · 14336 MiB", "description": "上传文件的总存储空间为 14336 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 14336 MiB", "description": "上傳檔案的總儲存空間為 14336 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 14336 MiB", "description": "アップロードしたファイルを合計 14336 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 14336 Mio", "description": "Stockez jusqu’à 14336 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 14336 MiB", "description": "Speichere bis zu 14336 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 14336 MiB", "description": "Almacena hasta 14336 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 14336 МиБ", "description": "Храните до 14336 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.140000": {
+    "zh-CN": {"name": "每日 AI 额度 · 140000 令牌", "description": "每天可使用 140000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 140000 權杖", "description": "每天可使用 140000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 140000", "description": "翻訳に 1 日 140000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 140000", "description": "Utilisez jusqu’à 140000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 140000", "description": "Nutze täglich bis zu 140000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 140000", "description": "Usa hasta 140000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 140000", "description": "Используйте до 140000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.28512000": {
+    "zh-CN": {"name": "草稿保留 · 330 天", "description": "自动保存的草稿可保留 330 天。"},
+    "zh-TW": {"name": "草稿保留 · 330 天", "description": "自動儲存的草稿可保留 330 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 330 日", "description": "自動保存した下書きを 330 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 330 jours", "description": "Conservez vos brouillons automatiques pendant 330 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 330 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 330 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 330 días", "description": "Conserva los borradores automáticos durante 330 días."},
+    "ru-RU": {"name": "Хранение черновиков · 330 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 330 дн."}
+  },
+  "skin.library.limit.900": {
+    "zh-CN": {"name": "皮肤库 · 900 件", "description": "皮肤库最多可存放 900 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 900 件", "description": "外觀庫最多可存放 900 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 900 件", "description": "スキンとマントを合計 900 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 900 éléments", "description": "Gardez jusqu’à 900 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 900 Einträge", "description": "Bewahre bis zu 900 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 900 elementos", "description": "Guarda hasta 900 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 900 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 900."}
+  },
+  "skin.profile.limit.18": {
+    "zh-CN": {"name": "玩家档案 · 18 个", "description": "最多可创建 18 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 18 個", "description": "最多可建立 18 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 18 件", "description": "プレイヤープロフィールを 18 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 18", "description": "Créez jusqu’à 18 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 18", "description": "Erstelle bis zu 18 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 18", "description": "Crea hasta 18 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 18", "description": "Максимальное число игровых профилей — 18."}
+  },
+  "security.anti-abuse.rate_multiplier.240": {
+    "zh-CN": {"name": "请求额度 · 240%", "description": "允许的请求次数为标准额度的 240%。"},
+    "zh-TW": {"name": "請求額度 · 240%", "description": "允許的請求次數為標準額度的 240%。"},
+    "ja-JP": {"name": "リクエスト枠 · 240%", "description": "標準の 240% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 240 %", "description": "Bénéficiez de 240 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 240 %", "description": "Das Anfragekontingent beträgt 240 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 240 %", "description": "Dispón del 240 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 240 %", "description": "Доступно 240 % от обычного лимита запросов."}
+  },
+  "user.file.single_limit.256": {
+    "zh-CN": {"name": "单文件大小 · 256 MiB", "description": "每个文件最多可上传 256 MiB。"},
+    "zh-TW": {"name": "單一檔案大小 · 256 MiB", "description": "每個檔案最多可上傳 256 MiB。"},
+    "ja-JP": {"name": "ファイルサイズ · 256 MiB", "description": "1 ファイルにつき 256 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Taille par fichier · 256 Mio", "description": "Envoyez des fichiers de 256 Mio maximum chacun."},
+    "de-DE": {"name": "Dateigröße · 256 MiB", "description": "Lade Dateien mit jeweils bis zu 256 MiB hoch."},
+    "es-ES": {"name": "Tamaño por archivo · 256 MiB", "description": "Sube archivos de hasta 256 MiB cada uno."},
+    "ru-RU": {"name": "Размер файла · 256 МиБ", "description": "Загружайте файлы размером до 256 МиБ каждый."}
+  },
+  "user.file.daily_limit.1280": {
+    "zh-CN": {"name": "每日上传 · 1280 MiB", "description": "每天最多可上传 1280 MiB 文件。"},
+    "zh-TW": {"name": "每日上傳 · 1280 MiB", "description": "每天最多可上傳 1280 MiB 檔案。"},
+    "ja-JP": {"name": "1 日のアップロード · 1280 MiB", "description": "1 日に合計 1280 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Envois quotidiens · 1280 Mio", "description": "Envoyez jusqu’à 1280 Mio de fichiers par jour."},
+    "de-DE": {"name": "Tägliche Uploads · 1280 MiB", "description": "Lade täglich bis zu 1280 MiB hoch."},
+    "es-ES": {"name": "Subidas diarias · 1280 MiB", "description": "Sube hasta 1280 MiB de archivos al día."},
+    "ru-RU": {"name": "Загрузка за день · 1280 МиБ", "description": "Загружайте до 1280 МиБ файлов в день."}
+  },
+  "user.file.total_limit.16384": {
+    "zh-CN": {"name": "文件空间 · 16384 MiB", "description": "上传文件的总存储空间为 16384 MiB。"},
+    "zh-TW": {"name": "檔案空間 · 16384 MiB", "description": "上傳檔案的總儲存空間為 16384 MiB。"},
+    "ja-JP": {"name": "ファイル容量 · 16384 MiB", "description": "アップロードしたファイルを合計 16384 MiB まで保存できます。"},
+    "fr-FR": {"name": "Stockage · 16384 Mio", "description": "Stockez jusqu’à 16384 Mio de fichiers en ligne."},
+    "de-DE": {"name": "Speicherplatz · 16384 MiB", "description": "Speichere bis zu 16384 MiB an hochgeladenen Dateien."},
+    "es-ES": {"name": "Almacenamiento · 16384 MiB", "description": "Almacena hasta 16384 MiB de archivos subidos."},
+    "ru-RU": {"name": "Хранилище · 16384 МиБ", "description": "Храните до 16384 МиБ загруженных файлов."}
+  },
+  "user.ai.daily_token_limit.150000": {
+    "zh-CN": {"name": "每日 AI 额度 · 150000 令牌", "description": "每天可使用 150000 个 AI 令牌进行翻译。"},
+    "zh-TW": {"name": "每日 AI 額度 · 150000 權杖", "description": "每天可使用 150000 個 AI 權杖進行翻譯。"},
+    "ja-JP": {"name": "1 日の AI トークン · 150000", "description": "翻訳に 1 日 150000 AI トークンまで使えます。"},
+    "fr-FR": {"name": "Jetons d’IA par jour · 150000", "description": "Utilisez jusqu’à 150000 jetons d’IA par jour pour la traduction."},
+    "de-DE": {"name": "Tägliche KI-Token · 150000", "description": "Nutze täglich bis zu 150000 KI-Token für Übersetzungen."},
+    "es-ES": {"name": "Tokens diarios de IA · 150000", "description": "Usa hasta 150000 tokens de IA al día para traducir."},
+    "ru-RU": {"name": "Токены ИИ за день · 150000", "description": "Используйте до 150000 токенов ИИ в день для перевода."}
+  },
+  "user.draft.retention_seconds.31536000": {
+    "zh-CN": {"name": "草稿保留 · 365 天", "description": "自动保存的草稿可保留 365 天。"},
+    "zh-TW": {"name": "草稿保留 · 365 天", "description": "自動儲存的草稿可保留 365 天。"},
+    "ja-JP": {"name": "下書きの保存期間 · 365 日", "description": "自動保存した下書きを 365 日間保持できます。"},
+    "fr-FR": {"name": "Conservation des brouillons · 365 jours", "description": "Conservez vos brouillons automatiques pendant 365 jours."},
+    "de-DE": {"name": "Entwurfsfrist · 365 Tage", "description": "Automatisch gespeicherte Entwürfe bleiben 365 Tage erhalten."},
+    "es-ES": {"name": "Conservación de borradores · 365 días", "description": "Conserva los borradores automáticos durante 365 días."},
+    "ru-RU": {"name": "Хранение черновиков · 365 дн.", "description": "Срок хранения автоматически сохранённых черновиков составляет 365 дн."}
+  },
+  "skin.library.limit.1000": {
+    "zh-CN": {"name": "皮肤库 · 1000 件", "description": "皮肤库最多可存放 1000 件可用皮肤和披风。"},
+    "zh-TW": {"name": "外觀庫 · 1000 件", "description": "外觀庫最多可存放 1000 件啟用的外觀和披風。"},
+    "ja-JP": {"name": "スキンライブラリ · 1000 件", "description": "スキンとマントを合計 1000 件までライブラリで有効にできます。"},
+    "fr-FR": {"name": "Bibliothèque de skins · 1000 éléments", "description": "Gardez jusqu’à 1000 skins et capes actifs dans votre bibliothèque."},
+    "de-DE": {"name": "Skin-Bibliothek · 1000 Einträge", "description": "Bewahre bis zu 1000 aktive Skins und Umhänge in deiner Bibliothek auf."},
+    "es-ES": {"name": "Biblioteca de aspectos · 1000 elementos", "description": "Guarda hasta 1000 aspectos y capas activos en tu biblioteca."},
+    "ru-RU": {"name": "Библиотека скинов · 1000 шт.", "description": "Лимит активных скинов и плащей в библиотеке — 1000."}
+  },
+  "skin.profile.limit.20": {
+    "zh-CN": {"name": "玩家档案 · 20 个", "description": "最多可创建 20 个玩家档案。"},
+    "zh-TW": {"name": "玩家檔案 · 20 個", "description": "最多可建立 20 個玩家檔案。"},
+    "ja-JP": {"name": "プレイヤープロフィール · 20 件", "description": "プレイヤープロフィールを 20 件まで作成できます。"},
+    "fr-FR": {"name": "Profils de joueur · 20", "description": "Créez jusqu’à 20 profils de joueur."},
+    "de-DE": {"name": "Spielerprofile · 20", "description": "Erstelle bis zu 20 Spielerprofile."},
+    "es-ES": {"name": "Perfiles de jugador · 20", "description": "Crea hasta 20 perfiles de jugador."},
+    "ru-RU": {"name": "Профили игрока · 20", "description": "Максимальное число игровых профилей — 20."}
+  },
+  "security.anti-abuse.rate_multiplier.250": {
+    "zh-CN": {"name": "请求额度 · 250%", "description": "允许的请求次数为标准额度的 250%。"},
+    "zh-TW": {"name": "請求額度 · 250%", "description": "允許的請求次數為標準額度的 250%。"},
+    "ja-JP": {"name": "リクエスト枠 · 250%", "description": "標準の 250% の回数までリクエストできます。"},
+    "fr-FR": {"name": "Quota de requêtes · 250 %", "description": "Bénéficiez de 250 % du nombre normal de requêtes autorisées."},
+    "de-DE": {"name": "Anfragekontingent · 250 %", "description": "Das Anfragekontingent beträgt 250 % des Standardwerts."},
+    "es-ES": {"name": "Cuota de solicitudes · 250 %", "description": "Dispón del 250 % del límite habitual de solicitudes."},
+    "ru-RU": {"name": "Лимит запросов · 250 %", "description": "Доступно 250 % от обычного лимита запросов."}
   }
 }

@@ -124,6 +124,11 @@ func initialize(ctx context.Context, db schemaDatabase, action schemaAction) (op
 		if err = ensureNotificationIncarnation(ctx, tx, action == installOrUpgrade); err != nil {
 			return err
 		}
+		if action == installOrUpgrade {
+			if err = upgradeMemberDefaults(ctx, tx); err != nil {
+				return fmt.Errorf("upgrade member defaults: %w", err)
+			}
+		}
 		if action == bootstrapInitialAdmin || action == bootstrapInstalled {
 			if err = claimInitialAdmin(ctx, tx); err != nil {
 				return err
