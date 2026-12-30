@@ -227,7 +227,7 @@ func (s *Server) authenticationRoutes() {
 	s.mux.HandleFunc("GET /api/v1/auth/permissions/evaluate", s.requireAuth(s.evaluatePermission))
 	s.mux.HandleFunc("GET /api/v1/permissions/compare/options", s.requireAuth(s.permissionComparisonOptions))
 	s.mux.HandleFunc("POST /api/v1/permissions/compare", s.requireAuth(s.comparePermissions))
-	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.me))
+	s.mux.HandleFunc("GET /api/v1/auth/me", allowGuestBootstrap(s.requireAuth(s.me)))
 	s.mux.HandleFunc("GET /api/v1/realtime/events", s.requireAuth(s.realtimeEvents))
 	s.mux.HandleFunc("GET /api/v1/anti-abuse/form-token", s.requireAuth(s.antiAbuseFormToken))
 	s.mux.HandleFunc("GET /api/v1/review-locks/{entityType}/{publicId}", s.requireAuth(s.reviewLock))
@@ -763,7 +763,8 @@ func (s *Server) adminOperationsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/admin/economy/currencies", s.requirePermission("economy.read", s.adminCurrencies))
 	s.mux.HandleFunc("POST /api/v1/admin/economy/currencies", s.requirePermission("economy.write", s.createCurrency))
 	s.mux.HandleFunc("PUT /api/v1/admin/economy/currencies/{publicId}", s.requirePermission("economy.write", s.updateCurrency))
-	s.mux.HandleFunc("GET /api/v1/admin/shop/items", s.requirePermission("shop.read", s.adminShopItems))
+	// Members have shop.read for the storefront. The full configuration is an admin view.
+	s.mux.HandleFunc("GET /api/v1/admin/shop/items", s.requireAllPermissions([]string{"admin.access", "shop.read"}, s.adminShopItems))
 	s.mux.HandleFunc("POST /api/v1/admin/shop/items", s.requirePermission("shop.write", s.createShopItem))
 	s.mux.HandleFunc("PUT /api/v1/admin/shop/items/{publicId}", s.requirePermission("shop.write", s.updateShopItem))
 	s.mux.HandleFunc("GET /api/v1/admin/levels/config", s.requirePermission("level.read", s.adminLevelConfig))

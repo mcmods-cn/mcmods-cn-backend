@@ -109,10 +109,29 @@ func checkMemberRules(t *testing.T, rules []security.PermissionRule, level int) 
 	}
 }
 
+func checkMemberAdminIsolation(t *testing.T, s *Server, token string) {
+	t.Helper()
+	memberRequest(t, s, token, "GET", "/api/v1/shop/items", nil, 200)
+	for _, path := range []string{
+		"shop/items", "dashboard", "users", "permissions", "role-tracks", "levels/config",
+		"reports", "mod-content-reviews", "comments/pending", "server-reviews", "config/reviews",
+	} {
+		memberRequest(t, s, token, "GET", "/api/v1/admin/"+path, nil, 403)
+	}
+	memberRequest(t, s, token, "PUT", "/api/v1/admin/levels/config", levelConfigPayload{}, 403)
+}
+
 func TestMemberRegistrationReviewAndComparisonIntegration(t *testing.T) {
 	ctx := t.Context()
 	db := newTEST018IsolatedDatabase(t, ctx)
 	s := newMemberServer(t, db, true)
+	const bootstrap = "/api/v1/auth/me?optional=1"
+	memberRequest(t, s, "", "GET", "/api/v1/auth/me", nil, 401)
+	guest := memberRequest(t, s, "", "GET", bootstrap, nil, 204)
+	if guest.Body.Len() != 0 || guest.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatal("guest bootstrap must be empty and uncacheable")
+	}
+	memberRequest(t, s, "invalid-token", "GET", bootstrap, nil, 401)
 	const email = "oak@example.invalid"
 	const code = "127493"
 	hash, err := security.HashCode(code)
@@ -167,6 +186,11 @@ func TestMemberRegistrationReviewAndComparisonIntegration(t *testing.T) {
 	// Exercise the rest of the creation matrix without spending eight new-account
 	// review submissions in one rate-limit window. The Mod above uses full protection.
 	bulk := newMemberServer(t, db, false)
+	me := decodeTEST022Data[authenticatedUserResponse](t, memberRequest(t, bulk, token, "GET", bootstrap, nil, 200).Body.Bytes())
+	if me.PublicID != user.PublicID || !slices.Equal(me.RoleCodes, user.RoleCodes) {
+		t.Fatal("session check did not return the registered member")
+	}
+	checkMemberAdminIsolation(t, bulk, token)
 	submit(bulk, "/api/v1/modpacks", bug029ValidModpackRequest())
 	for _, kind := range simpleProjectTypeValues() {
 		submit(bulk, "/api/v1/content-projects/"+kind, projectCreationTestSnapshot(kind, "oak"+stringsForSiteID(kind), "manual"))
@@ -240,6 +264,13 @@ func TestMemberOAuthProgressionAndRecalculationIntegration(t *testing.T) {
 		t.Fatalf("missing progression: %v", err)
 	}
 	service := progression.NewService(db, s.cache)
+	memberSession, err := s.issueToken(ctx, db, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reuse a separate reader so the profile-revision cache stays warm across promotions.
+	reader := newMemberServer(t, db, false)
+	cardPath := "/api/v1/users/" + member.PublicID + "/card"
 	var previous [8]int64
 	var xp int64
 	for i, threshold := range thresholds {
@@ -254,6 +285,15 @@ func TestMemberOAuthProgressionAndRecalculationIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkMemberBindings(t, db, member.ID, threshold, i+1)
+		card := decodeTEST022Data[publicUserCard](t, memberRequest(t, reader, "", "GET", cardPath, nil, 200).Body.Bytes())
+		var remaining int64
+		if i+1 < len(thresholds) {
+			remaining = thresholds[i+1] - threshold
+		}
+		if card.Level.Level != i+1 || card.Level.Experience != threshold ||
+			card.Level.LifetimeExperience != threshold || card.Level.ExperienceToNextLevel != remaining {
+			t.Fatalf("public card at %d XP: %+v", threshold, card.Level)
+		}
 		_, rules, err := s.resolveUserRootPermissions(ctx, member.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -273,6 +313,7 @@ func TestMemberOAuthProgressionAndRecalculationIntegration(t *testing.T) {
 	if previous != [8]int64{256, 1280, 16384, 150000, 365 * 86400, 1000, 20, 250} {
 		t.Fatal(previous)
 	}
+	checkMemberAdminIsolation(t, reader, memberSession.token)
 	again, err := s.bindOAuth(ctx, profile, clientLocation{}, nil, false)
 	if err != nil || again.ID != member.ID {
 		t.Fatalf("OAuth repeat: %v", err)
