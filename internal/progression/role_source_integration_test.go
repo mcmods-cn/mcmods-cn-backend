@@ -2,6 +2,7 @@ package progression
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mcmods-cn-backend/internal/config"
@@ -31,6 +33,51 @@ func openRoleSourceTestDB(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func TestInitializeMemberSerializesConfigurationAndDoesNotResetXPIntegration(t *testing.T) {
+	if os.Getenv("MCMODS_RUN_DB_INTEGRATION") != "1" {
+		t.Skip("requires an owned PostgreSQL test database")
+	}
+	ctx := t.Context()
+	db := newTEST031IsolatedDatabase(t, ctx)
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var id int64
+	if err = tx.QueryRow(ctx, `insert into users(username,email,password_hash)
+		values('initialxp','initialxp@example.invalid','test') returning id`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if err = InitializeMemberTx(ctx, tx, id); err != nil {
+		t.Fatal(err)
+	}
+	// A recalculation for a different configuration cannot start while
+	// registration's zero-XP row is invisible to the worker.
+	_, err = db.Exec(ctx, "select singleton from level_system_config where singleton for update nowait")
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+		t.Fatalf("concurrent configuration was not locked: %v", err)
+	}
+	if err = (&Service{}).grantExperience(ctx, tx, id, 10, "task_reward", "test:once", map[int64]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = InitializeMemberTx(ctx, tx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var valid bool
+	if err = db.QueryRow(ctx, `select e.experience=10 and e.level=2 and
+		(select count(*) from experience_transactions where user_id=e.user_id)=1 and
+		(select array_agg(r.code) from user_role_bindings b join roles r on r.id=b.role_id
+		 where b.user_id=e.user_id and b.source='level_track')=array['level_2']
+		from user_experience e where e.user_id=$1`, id).Scan(&valid); err != nil || !valid {
+		t.Fatalf("existing rewards or role reset: %t %v", valid, err)
+	}
 }
 
 func TestSyncTrackRoleReplacesOnlyLevelSourceAcrossTrackSwitchAndClear(t *testing.T) {

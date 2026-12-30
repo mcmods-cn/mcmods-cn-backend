@@ -34,5 +34,275 @@
     "de-DE": {"name": "Gesperrtes Konto", "description": "Vorrangige Sperrrolle, die auch bei Prüfungsfehlern den Zugriff verweigert. Bestehende Rollen bleiben erhalten."},
     "es-ES": {"name": "Cuenta suspendida", "description": "Rol prioritario que deniega el acceso incluso si falla la comprobación y conserva los roles existentes."},
     "ru-RU": {"name": "Заблокированный аккаунт", "description": "Роль высокого приоритета запрещает доступ даже при сбое проверки и сохраняет прежние роли."}
+  },
+  "level_1": {
+    "zh-CN": {"name": "Lv.1 · 橡树苗", "description": "可提交项目审核并参与社区交流。"},
+    "zh-TW": {"name": "Lv.1 · 橡樹苗", "description": "可送交專案審核並參與社群交流。"},
+    "ja-JP": {"name": "Lv.1 · オークの苗木", "description": "プロジェクトを審査に提出し、コミュニティに参加できます。"},
+    "fr-FR": {"name": "Lv.1 · Pousse de chêne", "description": "Proposez des projets à la modération et participez à la communauté."},
+    "de-DE": {"name": "Lv.1 · Eichensetzling", "description": "Reiche Projekte zur Prüfung ein und beteilige dich an der Community."},
+    "es-ES": {"name": "Lv.1 · Brote de roble", "description": "Envía proyectos a revisión y participa en la comunidad."},
+    "ru-RU": {"name": "Lv.1 · Саженец дуба", "description": "Отправляйте проекты на проверку и общайтесь в сообществе."}
+  },
+  "level_2": {
+    "zh-CN": {"name": "Lv.2 · 白桦林", "description": "可使用每日 AI 额度翻译通知。"},
+    "zh-TW": {"name": "Lv.2 · 樺木林", "description": "可使用每日 AI 額度翻譯通知。"},
+    "ja-JP": {"name": "Lv.2 · シラカバの林", "description": "毎日の AI 利用枠で通知を翻訳できます。"},
+    "fr-FR": {"name": "Lv.2 · Bosquet de bouleaux", "description": "Traduisez les notifications avec votre quota quotidien d’IA."},
+    "de-DE": {"name": "Lv.2 · Birkenhain", "description": "Übersetze Benachrichtigungen mit deinem täglichen KI-Kontingent."},
+    "es-ES": {"name": "Lv.2 · Arboleda de abedules", "description": "Traduce notificaciones con tu cuota diaria de IA."},
+    "ru-RU": {"name": "Lv.2 · Берёзовая роща", "description": "Переводите уведомления в пределах дневного лимита ИИ."}
+  },
+  "level_3": {
+    "zh-CN": {"name": "Lv.3 · 工作台", "description": "可提交作者和团队资料供审核。"},
+    "zh-TW": {"name": "Lv.3 · 工作台", "description": "可送交作者和團隊資料供審核。"},
+    "ja-JP": {"name": "Lv.3 · 作業台", "description": "作者やチームのプロフィールを審査に提出できます。"},
+    "fr-FR": {"name": "Lv.3 · Établi", "description": "Soumettez des profils d’auteur et d’équipe à la modération."},
+    "de-DE": {"name": "Lv.3 · Werkbank", "description": "Reiche Autoren- und Teamprofile zur Prüfung ein."},
+    "es-ES": {"name": "Lv.3 · Mesa de trabajo", "description": "Envía perfiles de autores y equipos a revisión."},
+    "ru-RU": {"name": "Lv.3 · Верстак", "description": "Отправляйте профили авторов и команд на проверку."}
+  },
+  "level_4": {
+    "zh-CN": {"name": "Lv.4 · 石镐", "description": "边试验建筑方案，边将攻略草稿保留 45 天。"},
+    "zh-TW": {"name": "Lv.4 · 石鎬", "description": "測試建築設計時，可將攻略草稿保留 45 天。"},
+    "ja-JP": {"name": "Lv.4 · 石のツルハシ", "description": "建築を試しながら、ガイドの下書きを 45 日間保存できます。"},
+    "fr-FR": {"name": "Lv.4 · Pioche en pierre", "description": "Gardez vos guides de construction en brouillon pendant 45 jours pour tester vos plans."},
+    "de-DE": {"name": "Lv.4 · Steinspitzhacke", "description": "Bewahre Entwürfe deiner Bauanleitungen 45 Tage auf, während du deine Pläne erprobst."},
+    "es-ES": {"name": "Lv.4 · Pico de piedra", "description": "Guarda borradores de guías de construcción durante 45 días mientras pruebas tus diseños."},
+    "ru-RU": {"name": "Lv.4 · Каменная кирка", "description": "Храните черновики руководств по строительству 45 дней, пока проверяете свои проекты."}
+  },
+  "level_5": {
+    "zh-CN": {"name": "Lv.5 · 煤层", "description": "可向其他成员转账，限支持转账的货币。"},
+    "zh-TW": {"name": "Lv.5 · 煤層", "description": "可轉帳給其他成員，僅限支援轉帳的貨幣。"},
+    "ja-JP": {"name": "Lv.5 · 石炭の鉱脈", "description": "送金可能な通貨を他のメンバーに送れます。"},
+    "fr-FR": {"name": "Lv.5 · Veine de charbon", "description": "Transférez les devises autorisées à d’autres membres."},
+    "de-DE": {"name": "Lv.5 · Kohleflöz", "description": "Sende übertragbare Währungen an andere Mitglieder."},
+    "es-ES": {"name": "Lv.5 · Veta de carbón", "description": "Transfiere monedas admitidas a otros miembros."},
+    "ru-RU": {"name": "Lv.5 · Угольный пласт", "description": "Переводите другим участникам доступные для перевода валюты."}
+  },
+  "level_6": {
+    "zh-CN": {"name": "Lv.6 · 铜灯笼", "description": "可提交服务器信息供审核。"},
+    "zh-TW": {"name": "Lv.6 · 銅燈籠", "description": "可送交伺服器資訊供審核。"},
+    "ja-JP": {"name": "Lv.6 · 銅のランタン", "description": "サーバー情報を審査に提出できます。"},
+    "fr-FR": {"name": "Lv.6 · Lanterne en cuivre", "description": "Soumettez des fiches de serveur à la modération."},
+    "de-DE": {"name": "Lv.6 · Kupferlaterne", "description": "Reiche Servereinträge zur Prüfung ein."},
+    "es-ES": {"name": "Lv.6 · Farol de cobre", "description": "Envía fichas de servidores a revisión."},
+    "ru-RU": {"name": "Lv.6 · Медный фонарь", "description": "Отправляйте сведения о серверах на проверку."}
+  },
+  "level_7": {
+    "zh-CN": {"name": "Lv.7 · 铁砧", "description": "单个建筑存档文件可达 32 MiB。"},
+    "zh-TW": {"name": "Lv.7 · 鐵砧", "description": "單一建築存檔檔案可達 32 MiB。"},
+    "ja-JP": {"name": "Lv.7 · 金床", "description": "建築データを 1 ファイル 32 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Lv.7 · Enclume de fer", "description": "Envoyez une archive de construction de 32 Mio maximum en un seul fichier."},
+    "de-DE": {"name": "Lv.7 · Eisenamboss", "description": "Lade ein Bauarchiv mit bis zu 32 MiB als einzelne Datei hoch."},
+    "es-ES": {"name": "Lv.7 · Yunque de hierro", "description": "Sube un archivo de construcción de hasta 32 MiB."},
+    "ru-RU": {"name": "Lv.7 · Железная наковальня", "description": "Загружайте архив постройки одним файлом размером до 32 МиБ."}
+  },
+  "level_8": {
+    "zh-CN": {"name": "Lv.8 · 青金石拼花", "description": "可购买并使用个人主页背景。"},
+    "zh-TW": {"name": "Lv.8 · 青金石拼花", "description": "可購買並套用個人檔案背景。"},
+    "ja-JP": {"name": "Lv.8 · ラピスラズリのモザイク", "description": "プロフィールの背景を購入して設定できます。"},
+    "fr-FR": {"name": "Lv.8 · Mosaïque de lapis-lazuli", "description": "Achetez et appliquez des arrière-plans de profil."},
+    "de-DE": {"name": "Lv.8 · Lapislazulimosaik", "description": "Kaufe und verwende Profilhintergründe."},
+    "es-ES": {"name": "Lv.8 · Mosaico de lapislázuli", "description": "Compra y usa fondos de perfil."},
+    "ru-RU": {"name": "Lv.8 · Лазуритовая мозаика", "description": "Покупайте и применяйте фоны профиля."}
+  },
+  "level_9": {
+    "zh-CN": {"name": "Lv.9 · 金轨道", "description": "每天有 40000 个 AI 翻译令牌，方便向更多玩家介绍项目。"},
+    "zh-TW": {"name": "Lv.9 · 黃金軌道", "description": "每天有 40000 個 AI 翻譯權杖，可向更多玩家介紹專案。"},
+    "ja-JP": {"name": "Lv.9 · 金のレール", "description": "1 日 40000 AI トークンで紹介文を翻訳し、より多くのプレイヤーに届けましょう。"},
+    "fr-FR": {"name": "Lv.9 · Rail doré", "description": "Présentez vos projets à de nouveaux publics avec 40 000 jetons de traduction par jour."},
+    "de-DE": {"name": "Lv.9 · Goldschiene", "description": "Stelle deine Projekte mit täglich 40.000 KI-Token für Übersetzungen neuen Zielgruppen vor."},
+    "es-ES": {"name": "Lv.9 · Raíl de oro", "description": "Llega a más jugadores con 40 000 tokens de traducción por IA al día."},
+    "ru-RU": {"name": "Lv.9 · Золотые рельсы", "description": "Расскажите о проектах новым игрокам с помощью 40 000 токенов ИИ для перевода в день."}
+  },
+  "level_10": {
+    "zh-CN": {"name": "Lv.10 · 红石电路", "description": "红石实验时，可切换使用 5 个玩家档案。"},
+    "zh-TW": {"name": "Lv.10 · 紅石電路", "description": "進行紅石實驗時，可切換使用 5 個玩家檔案。"},
+    "ja-JP": {"name": "Lv.10 · レッドストーン回路", "description": "レッドストーンの実験に最大 5 件のプレイヤープロフィールを使えます。"},
+    "fr-FR": {"name": "Lv.10 · Circuit de redstone", "description": "Alternez entre cinq profils de joueur pour vos expériences de redstone."},
+    "de-DE": {"name": "Lv.10 · Redstone-Schaltung", "description": "Wechsle bei deinen Redstone-Experimenten zwischen fünf Spielerprofilen."},
+    "es-ES": {"name": "Lv.10 · Circuito de redstone", "description": "Alterna entre cinco perfiles de jugador para experimentar con redstone."},
+    "ru-RU": {"name": "Lv.10 · Редстоуновая схема", "description": "Для экспериментов с редстоуном можно использовать пять игровых профилей."}
+  },
+  "level_11": {
+    "zh-CN": {"name": "Lv.11 · 紫晶洞", "description": "可在皮肤库中收藏多达 200 件皮肤与披风。"},
+    "zh-TW": {"name": "Lv.11 · 紫水晶洞", "description": "可在外觀庫中收藏多達 200 件外觀與披風。"},
+    "ja-JP": {"name": "Lv.11 · アメジストの晶洞", "description": "ライブラリにスキンとマントを合計 200 件までコレクションできます。"},
+    "fr-FR": {"name": "Lv.11 · Géode d’améthyste", "description": "Collectionnez jusqu’à 200 skins et capes dans votre bibliothèque."},
+    "de-DE": {"name": "Lv.11 · Amethystgeode", "description": "Sammle bis zu 200 Skins und Umhänge in deiner Bibliothek."},
+    "es-ES": {"name": "Lv.11 · Geoda de amatista", "description": "Colecciona hasta 200 aspectos y capas en tu biblioteca."},
+    "ru-RU": {"name": "Lv.11 · Аметистовая жеода", "description": "Соберите коллекцию из 200 скинов и плащей."}
+  },
+  "level_12": {
+    "zh-CN": {"name": "Lv.12 · 黏液活塞", "description": "可在个人资料中使用动态头像。"},
+    "zh-TW": {"name": "Lv.12 · 史萊姆活塞", "description": "可在個人檔案中使用動態頭像。"},
+    "ja-JP": {"name": "Lv.12 · スライムピストン", "description": "プロフィールで動くアバターを使えます。"},
+    "fr-FR": {"name": "Lv.12 · Piston à slime", "description": "Utilisez un avatar animé sur votre profil."},
+    "de-DE": {"name": "Lv.12 · Schleimkolben", "description": "Verwende animierte Profilbilder."},
+    "es-ES": {"name": "Lv.12 · Pistón de slime", "description": "Usa avatares animados en tu perfil."},
+    "ru-RU": {"name": "Lv.12 · Слизневый поршень", "description": "Используйте анимированные аватары в профиле."}
+  },
+  "level_13": {
+    "zh-CN": {"name": "Lv.13 · 绿宝石村庄", "description": "每天可上传 256 MiB 的文件，记录村庄的变化。"},
+    "zh-TW": {"name": "Lv.13 · 綠寶石村莊", "description": "每天可上傳 256 MiB 的檔案，記錄村莊的變化。"},
+    "ja-JP": {"name": "Lv.13 · エメラルドの村", "description": "1 日 256 MiB までのアップロードで村の成長を記録しましょう。"},
+    "fr-FR": {"name": "Lv.13 · Village d’émeraude", "description": "Documentez votre village en envoyant jusqu’à 256 Mio de fichiers par jour."},
+    "de-DE": {"name": "Lv.13 · Smaragddorf", "description": "Dokumentiere dein Dorf mit bis zu 256 MiB an täglichen Uploads."},
+    "es-ES": {"name": "Lv.13 · Aldea de esmeralda", "description": "Documenta tu aldea con hasta 256 MiB de archivos al día."},
+    "ru-RU": {"name": "Lv.13 · Изумрудная деревня", "description": "Рассказывайте о своей деревне, загружая до 256 МиБ файлов в день."}
+  },
+  "level_14": {
+    "zh-CN": {"name": "Lv.14 · 钻石矿脉", "description": "可分享详细的洞穴地图，每个文件最大 64 MiB。"},
+    "zh-TW": {"name": "Lv.14 · 鑽石礦脈", "description": "可分享詳細的洞穴地圖，每個檔案最大 64 MiB。"},
+    "ja-JP": {"name": "Lv.14 · ダイヤモンドの鉱脈", "description": "詳しい洞窟地図を 1 ファイル 64 MiB まで共有できます。"},
+    "fr-FR": {"name": "Lv.14 · Filon de diamant", "description": "Partagez des cartes de grottes détaillées dans des fichiers de 64 Mio maximum chacun."},
+    "de-DE": {"name": "Lv.14 · Diamantader", "description": "Teile detaillierte Höhlenkarten mit bis zu 64 MiB pro Datei."},
+    "es-ES": {"name": "Lv.14 · Veta de diamante", "description": "Comparte mapas detallados de cuevas en archivos de hasta 64 MiB cada uno."},
+    "ru-RU": {"name": "Lv.14 · Алмазная жила", "description": "Делитесь подробными картами пещер в файлах до 64 МиБ каждый."}
+  },
+  "level_15": {
+    "zh-CN": {"name": "Lv.15 · 附魔书阁", "description": "未完成的附魔指南可在草稿中保留 120 天。"},
+    "zh-TW": {"name": "Lv.15 · 附魔書閣", "description": "未完成的附魔指南可在草稿中保留 120 天。"},
+    "ja-JP": {"name": "Lv.15 · エンチャント図書館", "description": "書きかけのエンチャントガイドを下書きに 120 日間保存できます。"},
+    "fr-FR": {"name": "Lv.15 · Bibliothèque enchantée", "description": "Gardez vos guides d’enchantement en brouillon pendant 120 jours."},
+    "de-DE": {"name": "Lv.15 · Verzauberte Bibliothek", "description": "Speichere angefangene Verzauberungsanleitungen 120 Tage als Entwurf."},
+    "es-ES": {"name": "Lv.15 · Biblioteca encantada", "description": "Conserva tus guías de encantamientos en borrador durante 120 días."},
+    "ru-RU": {"name": "Lv.15 · Зачарованная библиотека", "description": "Храните черновики руководств по зачарованию 120 дней."}
+  },
+  "level_16": {
+    "zh-CN": {"name": "Lv.16 · 村庄信使", "description": "可提交社区新闻供审核。"},
+    "zh-TW": {"name": "Lv.16 · 村莊信使", "description": "可送交社群新聞供審核。"},
+    "ja-JP": {"name": "Lv.16 · 村の伝令", "description": "コミュニティニュースを審査に提出できます。"},
+    "fr-FR": {"name": "Lv.16 · Messager du village", "description": "Proposez des actualités à la modération de la communauté."},
+    "de-DE": {"name": "Lv.16 · Dorfbote", "description": "Reiche Community-Nachrichten zur Prüfung ein."},
+    "es-ES": {"name": "Lv.16 · Heraldo de la aldea", "description": "Envía noticias de la comunidad a revisión."},
+    "ru-RU": {"name": "Lv.16 · Вестник деревни", "description": "Отправляйте новости сообщества на проверку."}
+  },
+  "level_17": {
+    "zh-CN": {"name": "Lv.17 · 海晶石礁", "description": "从珊瑚礁截图到水下建筑存档，共有 4 GiB 存储空间。"},
+    "zh-TW": {"name": "Lv.17 · 海磷石礁", "description": "從珊瑚礁截圖到水下建築存檔，共有 4 GiB 儲存空間。"},
+    "ja-JP": {"name": "Lv.17 · プリズマリンの礁", "description": "サンゴ礁の写真や水中建築のデータを合計 4 GiB まで保存できます。"},
+    "fr-FR": {"name": "Lv.17 · Récif de prismarine", "description": "Stockez jusqu’à 4 Gio de fichiers, des photos de récifs aux constructions sous-marines."},
+    "de-DE": {"name": "Lv.17 · Prismarinriff", "description": "Speichere bis zu 4 GiB an Dateien, von Riffbildern bis zu Unterwasserbauten."},
+    "es-ES": {"name": "Lv.17 · Arrecife de prismarina", "description": "Guarda hasta 4 GiB de archivos, desde fotos de arrecifes hasta construcciones submarinas."},
+    "ru-RU": {"name": "Lv.17 · Призмариновый риф", "description": "Храните до 4 ГиБ файлов, от снимков рифов до подводных построек."}
+  },
+  "level_18": {
+    "zh-CN": {"name": "Lv.18 · 海底神殿", "description": "每天可上传 448 MiB 文件，记录海底探险。"},
+    "zh-TW": {"name": "Lv.18 · 海底神殿", "description": "每天可上傳 448 MiB 檔案，記錄海底探險。"},
+    "ja-JP": {"name": "Lv.18 · 海底神殿", "description": "海底探検の記録を 1 日 448 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Lv.18 · Monument sous-marin", "description": "Racontez vos expéditions en mer avec 448 Mio d’envois par jour."},
+    "de-DE": {"name": "Lv.18 · Ozeanmonument", "description": "Halte deine Seereisen mit bis zu 448 MiB an täglichen Uploads fest."},
+    "es-ES": {"name": "Lv.18 · Monumento oceánico", "description": "Documenta tus expediciones marítimas con hasta 448 MiB de archivos al día."},
+    "ru-RU": {"name": "Lv.18 · Подводная крепость", "description": "Загружайте до 448 МиБ в день для рассказов о морских экспедициях."}
+  },
+  "level_19": {
+    "zh-CN": {"name": "Lv.19 · 海洋之心", "description": "陆地和海洋冒险共可使用 9 个玩家档案。"},
+    "zh-TW": {"name": "Lv.19 · 海洋之心", "description": "陸地和海洋冒險共可使用 9 個玩家檔案。"},
+    "ja-JP": {"name": "Lv.19 · 海洋の心", "description": "陸と海の冒険に最大 9 件のプレイヤープロフィールを使えます。"},
+    "fr-FR": {"name": "Lv.19 · Cœur de la mer", "description": "Utilisez jusqu’à neuf profils pour vos aventures sur terre et en mer."},
+    "de-DE": {"name": "Lv.19 · Herz des Meeres", "description": "Nutze bis zu neun Spielerprofile für Abenteuer an Land und auf See."},
+    "es-ES": {"name": "Lv.19 · Corazón del mar", "description": "Usa hasta nueve perfiles de jugador para tus aventuras por tierra y mar."},
+    "ru-RU": {"name": "Lv.19 · Сердце моря", "description": "Используйте до девяти игровых профилей для приключений на суше и на море."}
+  },
+  "level_20": {
+    "zh-CN": {"name": "Lv.20 · 黑曜石之门", "description": "每天可上传 512 MiB 的文件，分享传送门另一端的见闻。"},
+    "zh-TW": {"name": "Lv.20 · 黑曜石之門", "description": "每天可上傳 512 MiB 的檔案，分享傳送門另一端的見聞。"},
+    "ja-JP": {"name": "Lv.20 · 黒曜石の門", "description": "ポータルの向こうで集めた記録を 1 日 512 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Lv.20 · Portail d’obsidienne", "description": "Partagez jusqu’à 512 Mio de fichiers par jour sur vos voyages au-delà du portail."},
+    "de-DE": {"name": "Lv.20 · Obsidiantor", "description": "Lade täglich bis zu 512 MiB an Berichten von der anderen Seite des Portals hoch."},
+    "es-ES": {"name": "Lv.20 · Portal de obsidiana", "description": "Comparte hasta 512 MiB al día de tus viajes al otro lado del portal."},
+    "ru-RU": {"name": "Lv.20 · Обсидиановые врата", "description": "Загружайте до 512 МиБ в день с материалами о путешествиях за портал."}
+  },
+  "level_21": {
+    "zh-CN": {"name": "Lv.21 · 绯红森林", "description": "下界生存指南的草稿可保留 180 天。"},
+    "zh-TW": {"name": "Lv.21 · 緋紅森林", "description": "地獄生存指南的草稿可保留 180 天。"},
+    "ja-JP": {"name": "Lv.21 · 真紅の森", "description": "ネザーのサバイバルガイドの下書きを 180 日間保存できます。"},
+    "fr-FR": {"name": "Lv.21 · Forêt carmin", "description": "Conservez vos guides de survie dans le Nether en brouillon pendant 180 jours."},
+    "de-DE": {"name": "Lv.21 · Karmesinwald", "description": "Bewahre Entwürfe deiner Nether-Überlebensratgeber 180 Tage auf."},
+    "es-ES": {"name": "Lv.21 · Bosque carmesí", "description": "Guarda tus borradores de guías de supervivencia del Nether durante 180 días."},
+    "ru-RU": {"name": "Lv.21 · Багровый лес", "description": "Храните черновики руководств по выживанию в Незере 180 дней."}
+  },
+  "level_22": {
+    "zh-CN": {"name": "Lv.22 · 石英尖塔", "description": "每天可上传 640 MiB 的高塔图纸和其他文件。"},
+    "zh-TW": {"name": "Lv.22 · 石英尖塔", "description": "每天可上傳 640 MiB 的高塔設計圖和其他檔案。"},
+    "ja-JP": {"name": "Lv.22 · クォーツの尖塔", "description": "塔の設計図などを 1 日 640 MiB までアップロードできます。"},
+    "fr-FR": {"name": "Lv.22 · Flèche de quartz", "description": "Envoyez jusqu’à 640 Mio de plans de tours et d’autres fichiers par jour."},
+    "de-DE": {"name": "Lv.22 · Quarzspitze", "description": "Lade Turmpläne und andere Dateien mit insgesamt bis zu 640 MiB pro Tag hoch."},
+    "es-ES": {"name": "Lv.22 · Aguja de cuarzo", "description": "Sube hasta 640 MiB diarios de planos de torres y otros archivos."},
+    "ru-RU": {"name": "Lv.22 · Кварцевая башня", "description": "Загружайте до 640 МиБ чертежей башен и других файлов в день."}
+  },
+  "level_23": {
+    "zh-CN": {"name": "Lv.23 · 烈焰熔炉", "description": "可分享熔炉设计，每个文件最大 128 MiB。"},
+    "zh-TW": {"name": "Lv.23 · 烈焰熔爐", "description": "可分享熔爐設計，每個檔案最大 128 MiB。"},
+    "ja-JP": {"name": "Lv.23 · ブレイズの炉", "description": "かまどの設計を 1 ファイル 128 MiB まで共有できます。"},
+    "fr-FR": {"name": "Lv.23 · Forge des Blazes", "description": "Partagez vos plans de forge dans des fichiers de 128 Mio maximum chacun."},
+    "de-DE": {"name": "Lv.23 · Lohenesse", "description": "Teile Schmiedepläne mit bis zu 128 MiB pro Datei."},
+    "es-ES": {"name": "Lv.23 · Forja de llamas", "description": "Comparte diseños de forjas en archivos de hasta 128 MiB cada uno."},
+    "ru-RU": {"name": "Lv.23 · Огненная кузница", "description": "Делитесь проектами кузниц в файлах размером до 128 МиБ каждый."}
+  },
+  "level_24": {
+    "zh-CN": {"name": "Lv.24 · 下界合金城塞", "description": "可为城塞和其他项目存放共 9 GiB 的文件。"},
+    "zh-TW": {"name": "Lv.24 · 獄髓城塞", "description": "可為城塞和其他專案存放共 9 GiB 的檔案。"},
+    "ja-JP": {"name": "Lv.24 · ネザライトの砦", "description": "砦などのプロジェクトに合計 9 GiB までファイルを保存できます。"},
+    "fr-FR": {"name": "Lv.24 · Citadelle de Netherite", "description": "Stockez jusqu’à 9 Gio de fichiers pour vos citadelles et autres projets."},
+    "de-DE": {"name": "Lv.24 · Netheritfestung", "description": "Speichere bis zu 9 GiB an Dateien für Festungen und andere Projekte."},
+    "es-ES": {"name": "Lv.24 · Ciudadela de netherita", "description": "Guarda hasta 9 GiB de archivos de tus fortalezas y otros proyectos."},
+    "ru-RU": {"name": "Lv.24 · Незеритовая цитадель", "description": "Храните до 9 ГиБ файлов для крепостей и других проектов."}
+  },
+  "level_25": {
+    "zh-CN": {"name": "Lv.25 · 信标之巅", "description": "攀登下一座山峰前，可收藏多达 700 件皮肤和披风。"},
+    "zh-TW": {"name": "Lv.25 · 烽火臺之巔", "description": "攀登下一座山峰前，可收藏多達 700 件外觀和披風。"},
+    "ja-JP": {"name": "Lv.25 · ビーコンの頂", "description": "次の登山に向けてスキンとマントを合計 700 件まで集められます。"},
+    "fr-FR": {"name": "Lv.25 · Sommet de la balise", "description": "Collectionnez jusqu’à 700 skins et capes pour votre prochaine ascension."},
+    "de-DE": {"name": "Lv.25 · Leuchtfeuergipfel", "description": "Sammle bis zu 700 Skins und Umhänge für deine nächste Gipfeltour."},
+    "es-ES": {"name": "Lv.25 · Cumbre del faro", "description": "Colecciona hasta 700 aspectos y capas para tu próxima ascensión."},
+    "ru-RU": {"name": "Lv.25 · Вершина маяка", "description": "Соберите до 700 скинов и плащей для следующего восхождения."}
+  },
+  "level_26": {
+    "zh-CN": {"name": "Lv.26 · 要塞藏书阁", "description": "有 11 GiB 空间可保存要塞探险的发现。"},
+    "zh-TW": {"name": "Lv.26 · 終界要塞圖書館", "description": "有 11 GiB 空間可儲存終界要塞探險的發現。"},
+    "ja-JP": {"name": "Lv.26 · 要塞の図書館", "description": "要塞での発見を 11 GiB のストレージに記録できます。"},
+    "fr-FR": {"name": "Lv.26 · Bibliothèque du fort", "description": "Archivez vos découvertes dans le fort avec 11 Gio de stockage."},
+    "de-DE": {"name": "Lv.26 · Festungsbibliothek", "description": "Archiviere deine Funde aus der Festung mit 11 GiB Speicherplatz."},
+    "es-ES": {"name": "Lv.26 · Biblioteca de la fortaleza", "description": "Archiva tus hallazgos en la fortaleza con 11 GiB de almacenamiento."},
+    "ru-RU": {"name": "Lv.26 · Библиотека крепости", "description": "Сохраняйте материалы об исследованиях крепости в хранилище объёмом 11 ГиБ."}
+  },
+  "level_27": {
+    "zh-CN": {"name": "Lv.27 · 末影之眼", "description": "寻找末地传送门时，探险日志草稿可保留 270 天。"},
+    "zh-TW": {"name": "Lv.27 · 終界之眼", "description": "尋找終界傳送門時，探險日誌草稿可保留 270 天。"},
+    "ja-JP": {"name": "Lv.27 · エンダーアイ", "description": "エンドポータルを探しながら、冒険日誌の下書きを 270 日間保存できます。"},
+    "fr-FR": {"name": "Lv.27 · Œil de l’Ender", "description": "Gardez vos carnets de voyage en brouillon pendant 270 jours en cherchant le portail de l’End."},
+    "de-DE": {"name": "Lv.27 · Enderauge", "description": "Bewahre auf der Suche nach dem Endportal deine Reisetagebücher 270 Tage als Entwürfe auf."},
+    "es-ES": {"name": "Lv.27 · Ojo de ender", "description": "Guarda tus diarios de expedición en borrador durante 270 días mientras buscas el portal del End."},
+    "ru-RU": {"name": "Lv.27 · Око Эндера", "description": "Пока ищете портал в Энд, храните черновики путевых заметок до 270 дней."}
+  },
+  "level_28": {
+    "zh-CN": {"name": "Lv.28 · 紫颂花园", "description": "每天可上传 1 GiB 文件，展示末地花园。"},
+    "zh-TW": {"name": "Lv.28 · 歌萊花園", "description": "每天可上傳 1 GiB 檔案，展示終界花園。"},
+    "ja-JP": {"name": "Lv.28 · コーラスの庭", "description": "エンドの庭園の様子を 1 日 1 GiB まで共有できます。"},
+    "fr-FR": {"name": "Lv.28 · Jardin de chorus", "description": "Partagez jusqu’à 1 Gio de fichiers par jour sur vos jardins de l’End."},
+    "de-DE": {"name": "Lv.28 · Chorusgarten", "description": "Teile täglich bis zu 1 GiB an Dateien aus deinen Gärten im Ende."},
+    "es-ES": {"name": "Lv.28 · Jardín de chorus", "description": "Comparte hasta 1 GiB al día sobre tus jardines del End."},
+    "ru-RU": {"name": "Lv.28 · Сад хоруса", "description": "Делитесь материалами о садах в Энде объёмом до 1 ГиБ в день."}
+  },
+  "level_29": {
+    "zh-CN": {"name": "Lv.29 · 鞘翅凌空", "description": "可分享高空俯瞰地图，每个文件最大 224 MiB。"},
+    "zh-TW": {"name": "Lv.29 · 鞘翅翱翔", "description": "可分享空拍地圖，每個檔案最大 224 MiB。"},
+    "ja-JP": {"name": "Lv.29 · エリトラ飛行", "description": "上空からの地図を 1 ファイル 224 MiB まで共有できます。"},
+    "fr-FR": {"name": "Lv.29 · Vol en élytres", "description": "Partagez des cartes aériennes dans des fichiers de 224 Mio maximum chacun."},
+    "de-DE": {"name": "Lv.29 · Elytrenflug", "description": "Teile Luftbildkarten mit bis zu 224 MiB pro Datei."},
+    "es-ES": {"name": "Lv.29 · Vuelo con élitros", "description": "Comparte mapas aéreos en archivos de hasta 224 MiB cada uno."},
+    "ru-RU": {"name": "Lv.29 · Полёт на элитрах", "description": "Делитесь картами с высоты птичьего полёта в файлах до 224 МиБ каждый."}
+  },
+  "level_30": {
+    "zh-CN": {"name": "Lv.30 · 龙之传承", "description": "草稿可保留一年，还可存放 16 GiB 的世界资料。"},
+    "zh-TW": {"name": "Lv.30 · 龍之傳承", "description": "草稿可保留一年，還可存放 16 GiB 的世界資料。"},
+    "ja-JP": {"name": "Lv.30 · 竜の遺産", "description": "下書きを 1 年間保管し、ワールドのファイルを合計 16 GiB まで保存できます。"},
+    "fr-FR": {"name": "Lv.30 · Héritage du dragon", "description": "Gardez vos brouillons pendant un an et stockez jusqu’à 16 Gio de fichiers de vos mondes."},
+    "de-DE": {"name": "Lv.30 · Drachenerbe", "description": "Bewahre Entwürfe ein Jahr lang auf und speichere bis zu 16 GiB an Dateien aus deinen Welten."},
+    "es-ES": {"name": "Lv.30 · Legado del dragón", "description": "Conserva tus borradores un año y guarda hasta 16 GiB de archivos de tus mundos."},
+    "ru-RU": {"name": "Lv.30 · Наследие дракона", "description": "Храните черновики целый год и сохраняйте до 16 ГиБ файлов своих миров."}
   }
 }

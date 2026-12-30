@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"mcmods-cn-backend/internal/progression"
 	"mcmods-cn-backend/internal/systemactor"
 )
 
@@ -187,7 +188,13 @@ func (s *Server) assignConfiguredRoleTx(ctx context.Context, tx pgx.Tx, userID i
 	if kind == "banned" {
 		role = defaults.BannedRole
 	}
-	return replaceAccountStatusRoleTx(ctx, tx, userID, kind, role)
+	if err := replaceAccountStatusRoleTx(ctx, tx, userID, kind, role); err != nil {
+		return err
+	}
+	if kind == "registered" {
+		return progression.InitializeMemberTx(ctx, tx, userID)
+	}
+	return nil
 }
 
 func (s *Server) removeConfiguredRoleTx(ctx context.Context, tx pgx.Tx, userID int64, kind string) error {

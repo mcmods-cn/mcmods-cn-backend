@@ -1,0 +1,32 @@
+{
+  "member_checkin": {
+    "en-US": {"name": "Daily check-in", "description": "Check in once today to earn 10 XP."},
+    "zh-CN": {"name": "每日签到", "description": "今天签到一次，获得 10 点经验。"},
+    "zh-TW": {"name": "每日簽到", "description": "今天簽到一次，獲得 10 點經驗。"},
+    "ja-JP": {"name": "毎日のチェックイン", "description": "今日のチェックインで経験値を 10 獲得します。"},
+    "fr-FR": {"name": "Présence quotidienne", "description": "Validez votre présence aujourd’hui pour gagner 10 points d’expérience."},
+    "de-DE": {"name": "Tägliche Anmeldung", "description": "Checke heute ein und erhalte 10 Erfahrungspunkte."},
+    "es-ES": {"name": "Registro diario", "description": "Registra tu visita de hoy para ganar 10 puntos de experiencia."},
+    "ru-RU": {"name": "Ежедневная отметка", "description": "Отметьтесь сегодня и получите 10 очков опыта."}
+  },
+  "member_week": {
+    "en-US": {"name": "A regular visitor", "description": "Check in five times this week for 20 extra XP."},
+    "zh-CN": {"name": "常来看看", "description": "本周签到五次，额外获得 20 点经验。"},
+    "zh-TW": {"name": "常來看看", "description": "本週簽到五次，額外獲得 20 點經驗。"},
+    "ja-JP": {"name": "よく来る仲間", "description": "今週 5 回チェックインすると、追加で経験値を 20 獲得します。"},
+    "fr-FR": {"name": "Visite régulière", "description": "Validez cinq présences cette semaine pour gagner 20 points d’expérience supplémentaires."},
+    "de-DE": {"name": "Stammgast", "description": "Checke diese Woche fünfmal ein und erhalte 20 zusätzliche Erfahrungspunkte."},
+    "es-ES": {"name": "Visita habitual", "description": "Registra cinco visitas esta semana para ganar 20 puntos de experiencia extra."},
+    "ru-RU": {"name": "Постоянный гость", "description": "Отметьтесь пять раз за неделю и получите ещё 20 очков опыта."}
+  },
+  "member_post": {
+    "en-US": {"name": "Community contributor", "description": "Submit a community post this week to earn 30 XP."},
+    "zh-CN": {"name": "社区贡献者", "description": "本周提交一篇社区帖子，获得 30 点经验。"},
+    "zh-TW": {"name": "社群貢獻者", "description": "本週提交一篇社群貼文，獲得 30 點經驗。"},
+    "ja-JP": {"name": "コミュニティへの貢献", "description": "今週コミュニティに投稿すると、経験値を 30 獲得します。"},
+    "fr-FR": {"name": "Contribution à la communauté", "description": "Proposez une publication cette semaine pour gagner 30 points d’expérience."},
+    "de-DE": {"name": "Community-Beitrag", "description": "Reiche diese Woche einen Beitrag ein und erhalte 30 Erfahrungspunkte."},
+    "es-ES": {"name": "Aporte a la comunidad", "description": "Envía una publicación esta semana para ganar 30 puntos de experiencia."},
+    "ru-RU": {"name": "Вклад в сообщество", "description": "Отправьте публикацию в сообщество на этой неделе и получите 30 очков опыта."}
+  }
+}

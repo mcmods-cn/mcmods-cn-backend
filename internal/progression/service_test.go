@@ -7,6 +7,26 @@ import (
 	"mcmods-cn-backend/internal/activity"
 )
 
+func TestLevelForExperienceInclusiveThresholds(t *testing.T) {
+	for _, tc := range []struct {
+		xp     int64
+		levels []int64
+		want   int
+	}{
+		{0, nil, 0},
+		{0, []int64{10, 20}, 0},
+		{0, []int64{0, 10, 30}, 1},
+		{9, []int64{0, 10, 30}, 1},
+		{10, []int64{0, 10, 30}, 2},
+		{30, []int64{0, 10, 30}, 3},
+		{31, []int64{0, 10, 30}, 3},
+	} {
+		if got := LevelForExperience(tc.xp, tc.levels); got != tc.want {
+			t.Errorf("%d XP at %v: level %d, want %d", tc.xp, tc.levels, got, tc.want)
+		}
+	}
+}
+
 func TestMatchesTaskSupportsCatalogResources(t *testing.T) {
 	event := activity.Event{
 		ActionID:       activity.ActionEdit,

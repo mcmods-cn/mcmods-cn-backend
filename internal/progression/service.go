@@ -397,8 +397,14 @@ func (s *Service) rewardProgress(ctx context.Context, tx pgx.Tx, key progressKey
 }
 
 func (s *Service) grantExperience(ctx context.Context, tx pgx.Tx, userID, amount int64, reason, referenceKey string, changed map[int64]bool) error {
+	// Lock configuration before experience. Config writers supersede jobs
+	// whose workers can already hold a job lock and be waiting on experience.
+	thresholds, trackCode, err := levelConfiguration(ctx, tx)
+	if err != nil {
+		return err
+	}
 	var experience int64
-	err := tx.QueryRow(ctx, `insert into user_experience(user_id,experience,level,updated_at)
+	err = tx.QueryRow(ctx, `insert into user_experience(user_id,experience,level,updated_at)
 		values($1,$2,0,now())
 		on conflict(user_id) do update
 		set experience=user_experience.experience+excluded.experience,updated_at=now() where user_experience.experience<=9223372036854775807-excluded.experience
@@ -407,10 +413,6 @@ func (s *Service) grantExperience(ctx context.Context, tx pgx.Tx, userID, amount
 		_, err = tx.Exec(ctx, `insert into pending_experience_rewards(user_id,reference_key,amount) values($1,$2,$3) on conflict do nothing`, userID, referenceKey, amount)
 		return err
 	}
-	if err != nil {
-		return err
-	}
-	thresholds, trackCode, err := levelConfiguration(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -429,10 +431,28 @@ func (s *Service) grantExperience(ctx context.Context, tx pgx.Tx, userID, amount
 	return err
 }
 
+// InitializeMemberTx binds a new account before its first session or any XP
+// event. Repeated calls must never reset existing experience or issue rewards.
+func InitializeMemberTx(ctx context.Context, tx pgx.Tx, userID int64) error {
+	thresholds, track, err := levelConfiguration(ctx, tx)
+	if err != nil {
+		return err
+	}
+	level := LevelForExperience(0, thresholds)
+	tag, err := tx.Exec(ctx, `insert into user_experience(user_id,experience,level)
+		values($1,0,$2) on conflict(user_id) do nothing`, userID, level)
+	if err != nil || tag.RowsAffected() == 0 || level == 0 || track == "" {
+		return err
+	}
+	return SyncTrackRole(ctx, tx, userID, track, level)
+}
+
 func levelConfiguration(ctx context.Context, tx pgx.Tx) ([]int64, string, error) {
 	var thresholds []int64
 	var trackCode *string
-	err := tx.QueryRow(ctx, `select level_thresholds,role_track_code from level_system_config where singleton`).Scan(&thresholds, &trackCode)
+	// A concurrent config edit must either precede this read or enqueue its
+	// recalculation after the new experience row and binding are visible.
+	err := tx.QueryRow(ctx, `select level_thresholds,role_track_code from level_system_config where singleton for share`).Scan(&thresholds, &trackCode)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, "", nil
 	}
