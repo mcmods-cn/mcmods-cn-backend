@@ -375,6 +375,10 @@ func (s *Server) createModExportJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mode, ok := requireCatalogImportMode(w, r, tx, identity.UniqueID)
+	if !ok {
+		return
+	}
 	packageID := newExportID()
 	jobID := newExportID()
 	packageID, err = insertCatalogImportPackage(r.Context(), tx, catalogImportPackageInput{
@@ -401,7 +405,7 @@ func (s *Server) createModExportJob(w http.ResponseWriter, r *http.Request) {
 		jobID = newExportID()
 		_, err = tx.Exec(r.Context(),
 			`insert into catalog_import_jobs (id,mod_id,package_id,importer_version,target_version_id,overwrite_existing,created_by,requested_publication_mode) values ($1,$2,$3,$4,$5,$6,$7,$8)`,
-			jobID, identity.ID, packageID, modExportImporterVersion, targetVersionID, request.OverwriteExistingImportData, claims.Subject, catalogImportRequestedMode(claims, identity.UniqueID),
+			jobID, identity.ID, packageID, modExportImporterVersion, targetVersionID, request.OverwriteExistingImportData, claims.Subject, mode,
 		)
 		shouldPublish = err == nil
 	case err == nil && existingCreator != claims.Subject:
@@ -617,6 +621,10 @@ func (s *Server) retryModExportJob(w http.ResponseWriter, r *http.Request) {
 	jobID := r.PathValue("jobId")
 	retried, err := s.resetModExportJobForRetryWithRequest(r.Context(), jobID, identity.ID, currentClaims(r).Subject, r)
 	if err != nil {
+		if errors.Is(err, errCatalogImportPolicyCancel) {
+			writeError(w, http.StatusForbidden, "没有重试该模组资料导入的权限")
+			return
+		}
 		if errors.Is(err, errImportActivityPersistence) {
 			writeError(w, http.StatusInternalServerError, "failed to persist import activity")
 			return

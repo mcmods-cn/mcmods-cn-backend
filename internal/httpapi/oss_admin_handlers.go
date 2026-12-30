@@ -540,6 +540,7 @@ func configuredOSSClient(cfg ossConfigPayload, useCName bool) (*aliyunoss.Client
 
 func newOSSClient(cfg ossConfigPayload, endpoint string, useCName bool) *aliyunoss.Client {
 	ossCfg := aliyunoss.LoadDefaultConfig().
+		WithLogLevel(aliyunoss.LogOff).
 		WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.AccessKeySecret, cfg.SecurityToken)).
 		WithRegion(cfg.Region).WithAdditionalHeaders([]string{"content-length"}).
 		WithEndpoint(endpoint).WithEnabledRedirect(false).
@@ -547,14 +548,21 @@ func newOSSClient(cfg ossConfigPayload, endpoint string, useCName bool) *aliyuno
 	return aliyunoss.NewClient(ossCfg)
 }
 
+const maskedOSSIdentity = "********"
+const legacyOSSDisplayOrigin = "https://oss.mcmods.cn"
+
 func redactOSSConfig(payload ossConfigPayload) map[string]any {
+	identity := ""
+	if payload.AccessKeyID != "" {
+		identity = maskedOSSIdentity
+	}
 	return map[string]any{"revision": ossEditRevision(payload),
 		"enabled":                    payload.Enabled,
 		"region":                     payload.Region,
 		"endpoint":                   payload.Endpoint,
 		"publicEndpoint":             payload.PublicEndpoint,
 		"bucket":                     payload.Bucket,
-		"accessKeyId":                payload.AccessKeyID,
+		"accessKeyId":                identity,
 		"hasAccessKeySecret":         strings.TrimSpace(payload.AccessKeySecret) != "",
 		"hasSecurityToken":           strings.TrimSpace(payload.SecurityToken) != "",
 		"useCName":                   payload.UseCName || isCustomOSSEndpoint(payload.Endpoint),
@@ -583,7 +591,7 @@ func normalizeOSSConfig(payload ossConfigPayload) ossConfigPayload {
 		payload.Endpoint = defaultOSSEndpoint(payload.Region)
 	}
 	if payload.PublicEndpoint == "" {
-		payload.PublicEndpoint = "https://oss.mcmods.cn"
+		payload.PublicEndpoint = payload.Endpoint
 	}
 	payload.UseCName = isCustomOSSEndpoint(payload.Endpoint)
 	if payload.DownloadURLTTLMinutes <= 0 {
@@ -606,7 +614,6 @@ func (payload ossConfigPayload) displayEndpoint() string {
 func defaultOSSConfig() ossConfigPayload {
 	return ossConfigPayload{
 		Prefix:                "mcmods",
-		PublicEndpoint:        "https://oss.mcmods.cn",
 		DownloadURLTTLMinutes: 10,
 		DownloadURLMode:       ossDownloadModePresigned,
 		AllowedExtensions:     append([]string(nil), defaultOSSAllowedExtensions...),

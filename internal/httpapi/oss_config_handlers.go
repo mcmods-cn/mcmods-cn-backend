@@ -1,12 +1,68 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"net/http"
+	"time"
 )
 
+// Never alter a bucket as a side effect of a settings save, startup or
+// periodic health check. Initialization requires a separate operator request.
+func (s *Server) adminBucketLifecycle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+	var request bucketLifecycleRequest
+	if decodeJSON(r, &request) != nil {
+		writeError(w, 400, "生命周期请求格式不正确")
+		return
+	}
+	client, err := request.client(s.cfg.Env, http.DefaultTransport)
+	if err != nil {
+		writeAPIError(w, 400, "OSS_CONFIG_INVALID", "请核对提供商、允许的服务端点、区域、桶名、根目录和凭据", 0, nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	initialized := false
+	if request.InitializeIfMissing {
+		// Serialize initializations across replicas. Do not lock the live
+		// settings row or the upload gate across provider I/O.
+		tx, err := s.db.Begin(ctx)
+		if err != nil {
+			writeError(w, 503, "暂时无法核实操作权限")
+			return
+		}
+		defer tx.Rollback(context.WithoutCancel(ctx))
+		var locked bool
+		if err = tx.QueryRow(ctx, `select pg_try_advisory_xact_lock(hashtextextended('oss-lifecycle:'||$1,0))`, request.Bucket).Scan(&locked); err != nil || !locked {
+			writeError(w, 409, "无法锁定存储桶生命周期配置，请稍后重试")
+			return
+		}
+		if _, ok := requireCurrentWritePermission(w, r.WithContext(ctx), tx, "oss.write"); !ok {
+			return
+		}
+		put := client.put
+		client.put = func(ctx context.Context, prefix string) error {
+			slog.Info("initializing missing bucket lifecycle", "request_id", w.Header().Get("X-Request-ID"), "provider", request.Provider, "actor", currentClaims(r).Subject)
+			if err := put(ctx, prefix); err != nil {
+				return err
+			}
+			initialized = true
+			return nil
+		}
+	}
+	if err = checkBucketRules(ctx, client, request.Prefix, request.InitializeIfMissing); err != nil {
+		writeLifecycleFailure(w, err, false)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"lifecycleVerified": true, "initialized": initialized, "settingsChanged": false})
+}
+
 func (s *Server) getOSSConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	payload, err := readOSSConfig(r.Context(), s.db, s.cfg.SettingsEncryptionKey, s.cfg.SettingsEncryptionKeyPrevious)
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, OSSFailureState(err), "读取 OSS 配置失败", 0, nil)
@@ -21,6 +77,7 @@ func (s *Server) getOSSConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var payload ossConfigPayload
 	if err := decodeJSON(r, &payload); err != nil {
 		writeOSSConfigFailure(w, 400, "OSS_CONFIG_INVALID", "validation", "json", "请求格式不正确")
@@ -42,7 +99,7 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 	if err = prepareOSSSettings(&payload, before, s.cfg.Env); err != nil {
 		reason, message := "settings", "请核对扩展名和凭据，切换存储位置时请重新输入密钥"
 		if errors.Is(err, errInvalidOSSEndpoint) {
-			reason, message = "endpoint", "请核对区域、HTTPS 端点及允许的服务主机"
+			reason, message = "endpoint", "请核对桶名、区域、HTTPS 端点及允许的服务主机"
 		}
 		writeOSSConfigFailure(w, 400, "OSS_CONFIG_INVALID", "validation", reason, message)
 		return
@@ -62,8 +119,7 @@ func (s *Server) updateOSSConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if e = checkOSSLifecycleOnce(ctx, payload); e != nil {
-			reason, message := lifecycleDiagnostic(e)
-			writeOSSConfigFailure(w, 503, storagePolicyError(e), "lifecycle", reason, message)
+			writeLifecycleFailure(w, e, true)
 			return
 		}
 	}

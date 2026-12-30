@@ -23,6 +23,30 @@
 
 数据库安装、只读验库与日常运行分开授权。供应商配置通过受权限控制的管理入口维护。避免将连接串、验证码、签名地址和原始凭据写入日志、镜像或浏览器配置。
 
+### OSS 保存与生命周期
+
+`PUT /api/v1/admin/config/oss` 使用阿里云 OSS 协议。区域填写 `cn-hangzhou` 这类签名区域，服务端点填写区域主机。留空分发端点时使用服务端点。新配置会忽略旧表单中未经确认的 `https://oss.mcmods.cn` 占位值。独立分发域名须由运维核实私有访问后，将完整 HTTPS 源加入 `MCMODS_OSS_PRIVATE_ORIGINS`。自定义 API 主机须加入 `MCMODS_OSS_API_HOSTS`。两项都用英文逗号分隔，API 与 worker 使用相同配置。
+
+保存和后台健康检查只读存储桶。检查包括私有 ACL、阻止公共访问、匿名 HEAD 返回 403、从未开启版本控制、存储根目录内没有生效的过期删除规则，以及覆盖根目录且无其他筛选条件的 1–7 天未完成分片清理规则。失败时按请求编号查 `stage`、`operation`、`reason`，有服务响应时还会提供状态码与受限的错误码。遇到 `unattested_delivery_origin` 请先核对分发端点。读取配置时返回的标识掩码可原样回传，切换位置或身份必须重新提供凭据。
+
+管理员可通过 `POST /api/v1/admin/config/oss/lifecycle` 单独核查规则，需 `oss.write`。通过 HTTPS 在请求体提交 `provider`、`region`、`endpoint`、`bucket`、`prefix` 和该桶的独立凭据字段，临时凭据还需令牌。根目录使用小写并明确指定。接口不复用已保存的凭据，不改变站点配置或启用上传。
+
+| provider | 寻址与签名 |
+| --- | --- |
+| `aliyun` | 原生 OSS 签名，标准区域端点或已允许的 CNAME |
+| `aws` | 区域服务主机和相应区域，默认虚拟主机寻址 |
+| `cos` | `cos.<region>.myqcloud.com`，桶名含 APPID，签名区域使用 `ap-*` 等实际地域 |
+| `r2` | 账户的 R2 S3 服务主机，区域 `auto` |
+| `minio`、`s3` | 允许的 S3 网关主机及部署区域，MinIO 默认 `us-east-1` |
+
+S3 兼容接口使用 SigV4，服务主机须列入 `MCMODS_OSS_API_HOSTS`。路径寻址时传 `usePathStyle=true`，COS 使用虚拟主机寻址。生命周期验证通过仅说明规则符合要求。站点存取、签名、图像处理和私有性检查仍依赖 OSS 协议。
+
+默认仅查询。确认桶和根目录归属、暂停其他生命周期编辑后，显式传 `initializeIfMissing=true` 可在服务返回明确的无策略 404 时创建七天清理规则并立即回读。已有文档须由管理员保留其他规则并手动修改。[阿里云 OSS](https://www.alibabacloud.com/help/zh/oss/developer-reference/putbucketlifecycle) 和 [S3](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketLifecycleConfiguration.html) 的 PUT 用整个文档更新策略。应用锁不能协调云控制台或外部程序的并发修改。写入超时或回读失败后，先只读复查。
+
+### 目录卡片与外部下载
+
+模组、整合包和生态项目列表依次读取 `?locale=`、`mcmods-ui-locale`、`Accept-Language`。模组和整合包只使用当前已发布版本的审核通过译文。可用 `CATALOG_LINK_ONLY_PROJECT_IDS` 指定仅保留上游链接的项目公开 ID，用英文逗号分隔。默认留空。指定项目不展示或签发 Modrinth 与 CurseForge 外部下载，原始来源信息与已审核的站内文件仍保留。
+
 ### 多副本与连接预算
 
 `APP_ROLE=all` 适合单进程开发。拆分 `api` 和 `worker`、`APP_REPLICA_COUNT` 大于 1 或显式设置 `APP_SHARED_MODE=true` 时，须同时开启以下四项。

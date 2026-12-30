@@ -185,6 +185,7 @@ func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 		s.createModpack(w, r)
 		return
 	}
+	setCatalogHeaders(w)
 	page := parseProjectCatalogPage(w, r, "modpack")
 	if page == nil {
 		return
@@ -218,7 +219,7 @@ func (s *Server) modpacks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows.Close()
-	if err := s.loadModpackCatalogAssociations(r.Context(), items); err != nil {
+	if err := s.loadModpackCatalogAssociations(r.Context(), items, catalogCardLocale(r)); err != nil {
 		writeSearchError(w, r, "failed to load modpack relations")
 		return
 	}
@@ -816,7 +817,7 @@ func scanCatalogCard(row scanner, item *modpackCatalogCard, extra ...any) error 
 	return err
 }
 
-func (s *Server) loadModpackCatalogAssociations(ctx context.Context, items []modpackCatalogCard) error {
+func (s *Server) loadModpackCatalogAssociations(ctx context.Context, items []modpackCatalogCard, locale string) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -826,10 +827,13 @@ func (s *Server) loadModpackCatalogAssociations(ctx context.Context, items []mod
 		byID[items[index].ID] = &items[index]
 		ids = append(ids, items[index].ID)
 	}
-	return s.loadCatalogCardFields(ctx, ids, byID, "modpack")
+	return s.loadCatalogCardFields(ctx, ids, byID, "modpack", locale)
 }
 
-func (s *Server) loadCatalogCardFields(ctx context.Context, ids []int64, byID map[int64]*modpackCatalogCard, kind string) error {
+func (s *Server) loadCatalogCardFields(ctx context.Context, ids []int64, byID map[int64]*modpackCatalogCard, kind, locale string) error {
+	if err := s.localizeCatalogCards(ctx, ids, byID, kind, locale); err != nil {
+		return err
+	}
 	compatibilitySQL := modpackCatalogCompatibilitiesSQL
 	if kind == "mod" {
 		compatibilitySQL = strings.ReplaceAll(compatibilitySQL, "modpack_", "mod_")

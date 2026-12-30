@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/jackc/pgx/v5"
 	"mcmods-cn-backend/internal/security"
+	"mcmods-cn-backend/internal/systemactor"
 )
 
 var errCatalogImportPolicyCancel = errors.New("catalog import cancelled by current execution policy")
@@ -19,10 +21,56 @@ func (e catalogImportPolicyCancellation) Is(target error) bool {
 }
 
 func catalogImportRequestedMode(claims security.Claims, projectID string) string {
+	if rule := selectedPermissionRule(claims.PermissionRules, "project.no-review."+projectID); rule != nil && !rule.Allow {
+		return "review"
+	}
 	if automationScopedPermission(claims, "project.no-review", projectID) || claimsAllow(claims, "content.no-review") {
 		return "automatic"
 	}
 	return "review"
+}
+
+// Share the same identity and permission checks at enqueue, execution and
+// publication. The seeded non-login actor is the only system identity eligible.
+func catalogImportCreatorTx(ctx context.Context, tx pgx.Tx, creatorID int64, projectID string) (security.Claims, error) {
+	var eligible bool
+	err := tx.QueryRow(ctx, `select (status='active' and username<>$2) or
+		(status=$3 and username=$2 and lower(email)=lower($4) and password_hash='password-login-disabled')
+		from users where id=$1 for share`, creatorID, systemactor.AutobotUsername,
+		systemactor.AutobotStatus, systemactor.AutobotEmail).Scan(&eligible)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !eligible {
+		return security.Claims{}, catalogImportPolicyCancellation{"creator_unavailable_reupload_required"}
+	}
+	if err != nil {
+		return security.Claims{}, err
+	}
+	resolved, err := resolveUsersRootPermissionsQuery(ctx, tx, []int64{creatorID})
+	if err != nil {
+		return security.Claims{}, err
+	}
+	actor := security.Claims{Subject: creatorID, PermissionRules: resolved[creatorID].Permissions}
+	if claimsExplicitlyAllow(actor, "account.banned") || !automationScopedPermission(actor, "project.edit", projectID) {
+		return security.Claims{}, catalogImportPolicyCancellation{"creator_permission_revoked_reupload_required"}
+	}
+	return actor, nil
+}
+
+func requireCatalogImportMode(w http.ResponseWriter, r *http.Request, tx pgx.Tx, projectID string) (string, bool) {
+	requester := currentClaims(r)
+	actor, err := catalogImportCreatorTx(r.Context(), tx, requester.Subject, projectID)
+	if err != nil {
+		if errors.Is(err, errCatalogImportPolicyCancel) {
+			writeError(w, http.StatusForbidden, "没有导入该模组资料的权限")
+		} else {
+			writeError(w, http.StatusServiceUnavailable, "暂时无法核实导入权限")
+		}
+		return "", false
+	}
+	// A later grant must not upgrade a request made in review mode.
+	if catalogImportRequestedMode(requester, projectID) == "review" {
+		return "review", true
+	}
+	return catalogImportRequestedMode(actor, projectID), true
 }
 
 // Queue requirements are recorded, never granted. Current account and RBAC
@@ -51,24 +99,9 @@ func catalogImportEligibilityTx(ctx context.Context, tx pgx.Tx, jobID, runToken 
 	if mode != "review" && mode != "automatic" {
 		return false, catalogImportPolicyCancellation{"queue_mode_invalid_reupload_required"}
 	}
-	var status string
-	err = tx.QueryRow(ctx, `select status from users where id=$1 for share`, creatorID).Scan(&status)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, catalogImportPolicyCancellation{"creator_unavailable_reupload_required"}
-	}
+	actor, err := catalogImportCreatorTx(ctx, tx, creatorID, projectID)
 	if err != nil {
 		return false, err
-	}
-	if status != "active" {
-		return false, catalogImportPolicyCancellation{"creator_unavailable_reupload_required"}
-	}
-	resolved, err := resolveUsersRootPermissionsQuery(ctx, tx, []int64{creatorID})
-	if err != nil {
-		return false, err
-	}
-	actor := security.Claims{Subject: creatorID, PermissionRules: resolved[creatorID].Permissions}
-	if claimsExplicitlyAllow(actor, "account.banned") || !automationScopedPermission(actor, "project.edit", projectID) {
-		return false, catalogImportPolicyCancellation{"creator_permission_revoked_reupload_required"}
 	}
 	canActivate := mode == "automatic"
 	if canActivate && catalogImportRequestedMode(actor, projectID) != "automatic" {

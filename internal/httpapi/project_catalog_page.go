@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ type projectCatalogPage struct {
 	direction                          catalogSortDirection
 	filters                            []any
 	filtered                           bool
+	requiresDownloads                  bool
 	indexTag                           string
 	indexable                          bool
 }
@@ -75,6 +77,7 @@ func parseProjectCatalogPage(w http.ResponseWriter, r *http.Request, kind string
 		filtered: len(versions)+len(loaders)+len(primaryCategories)+len(tags)+len(environments)+len(statuses)+len(sources)+len(licenses)+len(features)+len(modFilters) > 0 || updatedDays != 0}
 	// The index truncates distinct loaders and versions at 64 and has no
 	// pair information. Only a tag can be pushed down without losing results.
+	page.requiresDownloads = slices.Contains(features, "downloads")
 	page.indexable = !page.filtered
 	if updatedDays == 0 && len(primaryCategories)+len(environments)+len(statuses)+len(sources)+len(licenses)+len(features)+len(modFilters)+len(versions)+len(loaders) == 0 && len(tags) == 1 {
 		page.indexTag = tags[0]
@@ -115,6 +118,16 @@ func (s *Server) catalogRows(w http.ResponseWriter, r *http.Request, c *projectC
 	}
 	offset, total := c.offset, indexed.Total
 	table := kind + "s " + alias
+	// Apply the same provider exclusion before both the count and page
+	// queries. A listed internal release still qualifies as a download.
+	if c.requiresDownloads && len(s.cfg.LinkOnlyProjectIDs) > 0 {
+		column := "public_id"
+		if kind == "mod" {
+			column = "project_code"
+		}
+		args = append(args, s.cfg.LinkOnlyProjectIDs)
+		filter += fmt.Sprintf(" and (%s.%s<>all($%d::text[]) or %s)", alias, column, len(args), catalogInternalDownloadSQL(kind, alias))
+	}
 	order := catalogOrderSQL(c.sort, c.direction, indexed.Used, 4, "coalesce("+alias+".published_at,"+alias+".created_at)", alias+".updated_at", alias+".id", alias+".primary_name")
 	if c.sort == catalogSortRelevance && !indexed.Used && c.query != "" {
 		idColumn := "public_id"

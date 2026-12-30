@@ -117,20 +117,13 @@ func verifyOSSLifecycle(ctx context.Context, cfg ossConfigPayload) error {
 	checkContext, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	client := newOSSClient(cfg, cfg.Endpoint, cfg.UseCName || isCustomOSSEndpoint(cfg.Endpoint))
-	if view := inspectBucketAccess(checkContext, cfg, cfg.environment); view["state"] != "private" {
-		return lifecycleViolation(view["state"].(string))
+	if _, err := probeBucketAccess(checkContext, cfg, cfg.environment); err != nil {
+		return err
 	}
 	if err := requireUnversioned(checkContext, client, cfg.Bucket); err != nil {
 		return err
 	}
-	result, err := client.GetBucketLifecycle(checkContext, &aliyunoss.GetBucketLifecycleRequest{Bucket: aliyunoss.Ptr(cfg.Bucket)})
-	if err != nil {
-		return fmt.Errorf("verify OSS multipart lifecycle: %w", err)
-	}
-	if result.LifecycleConfiguration == nil {
-		return lifecycleViolation("missing")
-	}
-	return checkMultipartRules(result.LifecycleConfiguration.Rules, cfg.Prefix)
+	return checkBucketRules(checkContext, nativeLifecycleClient(client, cfg.Bucket), cfg.Prefix, false)
 }
 
 func hasBoundedOSSMultipartLifecycle(rules []aliyunoss.LifecycleRule, objectPrefix string) bool {
@@ -143,7 +136,7 @@ func checkMultipartRules(rules []aliyunoss.LifecycleRule, objectPrefix string) e
 	best := 0
 	covered := false
 	for _, rule := range rules {
-		if rule.Expiration != nil && (rule.Status == nil || !strings.EqualFold(*rule.Status, "Disabled")) && (rule.Prefix == nil || strings.HasPrefix(prefix, *rule.Prefix) || strings.HasPrefix(*rule.Prefix, prefix)) {
+		if (rule.Expiration != nil || rule.NoncurrentVersionExpiration != nil) && (rule.Status == nil || !strings.EqualFold(*rule.Status, "Disabled")) && (rule.Prefix == nil || strings.HasPrefix(prefix, *rule.Prefix) || strings.HasPrefix(*rule.Prefix, prefix)) {
 			return lifecycleViolation("expiration")
 		}
 		if rule.AbortMultipartUpload == nil {
@@ -163,7 +156,7 @@ func checkMultipartRules(rules []aliyunoss.LifecycleRule, objectPrefix string) e
 		}
 		best = max(best, 4)
 		days := rule.AbortMultipartUpload.Days
-		if days != nil && *days >= 1 && *days <= 7 {
+		if days != nil && *days >= 1 && *days <= 7 && rule.AbortMultipartUpload.Date == nil && rule.AbortMultipartUpload.CreatedBeforeDate == nil {
 			covered = true
 		}
 	}
@@ -495,7 +488,7 @@ func multipartClaimSQL(head string) string {
 func requireUnversioned(ctx context.Context, client *aliyunoss.Client, bucket string) error {
 	result, err := client.GetBucketVersioning(ctx, &aliyunoss.GetBucketVersioningRequest{Bucket: &bucket})
 	if err != nil || result == nil {
-		return lifecycleViolation("unknown")
+		return probeFailure("versioning", err)
 	}
 	if result.VersionStatus != nil && *result.VersionStatus != "" {
 		return lifecycleViolation("versioned")

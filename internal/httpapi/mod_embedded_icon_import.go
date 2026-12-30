@@ -177,6 +177,10 @@ func (s *Server) createEmbeddedIconImportJob(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	mode, ok := requireCatalogImportMode(w, r, tx, identity.UniqueID)
+	if !ok {
+		return
+	}
 	packageID, jobID := newExportID(), newExportID()
 	manifest, _ := json.Marshal(map[string]any{"source": request.Source, "format": "unknown", "originalName": originalName})
 	packageID, err = insertCatalogImportPackage(r.Context(), tx, catalogImportPackageInput{
@@ -202,7 +206,7 @@ func (s *Server) createEmbeddedIconImportJob(w http.ResponseWriter, r *http.Requ
 		_, err = tx.Exec(r.Context(), `insert into catalog_import_jobs
 			(id,mod_id,package_id,importer_version,target_version_id,overwrite_existing,created_by,requested_publication_mode)
 			values($1,$2,$3,$4,$5,$6,$7,$8)`, jobID, identity.ID, packageID, importerVersion,
-			targetVersionID, request.OverwriteExistingImportData, claims.Subject, catalogImportRequestedMode(claims, identity.UniqueID))
+			targetVersionID, request.OverwriteExistingImportData, claims.Subject, mode)
 		shouldPublish = err == nil
 	case err == nil && strings.HasSuffix(existingErrorCode, "_reupload_required"):
 		writeError(w, http.StatusConflict, "This import was cancelled by current permissions or target state; upload a new source file.")

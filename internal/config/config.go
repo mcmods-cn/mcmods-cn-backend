@@ -30,6 +30,7 @@ type Config struct {
 	ReplicaCount                  int
 	FrontendOrigin                string
 	TrustedProxyCIDRs             []string
+	LinkOnlyProjectIDs            []string
 	JWTSecret                     string `json:"-"`
 	SettingsEncryptionKey         string `json:"-"`
 	JWTSecretPrevious             string `json:"-"`
@@ -261,6 +262,7 @@ func Load() Config {
 		Typesense:         loadTypesense(),
 		Yggdrasil:         loadYggdrasil(),
 	}
+	cfg.LinkOnlyProjectIDs = splitCommaSeparated(strings.ToLower(os.Getenv("CATALOG_LINK_ONLY_PROJECT_IDS")))
 	cfg.loadRuntime()
 	cfg.loadSecrets()
 	return cfg

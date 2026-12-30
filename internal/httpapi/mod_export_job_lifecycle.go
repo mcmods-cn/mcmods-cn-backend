@@ -267,6 +267,13 @@ func (s *Server) resetModExportJobForRetryWithRequest(ctx context.Context, jobID
 	if err != nil || !retried {
 		return retried, err
 	}
+	var projectID string
+	if err = tx.QueryRow(ctx, `select project_code from mods where id=$1`, modID).Scan(&projectID); err != nil {
+		return false, err
+	}
+	if _, err = catalogImportCreatorTx(ctx, tx, actorID, projectID); err != nil {
+		return false, err
+	}
 	if err = s.compensateCatalogImportArtifactsTx(ctx, tx, jobID, "", "catalog-import-retried"); err != nil {
 		return false, err
 	}

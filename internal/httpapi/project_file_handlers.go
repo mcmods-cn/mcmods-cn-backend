@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -806,6 +807,11 @@ func (s *Server) projectFileContext(ctx context.Context, rawType, rawID string) 
 				&result.ModrinthProjectID, &result.CurseForgeProjectID)
 	default:
 		return projectFileContext{}, errInvalidProjectFileReference
+	}
+	// Keep upstream attribution intact. Both lists and download tickets
+	// resolve the same file context before contacting a provider.
+	if err == nil && slices.Contains(s.cfg.LinkOnlyProjectIDs, projectID) {
+		result.ModrinthProjectID, result.CurseForgeProjectID = "", ""
 	}
 	return result, err
 }

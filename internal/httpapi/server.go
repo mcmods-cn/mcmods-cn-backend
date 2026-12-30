@@ -644,6 +644,7 @@ func (s *Server) adminSettingsRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/admin/config/reviews", s.requirePermission("admin.config.write", s.updateReviewConfig))
 	s.mux.HandleFunc("GET /api/v1/admin/config/oss", s.requirePermission("oss.read", s.getOSSConfig))
 	s.mux.HandleFunc("PUT /api/v1/admin/config/oss", s.requirePermission("oss.write", s.updateOSSConfig))
+	s.mux.HandleFunc("POST /api/v1/admin/config/oss/lifecycle", s.requirePermission("oss.write", s.adminBucketLifecycle))
 	s.mux.HandleFunc("POST /api/v1/admin/mail/test", s.requirePermission("mail.write", s.sendTestMail))
 	s.mux.HandleFunc("POST /api/v1/admin/config/mail/test", s.requirePermission("mail.write", s.sendTestMail))
 	s.mux.HandleFunc("GET /api/v1/admin/permissions", s.requirePermission("permission.read", s.permissionCatalog))

@@ -415,6 +415,7 @@ var publicModCatalogFilter = `where (m.review_status='approved' or m.submitted_b
 		or $15<0 and m.updated_at<now()-make_interval(days=>abs($15)))`
 
 func (s *Server) publicMods(w http.ResponseWriter, r *http.Request) {
+	setCatalogHeaders(w)
 	page := parseProjectCatalogPage(w, r, "mod")
 	if page == nil {
 		return
@@ -452,7 +453,7 @@ func (s *Server) publicMods(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows.Close()
-	if err := s.loadModCatalogAssociations(r.Context(), items); err != nil {
+	if err := s.loadModCatalogAssociations(r.Context(), items, catalogCardLocale(r)); err != nil {
 		writeSearchError(w, r, "读取模组关联资料失败")
 		return
 	}
@@ -640,7 +641,7 @@ func scanMod(row scanner, extraColumns ...any) (modResponse, error) {
 	return mod, err
 }
 
-func (s *Server) loadModCatalogAssociations(ctx context.Context, mods []modCatalogCard) error {
+func (s *Server) loadModCatalogAssociations(ctx context.Context, mods []modCatalogCard, locale string) error {
 	if len(mods) == 0 {
 		return nil
 	}
@@ -676,7 +677,7 @@ func (s *Server) loadModCatalogAssociations(ctx context.Context, mods []modCatal
 	for id, mod := range byID {
 		cards[id] = &mod.modpackCatalogCard
 	}
-	return s.loadCatalogCardFields(ctx, ids, cards, "mod")
+	return s.loadCatalogCardFields(ctx, ids, cards, "mod", locale)
 }
 
 func modByID(ctx context.Context, reader projectDetailReader, id int64, viewerID int64) (modResponse, error) {

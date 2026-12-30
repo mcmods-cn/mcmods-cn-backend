@@ -171,7 +171,7 @@ var simpleProjectCatalogFilter = `where project.project_type=$1
 		or $17<0 and project.updated_at<now()-make_interval(days=>abs($17)))`
 
 func (s *Server) simpleProjects(w http.ResponseWriter, r *http.Request) {
-	setPrivateProjectHeaders(w)
+	setCatalogHeaders(w)
 	projectType := normalizeSimpleProjectType(r.PathValue("projectType"))
 	if projectType == "" {
 		writeError(w, http.StatusNotFound, "project type not found")
@@ -1118,12 +1118,10 @@ func simpleProjectCatalogLocale(r *http.Request) (string, bool) {
 	if raw != "" && !validContentLocaleTag(raw) {
 		return "", false
 	}
-	locale := normalizeContentLocale(raw)
-	if locale == "" {
-		locale = firstAcceptedContentLocale(r.Header.Get("Accept-Language"))
-		if locale != "" && !validContentLocaleTag(locale) {
-			locale = ""
-		}
+	locale := catalogCardLocale(r)
+	if locale == "" && raw != "" {
+		// Preserve explicit valid non-UI locales for existing clients.
+		locale = normalizeContentLocale(raw)
 	}
 	if locale == "" {
 		locale = "zh-CN"

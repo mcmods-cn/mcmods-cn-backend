@@ -141,8 +141,13 @@ const listedInternalProjectFilesSQL = `from project_files project_file
 // Both arguments are SQL constants at the two catalog definitions. A bound
 // provider is a configured source; a catalog read never calls that provider.
 func catalogDownloadSourceSQL(projectType, alias string) string {
-	return fmt.Sprintf(`(%[1]s.modrinth_project_id<>'' or %[1]s.curseforge_project_id<>'' or exists(
-		select 1 %[2]s and project_file.project_type='%[3]s' and project_file.project_internal_id=%[1]s.id))`,
+	return fmt.Sprintf(`(%[1]s.modrinth_project_id<>'' or %[1]s.curseforge_project_id<>'' or %[2]s)`,
+		alias, catalogInternalDownloadSQL(projectType, alias))
+}
+
+func catalogInternalDownloadSQL(projectType, alias string) string {
+	return fmt.Sprintf(`exists(
+		select 1 %[2]s and project_file.project_type='%[3]s' and project_file.project_internal_id=%[1]s.id)`,
 		alias, listedInternalProjectFilesSQL, projectType)
 }
 
