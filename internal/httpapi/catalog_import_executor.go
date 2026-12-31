@@ -22,8 +22,16 @@ func (s *Server) executeCatalogImport(ctx context.Context, jobID string, run imp
 	}
 	ctx, stopHeartbeat := s.startModExportHeartbeat(ctx, jobID, runToken)
 	defer func() {
+		interrupted := ctx.Err() != nil || errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) || errors.Is(resultErr, errModExportLeaseLost)
 		stopHeartbeat()
 		if resultErr == nil {
+			return
+		}
+		// A heartbeat waiting behind publication can observe the cleared lease
+		// before the worker receives COMMIT's response. Resolve that ambiguity
+		// using this attempt's durable receipt before compensating its uploads.
+		if interrupted && s.importAttemptCommitted(jobID, runToken) {
+			resultErr = nil
 			return
 		}
 		cleanupContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -50,6 +58,20 @@ func (s *Server) executeCatalogImport(ctx context.Context, jobID string, run imp
 		return err
 	}
 	return run(ctx, jobID, runToken)
+}
+
+func (s *Server) importAttemptCommitted(jobID, runToken string) bool {
+	if runToken == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var committed bool
+	err := s.db.QueryRow(ctx, `select exists(select from catalog_import_jobs j
+ join catalog_import_revisions r on r.job_id=j.id and r.import_run_token=$2
+ where j.id=$1 and j.run_token='' and j.progress=100 and j.status in ('ready','partial')
+ and j.current_stage in ('complete','review') and r.status in ('ready','partial'))`, jobID, runToken).Scan(&committed)
+	return err == nil && committed
 }
 
 func (s *Server) finishCatalogImport(ctx context.Context, jobID, runToken, packageID string, sourceFileID, targetVersionID, createdBy int64, overwriteExistingImportData bool, revisionIDs []string, jobStatus string, jobDetail []byte, logMessage string) error {

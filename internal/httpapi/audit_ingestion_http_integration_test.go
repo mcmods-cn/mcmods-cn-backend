@@ -725,14 +725,23 @@ func TestAuditFixActualGamePackageHTTPWorkerIntegration(t *testing.T) {
 		if got := res.Header.Get("Cross-Origin-Resource-Policy"); res.StatusCode != status || got != policy {
 			t.Fatalf("image status/policy=%d/%q want %d/%q", res.StatusCode, got, status, policy)
 		}
-		if status == http.StatusTemporaryRedirect && res.Header.Get("Cache-Control") != "private, no-store" {
-			t.Fatal("signed redirect must retain its private cache policy")
+		if res.Header.Get("Location") != "" {
+			t.Fatal("export asset redirected")
+		}
+		if status == http.StatusOK {
+			want := exportImmutableCache
+			if token != "" {
+				want = "private, no-store"
+			}
+			if res.Header.Get("Cache-Control") != want || res.Header.Get("Content-Type") != "image/png" {
+				t.Fatal("incorrect export image policy")
+			}
 		}
 	}
 	checkPolicy("", http.StatusForbidden, "same-site")
-	checkPolicy(f.reviewer, http.StatusTemporaryRedirect, "same-site")
+	checkPolicy(f.reviewer, http.StatusOK, "same-site")
 	f.reviewGR(t, revision, "approved")
-	checkPolicy("", http.StatusTemporaryRedirect, "cross-origin")
+	checkPolicy("", http.StatusOK, "same-site")
 	if n := f.number(t, `select count(*) from recipe_import_snapshots where revision_id=$1`, revision); n != 2 {
 		t.Fatalf("actual game recipe snapshots=%d", n)
 	}

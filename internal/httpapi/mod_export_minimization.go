@@ -120,7 +120,7 @@ func minimizeAdvancementDisplay(value any) any {
 	}
 	if icon, ok := source["icon"].(map[string]any); ok {
 		projected := map[string]any{}
-		for _, key := range []string{"item", "id", "count", "nbt", "nbt_snbt"} {
+		for _, key := range []string{"item", "id", "count", "nbt", "nbt_snbt", "components"} {
 			if v, exists := icon[key]; exists {
 				switch v.(type) {
 				case string, float64:
@@ -140,7 +140,7 @@ func minimizeAdvancementDisplay(value any) any {
 // The advancement UI looks up the catalog item. An entire runtime item
 // stack can include block-entity or player data unrelated to that lookup.
 func projectAdvancementIconTag(icon map[string]any) {
-	for _, key := range []string{"nbt", "nbt_snbt"} {
+	for _, key := range []string{"nbt", "nbt_snbt", "components"} {
 		if tag, ok := icon[key].(string); ok {
 			if tag != "" {
 				icon["has_stack_tag"] = true

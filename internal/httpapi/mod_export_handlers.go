@@ -1336,6 +1336,10 @@ func (s *Server) stageExportAssets(ctx context.Context, stage exportStage, backg
 		}
 		start = end
 	}
+	// Complete guarded OSS receipts before taking the final staging transaction's job lock.
+	if err = pngPool.wait(); err != nil {
+		return err
+	}
 	if err = s.updateModExportJob(ctx, jobID, runToken, "importing", 88, "database_flush"); err != nil {
 		return err
 	}
@@ -1345,10 +1349,6 @@ func (s *Server) stageExportAssets(ctx context.Context, stage exportStage, backg
 	if err = s.updateModExportJob(ctx, jobID, runToken, "importing", 90, "language_bundles"); err != nil {
 		return err
 	}
-	if err = pngPool.wait(); err != nil {
-		return err
-	}
-
 	stats.files, stats.text, stats.png = len(assetFileNames), textAssetCount, len(pngMedia)
 	if err = s.persistExportMedia(ctx, stage, pngMedia, localeBundles, artifactFileIDs, supportedTranslations); err != nil {
 		return err

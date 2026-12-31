@@ -54,6 +54,15 @@ func newNaturalGenerationRules() naturalGenerationJSONRules {
 	exportFields(modifier, "chance max_steps max_water_depth min_inclusive max_inclusive below_noise above_noise noise_to_count_ratio", integer)
 	exportFields(modifier, "noise_level noise_factor noise_offset", number)
 	exportFields(modifier, "xz_spread y_spread", count)
+	// 1.21 inlines integer provider parameters. Positions are triples, never generic JSON arrays.
+	exportFields(count, "min_inclusive max_inclusive", integer)
+	exportFields(count, "mean deviation", number)
+	count.fields["source"] = count
+	modifier.fields["positions"] = exportArrayRule(&exportJSONRule{items: integer, exactItems: 3})
+	ore := exportObjectRule(map[string]*exportJSONRule{"index": integer, "type": {strings: true, validString: token}})
+	modifier.fields["ore_type"], height.fields["ore_type"], count.fields["ore_type"] = ore, ore, ore
+	modifier.fields["retro_gen"] = exportBoolRule()
+	modifier.fields["tag"] = &exportJSONRule{strings: true, validString: validExportResourceID}
 	modifiers := exportArrayRule(modifier)
 	modifiers.nonNull = true // Also used directly by a raw placed_feature.
 	placement := exportObjectRule(map[string]*exportJSONRule{

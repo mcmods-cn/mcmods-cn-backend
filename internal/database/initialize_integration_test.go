@@ -161,7 +161,8 @@ func TestInitializeConcurrentAndRepeatableIntegration(t *testing.T) {
 		where role_permissions.role_id=roles.id and role_permissions.permission_id=permissions.id
 		and roles.code='registered' and permissions.code='content.translate';
 		update users set status='disabled' where username='admin';
-		update site_page_translations set body_markdown=' operator text ' where locale='en-US';
+		update site_page_translations t set body_markdown=' operator text '||p.code
+		from site_pages p where p.id=t.page_id and t.locale='en-US' and p.code in ('about','terms','privacy');
 		update license_policies set redistribution_allowed=false where spdx_id='MIT';
 		delete from license_policies where spdx_id='Apache-2.0'`); err != nil {
 		t.Fatal(err)
@@ -175,19 +176,20 @@ func TestInitializeConcurrentAndRepeatableIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	var restoredUserGrant, restoredRoleGrant, changedPolicy, restoredPolicy bool
-	var body string
+	var preservedPages int
 	var rbacVersionAfter int64
 	if err := pool.QueryRow(ctx, `select
 		exists(select 1 from users u join user_permissions b on b.user_id=u.id join permissions p on p.id=b.permission_id where u.username='admin' and p.code='admin.access'),
 		exists(select 1 from roles r join role_permissions b on b.role_id=r.id join permissions p on p.id=b.permission_id where r.code='registered' and p.code='content.translate'),
 		(select status from users where username='admin'),
-		(select body_markdown from site_page_translations where locale='en-US'),
+		(select count(*) from site_page_translations t join site_pages p on p.id=t.page_id
+		 where t.locale='en-US' and p.code in ('about','terms','privacy') and t.body_markdown=' operator text '||p.code),
 		(select redistribution_allowed from license_policies where spdx_id='MIT'),
 		exists(select 1 from license_policies where spdx_id='Apache-2.0'),
-		(select version from runtime_versions where name='rbac')`).Scan(&restoredUserGrant, &restoredRoleGrant, &status, &body, &changedPolicy, &restoredPolicy, &rbacVersionAfter); err != nil {
+		(select version from runtime_versions where name='rbac')`).Scan(&restoredUserGrant, &restoredRoleGrant, &status, &preservedPages, &changedPolicy, &restoredPolicy, &rbacVersionAfter); err != nil {
 		t.Fatal(err)
 	}
-	if restoredUserGrant || restoredRoleGrant || status != "disabled" || body != " operator text " || changedPolicy || restoredPolicy || rbacVersionBefore != rbacVersionAfter {
+	if restoredUserGrant || restoredRoleGrant || status != "disabled" || preservedPages != 3 || changedPolicy || restoredPolicy || rbacVersionBefore != rbacVersionAfter {
 		t.Fatal("restart modified operator-managed account, policy, content or runtime version state")
 	}
 	if _, err := pool.Exec(ctx, `delete from users where username='admin'`); err != nil {
@@ -215,9 +217,12 @@ func TestInitializeRollsBackAndSupportsExplicitAdminIntegration(t *testing.T) {
 	if err := Initialize(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	var languages int
-	if err := pool.QueryRow(ctx, `select count(*) from site_page_translations where body_markdown like '%'||chr(10)||chr(10)||'%'`).Scan(&languages); err != nil || languages != 8 {
-		t.Fatalf("initial governance defaults seeded %d localized Markdown bodies: %v", languages, err)
+	for _, code := range []string{"about", "terms", "privacy"} {
+		var languages int
+		if err := pool.QueryRow(ctx, `select count(*) from site_page_translations t join site_pages p on p.id=t.page_id
+			where p.code=$1 and t.locale=any($2) and t.body_markdown like '%'||chr(10)||chr(10)||'%'`, code, seedLocales).Scan(&languages); err != nil || languages != len(seedLocales) {
+			t.Fatalf("initial %s defaults seeded %d localized Markdown bodies: %v", code, languages, err)
+		}
 	}
 	t.Setenv("SEED_ADMIN_PASSWORD", "explicit-only-fixture password ")
 	if err := Initialize(ctx, pool); err != nil {

@@ -245,7 +245,7 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	controller := http.NewResponseController(w)
-	if err := controller.SetWriteDeadline(time.Now().Add(realtimeFrameWriteTimeout)); err != nil {
+	if err := controller.SetWriteDeadline(time.Time{}); err != nil {
 		writeError(w, http.StatusNotImplemented, "streaming requires per-frame write deadlines")
 		return
 	}
@@ -284,7 +284,8 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	slot := initialStreamHeartbeatSlot(now, rand.Int64N(10))
-	heartbeat := time.NewTimer(nextStreamHeartbeat(now, slot))
+	nextBeat := now.Add(nextStreamHeartbeat(now, slot))
+	heartbeat := time.NewTimer(time.Until(nextBeat))
 	defer heartbeat.Stop()
 	renewal := time.NewTimer(realtimeRenewInterval())
 	defer renewal.Stop()
@@ -308,12 +309,19 @@ func (s *Server) realtimeEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			renewal.Reset(realtimeRenewInterval())
 		case <-heartbeat.C:
-			heartbeat.Reset(nextStreamHeartbeat(time.Now(), slot))
+			// Advance from the scheduled instant, not a fresh wall-clock
+			// reading. A timer firing just before the whole-second slot
+			// must not immediately send a second heartbeat for that slot.
+			nextBeat = nextBeat.Add(20 * time.Second)
+			if now := time.Now(); !nextBeat.After(now) {
+				nextBeat = now.Add(nextStreamHeartbeat(now, slot))
+			}
+			heartbeat.Reset(time.Until(nextBeat))
 			epoch, valid := s.checkStream(stream, claims)
 			if !valid || !lease.Refresh(r.Context()) {
 				return
 			}
-			frame := ": heartbeat\n\n"
+			frame := ": keepalive\n\n"
 			if overflow.Swap(false) || epoch != observed {
 				frame += realtimeResyncFrame
 			}
@@ -507,7 +515,7 @@ func (s *Server) realtimeHealth(status queue.Status) realtimeHealthStatus {
 }
 
 func setStreamHeaders(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")

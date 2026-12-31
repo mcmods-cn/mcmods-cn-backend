@@ -23,7 +23,7 @@ func upgradeRuntime183(ctx context.Context, tx pgx.Tx, definition, recorded stri
 	if current != recorded {
 		return errors.New("runtime migration requires the verified generation 182 baseline")
 	}
-	if _, err = tx.Exec(ctx, runtime183+"\n"+community184); err != nil {
+	if _, err = tx.Exec(ctx, runtime183+"\n"+community184+"\n"+projectFiles185); err != nil {
 		return err
 	}
 	current, err = catalogFingerprint(ctx, tx, "public")

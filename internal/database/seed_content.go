@@ -2,7 +2,11 @@ package database
 
 import (
 	"context"
+	_ "embed"
+	"encoding/json"
 	"fmt"
+	"maps"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -30,14 +34,10 @@ func seedContentTranslations(ctx context.Context, tx pgx.Tx) error {
 		}
 		batch.Queue(`update mod_content_templates set definition=$2 where id=$1 and builtin`, t.ID, t.Definition)
 	}
-	// The combined item/block page is the only title distinct from the first
-	// non-default entry type.
 	batch.Queue(`insert into mod_content_template_localizations(template_id,locale,name)
         select t.id,label.key,label.value
-        from mod_content_templates t cross join lateral jsonb_each_text(case when t.code='item_block' then
-            '{"zh-CN":"物品与方块","zh-TW":"物品與方塊","en-US":"Items and blocks","ja-JP":"アイテムとブロック","fr-FR":"Objets et blocs","de-DE":"Gegenstände und Blöcke","es-ES":"Objetos y bloques","ru-RU":"Предметы и блоки"}'::jsonb
-            else t.definition#>'{entryTypes,1,names}' end) label
-        where t.builtin on conflict(template_id,locale) do nothing`)
+        from mod_content_templates t cross join lateral jsonb_each_text($1::jsonb->t.code) label
+        where t.builtin on conflict(template_id,locale) do nothing`, sectionTitles)
 	return tx.SendBatch(ctx, &batch).Close()
 }
 
@@ -67,4 +67,20 @@ func expandContentLabels(value any) error {
 		}
 	}
 	return nil
+}
+
+//go:embed translations/content_sections.json
+var sectionTitles string
+
+var builtinTitles = sync.OnceValue(func() map[string]map[string]string {
+	var titles map[string]map[string]string
+	if err := json.Unmarshal([]byte(sectionTitles), &titles); err != nil {
+		panic(err)
+	}
+	return titles
+})
+
+// BuiltinSectionTitles also supplies legacy imports made before template translations were seeded.
+func BuiltinSectionTitles(code string) map[string]string {
+	return maps.Clone(builtinTitles()[code])
 }

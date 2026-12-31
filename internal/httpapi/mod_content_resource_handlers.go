@@ -355,7 +355,7 @@ func (s *Server) modContentSimilarResources(w http.ResponseWriter, r *http.Reque
 	primary, secondary := s.requestContentLocales(r)
 	localeCandidates := []string{strings.ToLower(normalizeContentLocale(primary)), strings.ToLower(normalizeContentLocale(secondary)), "en", "en-us", "zh-cn", "zh-tw"}
 	rows, err := s.db.Query(r.Context(), `select entity.public_id,resource.kind_code,resource.canonical_id,
-		coalesce(icon_file.public_id,''),coalesce(imported.revision_id,''),coalesce(imported.icon_path,''),
+		coalesce(icon_file.public_id,''),coalesce(imported.revision_id,''),`+snapshotIconSQL+`,
 		coalesce(nullif(version_names.names,'{}'::jsonb),nullif((select jsonb_object_agg(name.key,name.value)
 		 from jsonb_each_text(coalesce(imported.names,'{}'::jsonb)) name
 		 where replace(lower(name.key),'_','-')=any($3::text[])),'{}'::jsonb),'{}'::jsonb)
@@ -510,10 +510,19 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 			writeResourceReadFailure(w, pgx.ErrNoRows)
 			return
 		}
-		rows, err := tx.Query(r.Context(), `select v.id,v.public_id,v.label,v.minecraft_versions,v.loaders,v.mod_version,d.resource_id is not null
- from mod_content_versions v left join mod_resource_version_details d on d.version_id=v.id and d.resource_id=$1 and (d.status='active' or $3 and d.status='pending')
- where v.mod_id=$2 and (v.status='active' or $3 and d.resource_id is not null) and ($4::bigint=0 or v.id<$4)
- order by v.id desc limit $5`, entityID, identity.ID, canPreviewInactive, cursor.ID, limit+1)
+		rows, err := tx.Query(r.Context(), `select version.id,version.public_id,version.label,version.minecraft_versions,version.loaders,version.mod_version,
+ version_detail.resource_id is not null or snapshot.revision_id is not null,
+ coalesce(snapshot.revision_id,''),coalesce(snapshot.registry,''),coalesce(snapshot.icon_path,''),coalesce(snapshot.preview_path,''),
+ coalesce(icon.public_id,''),coalesce(render.public_id,''),coalesce(small.public_id,'')
+ from mod_content_versions version join game_resources resource on resource.entity_id=$1
+ left join mod_resource_version_details version_detail on version_detail.version_id=version.id and version_detail.resource_id=$1
+ and (version_detail.status='active' or $3 and version_detail.status='pending')
+ `+resourceVersionSnapshotSQL+`
+ left join oss_files icon on icon.id=version_detail.icon_file_id and icon.status='active' and icon.scan_status in ('clean','trusted_generated')
+ left join oss_files small on small.id=version_detail.icon_small_file_id and small.status='active' and small.scan_status in ('clean','trusted_generated')
+ left join oss_files render on render.id=version_detail.render_file_id and render.status='active' and render.scan_status in ('clean','trusted_generated')
+ where version.mod_id=$2 and (version.status='active' or $3 and version_detail.resource_id is not null) and ($4::bigint=0 or version.id<$4)
+ order by version.id desc limit $5`, entityID, identity.ID, canPreviewInactive, cursor.ID, limit+1)
 		if err != nil {
 			reviewReadError(w, err, "resource version index")
 			return
@@ -526,14 +535,17 @@ func (s *Server) modContentResource(w http.ResponseWriter, r *http.Request) {
 				next = encodeTimeCursor(cursor)
 				break
 			}
-			var id, label, modVersion string
+			var id, label, modVersion, revision, registry, iconPath, previewPath, icon, render, small string
 			var games, loaders []string
 			var present bool
-			if err = rows.Scan(&cursor.ID, &id, &label, &games, &loaders, &modVersion, &present); err != nil {
+			if err = rows.Scan(&cursor.ID, &id, &label, &games, &loaders, &modVersion, &present, &revision, &registry, &iconPath, &previewPath, &icon, &render, &small); err != nil {
 				reviewReadError(w, err, "resource version row")
 				return
 			}
-			versions = append(versions, map[string]any{"publicId": id, "label": label, "minecraftVersions": games, "loaders": loaders, "modVersion": modVersion, "hasDetail": present})
+			versions = append(versions, map[string]any{"publicId": id, "label": label, "minecraftVersions": games, "loaders": loaders, "modVersion": modVersion, "hasDetail": present,
+				"objectId": canonicalID, "revisionId": revision, "registry": registry, "iconPath": iconPath, "previewPath": previewPath,
+				"iconFileId": icon, "iconSmallFileId": small, "renderFileId": render, "modSiteId": identity.SiteID,
+				"detailUrl": "/mods/" + identity.SiteID + "/resources/" + publicID + "?version=" + id})
 		}
 		rows.Close()
 		if err = rows.Err(); err != nil {

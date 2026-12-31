@@ -44,6 +44,10 @@ func auditGeometryPNG(t *testing.T, width, height int, pixel color.NRGBA) []byte
 // This remains synthetic contract data, never a modified real game archive.
 func auditRecipeGeometryAssetZIP(t *testing.T) []byte {
 	t.Helper()
+	return auditFixGRZip(t, auditRecipeGeometryAssetFiles(t))
+}
+func auditRecipeGeometryAssetFiles(t *testing.T) map[string]string {
+	t.Helper()
 	base := auditRecipeGeometryZIP(t)
 	archive, err := zip.NewReader(bytes.NewReader(base), int64(len(base)))
 	if err != nil {
@@ -88,7 +92,7 @@ func auditRecipeGeometryAssetZIP(t *testing.T) []byte {
 	files["icons/items/32/example/geometry_item.png"] = string(auditGeometryPNG(t, 32, 32, color.NRGBA{R: 240, G: 140, B: 30, A: 255}))
 	files["ingredients/net.minecraftforge.fluids.fluidstack/32/example/geometry_fluid--0123456789abcdef.png"] = string(auditGeometryPNG(t, 32, 32, color.NRGBA{R: 30, G: 100, B: 240, A: 128}))
 	files["ingredients/mekanism.api.chemical.gas.gasstack/32/example/geometry_gas--0123456789abcdef.png"] = string(auditGeometryPNG(t, 32, 32, color.NRGBA{R: 100, G: 210, B: 80, A: 192}))
-	return auditFixGRZip(t, files)
+	return files
 }
 
 func TestAuditKnownJEIIngredientAssetsImportServeSanitizedPixelsIntegration(t *testing.T) {

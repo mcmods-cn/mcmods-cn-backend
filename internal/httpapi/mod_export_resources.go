@@ -112,7 +112,7 @@ func (s *Server) resolveExportResourceNames(ctx context.Context, keys []exportRe
 		from (
 			select resource.entity_id,entity.public_id,snapshot.revision_id,mod.slug site_id,version.public_id version_public_id,
 				resource.kind_code,snapshot.registry,resource.canonical_id object_id,
-				snapshot.icon_path,snapshot.preview_path,snapshot.names,kind.family resource_kind,
+				`+snapshotRasterColumns+`,snapshot.names,kind.family resource_kind,
 				revision.minecraft_version,revision.loader,(`+publicImportRevisionSQL+`) public_source,
 				coalesce(revision.activated_at,revision.created_at) source_time,resource.namespace
 			from game_resources resource

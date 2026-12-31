@@ -40,7 +40,12 @@ func TestCatalogRecipeBindingsUseOneQueryAtMaximumSlotScaleIntegration(t *testin
 		create temp table game_resources(entity_id bigint primary key,kind_code text not null,canonical_id text not null,resolved boolean not null,owner_mod_id bigint,created_from_revision_id text);
 		create temp table catalog_entities(id bigint primary key,public_id text not null,status text not null default 'active',archived_at timestamptz);
 		create temp table catalog_resource_definitions(resource_id bigint primary key,icon_file_id bigint);
-		create temp table oss_files(id bigint primary key,public_id text not null,status text not null);
+		create temp table oss_files(id bigint primary key,public_id text not null,status text not null,
+			scan_status text,raster_digest text,stored_sha256 text,sha256 text,size_bytes bigint,content_type text);
+		create temp table catalog_import_media(revision_id text,asset_path text,media_kind text,oss_file_id bigint,
+			sha256 text,byte_length bigint,content_type text,primary key(revision_id,asset_path));
+		create temp table unresolved_resource_references(id bigint,source_entity_id bigint,source_revision_id bigint,
+			resolved_resource_id bigint,status text,field_path text,raw_resource_id text,kind_code text);
 		create temp table mods(id bigint primary key,review_status text not null);
         create temp table catalog_import_revisions(id text primary key,mod_id bigint,status text,is_active boolean,target_version_id bigint);
         create temp table mod_content_versions(id bigint primary key,mod_id bigint,status text);
@@ -52,7 +57,7 @@ func TestCatalogRecipeBindingsUseOneQueryAtMaximumSlotScaleIntegration(t *testin
 			id bigint primary key,resource_id bigint not null,revision_id text not null,icon_path text not null,created_at timestamptz not null);
 		insert into catalog_entities values(1,'resource1'),(2,'resource2');
 		insert into game_resources(entity_id,kind_code,canonical_id,resolved) values(1,'minecraft.item','minecraft:stone',true),(2,'minecraft.item','unknown:raw',false);
-		insert into oss_files values(1,'iconfile1','active');
+		insert into oss_files values(1,'iconfile1','active','clean','hash','hash','hash',100,'image/png');
 		insert into catalog_resource_definitions values(1,1);
 		insert into resource_import_snapshots values(1,1,'revision-1','icons/stone.png',now());
 		insert into recipe_template_slots values(999,'empty-slot');
@@ -122,6 +127,25 @@ func TestCatalogRecipeBindingsUseOneQueryAtMaximumSlotScaleIntegration(t *testin
 			candidates[0]["iconUrl"] != "/api/v1/catalog/resources/resource1/icon" || candidates[1]["unresolved"] != true ||
 			candidates[1]["rawResourceId"] != "unknown:raw" || candidates[1]["iconUrl"] != nil {
 			t.Fatalf("recipe %d candidate order/shape changed: %#v", fixture.recipeID, candidates)
+		}
+	}
+	// Without a manual override the exporter path is only a hint. It must
+	// name a verified raster in the same revision before we offer an icon.
+	for _, step := range []struct{ sql, icon string }{
+		{`update catalog_resource_definitions set icon_file_id=null`, ""},
+		{`insert into catalog_import_media values('revision-1','icons/stone.png','png',1,'hash',100,'image/png')`, "/api/v1/catalog/resources/resource1/icon"},
+		{`update oss_files set scan_status='pending'`, ""},
+	} {
+		if _, err := pool.Exec(ctx, step.sql); err != nil {
+			t.Fatal(err)
+		}
+		bindings, err := server.catalogRecipeBindingRows(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stone := bindings["slot-0001"].(map[string]any)["candidates"].([]map[string]any)[0]
+		if stone["iconUrl"] != step.icon {
+			t.Fatalf("unexpected recipe icon %q, want %q", stone["iconUrl"], step.icon)
 		}
 	}
 }

@@ -123,7 +123,7 @@ func loadModExportTagMemberPage(
 ) ([]modExportTagMemberRow, bool, error) {
 	rows, err := db.Query(ctx, `select member.raw_member_id,coalesce(entity.public_id,''),
 		coalesce(snapshot.registry,''),coalesce(snapshot.translation_key,''),
-		coalesce(snapshot.names,'{}'::jsonb),coalesce(snapshot.icon_path,''),coalesce(snapshot.revision_id,'')
+		coalesce(snapshot.names,'{}'::jsonb),`+registeredRasterSQL("snapshot", "icon_path")+`,coalesce(snapshot.revision_id,'')
 		from tag_import_members member
 		join tag_import_snapshots tag_snapshot on tag_snapshot.id=member.tag_snapshot_id
 		left join game_resources resource on resource.entity_id=member.resource_id

@@ -26,6 +26,7 @@ type exportJSONRule struct {
 	booleans     bool
 	key          func(string) bool
 	validString  func(string) bool
+	validObject  func(map[string]any) bool
 	afterProject func(map[string]any)
 }
 
@@ -101,6 +102,9 @@ func (rule *exportJSONRule) projectAtDepth(value any, depth int, nonNull bool) (
 			}
 			result[key] = projected
 		}
+		if rule.validObject != nil && !rule.validObject(result) {
+			return nil, errExportJSONPurpose
+		}
 		if rule.afterProject != nil {
 			rule.afterProject(result)
 		}
@@ -166,6 +170,10 @@ func exportDisplayJSONRule() *exportJSONRule {
 		"nbt": {nonNull: true, strings: true, validString: func(value string) bool { return len(value) <= maxModContentJSONFieldBytes }}, "has_stack_tag": {booleans: true, nonNull: true},
 		"nbt_snbt": {nonNull: true, strings: true, validString: func(value string) bool { return len(value) <= maxModContentJSONFieldBytes }},
 	})
+	// 1.21.1 exports the private stack components as an SNBT compound.
+	icon.fields["components"] = &exportJSONRule{nonNull: true, strings: true, validString: func(value string) bool {
+		return len(value) >= 2 && len(value) <= maxModContentJSONFieldBytes && value[0] == '{' && value[len(value)-1] == '}'
+	}}
 	icon.afterProject = projectAdvancementIconTag
 	rule := exportObjectRule(map[string]*exportJSONRule{
 		"title": exportTextJSONRule(), "description": exportTextJSONRule(),

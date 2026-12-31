@@ -43,6 +43,9 @@ func seedGovernanceAutomationDefaults(ctx context.Context, tx pgx.Tx) error {
 		) translation(locale,title,body) where page.code='about'`); err != nil {
 		return err
 	}
+	if err := seedLegalPages(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `insert into seed_crawler_configs(id) values(true)`); err != nil {
 		return err
 	}

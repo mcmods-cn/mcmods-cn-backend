@@ -79,7 +79,7 @@ func (s *Server) decorateVersionRows(ctx context.Context, items []map[string]any
 		}
 		version := map[string]any{"publicId": publicID, "label": label, "minecraftVersions": minecraftVersions, "loaders": loaders,
 			"modVersion": modVersion, "hasDetail": hasDetail, "revisionId": revisionID,
-			"registry": registry, "iconPath": iconPath, "previewPath": previewPath, "modSiteId": modSiteID, "names": json.RawMessage(names), "locale": locale, "name": name,
+			"registry": registry, "objectId": canonicalID, "iconPath": iconPath, "previewPath": previewPath, "modSiteId": modSiteID, "names": json.RawMessage(names), "locale": locale, "name": name,
 			"iconFileId": iconFilePublicID, "renderFileId": renderFilePublicID, "detailUrl": detailURL}
 		for _, item := range byResource[resourcePublicID] {
 			item["versionCount"] = total
@@ -91,14 +91,33 @@ func (s *Server) decorateVersionRows(ctx context.Context, items []map[string]any
 
 const resourceVersionRootSQL = `from game_resources resource
 		join catalog_entities entity on entity.id=resource.entity_id`
-const publicResourceVersionsFromSQL = resourceVersionRootSQL + `
+
+var publicResourceVersionsFromSQL = resourceVersionRootSQL + `
  join mod_resource_bindings binding on binding.resource_id=resource.entity_id
 		join mods mod on mod.id=binding.mod_id and mod.review_status='approved'
 		join mod_content_versions version on version.mod_id=binding.mod_id and version.status='active'` + resourceVersionDetailSQL
-const resourceVersionDetailSQL = `
- left join lateral (select imported.revision_id,imported.registry,imported.icon_path,imported.preview_path,imported.names
-		 from resource_import_snapshots imported join catalog_import_revisions revision on revision.id=imported.revision_id
-		 where imported.resource_id=resource.entity_id and revision.target_version_id=version.id and ` + publicImportRevisionSQL + `
-		 order by (imported.icon_path<>'') desc,revision.created_at desc limit 1) snapshot on true
-		left join mod_resource_version_details version_detail on version_detail.resource_id=resource.entity_id and version_detail.version_id=version.id and version_detail.status='active'
-		`
+var resourceVersionDetailSQL = `
+ left join mod_resource_version_details version_detail on version_detail.resource_id=resource.entity_id and version_detail.version_id=version.id and version_detail.status='active'
+ ` + resourceVersionSnapshotSQL
+
+// Snapshot paths are exporter hints. Technical blocks can have a computed
+// path but no registered raster. Never advertise those URLs as available.
+// Alias and column are fixed SQL identifiers from the projections below.
+func registeredRasterSQL(alias, column string) string {
+	path := alias + "." + column
+	return `case when ` + path + `<>'' and exists(select 1 from catalog_import_media media join oss_files raster on raster.id=media.oss_file_id
+ where media.revision_id=` + alias + `.revision_id and media.asset_path=` + path + ` and media.media_kind='png'
+ and raster.status='active' and raster.scan_status in ('clean','trusted_generated')
+ and raster.raster_digest=media.sha256 and raster.stored_sha256=media.sha256 and raster.sha256=media.sha256
+ and raster.size_bytes=media.byte_length and raster.content_type='image/png' and media.content_type='image/png')
+ then ` + path + ` else '' end`
+}
+
+var snapshotIconSQL = registeredRasterSQL("imported", "icon_path")
+var snapshotRasterColumns = registeredRasterSQL("snapshot", "icon_path") + " icon_path," + registeredRasterSQL("snapshot", "preview_path") + " preview_path"
+var resourceVersionSnapshotSQL = `
+ left join lateral (select imported.revision_id,imported.registry,` + snapshotIconSQL + ` icon_path,
+ ` + registeredRasterSQL("imported", "preview_path") + ` preview_path,imported.names from resource_import_snapshots imported join catalog_import_revisions revision on revision.id=imported.revision_id
+ where imported.resource_id=resource.entity_id and revision.target_version_id=version.id and revision.mod_id=version.mod_id and ` + publicImportRevisionSQL + `
+ order by (revision.id=version_detail.import_revision_id) desc nulls last,(imported.icon_path<>'') desc,revision.created_at desc,revision.id desc limit 1) snapshot on true
+ `

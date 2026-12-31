@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -29,6 +28,11 @@ type projectFileContext struct {
 }
 
 type projectFileItem struct {
+	Status              string     `json:"status,omitempty"`
+	Changelog           string     `json:"changelog,omitempty"`
+	Mirrored            bool       `json:"mirrored,omitempty"`
+	RetainUntil         *time.Time `json:"retainUntil,omitempty"`
+	ReleasedAt          *time.Time `json:"releasedAt,omitempty"`
 	internalID          int64
 	ID                  string    `json:"id"`
 	Source              string    `json:"source"`
@@ -72,6 +76,7 @@ type providerProjectFile struct {
 }
 
 type createProjectFileRequest struct {
+	Changelog      string   `json:"changelog,omitempty"`
 	OSSFileID      string   `json:"ossFileId"`
 	DisplayName    string   `json:"displayName"`
 	VersionName    string   `json:"versionName"`
@@ -86,6 +91,22 @@ func (s *Server) projectFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	canUpload := claimsAllow(currentClaims(r), project.uploadPermission())
+	if isHTTPRead(r) && r.URL.Query().Has("manage") {
+		if r.URL.Query().Get("manage") != "1" || r.URL.Query().Get("source") != "internal" {
+			writeError(w, 400, "management requires source=internal and manage=1")
+			return
+		}
+		if currentClaims(r).Subject == 0 {
+			writeError(w, 401, "authentication required")
+			return
+		}
+		if !canUpload {
+			writeError(w, 403, "project file upload permission is required")
+			return
+		}
+		s.managedProjectFiles(w, r, project)
+		return
+	}
 	if project.ReviewStatus != "approved" && !canUpload {
 		writeError(w, http.StatusNotFound, "project not found")
 		return
@@ -327,41 +348,14 @@ func (s *Server) createProjectFile(w http.ResponseWriter, r *http.Request, proje
 		writeError(w, http.StatusBadRequest, "invalid project file metadata")
 		return
 	}
-	request.DisplayName = strings.TrimSpace(request.DisplayName)
-	request.VersionName = strings.TrimSpace(request.VersionName)
-	request.ReleaseChannel = strings.ToLower(strings.TrimSpace(request.ReleaseChannel))
-	if project.ProjectType == "mod" || project.ProjectType == "modpack" {
-		request.Loaders = normalizeLoaders(request.Loaders)
-	} else {
-		request.Loaders = normalizedSimpleProjectOptions(request.Loaders)
-		if !validSimpleProjectOptions(project.ProjectType, request.Loaders, nil, nil) {
-			writeError(w, http.StatusBadRequest, "invalid loader for this project type")
-			return
-		}
-	}
 	request.OSSFileID = strings.ToLower(strings.TrimSpace(request.OSSFileID))
-	if !validCatalogPublicID(request.OSSFileID) || request.VersionName == "" || len(request.GameVersions) == 0 || projectFileRequiresLoader(project.ProjectType) && len(request.Loaders) == 0 {
-		writeError(w, http.StatusBadRequest, "file, version, game version, and applicable loader are required")
+	if !validCatalogPublicID(request.OSSFileID) {
+		writeError(w, 400, "invalid file")
 		return
 	}
-	if request.ReleaseChannel != "release" && request.ReleaseChannel != "beta" && request.ReleaseChannel != "alpha" {
-		writeError(w, http.StatusBadRequest, "invalid release channel")
+	if !validateFileMetadata(w, r, s.db, project, &request) {
 		return
 	}
-	if utf8.RuneCountInString(request.DisplayName) > 200 || utf8.RuneCountInString(request.VersionName) > 120 {
-		writeError(w, http.StatusBadRequest, "project file metadata is too long")
-		return
-	}
-	gameVersions, versionErr := authoritativeMinecraftVersionCodes(r.Context(), s.db, request.GameVersions, 100)
-	if versionErr != nil || len(gameVersions) == 0 {
-		if versionErr != nil && !errors.Is(versionErr, errInvalidMinecraftVersionCodes) && !errors.Is(versionErr, errUnknownMinecraftVersionCodes) {
-			writeError(w, http.StatusInternalServerError, "failed to load Minecraft version settings")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "unknown or invalid Minecraft version")
-		return
-	}
-	request.GameVersions = gameVersions
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to start project file creation")
@@ -411,15 +405,15 @@ func (s *Server) createProjectFile(w http.ResponseWriter, r *http.Request, proje
 	if publicationStatus == "active" {
 		publicationGeneration = 1
 	}
-	file := projectFileItem{Source: "internal", DownloadCountSource: "mcmods", ScanStatus: scanStatus}
+	file := projectFileItem{Status: publicationStatus, Changelog: request.Changelog, Source: "internal", DownloadCountSource: "mcmods", ScanStatus: scanStatus}
 	err = tx.QueryRow(r.Context(), `insert into project_files(
 		project_type,project_internal_id,oss_file_id,display_name,version_name,release_channel,game_versions,loaders,
-		file_name,content_type,size_bytes,sha256,uploaded_by,status,publication_generation)
-		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		file_name,content_type,size_bytes,sha256,uploaded_by,status,publication_generation,changelog_markdown)
+		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		returning public_id,display_name,file_name,version_name,release_channel,game_versions,loaders,created_at,size_bytes,download_count,sha256`,
 		project.ProjectType, project.ProjectInternalID, fileID, request.DisplayName, request.VersionName,
 		request.ReleaseChannel, request.GameVersions, request.Loaders, fileName, contentType, sizeBytes, sha256,
-		currentClaims(r).Subject, publicationStatus, publicationGeneration).
+		currentClaims(r).Subject, publicationStatus, publicationGeneration, request.Changelog).
 		Scan(&file.ID, &file.DisplayName, &file.FileName, &file.VersionName, &file.ReleaseChannel, &file.GameVersions,
 			&file.Loaders, &file.PublishedAt, &file.SizeBytes, &file.DownloadCount, &file.SHA256)
 	if err != nil {

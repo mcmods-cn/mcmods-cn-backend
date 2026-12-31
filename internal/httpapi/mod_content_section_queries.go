@@ -40,6 +40,10 @@ func (s *Server) modContentSections(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to read mod")
 		return
 	}
+	primary, secondary := s.requestContentLocales(r)
+	if requested := normalizeContentLocale(r.URL.Query().Get("locale")); requested != "" {
+		primary = requested
+	}
 	rows, err := s.db.Query(r.Context(), `with counts as (
  select p.section_id,count(*)::int direct from mod_content_sections s join mod_content_section_resources p on p.section_id=s.id
  join catalog_entities e on e.id=p.resource_id and e.status='active' and e.archived_at is null
@@ -66,7 +70,7 @@ func (s *Server) modContentSections(w http.ResponseWriter, r *http.Request) {
 		if def != nil {
 			templates[meta.TemplatePublicID] = def
 		}
-		item := meta.response(direct)
+		item := meta.response(direct, primary, secondary)
 		item["directCount"] = direct
 		if meta.ParentID == "" {
 			item["definition"] = templates[meta.TemplatePublicID]
@@ -170,7 +174,7 @@ func (s *Server) modContentSectionResources(w http.ResponseWriter, r *http.Reque
 		)
 		select entity.public_id,resource.kind_code,resource.canonical_id,subtree.public_id,section_resource.ordinal,
 		section_resource.similar_group_id,
-		coalesce(imported.revision_id,''),coalesce(imported.icon_path,''),coalesce(icon_file.public_id,''),
+		coalesce(imported.revision_id,''),`+snapshotIconSQL+`,coalesce(icon_file.public_id,''),
 		coalesce(nullif(version_names.names,'{}'::jsonb),nullif((select jsonb_object_agg(name.key,name.value)
 		 from jsonb_each_text(coalesce(imported.names,'{}'::jsonb)) name
 		 where replace(lower(name.key),'_','-')=any($3::text[])),'{}'::jsonb),'{}'::jsonb),
@@ -193,7 +197,7 @@ func (s *Server) modContentSectionResources(w http.ResponseWriter, r *http.Reque
 		 and icon_file.scan_status in ('clean','trusted_generated')
 		left join lateral (select snapshot.revision_id,snapshot.icon_path,snapshot.names,snapshot.data,snapshot.entry_type_code from resource_import_snapshots snapshot
 		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
-		 where snapshot.resource_id=section_resource.resource_id and revision.target_version_id=$2 and revision.is_active
+		 where snapshot.resource_id=section_resource.resource_id and revision.target_version_id=$2 and `+publicImportRevisionSQL+`
 		 order by (snapshot.icon_path<>'') desc,revision.created_at desc limit 1) imported on true`+visibleSectionDefinitionJoin+`
 		left join lateral (select jsonb_object_agg(localization.locale,localization.name) names
 		 from mod_resource_version_detail_localizations localization
@@ -275,7 +279,7 @@ func (s *Server) modContentSectionResources(w http.ResponseWriter, r *http.Reque
 			resources[lootResourceIndexes[index]]["definition"] = data
 		}
 	}
-	data := map[string]any{"section": meta.response(total), "versionLabel": meta.VersionLabel, "items": resources, "total": total, "limit": limit,
+	data := map[string]any{"section": meta.response(total, primary, secondary), "versionLabel": meta.VersionLabel, "items": resources, "total": total, "limit": limit,
 		"hasMore": hasMore, "nextCursor": nextCursor,
 		"capabilities": modContentCapabilitiesFor(currentClaims(r), identity)}
 	if !s.addCategoryPage(w, r, data, identity.ID, meta, "cards", localeCandidates, cursor == nil) {

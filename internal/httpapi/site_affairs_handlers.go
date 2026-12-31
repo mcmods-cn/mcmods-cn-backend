@@ -36,22 +36,26 @@ func normalizedSiteAffairsAdminLocale(value string) (string, bool) {
 const siteAffairsTranslationOrder = `case value.locale when $1 then 0 when 'zh-CN' then 1 when 'en-US' then 2 else 3 end,value.locale`
 
 func (s *Server) publicAboutPage(w http.ResponseWriter, r *http.Request) {
+	s.publicSitePage(w, r, "about")
+}
+
+func (s *Server) publicSitePage(w http.ResponseWriter, r *http.Request, code string) {
 	locale := normalizedSiteAffairsLocale(r.URL.Query().Get("locale"))
 	var title, body, resolvedLocale string
 	err := s.db.QueryRow(r.Context(), `select value.published_title,value.published_body,value.locale
 		from site_pages page join site_page_translations value on value.page_id=page.id
-		where page.code='about' and page.status='published' and value.published_revision>0
-		order by `+siteAffairsTranslationOrder+` limit 1`, locale).
+		where page.code=$2 and page.status='published' and value.published_revision>0
+		order by `+siteAffairsTranslationOrder+` limit 1`, locale, code).
 		Scan(&title, &body, &resolvedLocale)
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "关于本站页面尚未发布")
+		writeError(w, http.StatusNotFound, "站务页面尚未发布")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取关于本站失败")
+		writeError(w, http.StatusInternalServerError, "读取站务页面失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"code": "about", "locale": resolvedLocale, "title": title, "bodyMarkdown": body})
+	writeJSON(w, http.StatusOK, map[string]any{"code": code, "locale": resolvedLocale, "title": title, "bodyMarkdown": body})
 }
 
 type updateSitePageRequest struct {
@@ -86,6 +90,10 @@ func validSiteTranslation(w http.ResponseWriter, title, body string, publish, wi
 }
 
 func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
+	s.adminSitePage(w, r, "about")
+}
+
+func (s *Server) adminSitePage(w http.ResponseWriter, r *http.Request, code string) {
 	locale, validLocale := normalizedSiteAffairsAdminLocale(r.PathValue("locale"))
 	if !validLocale {
 		writeError(w, http.StatusBadRequest, "站务页面语言不正确")
@@ -96,7 +104,7 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 		var revision, publishedRevision int64
 		err := s.db.QueryRow(r.Context(), `select coalesce(translation.title,''),coalesce(translation.body_markdown,''),page.status,coalesce(translation.status,'draft'),coalesce(translation.revision,0),coalesce(translation.published_revision,0)
 			from site_pages page left join site_page_translations translation on translation.page_id=page.id and translation.locale=$1
-			where page.code='about'`, locale).Scan(&title, &body, &pageStatus, &translationStatus, &revision, &publishedRevision)
+			where page.code=$2`, locale, code).Scan(&title, &body, &pageStatus, &translationStatus, &revision, &publishedRevision)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeJSON(w, http.StatusOK, map[string]any{"locale": locale, "title": "", "bodyMarkdown": "", "status": "draft", "translationStatus": "draft", "pageStatus": "draft", "revision": 0, "publishedRevision": 0})
 			return
@@ -133,8 +141,8 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	var pageID int64
-	err = tx.QueryRow(r.Context(), `insert into site_pages(code,status,updated_by,published_revision) values('about','draft',$1,case when $2::boolean then 1 else 0 end)
-		on conflict(code) do update set updated_by=excluded.updated_by,updated_at=now(),published_revision=site_pages.published_revision+case when $2::boolean then 1 else 0 end returning id`, currentClaims(r).Subject, request.Publish || request.Withdraw).Scan(&pageID)
+	err = tx.QueryRow(r.Context(), `insert into site_pages(code,status,updated_by,published_revision) values($3,'draft',$1,case when $2::boolean then 1 else 0 end)
+		on conflict(code) do update set updated_by=excluded.updated_by,updated_at=now(),published_revision=site_pages.published_revision+case when $2::boolean then 1 else 0 end returning id`, currentClaims(r).Subject, request.Publish || request.Withdraw, code).Scan(&pageID)
 	var revision, publishedRevision int64
 	if err == nil && request.Withdraw {
 		err = tx.QueryRow(r.Context(), `update site_page_translations set status='draft',published_revision=0,revision=revision+1,updated_by=$4,updated_at=clock_timestamp()
@@ -180,7 +188,7 @@ func (s *Server) adminAboutPage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to persist site affairs activity")
 			return
 		}
-		if err = recordAdminOperation(r, tx, "site_affairs.about.update", locale, 200, map[string]any{
+		if err = recordAdminOperation(r, tx, "site_affairs."+code+".update", locale, 200, map[string]any{
 			"published": request.Publish, "baseRevision": *request.BaseRevision, "revision": revision,
 		}); err == nil {
 			err = tx.Commit(r.Context())

@@ -37,11 +37,18 @@ type exportRegistryLinkDocument struct {
 	Entries  []exportRegistryLinkEntry `json:"entries"`
 }
 
+// Models and textures have independent namespaces. The same resource
+// location often names both a model JSON and its PNG.
+type exportAssetReference struct {
+	value   string
+	texture bool
+}
+
 type exportResourcePathIndex struct {
 	files    map[string]*zip.File
 	models   map[string]map[string]string
 	textures map[string]map[string]string
-	refs     map[string][]string
+	refs     map[string][]exportAssetReference
 	edges    int
 	expanded int
 }
@@ -130,7 +137,7 @@ func readExportRegistryLinks(file *zip.File) ([]exportRegistryLinkEntry, error) 
 func newExportResourcePathIndex(files map[string]*zip.File, revisions map[string]string) *exportResourcePathIndex {
 	index := &exportResourcePathIndex{
 		files: files, models: make(map[string]map[string]string), textures: make(map[string]map[string]string),
-		refs: map[string][]string{},
+		refs: map[string][]exportAssetReference{},
 	}
 	names := make([]string, 0, len(files))
 	for name := range files {
@@ -217,14 +224,15 @@ func (index *exportResourcePathIndex) collect(revisionID, defaultNamespace strin
 			return nil, nil, fmt.Errorf("model reference budget exceeded")
 		}
 		ns := defaultString(exportAssetNamespace(assetPath), defaultNamespace)
-		for _, value := range refs {
-			for _, candidate := range exportResourceReferenceCandidates(value, ns) {
-				if p := index.models[revisionID][candidate]; p != "" {
+		for _, ref := range refs {
+			for _, candidate := range exportResourceReferenceCandidates(ref.value, ns) {
+				if ref.texture {
+					if p := index.textures[revisionID][candidate]; p != "" {
+						textures[p] = struct{}{}
+						break
+					}
+				} else if p := index.models[revisionID][candidate]; p != "" {
 					queue = append(queue, p)
-					break
-				}
-				if p := index.textures[revisionID][candidate]; p != "" {
-					textures[p] = struct{}{}
 					break
 				}
 			}
@@ -238,7 +246,7 @@ func (index *exportResourcePathIndex) record(name string, raw []byte) error {
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return err
 	}
-	seen := map[string]struct{}{}
+	seen := map[exportAssetReference]struct{}{}
 	var walk func(any, string)
 	walk = func(v any, k string) {
 		switch x := v.(type) {
@@ -255,7 +263,7 @@ func (index *exportResourcePathIndex) record(name string, raw []byte) error {
 			}
 		case string:
 			if k == "model" || k == "parent" || k == "texture" || k == "loader_model" {
-				seen[x] = struct{}{}
+				seen[exportAssetReference{value: x, texture: k == "texture"}] = struct{}{}
 			}
 		}
 	}
@@ -264,7 +272,17 @@ func (index *exportResourcePathIndex) record(name string, raw []byte) error {
 	if index.edges > 500000 || len(seen) > 4096 {
 		return fmt.Errorf("model dependency graph exceeds budget")
 	}
-	index.refs[name] = sortedExportPaths(seen)
+	refs := make([]exportAssetReference, 0, len(seen))
+	for ref := range seen {
+		refs = append(refs, ref)
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].value == refs[j].value {
+			return !refs[i].texture && refs[j].texture
+		}
+		return refs[i].value < refs[j].value
+	})
+	index.refs[name] = refs
 	return nil
 }
 

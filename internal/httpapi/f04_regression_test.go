@@ -436,7 +436,7 @@ func TestF04StreamHEADNoAdmission(t *testing.T) {
 	mux.HandleFunc("GET /events", (&Server{}).realtimeEvents)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest("HEAD", "/events", nil))
-	if w.Code != 200 || w.Header().Get("Content-Type") != "text/event-stream" || w.Body.Len() != 0 {
+	if w.Code != 200 || w.Header().Get("Content-Type") != "text/event-stream; charset=utf-8" || w.Body.Len() != 0 {
 		t.Fatal(w)
 	}
 }

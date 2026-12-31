@@ -1,0 +1,20 @@
+{
+  "biome": {"de-DE": "Biom", "en-US": "Biome", "es-ES": "Bioma", "fr-FR": "Biome", "ja-JP": "バイオーム", "ru-RU": "Биом", "zh-CN": "生物群系", "zh-TW": "生態域"},
+  "fluid": {"de-DE": "Flüssigkeit", "en-US": "Fluid", "es-ES": "Fluido", "fr-FR": "Fluide", "ja-JP": "流体", "ru-RU": "Жидкость", "zh-CN": "流体", "zh-TW": "流體"},
+  "skill": {"de-DE": "Fähigkeit", "en-US": "Skill", "es-ES": "Habilidad", "fr-FR": "Compétence", "ja-JP": "スキル", "ru-RU": "Навык", "zh-CN": "技能", "zh-TW": "技能"},
+  "entity": {"de-DE": "Entität", "en-US": "Entity", "es-ES": "Entidad", "fr-FR": "Entité", "ja-JP": "エンティティ", "ru-RU": "Сущность", "zh-CN": "生物", "zh-TW": "生物"},
+  "command": {"de-DE": "Befehl", "en-US": "Command", "es-ES": "Comando", "fr-FR": "Commande", "ja-JP": "コマンド", "ru-RU": "Команда", "zh-CN": "命令", "zh-TW": "指令"},
+  "element": {"de-DE": "Element", "en-US": "Element", "es-ES": "Elemento", "fr-FR": "Élément", "ja-JP": "元素", "ru-RU": "Элемент", "zh-CN": "元素", "zh-TW": "元素"},
+  "chemical": {"de-DE": "Chemikalie", "en-US": "Chemical", "es-ES": "Sustancia química", "fr-FR": "Substance chimique", "ja-JP": "化学物質", "ru-RU": "Химическое вещество", "zh-CN": "化学品", "zh-TW": "化學品"},
+  "dimension": {"de-DE": "Dimension", "en-US": "Dimension", "es-ES": "Dimensión", "fr-FR": "Dimension", "ja-JP": "ディメンション", "ru-RU": "Измерение", "zh-CN": "维度", "zh-TW": "維度"},
+  "item_block": {"de-DE": "Gegenstände und Blöcke", "en-US": "Items and blocks", "es-ES": "Objetos y bloques", "fr-FR": "Objets et blocs", "ja-JP": "アイテムとブロック", "ru-RU": "Предметы и блоки", "zh-CN": "物品与方块", "zh-TW": "物品與方塊"},
+  "loot_table": {"de-DE": "Beutetabelle", "en-US": "Loot Table", "es-ES": "Tabla de botín", "fr-FR": "Table de butin", "ja-JP": "戦利品テーブル", "ru-RU": "Таблица добычи", "zh-CN": "战利品表", "zh-TW": "戰利品表"},
+  "mob_effect": {"de-DE": "Trankeffekt", "en-US": "Potion effect", "es-ES": "Efecto de poción", "fr-FR": "Effet de potion", "ja-JP": "ポーション効果", "ru-RU": "Эффект зелья", "zh-CN": "药水效果", "zh-TW": "藥水效果"},
+  "multiblock": {"de-DE": "Multiblockstruktur", "en-US": "Multiblock", "es-ES": "Estructura multibloque", "fr-FR": "Structure multibloc", "ja-JP": "マルチブロック構造", "ru-RU": "Многоблочная структура", "zh-CN": "多方块结构", "zh-TW": "多方塊結構"},
+  "advancement": {"de-DE": "Fortschritt", "en-US": "Advancement", "es-ES": "Progreso", "fr-FR": "Progrès", "ja-JP": "進捗", "ru-RU": "Достижение", "zh-CN": "进度", "zh-TW": "進度"},
+  "enchantment": {"de-DE": "Verzauberung", "en-US": "Enchantment", "es-ES": "Encantamiento", "fr-FR": "Enchantement", "ja-JP": "エンチャント", "ru-RU": "Чары", "zh-CN": "附魔", "zh-TW": "附魔"},
+  "key_mapping": {"de-DE": "Tastenbelegung", "en-US": "Key Mapping", "es-ES": "Asignación de teclas", "fr-FR": "Attribution des touches", "ja-JP": "キー割り当て", "ru-RU": "Назначение клавиш", "zh-CN": "按键映射", "zh-TW": "按鍵對應"},
+  "game_setting": {"de-DE": "Spieleinstellungen", "en-US": "Game Setting", "es-ES": "Ajustes del juego", "fr-FR": "Paramètres de jeu", "ja-JP": "ゲーム設定", "ru-RU": "Настройки игры", "zh-CN": "游戏设置", "zh-TW": "遊戲設定"},
+  "world_structure": {"de-DE": "Weltstruktur", "en-US": "World Structure", "es-ES": "Estructura del mundo", "fr-FR": "Structure du monde", "ja-JP": "ワールドの構造物", "ru-RU": "Структура мира", "zh-CN": "世界结构", "zh-TW": "世界結構"},
+  "natural_generation": {"de-DE": "Natürliche Generierung", "en-US": "Natural Generation", "es-ES": "Generación natural", "fr-FR": "Génération naturelle", "ja-JP": "自然生成", "ru-RU": "Естественная генерация", "zh-CN": "自然生成", "zh-TW": "自然生成"}
+}

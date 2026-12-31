@@ -73,6 +73,9 @@ func parseProjectFilePageRequest(values url.Values, project projectFileContext) 
 		return projectFilePageRequest{}, errors.New("project file page limit is invalid")
 	}
 	scope := projectFilePageScope(project, source, limit)
+	if values.Get("manage") == "1" {
+		scope = projectFilePageScope(project, "managed", limit)
+	}
 	cursor, err := decodeProjectFilePageCursor(values.Get("cursor"), scope, source)
 	if err != nil {
 		return projectFilePageRequest{}, err
@@ -152,10 +155,19 @@ func catalogInternalDownloadSQL(projectType, alias string) string {
 }
 
 func (s *Server) internalProjectFilePage(ctx context.Context, project projectFileContext, request projectFilePageRequest) (projectFilePage, error) {
+	return internalFilePage(ctx, s.db, project, request, false)
+}
+
+func internalFilePage(ctx context.Context, db modContentQuerier, project projectFileContext, request projectFilePageRequest, managed bool) (projectFilePage, error) {
+	from := listedInternalProjectFilesSQL
+	if managed {
+		from = `from project_files project_file join oss_files oss on oss.id=project_file.oss_file_id where true`
+	}
 	query := `select project_file.id,project_file.public_id,project_file.display_name,project_file.file_name,
 		project_file.version_name,project_file.release_channel,project_file.game_versions,project_file.loaders,
-		project_file.created_at,project_file.size_bytes,project_file.download_count,project_file.sha256,oss.scan_status
-		` + listedInternalProjectFilesSQL + ` and project_file.project_type=$1 and project_file.project_internal_id=$2`
+		project_file.created_at,project_file.size_bytes,project_file.download_count,project_file.sha256,oss.scan_status,oss.status,
+		project_file.status,project_file.changelog_markdown,project_file.mirror_id is not null,project_file.retain_until,project_file.released_at
+		` + from + ` and project_file.project_type=$1 and project_file.project_internal_id=$2`
 	arguments := []any{project.ProjectType, project.ProjectInternalID}
 	if request.Cursor != nil {
 		query += ` and (project_file.created_at,project_file.id)<($3,$4)`
@@ -163,29 +175,43 @@ func (s *Server) internalProjectFilePage(ctx context.Context, project projectFil
 	}
 	query += fmt.Sprintf(` order by project_file.created_at desc,project_file.id desc limit $%d`, len(arguments)+1)
 	arguments = append(arguments, request.Limit+1)
-	rows, err := s.db.Query(ctx, query, arguments...)
+	rows, err := db.Query(ctx, query, arguments...)
 	if err != nil {
 		return projectFilePage{}, err
 	}
 	defer rows.Close()
 	items := make([]projectFileItem, 0, request.Limit+1)
+	// Reserve space for compatibility filters and the response envelope.
+	// A page of individually valid Markdown documents can exceed 2 MiB.
+	remaining := maxCatalogResponseBytes * 3 / 4
+	hasMore := false
 	for rows.Next() {
 		var item projectFileItem
+		var storageStatus string
 		if err = rows.Scan(&item.internalID, &item.ID, &item.DisplayName, &item.FileName, &item.VersionName, &item.ReleaseChannel,
-			&item.GameVersions, &item.Loaders, &item.PublishedAt, &item.SizeBytes, &item.DownloadCount, &item.SHA256, &item.ScanStatus); err != nil {
+			&item.GameVersions, &item.Loaders, &item.PublishedAt, &item.SizeBytes, &item.DownloadCount, &item.SHA256, &item.ScanStatus, &storageStatus,
+			&item.Status, &item.Changelog, &item.Mirrored, &item.RetainUntil, &item.ReleasedAt); err != nil {
 			return projectFilePage{}, err
 		}
 		item.Source = "internal"
 		item.DownloadCountSource = "mcmods"
-		item.DownloadPath = projectFileDownloadPath(project, item.Source, item.ID)
+		if item.Status == "active" && project.ReviewStatus == "approved" && storageStatus == "active" &&
+			(item.ScanStatus == "clean" || item.ScanStatus == "trusted_generated") {
+			item.DownloadPath = projectFileDownloadPath(project, item.Source, item.ID)
+		}
+		encoded, encodeErr := json.Marshal(item)
+		if encodeErr != nil {
+			return projectFilePage{}, encodeErr
+		}
+		if len(items) == request.Limit || (len(items) > 0 && len(encoded) > remaining) {
+			hasMore = true
+			break
+		}
+		remaining -= len(encoded) + 1
 		items = append(items, item)
 	}
 	if err = rows.Err(); err != nil {
 		return projectFilePage{}, err
-	}
-	hasMore := len(items) > request.Limit
-	if hasMore {
-		items = items[:request.Limit]
 	}
 	nextCursor := ""
 	if hasMore {
