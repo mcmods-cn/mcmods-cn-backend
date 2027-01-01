@@ -243,6 +243,9 @@ func (s *Server) publicSiteRoutes() {
 	s.mux.HandleFunc("GET /api/v1/site/config", s.publicSiteGeneralConfig)
 	s.mux.HandleFunc("GET /api/v1/site/logo/{id}", s.publicSiteLogo)
 	s.mux.HandleFunc("GET /api/v1/site-affairs/about", s.publicAboutPage)
+	for _, code := range []string{"terms", "privacy"} {
+		s.mux.HandleFunc("GET /api/v1/site-affairs/"+code, func(w http.ResponseWriter, r *http.Request) { s.publicSitePage(w, r, code) })
+	}
 	s.mux.HandleFunc("GET /api/v1/site-affairs/changelogs", s.publicSiteChangelogs)
 	s.mux.HandleFunc("GET /api/v1/site-affairs/changelogs/{id}", s.publicSiteChangelogDetail)
 	s.mux.HandleFunc("POST /api/v1/site/presence", s.optionalAuth(s.touchSitePresence))
@@ -423,6 +426,8 @@ func (s *Server) projectFilesAndImportsRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/mods/{siteId}/content-resources/{resourceId}", s.requireAuth(s.modContentResource))
 	s.mux.HandleFunc("DELETE /api/v1/mods/{siteId}/content-resources/{resourceId}", s.requireAuth(s.modContentResource))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/gallery/{publicId}", s.optionalAuth(s.modGalleryImage))
+	s.mux.HandleFunc("GET /api/v1/my/manageable-file-projects", s.requireAuth(s.manageableFileProjects))
+	s.mux.HandleFunc("PATCH /api/v1/projects/{projectType}/{projectId}/files/{fileId}/metadata", s.requireAuth(s.updateProjectFileMetadata))
 	s.mux.HandleFunc("GET /api/v1/projects/{projectType}/{projectId}/files", s.optionalAuth(s.projectFiles))
 	s.mux.HandleFunc("POST /api/v1/projects/{projectType}/{projectId}/files", s.requireAuth(s.projectFiles))
 	s.mux.HandleFunc("GET /api/v1/projects/{projectType}/{projectId}/files/{fileId}", s.requireAuth(s.projectFile))
@@ -705,6 +710,11 @@ func (s *Server) adminReviewsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/admin/project-auto-updates", s.requirePermission("project.auto_update.view_logs", s.adminProjectAutomationOverview))
 	s.mux.HandleFunc("GET /api/v1/admin/site-affairs/about/{locale}", s.requirePermission("site_affairs.about.manage", s.adminAboutPage))
 	s.mux.HandleFunc("PUT /api/v1/admin/site-affairs/about/{locale}", s.requirePermission("site_affairs.about.manage", s.adminAboutPage))
+	for _, code := range []string{"terms", "privacy"} {
+		handler := s.requirePermission("site_affairs.about.manage", func(w http.ResponseWriter, r *http.Request) { s.adminSitePage(w, r, code) })
+		s.mux.HandleFunc("GET /api/v1/admin/site-affairs/"+code+"/{locale}", handler)
+		s.mux.HandleFunc("PUT /api/v1/admin/site-affairs/"+code+"/{locale}", handler)
+	}
 	s.mux.HandleFunc("GET /api/v1/admin/site-affairs/changelogs", s.requirePermission("site_affairs.changelog.manage", s.adminSiteChangelogs))
 	s.mux.HandleFunc("POST /api/v1/admin/site-affairs/changelogs", s.requirePermission("site_affairs.changelog.manage", s.adminSiteChangelogs))
 	s.mux.HandleFunc("GET /api/v1/admin/site-affairs/changelogs/{id}", s.requirePermission("site_affairs.changelog.manage", s.adminSiteChangelogDetail))

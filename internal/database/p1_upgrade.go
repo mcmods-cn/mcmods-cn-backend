@@ -88,6 +88,19 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	var expected string
 	var statements []string
 	switch generation {
+	case 184:
+		if err := checkUpgradeSource(ctx, tx, generation); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, projectFiles185); err != nil {
+			return err
+		}
+		current, err := catalogFingerprint(ctx, tx, "public")
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `update schema_metadata set generation=$1,definition_fingerprint=$2,catalog_fingerprint=$3 where singleton`, schemaGeneration, compiledDefinition(), current)
+		return err
 	case 183:
 		return upgradeCommunity184(ctx, tx, definition, recorded)
 	case 182:
@@ -261,7 +274,7 @@ func upgradePreviousSchema(ctx context.Context, tx pgx.Tx) error {
 	if err = finish181(ctx, tx, generation); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, storage182+"\n"+runtime183+"\n"+community184); err != nil {
+	if _, err = tx.Exec(ctx, storage182+"\n"+runtime183+"\n"+community184+"\n"+projectFiles185); err != nil {
 		return err
 	}
 	var codes, kinds []string

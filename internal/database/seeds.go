@@ -247,7 +247,7 @@ var seedRoles = append([]seedRole{
 	},
 	{
 		Code: "project_developer.[ProjectID]", Name: "Verified project developer", Description: "Project access normally derived from verified authorship; administrators may bind it explicitly for exceptional cases.", Weight: 100,
-		Permissions: []string{"project.edit.<projectID>", "project.review.<projectID>", "project.comment.moderate.<projectID>", "project.comment.pin.<projectID>", "project.comment.role.developer.<projectID>"},
+		Permissions: []string{"project.edit.<projectID>", "project.review.<projectID>", "project.download.upload.<projectID>", "project.comment.moderate.<projectID>", "project.comment.pin.<projectID>", "project.comment.role.developer.<projectID>"},
 	},
 	{
 		Code: "project_editor.[ProjectID]", Name: "Project editor", Description: "Project-scoped editor access normally approved through an application; administrators may bind it explicitly for exceptional cases.", Weight: 50,

@@ -92,6 +92,10 @@ func (w *compressedResponseWriter) decide() {
 		return
 	}
 	w.decided = true
+	// Verified exports carry a strong validator for the exact stored bytes.
+	if w.Header().Get("ETag") != "" && w.Header().Get("Cache-Control") == exportImmutableCache {
+		return
+	}
 	if n, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil && n < minimumGzipBytes {
 		return
 	}

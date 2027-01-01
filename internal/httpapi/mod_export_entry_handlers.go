@@ -16,6 +16,13 @@ import (
 const maxModExportEntryMarkdownBytes = 256 * 1024
 
 type modExportEntryDetailResponse struct {
+	RevisionID              string                           `json:"revisionId"`
+	Registry                string                           `json:"registry"`
+	ObjectID                string                           `json:"objectId"`
+	IconPath                string                           `json:"iconPath"`
+	PreviewPath             string                           `json:"previewPath"`
+	BlockstatePath          string                           `json:"blockstatePath,omitempty"`
+	TexturePaths            []string                         `json:"texturePaths"`
 	NameLocale              string                           `json:"nameLocale"`
 	NameProvenance          string                           `json:"nameProvenance"`
 	BodyLocale              string                           `json:"bodyLocale"`
@@ -78,19 +85,19 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var resourceID, modID int64
-	var publicID, entryTypeCode string
+	var publicID, entryTypeCode, iconPath, previewPath string
 	var definitionSchemaVersion int
 	var snapshotData []byte
 	err := s.db.QueryRow(r.Context(), `with `+disabledBuiltinFieldsCTE+`
 		select resource.entity_id,entity.public_id,resource.canonical_id,revision.mod_id,
-		snapshot.entry_type_code,snapshot.definition_schema_version,`+visibleSnapshotData+`
+		snapshot.entry_type_code,snapshot.definition_schema_version,`+visibleSnapshotData+`,`+snapshotRasterColumns+`
 		from resource_import_snapshots snapshot
 		join game_resources resource on resource.entity_id=snapshot.resource_id`+importedFieldPolicyJoin+`
 		join catalog_entities entity on entity.id=resource.entity_id
 		join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		where snapshot.revision_id=$1 and snapshot.registry=$2
 		and (($3<>'' and entity.public_id=$3) or ($3='' and resource.canonical_id=$4))`,
-		revisionID, registry, entityPublicID, objectID).Scan(&resourceID, &publicID, &objectID, &modID, &entryTypeCode, &definitionSchemaVersion, &snapshotData)
+		revisionID, registry, entityPublicID, objectID).Scan(&resourceID, &publicID, &objectID, &modID, &entryTypeCode, &definitionSchemaVersion, &snapshotData, &iconPath, &previewPath)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "entry not found")
 		return
@@ -105,7 +112,7 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := modExportEntryDetailResponse{
-		PublicID: publicID, Data: data, EntryTypeCode: entryTypeCode, DefinitionSchemaVersion: definitionSchemaVersion,
+		PublicID: publicID, RevisionID: revisionID, Registry: registry, ObjectID: objectID, IconPath: iconPath, PreviewPath: previewPath, TexturePaths: []string{}, Data: data, EntryTypeCode: entryTypeCode, DefinitionSchemaVersion: definitionSchemaVersion,
 		ModelAssetPaths: []string{}, Recipes: []any{}, Uses: []any{}, Versions: []map[string]any{},
 	}
 	recipeResourceID := resourceID
@@ -225,8 +232,25 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		var itemResourceID sql.NullInt64
 		var blockstatePath, itemModelPath string
 		var modelPaths, texturePaths []string
+		// Older workers let a model shadow a texture at the same resource
+		// location. Recover only declared, registered PNGs in this revision.
 		bindingErr := s.db.QueryRow(r.Context(), `
-			select binding.item_resource_id,binding.blockstate_path,binding.item_model_path,binding.model_paths,binding.texture_paths
+			select binding.item_resource_id,binding.blockstate_path,binding.item_model_path,binding.model_paths,
+			array(select distinct media.asset_path from (
+				select unnest(binding.texture_paths) path
+				union all
+				select 'assets/' || case when strpos(t.value,':')>0 then replace(t.value,':','/textures/')
+					else split_part(model.asset_path,'/',2)||'/textures/'||t.value end || '.png'
+				from unnest(binding.model_paths) p(path)
+				join catalog_import_text_assets model on model.revision_id=snapshot.revision_id and model.asset_path=p.path
+				cross join lateral jsonb_each_text(case when jsonb_typeof(model.json_content->'textures')='object'
+					then model.json_content->'textures' else '{}'::jsonb end) t
+				where t.value not like '#%'
+			) candidate join catalog_import_media media on media.revision_id=snapshot.revision_id
+			 and media.asset_path=candidate.path and media.media_kind='png'
+			 join oss_files raster on raster.id=media.oss_file_id and raster.status='active'
+			 and raster.scan_status in ('clean','trusted_generated') and raster.raster_digest=media.sha256
+			 order by media.asset_path limit 4096)
 			from game_resource_asset_bindings binding
 			join resource_import_snapshots snapshot on snapshot.id=binding.snapshot_id
 			where snapshot.revision_id=$1 and binding.block_resource_id=$2`,
@@ -235,6 +259,8 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to read block resource binding")
 			return
 		}
+		response.BlockstatePath = blockstatePath
+		response.TexturePaths = append(response.TexturePaths, texturePaths...)
 		paths := make(map[string]struct{}, 2+len(modelPaths)+len(texturePaths))
 		for _, assetPath := range append([]string{blockstatePath, itemModelPath}, append(modelPaths, texturePaths...)...) {
 			if assetPath != "" {
@@ -249,8 +275,12 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		if response.BlockEntityModel != nil {
 			response.ModelAvailable = response.BlockEntityModel.ModelAvailable
 			for _, variant := range response.BlockEntityModel.Variants {
-				paths[variant.OBJPath] = struct{}{}
-				paths[variant.MeshPath] = struct{}{}
+				if variant.OBJPath != "" {
+					paths[variant.OBJPath] = struct{}{}
+				}
+				if variant.MeshPath != "" {
+					paths[variant.MeshPath] = struct{}{}
+				}
 				for _, texture := range variant.Textures {
 					if texturePath, ok := texture["path"].(string); ok && texturePath != "" {
 						paths[texturePath] = struct{}{}

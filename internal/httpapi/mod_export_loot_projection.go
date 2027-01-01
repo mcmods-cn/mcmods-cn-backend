@@ -98,10 +98,6 @@ func buildImportedLootPools() *exportJSONRule {
 		"bonusMultiplier": number, "extra": number, "probability": number, "base": number, "multiplier": number,
 	})
 	exportFields(function, "id decoration", resource)
-	function.fields["options"] = &exportJSONRule{strings: true, validString: func(value string) bool {
-		id, tagged := strings.CutPrefix(value, "#")
-		return tagged && resource.validString(id)
-	}}
 	exportFields(function, "zoom search_radius", number)
 	function.fields["skip_existing_chunks"] = exportBoolRule()
 
@@ -117,6 +113,37 @@ func buildImportedLootPools() *exportJSONRule {
 			return value == "replace" || value == "append" || value == "merge"
 		}},
 	}))
+
+	// Minecraft Java 1.21.1 item predicates and function payloads, limited to observed roles.
+	enchantPredicate := exportArrayRule(exportObjectRule(map[string]*exportJSONRule{
+		"enchantments": resourceOrTag, "levels": numberRange,
+	}))
+	predicate.fields["predicates"] = exportObjectRule(map[string]*exportJSONRule{"minecraft:enchantments": enchantPredicate})
+	predicate.fields["equipment"] = exportObjectRule(map[string]*exportJSONRule{
+		"mainhand": exportObjectRule(map[string]*exportJSONRule{"predicates": predicate.fields["predicates"]}),
+	})
+	predicate.fields["biomes"] = exportArrayRule(resource)
+	typeSpecific.fields["is_captain"] = exportBoolRule()
+	predicate.fields["block"].fields["blocks"] = &exportJSONRule{strings: true, validString: resource.validString, items: resource}
+	condition.fields["ability"] = &exportJSONRule{strings: true, validString: propertyName.validString}
+	condition.fields["enchanted_chance"] = exportObjectRule(map[string]*exportJSONRule{
+		"type": {strings: true, validString: func(s string) bool { return s == "minecraft:linear" }},
+		"base": number, "per_level_above_first": number,
+	})
+	condition.fields["unenchanted_chance"] = number
+	function.fields["include"] = exportArrayRule(resource)
+	function.fields["components"] = exportObjectRule(map[string]*exportJSONRule{"potion_contents": resource})
+	function.fields["options"] = &exportJSONRule{strings: true, validString: resourceOrTag.validString, items: resource, nonNull: true}
+	// Only enchant_randomly accepts an untagged ID or list. In particular,
+	// set_instrument still requires a registry tag.
+	function.validObject = func(fields map[string]any) bool {
+		options, exists := fields["options"]
+		if !exists || fields["function"] == "minecraft:enchant_randomly" {
+			return true
+		}
+		tag, ok := options.(string)
+		return ok && strings.HasPrefix(tag, "#")
+	}
 
 	entry := role()
 	entries := exportArrayRule(entry)

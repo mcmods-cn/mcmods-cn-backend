@@ -224,10 +224,10 @@ func openTEST023Stream(t *testing.T, ctx context.Context, origin *httptest.Serve
 		cancel()
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream" || response.Header.Get("X-Accel-Buffering") != "no" || !strings.Contains(response.Header.Get("Cache-Control"), "no-transform") || response.Header.Get("Content-Encoding") != "" {
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" || response.Header.Get("X-Accel-Buffering") != "no" || !strings.Contains(response.Header.Get("Cache-Control"), "no-transform") || response.Header.Get("Content-Encoding") != "" {
 		cancel()
 		_ = response.Body.Close()
-		t.Fatalf("complete middleware did not admit unbuffered SSE: status=%d headers=%v", response.StatusCode, response.Header)
+		t.Fatalf("complete middleware did not admit unbuffered SSE: status=%d", response.StatusCode)
 	}
 	stream := &test023SSEStream{body: response.Body, cancel: cancel, frames: make(chan test023SSEFrame, 8), done: make(chan struct{})}
 	t.Cleanup(func() { stream.close(t) })

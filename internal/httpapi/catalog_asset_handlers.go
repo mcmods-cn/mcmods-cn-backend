@@ -69,8 +69,7 @@ func (s *Server) catalogResourceAsset(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to load imported catalog resource asset")
 			return
 		}
-		w.Header().Set("Cache-Control", "private, no-store")
-		s.redirectModExportMedia(w, r, revisionID, assetPath)
+		s.serveModExportMedia(w, r, revisionID, assetPath)
 		return
 	}
 	if err != nil {
@@ -125,8 +124,7 @@ func (s *Server) catalogRecipeTemplateBackground(w http.ResponseWriter, r *http.
 			writeError(w, http.StatusInternalServerError, "failed to load imported recipe template background")
 			return
 		}
-		w.Header().Set("Cache-Control", "private, no-store")
-		s.redirectModExportMedia(w, r, revisionID, assetPath)
+		s.serveModExportMedia(w, r, revisionID, assetPath)
 		return
 	}
 	if err != nil {
@@ -156,24 +154,29 @@ func (s *Server) redirectCatalogOSSAsset(w http.ResponseWriter, r *http.Request,
 		writeError(w, 503, "storage unavailable")
 		return
 	}
-	ttl := time.Duration(cfg.DownloadURLTTLMinutes) * time.Minute
-	if ttl <= 0 || ttl > time.Hour {
-		ttl = 15 * time.Minute
-	}
-	access, e := s.resolveOSSObjectAccessWithConfig(ctx, cfg, objectKey, ossObjectAccessOptions{Expires: ttl})
-	if e != nil {
-		writeError(w, 503, "storage unavailable")
-		return
-	}
-	e = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	var revisionID, assetPath string
+	e := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		if e := s.lockOSSSettingsRevision(ctx, tx, cfg); e != nil {
 			return e
 		}
 		var id int64
-		if e := tx.QueryRow(ctx, `select id from oss_files file where object_key=$1 and content_type=$2 and bucket=$3 and region=$4 and api_endpoint=$5 and use_cname=$6 and `+trustedRasterFileSQL+` for share`, objectKey, contentType, cfg.Bucket, cfg.Region, cfg.Endpoint, cfg.UseCName).Scan(&id); e != nil {
+		var source string
+		if e := tx.QueryRow(ctx, `select id,source from oss_files file where object_key=$1 and content_type=$2 and bucket=$3 and region=$4 and api_endpoint=$5 and use_cname=$6 and `+trustedRasterFileSQL+` for share`, objectKey, contentType, cfg.Bucket, cfg.Region, cfg.Endpoint, cfg.UseCName).Scan(&id, &source); e != nil {
 			return e
 		}
-		return recheck(tx)
+		if err := recheck(tx); err != nil {
+			return err
+		}
+		// A version file may point at the generated raster directly. Do not
+		// bypass the export delivery policy just because that file ID exists.
+		err := tx.QueryRow(ctx, `select m.revision_id,m.asset_path from catalog_import_media m
+ join catalog_import_revisions revision on revision.id=m.revision_id
+ where m.oss_file_id=$1 and m.media_kind='png' and `+publicImportRevisionSQL+`
+ order by revision.created_at desc limit 1`, id).Scan(&revisionID, &assetPath)
+		if errors.Is(err, pgx.ErrNoRows) && source != "mcmods_exporter" {
+			return nil
+		}
+		return err
 	})
 	if e != nil {
 		if errors.Is(e, pgx.ErrNoRows) || errors.Is(e, errOSSCompletedIdentityConflict) {
@@ -183,7 +186,20 @@ func (s *Server) redirectCatalogOSSAsset(w http.ResponseWriter, r *http.Request,
 		}
 		return
 	}
+	if revisionID != "" {
+		s.serveModExportMedia(w, r, revisionID, assetPath)
+		return
+	}
 	w.Header().Set("Cache-Control", "private, no-store")
+	ttl := time.Duration(cfg.DownloadURLTTLMinutes) * time.Minute
+	if ttl <= 0 || ttl > time.Hour {
+		ttl = 15 * time.Minute
+	}
+	access, e := s.resolveOSSObjectAccessWithConfig(ctx, cfg, objectKey, ossObjectAccessOptions{Expires: ttl})
+	if e != nil {
+		writeError(w, 503, "storage unavailable")
+		return
+	}
 	http.Redirect(w, r, access.URL, http.StatusTemporaryRedirect)
 }
 

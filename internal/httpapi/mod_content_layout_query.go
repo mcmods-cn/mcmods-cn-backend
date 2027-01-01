@@ -228,7 +228,7 @@ func (s *Server) writeModContentLayoutQuery(
 	if advancementOnly {
 		meta.Localizations = compactModContentLocalizations(meta.Localizations, append(localeCandidates, meta.DefaultLocale))
 	}
-	data := map[string]any{"section": meta.response(total), "versionLabel": meta.VersionLabel, "items": items,
+	data := map[string]any{"section": meta.response(total, primary, secondary), "versionLabel": meta.VersionLabel, "items": items,
 		"total": total, "limit": limit, "capabilities": modContentCapabilitiesFor(currentClaims(r), identity)}
 	if !s.addCategoryPage(w, r, data, identity.ID, meta, mode, localeCandidates, cursor == nil) {
 		return

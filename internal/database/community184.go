@@ -23,7 +23,7 @@ func upgradeCommunity184(ctx context.Context, tx pgx.Tx, definition, recorded st
 	if current != recorded {
 		return errors.New("community migration requires the verified generation 183 baseline")
 	}
-	if _, err = tx.Exec(ctx, community184); err != nil {
+	if _, err = tx.Exec(ctx, community184+"\n"+projectFiles185); err != nil {
 		return err
 	}
 	current, err = catalogFingerprint(ctx, tx, "public")

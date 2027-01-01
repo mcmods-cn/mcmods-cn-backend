@@ -20,6 +20,8 @@ import (
 const (
 	modExportHeartbeatInterval = 15 * time.Second
 	modExportStaleAfter        = 5 * time.Minute
+	// Publication can hold the same file/package/job locks for a full Vanilla import.
+	modExportHeartbeatLockWait = 230 * time.Second
 )
 
 var errModExportLeaseLost = errors.New("mod export job lease was lost")
@@ -53,10 +55,7 @@ func (s *Server) startModExportHeartbeat(parent context.Context, jobID, runToken
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				err := s.runCatalogImportStagingTransaction(ctx, jobID, runToken, func(tx pgx.Tx) error {
-					_, err := tx.Exec(ctx, `update catalog_import_jobs set heartbeat_at=clock_timestamp(),updated_at=now() where id=$1`, jobID)
-					return err
-				})
+				err := s.renewCatalogImportLease(ctx, jobID, runToken)
 				if err != nil {
 					cancel(err)
 					return
@@ -68,6 +67,16 @@ func (s *Server) startModExportHeartbeat(parent context.Context, jobID, runToken
 		cancel(context.Canceled)
 		<-done
 	}
+}
+
+func (s *Server) renewCatalogImportLease(parent context.Context, jobID, runToken string) error {
+	// Bound the aggregate wait as well as each lock, leaving time inside the lease.
+	ctx, cancel := context.WithTimeout(parent, modExportHeartbeatLockWait+modExportHeartbeatInterval)
+	defer cancel()
+	return s.runStagingWithLockWait(ctx, jobID, runToken, modExportHeartbeatLockWait, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "update catalog_import_jobs set heartbeat_at=clock_timestamp(),updated_at=now() where id=$1", jobID)
+		return err
+	})
 }
 
 func (s *Server) updateModExportJob(ctx context.Context, jobID, runToken, status string, progress int, stage string) error {
@@ -342,8 +351,17 @@ func (s *Server) runModExportTransaction(ctx context.Context, action func(pgx.Tx
 }
 
 func (s *Server) runCatalogImportStagingTransaction(ctx context.Context, jobID, runToken string, action func(pgx.Tx) error) error {
+	return s.runStagingWithLockWait(ctx, jobID, runToken, 0, action)
+}
+
+func (s *Server) runStagingWithLockWait(ctx context.Context, jobID, runToken string, wait time.Duration, action func(pgx.Tx) error) error {
 	for attempt := 0; ; attempt++ {
 		err := s.runModExportTransaction(ctx, func(tx pgx.Tx) error {
+			if wait > 0 {
+				if _, err := tx.Exec(ctx, "select set_config('lock_timeout',$1,true)", fmt.Sprintf("%dms", wait.Milliseconds())); err != nil {
+					return err
+				}
+			}
 			// File -> package -> job matches submission. Acquire them in
 			// separate statements so join-plan changes cannot reverse the order.
 			for _, q := range []string{

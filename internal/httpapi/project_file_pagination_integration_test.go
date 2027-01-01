@@ -41,7 +41,8 @@ func TestInternalProjectFilePageStaysBoundedAtHundredThousandRowsIntegration(t *
 			id bigint primary key,public_id text not null,project_type text not null,project_internal_id bigint not null,
 			oss_file_id bigint not null,display_name text not null,file_name text not null,version_name text not null,
 			release_channel text not null,game_versions text[] not null,loaders text[] not null,created_at timestamptz not null,
-			size_bytes bigint not null,download_count bigint not null,sha256 text not null,status text not null
+			size_bytes bigint not null,download_count bigint not null,sha256 text not null,status text not null,
+			changelog_markdown text not null default '',mirror_id bigint,retain_until timestamptz,released_at timestamptz
 		);
 		create index idx_project_files_project_published
 			on project_files(project_type,project_internal_id,status,created_at desc,id desc);
@@ -59,7 +60,7 @@ func TestInternalProjectFilePageStaysBoundedAtHundredThousandRowsIntegration(t *
 	}
 
 	api := &Server{db: pool}
-	project := projectFileContext{ProjectType: "mod", ProjectID: "mod000001", ProjectInternalID: 42}
+	project := projectFileContext{ProjectType: "mod", ProjectID: "mod000001", ProjectInternalID: 42, ReviewStatus: "approved"}
 	cursor := ""
 	seen := map[string]bool{}
 	counter.queries.Store(0)
@@ -123,4 +124,45 @@ func TestInternalProjectFilePageStaysBoundedAtHundredThousandRowsIntegration(t *
 		t.Fatalf("project file page did not use its bounded index:\n%s", plan)
 	}
 	t.Logf("100k project file keyset plan:\n%s", plan)
+
+	// Large release notes must shorten a manager page without skipping the
+	// first row that did not fit. The cursor must stay private to this view.
+	if _, err = pool.Exec(ctx, `create index idx_project_files_manager_history
+			on project_files(project_type,project_internal_id,created_at desc,id desc);
+		update project_files set changelog_markdown=repeat('x',65536),
+		status=case when id%2=0 then 'deleted' else 'active' end where id>99950;
+		update oss_files set scan_status='pending' where id=99999`); err != nil {
+		t.Fatal(err)
+	}
+	values := map[string][]string{"source": {"internal"}, "manage": {"1"}, "limit": {"50"}}
+	expected := int64(100000)
+	for expected > 99950 {
+		req, err := parseProjectFilePageRequest(values, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := internalFilePage(ctx, pool, project, req, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(page.Items)
+		if err != nil || len(raw) > maxCatalogResponseBytes || len(page.Items) == 0 || !page.HasMore || page.NextCursor == "" {
+			t.Fatalf("invalid manager page size %d, rows %d, error %v", len(raw), len(page.Items), err)
+		}
+		for _, item := range page.Items {
+			downloadable := expected%2 != 0 && expected != 99999
+			if item.internalID != expected || (item.DownloadPath != "") != downloadable {
+				t.Fatalf("unexpected history order or download availability at %d", expected)
+			}
+			expected--
+			if expected == 99950 {
+				break
+			}
+		}
+		values["cursor"] = []string{page.NextCursor}
+	}
+	delete(values, "manage")
+	if _, err := parseProjectFilePageRequest(values, project); err == nil {
+		t.Fatal("public listing accepted a manager cursor")
+	}
 }

@@ -3,14 +3,17 @@ package database
 import "testing"
 
 func TestF03Generation182Upgrade(t *testing.T) {
-	verifyCommunityUpgrade(t, 182, generation182Definition, 2)
+	verifyCommunityUpgrade(t, 182, generation182Definition, 3)
 }
 func TestF05Generation183Upgrade(t *testing.T) {
-	verifyCommunityUpgrade(t, 183, generation183Definition, 1)
+	verifyCommunityUpgrade(t, 183, generation183Definition, 2)
+}
+func TestGeneration184Upgrade(t *testing.T) {
+	verifyCommunityUpgrade(t, 184, generation184Definition, 1)
 }
 func verifyCommunityUpgrade(t *testing.T, source int, definition string, steps int) {
 	statements := schemaInstallationStatements()
-	if statements[len(statements)-1] != community184 || statements[len(statements)-2] != runtime183 {
+	if statements[len(statements)-1] != projectFiles185 || statements[len(statements)-2] != community184 || statements[len(statements)-3] != runtime183 {
 		t.Fatal("unexpected migration order")
 	}
 	previous := statements[:len(statements)-steps]
@@ -32,6 +35,18 @@ func verifyCommunityUpgrade(t *testing.T, source int, definition string, steps i
 	if err = seedNewDatabase(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
+	if source == 184 {
+		// Emulate a populated pre-upgrade database, including an existing
+		// draft and an explicitly denied developer permission.
+		if _, err = tx.Exec(ctx, `delete from site_pages where code='privacy';
+		update site_page_translations set title='Custom',status='draft',revision=5,published_revision=0
+		  where page_id=(select id from site_pages where code='terms') and locale='en-US';
+		delete from site_page_translations where page_id=(select id from site_pages where code='terms') and locale='ja-JP';
+		update role_permissions set allow=false where role_id=(select id from roles where code='project_developer.[ProjectID]')
+		 and permission_id=(select id from permissions where code='project.download.upload.<projectID>')`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err = tx.Exec(ctx, schemaMetadataDDL); err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +67,17 @@ func verifyCommunityUpgrade(t *testing.T, source int, definition string, steps i
 	}
 	if err = InitializeOrUpgrade(ctx, pool); err != nil {
 		t.Fatal(err)
+	}
+	if source == 184 {
+		var ok bool
+		err = pool.QueryRow(ctx, `select exists(select from site_page_translations t join site_pages p on t.page_id=p.id
+		 where p.code='terms' and locale='en-US' and title='Custom' and revision=5 and t.status='draft' and t.published_revision=0)
+		and 15=(select count(*) from site_page_translations t join site_pages p on p.id=t.page_id where p.code in ('privacy','terms') and t.published_revision=1)
+		and exists(select from role_permissions rp join roles r on r.id=rp.role_id join permissions p on p.id=rp.permission_id
+		  where r.code='project_developer.[ProjectID]' and p.code='project.download.upload.<projectID>' and not rp.allow)`).Scan(&ok)
+		if err != nil || !ok {
+			t.Fatalf("existing site page, missing translations or developer deny not preserved: %v", err)
+		}
 	}
 	if err = VerifySchema(ctx, pool); err != nil {
 		t.Fatal(err)

@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaGeneration = 184
+const schemaGeneration = 185
 
 const applicationSearchPath = "public, pg_temp"
 
@@ -125,6 +125,9 @@ func initialize(ctx context.Context, db schemaDatabase, action schemaAction) (op
 			return err
 		}
 		if action == installOrUpgrade {
+			if err = seedLegalPages(ctx, tx); err != nil {
+				return fmt.Errorf("install missing legal pages: %w", err)
+			}
 			if err = upgradeMemberDefaults(ctx, tx); err != nil {
 				return fmt.Errorf("upgrade member defaults: %w", err)
 			}

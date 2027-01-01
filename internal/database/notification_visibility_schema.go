@@ -139,7 +139,7 @@ func checkUpgradeSource(ctx context.Context, tx pgx.Tx, gen int) error {
 	expected := map[int]string{
 		177: "f9dd6a3f66d67007922576c1ee583af3a2e59183420a370435697665faf40a56",
 		178: generation178Definition, 179: generation179Definition, 180: generation180Definition,
-		181: generation181Definition, 182: generation182Definition, 183: generation183Definition,
+		181: generation181Definition, 182: generation182Definition, 183: generation183Definition, 184: generation184Definition,
 		schemaGeneration: compiledDefinition(),
 	}
 	if definition != expected[gen] {

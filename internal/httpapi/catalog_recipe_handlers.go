@@ -808,7 +808,7 @@ func (s *Server) catalogRecipeBindingRows(ctx context.Context, recipeID int64) (
  coalesce(entity.public_id,''),coalesce(resource.kind_code,pending.kind_code,''),coalesce(resource.canonical_id,pending.raw_resource_id,''),coalesce(resource.resolved,false),
 		coalesce(candidate.amount::float8,0),candidate.probability::float8,coalesce(candidate.byproduct,false),
 		coalesce(candidate.definition,'{}'::jsonb),coalesce(icon_file.public_id,''),
-		coalesce(imported.revision_id,''),coalesce(imported.icon_path,'')
+		coalesce(imported.revision_id,''),`+snapshotIconSQL+`
 		from recipe_bindings binding join recipe_template_slots slot on slot.id=binding.template_slot_id
  left join recipe_binding_candidates candidate on candidate.binding_id=binding.id
  left join catalog_entities entity on entity.id=candidate.resource_id and `+visibleResourceSQL("entity")+`
@@ -870,7 +870,7 @@ func (s *Server) catalogImportedRecipeBindingRows(ctx context.Context, snapshotI
 		coalesce(resource.resolved,false),coalesce(resource.kind_code,''),coalesce(resource.canonical_id,''),
 		coalesce(candidate.ingredient_kind,''),coalesce(candidate.ingredient_type,''),candidate.amount,
 		coalesce(candidate.chance,candidate.chance_percent/100.0),candidate.byproduct,
-		coalesce(icon_file.public_id,''),coalesce(imported.revision_id,''),coalesce(imported.icon_path,'')
+		coalesce(icon_file.public_id,''),coalesce(imported.revision_id,''),`+snapshotIconSQL+`
 		from recipe_import_bindings binding
 		join recipe_import_snapshots observation on observation.id=binding.recipe_snapshot_id
 		join catalog_import_revisions revision on revision.id=observation.revision_id

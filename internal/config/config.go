@@ -20,6 +20,7 @@ const defaultDevelopmentAntiAbuseIPSecret = "development-only-change-this-anti-a
 
 type Config struct {
 	OSSStartupPolicy              string
+	ExportReadProtocol            string
 	OSSGate                       *OSSAvailability
 	Role                          string
 	Shared                        bool
@@ -245,22 +246,23 @@ func Load() Config {
 	}
 
 	cfg := Config{
-		Addr:              getenv("APP_ADDR", ":8080"),
-		Env:               getenv("APP_ENV", "development"),
-		FrontendOrigin:    strings.TrimRight(getenv("FRONTEND_ORIGIN", "http://localhost:3000"), "/"),
-		TrustedProxyCIDRs: splitCommaSeparated(os.Getenv("TRUSTED_PROXY_CIDRS")),
-		JWTTTL:            time.Duration(getenvInt("JWT_TTL_HOURS", 24)) * time.Hour,
-		DB:                loadDB(),
-		Activity:          loadActivity(),
-		Favorite:          loadFavorite(),
-		FavoriteExport:    loadFavoriteExport(),
-		Sticker:           loadSticker(),
-		SMTP:              loadSMTP(),
-		NATS:              loadNATS(),
-		Redis:             loadRedis(),
-		AntiAbuse:         loadAntiAbuse(),
-		Typesense:         loadTypesense(),
-		Yggdrasil:         loadYggdrasil(),
+		ExportReadProtocol: strings.ToLower(strings.TrimSpace(getenv("MCMODS_EXPORT_READ_PROTOCOL", "aliyun"))),
+		Addr:               getenv("APP_ADDR", ":8080"),
+		Env:                getenv("APP_ENV", "development"),
+		FrontendOrigin:     strings.TrimRight(getenv("FRONTEND_ORIGIN", "http://localhost:3000"), "/"),
+		TrustedProxyCIDRs:  splitCommaSeparated(os.Getenv("TRUSTED_PROXY_CIDRS")),
+		JWTTTL:             time.Duration(getenvInt("JWT_TTL_HOURS", 24)) * time.Hour,
+		DB:                 loadDB(),
+		Activity:           loadActivity(),
+		Favorite:           loadFavorite(),
+		FavoriteExport:     loadFavoriteExport(),
+		Sticker:            loadSticker(),
+		SMTP:               loadSMTP(),
+		NATS:               loadNATS(),
+		Redis:              loadRedis(),
+		AntiAbuse:          loadAntiAbuse(),
+		Typesense:          loadTypesense(),
+		Yggdrasil:          loadYggdrasil(),
 	}
 	cfg.LinkOnlyProjectIDs = splitCommaSeparated(strings.ToLower(os.Getenv("CATALOG_LINK_ONLY_PROJECT_IDS")))
 	cfg.loadRuntime()
@@ -311,6 +313,11 @@ func (db DBConfig) EffectiveName() (string, error) {
 func (cfg Config) Validate() error {
 	var problems []error
 	problems = append(problems, cfg.validateRuntime())
+	switch cfg.ExportReadProtocol {
+	case "", "aliyun", "s3", "s3-path":
+	default:
+		problems = append(problems, errors.New("invalid MCMODS_EXPORT_READ_PROTOCOL"))
+	}
 	if _, err := TrustedNetworks(cfg.TrustedProxyCIDRs); err != nil {
 		problems = append(problems, fmt.Errorf("TRUSTED_PROXY_CIDRS: %w", err))
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"mcmods-cn-backend/internal/database"
 )
 
 type contentSectionMeta struct {
@@ -51,11 +53,12 @@ func (m contentSectionMeta) cursorRevision() string {
 	}
 	return base + "@" + strconv.FormatInt(m.Generation, 10)
 }
-func (m contentSectionMeta) response(count int) map[string]any {
-	return map[string]any{"publicId": m.PublicID, "versionPublicId": m.VersionPublicID, "templatePublicId": m.TemplatePublicID,
+func (m contentSectionMeta) response(count int, locales ...string) map[string]any {
+	locs, name := m.resolvedNames(locales)
+	return map[string]any{"code": m.TemplateCode, "displayName": name, "publicId": m.PublicID, "versionPublicId": m.VersionPublicID, "templatePublicId": m.TemplatePublicID,
 		"templateCode": m.TemplateCode, "templateBuiltin": m.Builtin, "templateI18nKey": m.TemplateKey, "parentPublicId": m.ParentID,
 		"systemKey": m.SystemKey, "defaultLocale": m.DefaultLocale, "displayMode": m.DisplayMode, "ordinal": m.Ordinal, "status": m.Status,
-		"publishedRevisionId": m.RevisionID, "layoutGeneration": m.Generation, "localizations": m.Localizations, "resourceCount": count}
+		"publishedRevisionId": m.RevisionID, "layoutGeneration": m.Generation, "localizations": locs, "resourceCount": count}
 }
 
 // Accumulate leaves first. A cycle is a corrupt tree, never return partial counts.
@@ -166,7 +169,7 @@ func (s *Server) addCategoryPage(w http.ResponseWriter, r *http.Request, data ma
 			continue
 		}
 		last = modContentSectionPageCursor{Version: modContentSectionCursorVersion, Scope: scope, SortPath: path, ResourceID: child.ID}
-		item := child.response(count)
+		item := child.response(count, locales...)
 		item["directCount"] = count
 		item["translationsComplete"] = id != ""
 		items = append(items, item)
@@ -181,4 +184,49 @@ func (s *Server) addCategoryPage(w http.ResponseWriter, r *http.Request, data ma
 	}
 	data["categories"] = items
 	return true
+}
+
+func (m contentSectionMeta) resolvedNames(locales []string) (json.RawMessage, string) {
+	var rows []map[string]any
+	if json.Unmarshal(m.Localizations, &rows) != nil {
+		return m.Localizations, ""
+	}
+	var defaults map[string]string
+	if m.Builtin && m.ParentID == "" {
+		defaults = database.BuiltinSectionTitles(m.TemplateCode)
+	}
+	// Older exports used initcap(template code) even for non-English locales.
+	// Keep every custom label, description and nested category intact.
+	legacy := strings.ReplaceAll(m.TemplateCode, "_", " ")
+	names := map[string]string{}
+	for _, row := range rows {
+		l, _ := row["locale"].(string)
+		n, _ := row["name"].(string)
+		if v := defaults[l]; v != "" && (strings.TrimSpace(n) == "" || strings.EqualFold(n, legacy) || n == defaults["en-US"]) {
+			n = v
+			row["name"] = n
+		}
+		names[l] = n
+	}
+	for _, l := range []string{"zh-CN", "zh-TW", "en-US", "ja-JP", "fr-FR", "de-DE", "es-ES", "ru-RU"} {
+		if v := defaults[l]; v != "" && names[l] == "" {
+			rows = append(rows, map[string]any{"locale": l, "name": v, "summary": "", "contentMarkdown": ""})
+			names[l] = v
+		}
+	}
+	if len(defaults) > 0 {
+		if raw, err := json.Marshal(rows); err == nil {
+			m.Localizations = raw
+		}
+	}
+	for _, locale := range append(append([]string{}, locales...), m.DefaultLocale, "zh-CN", "en-US") {
+		if name := names[normalizeContentLocale(locale)]; name != "" {
+			return m.Localizations, name
+		}
+	}
+	if len(rows) > 0 {
+		name, _ := rows[0]["name"].(string)
+		return m.Localizations, name
+	}
+	return m.Localizations, ""
 }
