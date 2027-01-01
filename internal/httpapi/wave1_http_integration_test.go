@@ -142,6 +142,55 @@ func TestWave1LegalPagesIntegration(t *testing.T) {
 	}
 }
 
+func TestSiteAffairsLegalEditorRoundTripAllLocalesIntegration(t *testing.T) {
+	f := newTEST013Fixture(t)
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "site_affairs.about.manage")
+	type page struct {
+		Locale, Title, BodyMarkdown string
+		Revision, PublishedRevision int
+	}
+	type document struct{ code, locale string }
+	edits := make(map[document]page)
+	for _, code := range []string{"terms", "privacy"} {
+		for _, locale := range []string{"zh-CN", "zh-TW", "en-US", "ja-JP", "fr-FR", "de-DE", "es-ES", "ru-RU"} {
+			admin := "/api/v1/admin/site-affairs/" + code + "/" + locale
+			published := "/api/v1/site-affairs/" + code + "?locale=" + locale
+			read := func() page {
+				return decodeTEST022Data[page](t, f.require(t, f.editor, "GET", admin, nil, 200))
+			}
+			seed := read()
+			title := seed.Title + " · " + locale
+			body := "## " + title + "\n\n" + code + " / " + locale
+			edit := map[string]any{"title": title, "bodyMarkdown": body, "baseRevision": seed.Revision, "publish": false}
+			f.require(t, f.editor, "PUT", admin, edit, 200)
+			draft := read()
+			if draft.Locale != locale || draft.Title != title || draft.BodyMarkdown != body ||
+				draft.Revision != seed.Revision+1 || draft.PublishedRevision != seed.PublishedRevision {
+				t.Fatalf("draft did not round trip for %s/%s", code, locale)
+			}
+			current := decodeTEST022Data[page](t, f.require(t, "", "GET", published, nil, 200))
+			if current.Locale != locale || current.Title != seed.Title || current.BodyMarkdown != seed.BodyMarkdown {
+				t.Fatalf("draft changed public content for %s/%s", code, locale)
+			}
+			edit["baseRevision"], edit["publish"] = draft.Revision, true
+			f.require(t, f.editor, "PUT", admin, edit, 200)
+			edits[document{code, locale}] = page{locale, title, body, draft.Revision + 1, draft.Revision + 1}
+		}
+	}
+	// Reopen every translation after all writes to catch cross-document or cross-locale overwrites.
+	for key, want := range edits {
+		admin := "/api/v1/admin/site-affairs/" + key.code + "/" + key.locale
+		public := "/api/v1/site-affairs/" + key.code + "?locale=" + key.locale
+		if got := decodeTEST022Data[page](t, f.require(t, f.editor, "GET", admin, nil, 200)); got != want {
+			t.Fatalf("wrong stored translation for %s/%s", key.code, key.locale)
+		}
+		got := decodeTEST022Data[page](t, f.require(t, "", "GET", public, nil, 200))
+		if got.Locale != want.Locale || got.Title != want.Title || got.BodyMarkdown != want.BodyMarkdown {
+			t.Fatalf("wrong published translation for %s/%s", key.code, key.locale)
+		}
+	}
+}
+
 func TestWave1FileManagerIntegration(t *testing.T) {
 	f := newTEST016FileFixture(t)
 	base := "/api/v1/projects/mod/" + f.modCode + "/files"
