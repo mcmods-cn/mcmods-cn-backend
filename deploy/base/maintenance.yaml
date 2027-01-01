@@ -53,6 +53,14 @@ data:
           add_header X-Accel-Buffering no always;
           proxy_pass http://api:8080;
         }
+        location ~ ^/api/v1/mods/[^/]+/catalog-imports/uploads/content$ {
+          client_max_body_size 128m; proxy_request_buffering off; proxy_next_upstream off; proxy_read_timeout 120s;
+          proxy_pass http://api:8080;
+        }
+        location = /api/v1/blueprints/uploads/content {
+          client_max_body_size 32m; proxy_request_buffering off; proxy_next_upstream off; proxy_read_timeout 120s;
+          proxy_pass http://api:8080;
+        }
         location ~ ^/api/(v1|yggdrasil)(/|$) { proxy_pass http://api:8080; }
         location = /api/site-logo { client_max_body_size 8m; proxy_pass http://web:3000; }
         location ^~ /_next/static/ { proxy_pass http://web:3000; }

@@ -1138,6 +1138,9 @@ func syncModContentResourceUnresolvedReferencesTx(
 }
 
 func normalizedModContentReferenceKind(value string) string {
+	if kind := ingredientStorageKind(value); kind != "" {
+		return kind
+	}
 	value = strings.ToLower(strings.TrimSpace(value))
 	switch value {
 	case "enchantment":

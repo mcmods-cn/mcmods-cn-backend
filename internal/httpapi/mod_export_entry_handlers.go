@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -228,73 +227,17 @@ func (s *Server) modExportEntryDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.Versions, _ = versionCarrier["versions"].([]map[string]any)
-	if registry == "blocks" {
-		var itemResourceID sql.NullInt64
-		var blockstatePath, itemModelPath string
-		var modelPaths, texturePaths []string
-		// Older workers let a model shadow a texture at the same resource
-		// location. Recover only declared, registered PNGs in this revision.
-		bindingErr := s.db.QueryRow(r.Context(), `
-			select binding.item_resource_id,binding.blockstate_path,binding.item_model_path,binding.model_paths,
-			array(select distinct media.asset_path from (
-				select unnest(binding.texture_paths) path
-				union all
-				select 'assets/' || case when strpos(t.value,':')>0 then replace(t.value,':','/textures/')
-					else split_part(model.asset_path,'/',2)||'/textures/'||t.value end || '.png'
-				from unnest(binding.model_paths) p(path)
-				join catalog_import_text_assets model on model.revision_id=snapshot.revision_id and model.asset_path=p.path
-				cross join lateral jsonb_each_text(case when jsonb_typeof(model.json_content->'textures')='object'
-					then model.json_content->'textures' else '{}'::jsonb end) t
-				where t.value not like '#%'
-			) candidate join catalog_import_media media on media.revision_id=snapshot.revision_id
-			 and media.asset_path=candidate.path and media.media_kind='png'
-			 join oss_files raster on raster.id=media.oss_file_id and raster.status='active'
-			 and raster.scan_status in ('clean','trusted_generated') and raster.raster_digest=media.sha256
-			 order by media.asset_path limit 4096)
-			from game_resource_asset_bindings binding
-			join resource_import_snapshots snapshot on snapshot.id=binding.snapshot_id
-			where snapshot.revision_id=$1 and binding.block_resource_id=$2`,
-			revisionID, resourceID).Scan(&itemResourceID, &blockstatePath, &itemModelPath, &modelPaths, &texturePaths)
-		if bindingErr != nil && !errors.Is(bindingErr, pgx.ErrNoRows) {
-			writeError(w, http.StatusInternalServerError, "failed to read block resource binding")
+	if registry == "blocks" || registry == "items" {
+		linked, modelErr := s.resolveEntryModels(r.Context(), resourceID, &response)
+		if modelErr != nil {
+			writeError(w, 500, "failed to resolve block model")
 			return
 		}
-		response.BlockstatePath = blockstatePath
-		response.TexturePaths = append(response.TexturePaths, texturePaths...)
-		paths := make(map[string]struct{}, 2+len(modelPaths)+len(texturePaths))
-		for _, assetPath := range append([]string{blockstatePath, itemModelPath}, append(modelPaths, texturePaths...)...) {
-			if assetPath != "" {
-				paths[assetPath] = struct{}{}
-			}
-		}
-		response.BlockEntityModel, err = s.loadModExportBlockEntityModel(r.Context(), revisionID, resourceID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to read block entity model")
-			return
-		}
-		if response.BlockEntityModel != nil {
-			response.ModelAvailable = response.BlockEntityModel.ModelAvailable
-			for _, variant := range response.BlockEntityModel.Variants {
-				if variant.OBJPath != "" {
-					paths[variant.OBJPath] = struct{}{}
-				}
-				if variant.MeshPath != "" {
-					paths[variant.MeshPath] = struct{}{}
-				}
-				for _, texture := range variant.Textures {
-					if texturePath, ok := texture["path"].(string); ok && texturePath != "" {
-						paths[texturePath] = struct{}{}
-					}
-				}
-			}
-		}
-		response.ModelAssetPaths = sortedExportPaths(paths)
-		response.ModelAvailable = response.ModelAvailable || blockstatePath != ""
-		if itemResourceID.Valid {
-			recipeResourceID = itemResourceID.Int64
+		if linked > 0 && registry == "blocks" {
+			recipeResourceID = linked
 		}
 	}
-	if registry == "items" || registry == "blocks" {
+	if registry == "items" || registry == "blocks" || registry == "ingredients" || registry == "fluids" {
 		q := r.URL.Query()
 		layouts := q.Get("includeLayouts") == "1"
 		maxRecipes := 100

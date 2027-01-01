@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -23,6 +24,7 @@ type embeddedCatalogIndex struct {
 	format, source string
 	entries        []embeddedIconCatalogEntry
 	extents        []iconExtent
+	icons          map[string]*zip.File
 }
 
 func normalizeEmbeddedEntry(e *embeddedIconCatalogEntry, source string) {
@@ -216,6 +218,9 @@ func indexEmbeddedCatalog(ctx context.Context, r embeddedCatalogReader, source s
 }
 
 func (idx *embeddedCatalogIndex) batch(r io.ReaderAt, start int) ([]embeddedIconCatalogEntry, error) {
+	if idx.source == iconExporterImportSource {
+		return idx.iconExporterBatch(start)
+	}
 	var entries []embeddedIconCatalogEntry
 	var total int64
 	for i := start; i < len(idx.entries) && len(entries) < embeddedIconImportBatch; i++ {

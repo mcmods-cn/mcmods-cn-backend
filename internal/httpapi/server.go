@@ -374,6 +374,7 @@ func (s *Server) creatorsAndContentRoutes() {
 	s.mux.HandleFunc("POST /api/v1/creator-roles", s.requirePermission("creator.role.write", s.createCreatorRole))
 	s.mux.HandleFunc("GET /api/v1/economy/currencies", s.optionalAuth(s.publicCurrencies))
 	s.mux.HandleFunc("GET /api/v1/shop/items", s.optionalAuth(s.publicShopItems))
+	s.mux.HandleFunc("PUT /api/v1/blueprints/uploads/content", s.requiresStorage(s.requireAuth(s.relayBlueprintUpload)))
 	s.mux.HandleFunc("GET /api/v1/blueprints", s.optionalAuth(s.blueprints))
 	s.mux.HandleFunc("GET /api/v1/blueprints/{publicId}", s.optionalAuth(s.blueprintDetail))
 	s.mux.HandleFunc("GET /api/v1/blueprints/{publicId}/render", s.optionalAuth(s.blueprintRenderData))
@@ -417,7 +418,7 @@ func (s *Server) creatorsAndContentRoutes() {
 }
 
 func (s *Server) projectFilesAndImportsRoutes() {
-	s.mux.HandleFunc("PATCH /api/v1/mods/{siteId}/content-sections/{sectionId}/layout", s.requireAuth(s.modContentSectionLayout))
+	s.mux.HandleFunc(modContentLayoutPatchRoute, s.requireAuth(s.modContentSectionLayout))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/content-resources", s.optionalAuth(s.modContentResources))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/content-resources", s.requireAuth(s.modContentResources))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/content-resources/{resourceId}/similar", s.optionalAuth(s.modContentSimilarResources))
@@ -469,6 +470,7 @@ func (s *Server) catalogImportsRoutes() {
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/{jobId}/retry", s.requireAuth(s.retryModExportJob))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/{jobId}/confirm-modid", s.requireAuth(s.confirmModExportMODIDMismatch))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/export-imports/{jobId}/cancel", s.requireAuth(s.cancelModExportJob))
+	s.mux.HandleFunc("PUT /api/v1/mods/{siteId}/catalog-imports/uploads/content", s.requiresStorage(s.requireAuth(s.relayIconExporterUpload)))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/uploads/presign", s.requiresStorage(s.requireAuth(s.createEmbeddedIconImportUpload)))
 	s.mux.HandleFunc("POST /api/v1/mods/{siteId}/catalog-imports/uploads/complete", s.requiresStorage(s.requireAuth(s.completeEmbeddedIconImportUpload)))
 	s.mux.HandleFunc("GET /api/v1/mods/{siteId}/catalog-imports/active", s.requireAuth(s.getActiveModExportJob))

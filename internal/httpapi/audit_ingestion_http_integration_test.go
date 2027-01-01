@@ -134,8 +134,12 @@ func newAuditFixGRFixture(t *testing.T, durations ...time.Duration) auditFixGRFi
 				io.WriteString(w, "<CopyObjectResult><LastModified>2026-10-01T00:00:00.000Z</LastModified><ETag>audit-owned</ETag></CopyObjectResult>")
 				return
 			}
-			raw, e := io.ReadAll(io.LimitReader(r.Body, 8<<20))
-			if e != nil || len(raw) > 4<<20 {
+			limit := 4 << 20
+			if os.Getenv("MCMODS_TEST_MEKANISM_ZIP") != "" {
+				limit = 16 << 20
+			}
+			raw, e := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
+			if e != nil || len(raw) > limit {
 				http.Error(w, "fixture bound", 413)
 				return
 			}

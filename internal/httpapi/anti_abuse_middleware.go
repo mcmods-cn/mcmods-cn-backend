@@ -110,6 +110,8 @@ func (s *Server) serveProtectedMutation(w http.ResponseWriter, r *http.Request, 
 	contentClass := antiabuse.ContentClassBody
 	if creatorTeamRoleMetadataRequest(r, body) {
 		contentClass = antiabuse.ContentClassCreatorTeamRoleMetadata
+	} else if r.Pattern == modContentLayoutPatchRoute && layoutSettingsOnly(body) {
+		contentClass = antiabuse.ContentClassLayoutSettings
 	}
 	input := antiabuse.Evaluation{
 		UserID: claims.Subject, SessionID: claims.SessionID, IP: s.requestClientLocation(r).IP,

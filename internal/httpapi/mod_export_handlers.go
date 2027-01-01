@@ -1288,7 +1288,7 @@ func (s *Server) stageExportAssets(ctx context.Context, stage exportStage, backg
 					if err != nil {
 						return err
 					}
-					if assetPlan[name] == exportAssetModel || assetPlan[name] == exportAssetBlockstate {
+					if assetPlan[name] == exportAssetModel || assetPlan[name] == exportAssetBlockstate || assetPlan[name] == exportAssetOBJ || assetPlan[name] == exportAssetMTL {
 						if err = graph.record(name, data); err != nil {
 							return err
 						}

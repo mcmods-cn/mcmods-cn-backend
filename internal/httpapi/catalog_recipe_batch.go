@@ -53,10 +53,17 @@ func replaceTemplateSlots(ctx context.Context, tx pgx.Tx, templateID int64, slot
 	return err
 }
 
+func canonicalRecipeKind(value string) string {
+	if k := ingredientStorageKind(value); k != "" {
+		return k
+	}
+	return value
+}
+
 type rawRecipeResource struct{ kind, raw string }
 
 func ensurePlaceholderGameResourceTx(ctx context.Context, tx pgx.Tx, kind, raw string) (int64, error) {
-	key := rawRecipeResource{strings.TrimSpace(kind), strings.TrimSpace(raw)}
+	key := rawRecipeResource{canonicalRecipeKind(strings.TrimSpace(kind)), strings.TrimSpace(raw)}
 	lookup := map[rawRecipeResource]int64{key: 0}
 	err := resolveRawRecipeResources(ctx, tx, lookup)
 	return lookup[key], err
@@ -145,7 +152,7 @@ func insertRecipeBindings(ctx context.Context, tx pgx.Tx, recipe, revision int64
 	for _, b := range bindings {
 		for _, c := range b.Candidates {
 			if c.RawResourceID != "" {
-				raw[rawRecipeResource{c.KindCode, c.RawResourceID}] = 0
+				raw[rawRecipeResource{canonicalRecipeKind(c.KindCode), c.RawResourceID}] = 0
 			}
 		}
 	}
@@ -175,13 +182,13 @@ func insertRecipeBindings(ctx context.Context, tx pgx.Tx, recipe, revision int64
 		for i, c := range b.Candidates {
 			resource := known[c.ResourcePublicID]
 			if c.RawResourceID != "" {
-				resource = raw[rawRecipeResource{c.KindCode, c.RawResourceID}]
+				resource = raw[rawRecipeResource{canonicalRecipeKind(c.KindCode), c.RawResourceID}]
 			}
 			if resource <= 0 || seen[resource] {
 				return errCatalogEditorReference
 			}
 			seen[resource] = true
-			entries = append(entries, entry{catalogSnapshotID("canonical-recipe-candidate", rev, id, strconv.Itoa(i)), id, c.KindCode, c.RawResourceID, fmt.Sprintf("bindings.%s.candidates.%d", key, i), i, resource, c.Amount, c.Probability, c.Byproduct, nonNilJSONObject(c.Definition)})
+			entries = append(entries, entry{catalogSnapshotID("canonical-recipe-candidate", rev, id, strconv.Itoa(i)), id, canonicalRecipeKind(c.KindCode), c.RawResourceID, fmt.Sprintf("bindings.%s.candidates.%d", key, i), i, resource, c.Amount, c.Probability, c.Byproduct, nonNilJSONObject(c.Definition)})
 		}
 	}
 	if _, err := tx.Exec(ctx, `insert into recipe_bindings(identity_key,recipe_id,template_slot_id,ordinal,definition)
@@ -191,7 +198,8 @@ func insertRecipeBindings(ctx context.Context, tx pgx.Tx, recipe, revision int64
 	tag, err := tx.Exec(ctx, `with input as materialized(select * from jsonb_to_recordset($2::jsonb)
  as c("Key" text,"Binding" text,"Kind" text,"Raw" text,"Path" text,"Index" int,"Resource" bigint,"Amount" numeric,"Probability" numeric,"Byproduct" boolean,"Definition" jsonb)),
  pending as(insert into unresolved_resource_references(source_entity_id,field_path,kind_code,raw_resource_id,resolved_resource_id,status)
- select $1,"Path","Kind","Raw","Resource",'pending' from input where "Raw"<>'')
+ select $1,"Path","Kind","Raw","Resource",'pending' from input where "Raw"<>''
+ and not exists(select from game_resources g join catalog_entities e on e.id=g.entity_id where g.entity_id="Resource" and g.resolved and e.status='active' and e.archived_at is null))
  insert into recipe_binding_candidates(identity_key,binding_id,candidate_index,resource_id,amount,probability,byproduct,definition)
  select "Key",b.id,"Index","Resource","Amount","Probability","Byproduct","Definition" from input join recipe_bindings b on b.recipe_id=$1 and b.identity_key="Binding"`, recipe, catalogJSON(entries))
 	if err == nil && tag.RowsAffected() != int64(len(entries)) {

@@ -31,7 +31,7 @@ func TestBlueprintMaterialRevisionLookupStaysNamespaceScopedAtScaleIntegration(t
 	if _, err = pool.Exec(ctx, `create temporary table mods(id bigint primary key,review_status text not null);
 		insert into mods values(1,'approved'),(2,'pending');
 		create temporary table catalog_import_revisions(
-		id text primary key,source_namespace text not null,status text not null,is_active boolean not null,
+		id text primary key,source_namespace text not null,status text not null,is_active boolean not null,source_kind text not null default 'mcmods_exporter',
 		activated_at timestamptz,created_at timestamptz not null,mod_id bigint not null default 1 references mods(id));
 		create index idx_catalog_import_revisions_material_namespace
 		 on catalog_import_revisions(source_namespace,coalesce(activated_at,created_at) desc,id desc)

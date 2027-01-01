@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -16,7 +17,7 @@ const latestGlobalExportScopeCTE = `
 latest_packages as (
 	select distinct on (revision.mod_id) revision.mod_id,revision.package_id
 	from catalog_import_revisions revision
- where ` + publicImportRevisionSQL + `
+ where ` + publicImportRevisionSQL + ` and revision.source_kind<>'iconexporter'
 	order by revision.mod_id,coalesce(revision.activated_at,revision.created_at) desc,revision.created_at desc,revision.package_id desc
 ), latest_revisions as (
 	select revision.* from catalog_import_revisions revision
@@ -382,9 +383,11 @@ func recipeCandidates(recipes []map[string]any) ([]recipeCandidate, error) {
 func presentRecipeResource(item map[string]any, id, kind string, source exportResourceSource, found bool) {
 	clearImportedResourcePresentation(item)
 	item["id"], item["kind"], item["namespace"], item["registry"] = id, kind, resourceNamespace(id), catalogResourceRegistry(kind, "")
+	item["unresolved"] = !found
 	if !found {
 		return
 	}
+	item["resourcePublicId"], item["modSiteId"], item["versionPublicId"] = source.PublicID, source.ModSiteID, source.VersionPublicID
 	item["publicId"], item["id"], item["kind"] = source.PublicID, source.ObjectID, source.KindCode
 	item["registry"] = catalogResourceRegistry(source.KindCode, source.Registry)
 	item["namespace"] = resourceNamespace(source.ObjectID)
@@ -411,15 +414,42 @@ func (s *Server) decorateRecipeResources(ctx context.Context, recipes []map[stri
 		}
 		item := c.item
 		item["sourceRevisionId"], item["sourceModSiteId"], item["sourceVersionPublicId"] = source.RevisionID, source.ModSiteID, source.VersionPublicID
-		item["names"] = localizedExportResourceNames(source.Names, locales...)
+		addRecipePresentation(item, source, locales...)
 		item["previewPath"] = source.PreviewPath
 	}
 	return nil
 }
 
+func addRecipePresentation(item map[string]any, source exportResourceSource, locales ...string) {
+	names := localizedExportResourceNames(source.Names, locales...)
+	item["names"] = names
+	for _, locale := range append(locales, "zh-CN", "en-US") {
+		if name := names[normalizeContentLocale(locale)]; name != "" {
+			item["name"], item["displayName"] = name, name
+			break
+		}
+	}
+	if source.IconPath != "" && source.RevisionID != "" {
+		item["iconUrl"] = "/api/v1/export-revisions/" + url.PathEscape(source.RevisionID) + "/assets/content?path=" + url.QueryEscape(source.IconPath)
+	} else if source.PublicID != "" && source.HasVersionIcon {
+		item["iconUrl"] = catalogResourceAssetURL(source.PublicID, "icon", source.VersionPublicID)
+	}
+	if k := ingredientStorageKind(source.KindCode); k != "" {
+		visual := "chemical"
+		if k == "minecraft.fluid" {
+			visual = "fluid"
+		}
+		item["visualType"] = visual
+		item["ingredientKind"] = normalizeExportResourceKind(source.KindCode)
+	}
+}
+
 func recipeRenderResourceKey(recipe, slot, alternative map[string]any) exportResourceKey {
 	revisionID, _ := recipe["revisionId"].(string)
-	kind := firstCatalogString(alternative, slot, "ingredient_kind", "ingredient_type")
+	kind := firstCatalogString(alternative, nil, "ingredient_kind", "ingredient_type")
+	if kind == "" || kind == "custom" || kind == "unknown" {
+		kind = firstCatalogString(alternative, slot, "ingredient_type", "type", "ingredient_kind")
+	}
 	if authoritative, _ := recipe["_authoritative"].(bool); authoritative {
 		if canonicalKind, _ := alternative["kind"].(string); canonicalKind != "" {
 			kind = canonicalKind
@@ -510,7 +540,7 @@ func (s *Server) localizedEntityContent(ctx context.Context, entityID int64, pri
 
 func clearImportedResourcePresentation(item map[string]any) {
 	for _, key := range []string{
-		"entityId", "item", "resource_location", "canonicalId", "kindCode", "sourceRegistry", "sourceObjectId",
+		"resourcePublicId", "displayName", "name", "visualType", "ingredientKind", "entityId", "item", "resource_location", "canonicalId", "kindCode", "sourceRegistry", "sourceObjectId",
 		"publicId", "detailUrl", "names", "iconPath", "iconUrl", "iconURL", "previewPath", "previewUrl",
 		"revisionId", "modSiteId", "versionPublicId", "sourceRevisionId", "sourceModSiteId", "sourceVersionPublicId",
 	} {

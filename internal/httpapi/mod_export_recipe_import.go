@@ -915,7 +915,7 @@ func queueExportRecipeBindings(batch *modExportWriteBatch, resolver catalogResou
 			if amountErr != nil {
 				return fmt.Errorf("slot %s alternative %d: %w", binding.SlotID, alternativeIndex, amountErr)
 			}
-			ingredientType := strings.TrimSpace(exportString(alternative["type"]))
+			ingredientType := strings.TrimSpace(firstCatalogString(alternative, nil, "type", "ingredient_type", "ingredient_kind"))
 			ingredientKind := exportIngredientKind(ingredientType)
 			resourceID := strings.TrimSpace(exportString(alternative["item"]))
 			if resourceID == "" {

@@ -433,6 +433,10 @@ func (s *Server) catalogRecipeDetail(w http.ResponseWriter, r *http.Request) {
 	if bindingErr == nil && len(bindings) == 0 && observationID != "" {
 		bindings, bindingErr = s.catalogImportedRecipeBindingRows(r.Context(), observationID)
 	}
+	if bindingErr == nil {
+		primary, secondary := s.catalogRequestedLocales(r)
+		bindingErr = s.decorateIngredientBindings(r.Context(), bindings, defaultString(importRevisionID, "version:"+sourceVersionPublicID), primary, secondary)
+	}
 	if bindingErr != nil {
 		logCatalogEditorReadFailure("recipe bindings", bindingErr)
 		writeError(w, http.StatusInternalServerError, "failed to read recipe bindings")
@@ -926,6 +930,44 @@ func (s *Server) catalogImportedRecipeBindingRows(ctx context.Context, snapshotI
 		binding["candidates"] = append(candidates, candidate)
 	}
 	return result, rows.Err()
+}
+
+// Use the same visibility and kind constraints as the public renderer for
+// previously stored placeholder IDs. Never promote raw aliases on a read.
+func (s *Server) decorateIngredientBindings(ctx context.Context, bindings map[string]any, revision string, locales ...string) error {
+	var candidates []recipeCandidate
+	var keys []exportResourceKey
+	for _, value := range bindings {
+		b, _ := value.(map[string]any)
+		items, _ := b["candidates"].([]map[string]any)
+		for _, item := range items {
+			kind, _ := item["kindCode"].(string)
+			if ingredientStorageKind(kind) == "" {
+				continue
+			}
+			id := firstCatalogString(item, nil, "canonicalId", "rawResourceId")
+			key := exportResourceKey{revision, id, normalizeExportResourceKind(kind)}
+			candidates = append(candidates, recipeCandidate{key, item})
+			keys = append(keys, key)
+		}
+	}
+	sources, err := s.resolveExportResources(publicCatalogContext(ctx), keys)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
+		source, ok := sources[candidate.key]
+		if !ok {
+			continue
+		}
+		item := candidate.item
+		item["resourcePublicId"], item["kindCode"], item["canonicalId"] = source.PublicID, source.KindCode, source.ObjectID
+		item["unresolved"], item["rawResourceId"] = false, ""
+		item["detailUrl"], item["modSiteId"] = canonicalResourceDetailURL(source), source.ModSiteID
+		item["versionPublicId"], item["sourceRevisionId"], item["iconPath"] = source.VersionPublicID, source.RevisionID, source.IconPath
+		addRecipePresentation(item, source, locales...)
+	}
+	return nil
 }
 
 func catalogRecipeResourceIconURL(publicID, iconFileID, revisionID, iconPath string) string {

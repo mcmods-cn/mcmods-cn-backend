@@ -51,6 +51,7 @@ type exportResourceSource struct {
 	ObjectID        string
 	IconPath        string
 	PreviewPath     string
+	HasVersionIcon  bool
 	Names           map[string]string
 }
 
@@ -127,18 +128,20 @@ func (s *Server) resolveExportResourceNames(ctx context.Context, keys []exportRe
 			where resource.canonical_id=requested.resource_id
 		) candidate
 		where (requested.resource_kind='' or candidate.resource_kind=requested.resource_kind
+            or (requested.resource_kind='chemical' and candidate.kind_code in ('mekanism.gas','mekanism.infusion','mekanism.pigment','mekanism.slurry','mekanism.chemical'))
             or (requested.resource_kind in ('gas','infusion','pigment','slurry')
-                and candidate.kind_code='mekanism.'||requested.resource_kind))
+                and candidate.kind_code in ('mekanism.'||requested.resource_kind,'mekanism.chemical')))
 			and (candidate.revision_id=requested.preferred_revision_id
 				or candidate.public_source)
 		order by (candidate.revision_id=requested.preferred_revision_id) desc,
             (candidate.kind_code='mekanism.'||requested.resource_kind) desc,
+ (requested.resource_kind='chemical' and candidate.kind_code='mekanism.gas') desc,
 			(candidate.resource_kind=requested.resource_kind) desc,
 			(candidate.minecraft_version=requested.minecraft_version) desc,
 			(candidate.loader=requested.loader) desc,
 			(candidate.namespace=split_part(requested.resource_id,':',1)) desc,
 			case when requested.resource_kind='' or candidate.resource_kind=requested.resource_kind then 0 else 1 end,
-			candidate.source_time desc limit 1
+			candidate.source_time desc,candidate.entity_id limit 1
 	) source on true`, revisionIDs, resourceIDs, kinds, previewAll, previewAllowed, previewDenied, locales)
 	if err != nil {
 		return nil, err
@@ -204,17 +207,18 @@ func (s *Server) resolveManualModContentResources(ctx context.Context, keys []ex
 	)
 	select requested.preferred_revision_id,requested.resource_id,requested.resource_kind,
 		coalesce(source.public_id,''),coalesce(source.site_id,''),coalesce(source.version_public_id,''),
-		coalesce(source.kind_code,''),coalesce(source.object_id,''),case when $7::text[] is null then coalesce(source.names,'{}'::jsonb)
+		coalesce(source.kind_code,''),coalesce(source.object_id,''),coalesce(source.has_icon,false),case when $7::text[] is null then coalesce(source.names,'{}'::jsonb)
  else coalesce((select jsonb_object_agg(k,source.names->k) from unnest($7::text[]) k where source.names ? k),'{}'::jsonb) end
 	from requested left join lateral (
 		select entity.public_id,mod.slug site_id,version.public_id version_public_id,
 			resource.kind_code,resource.canonical_id object_id,
+            exists(select from oss_files file where file.id=detail.icon_file_id and `+trustedRasterFileSQL+`) has_icon,
 			coalesce((select jsonb_object_agg(localization.locale,localization.name)
 			 from mod_resource_version_detail_localizations localization
 			 where localization.resource_id=resource.entity_id and localization.version_id=version.id),'{}'::jsonb) names
 		from game_resources resource
-		join catalog_entities entity on entity.id=resource.entity_id and entity.status='active'
-		join resource_kinds kind on kind.code=resource.kind_code
+		join catalog_entities entity on entity.id=resource.entity_id and entity.status='active' and entity.archived_at is null
+        join resource_kinds kind on kind.code=resource.kind_code
 		join mod_resource_bindings binding on binding.resource_id=resource.entity_id
 		join mods mod on mod.id=binding.mod_id and (mod.review_status='approved'
 			or (mod.id=requested.preferred_mod_id and (
@@ -223,13 +227,15 @@ func (s *Server) resolveManualModContentResources(ctx context.Context, keys []ex
 		join mod_content_versions version on version.id=detail.version_id and version.status='active' and version.mod_id=binding.mod_id
 		where lower(resource.canonical_id)=lower(requested.resource_id)
 			and (requested.resource_kind='' or lower(kind.family)=lower(requested.resource_kind)
+                or (requested.resource_kind='chemical' and resource.kind_code in ('mekanism.gas','mekanism.infusion','mekanism.pigment','mekanism.slurry','mekanism.chemical'))
                 or (requested.resource_kind in ('gas','infusion','pigment','slurry')
-                    and resource.kind_code='mekanism.'||requested.resource_kind))
+                    and resource.kind_code in ('mekanism.'||requested.resource_kind,'mekanism.chemical')))
 		and (requested.target_id is null or version.id=requested.target_id or (mod.id<>requested.preferred_mod_id
  and version.minecraft_versions && coalesce(requested.minecraft_versions,array[requested.minecraft_version])
  and exists(select from unnest(version.loaders) l, unnest(coalesce(requested.loaders,array[requested.loader])) t where lower(l)=lower(t))))
  order by (version.id=requested.target_id) desc,(resource.kind_code='mekanism.'||requested.resource_kind) desc,
-            (lower(resource.kind_code)=lower('minecraft.'||requested.resource_kind)) desc,
+            (requested.resource_kind='chemical' and resource.kind_code='mekanism.gas') desc,
+ (lower(resource.kind_code)=lower('minecraft.'||requested.resource_kind)) desc,
 			version.updated_at desc,resource.entity_id limit 1
 	) source on true`, revisions, resourceIDs, kinds, previewAll, previewAllowed, previewDenied, locales)
 	if err != nil {
@@ -241,7 +247,7 @@ func (s *Server) resolveManualModContentResources(ctx context.Context, keys []ex
 		var source exportResourceSource
 		var names []byte
 		if err = rows.Scan(&key.RevisionID, &key.ResourceID, &key.Kind, &source.PublicID, &source.ModSiteID,
-			&source.VersionPublicID, &source.KindCode, &source.ObjectID, &names); err != nil {
+			&source.VersionPublicID, &source.KindCode, &source.ObjectID, &source.HasVersionIcon, &names); err != nil {
 			return nil, err
 		}
 		if err = decodeModExportJSON(names, &source.Names, "manual resource names "+key.ResourceID); err != nil || source.Names == nil {
@@ -276,12 +282,14 @@ func normalizeExportResourceKind(value string) string {
 		return "fluid"
 	case strings.Contains(value, "gas"):
 		return "gas"
-	case value == "mekanism_infuse_type", value == "infuse_type", strings.Contains(value, "infusion"):
+	case strings.Contains(value, "infuse"), strings.Contains(value, "infusion"):
 		return "infusion"
 	case strings.Contains(value, "pigment"):
 		return "pigment"
 	case strings.Contains(value, "slurry"):
 		return "slurry"
+	case value == "chemical", value == "chemicals", value == "chemical_stack", value == "mekanism_chemical", strings.HasSuffix(value, "chemicalstack"):
+		return "chemical"
 	case strings.Contains(value, "block"):
 		return "block"
 	case strings.Contains(value, "entity"):

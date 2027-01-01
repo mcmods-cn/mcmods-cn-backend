@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -372,7 +373,7 @@ func (s *Server) buildFavoriteModpackExportPreview(ctx context.Context, claims s
 	}
 	rows, err := snapshot.Query(ctx, `select item.id,
 		item.entity_type,item.entity_id,route.id,route.public_id,coalesce(`+favoriteTargetNameSQL+`,''),
-		coalesce(mods.review_status,coalesce(modpack.review_status,'')),coalesce(export_source.external_project_id,''),coalesce(mods.environment,'')
+		coalesce(mods.review_status,coalesce(modpack.review_status,'')),coalesce(nullif(btrim(mods.modrinth_project_id),''),btrim(export_source.external_project_id),''),coalesce(mods.environment,'')
 		from favorite_collection_items item
 		`+favoriteTargetJoinsSQL+`
 		left join project_external_sources export_source on export_source.project_route_id=route.id and export_source.source_type='modrinth'
@@ -398,7 +399,7 @@ func (s *Server) buildFavoriteModpackExportPreview(ctx context.Context, claims s
 		switch {
 		case entityType != "mod":
 			item.ResultType, item.ReasonCode = "skipped", exportReasonNotAMod
-		case status != "approved":
+		case status != "approved" || slices.Contains(s.cfg.LinkOnlyProjectIDs, publicID):
 			item.ResultType, item.ReasonCode = "skipped", exportReasonProjectHidden
 		case hasInt64Key(seen, internalID):
 			item.ResultType, item.ReasonCode = "skipped", exportReasonDuplicateProject
@@ -538,6 +539,9 @@ func favoriteExportHasPathConflict(items []favoriteModpackExportItem) bool {
 }
 
 func (s *Server) resolveFavoriteModrinthProjectFile(ctx context.Context, projectID, minecraftVersion, loader string, cfg modImportConfig) (providerProjectFile, string, string) {
+	if !modrinthCDNIdentitySegment.MatchString(projectID) {
+		return providerProjectFile{}, exportReasonNoModrinthSource, ""
+	}
 	files, err := s.cachedModrinthExportFiles(ctx, projectID, minecraftVersion, loader, cfg)
 	if errors.Is(err, errProviderResponseTooLarge) || errors.Is(err, errModrinthBulkLimit) {
 		return providerProjectFile{}, "PROJECT_FILE_LIMIT", "Too many matching files. Choose another game version or loader, or use the paginated project files."
@@ -552,7 +556,7 @@ func (s *Server) resolveFavoriteModrinthProjectFile(ctx context.Context, project
 	sort.SliceStable(candidates, func(i, j int) bool { return favoriteFilePreferred(candidates[i], candidates[j]) })
 	for _, file := range candidates {
 		_, pathErr := portableMRPackFilePathKey("mods/" + file.FileName)
-		if pathErr == nil && file.SHA1 != "" && file.SHA512 != "" && file.SizeBytes > 0 && verifiedModrinthDownloadURL(file.DirectURL, projectID, file.ProviderVersionID) {
+		if pathErr == nil && file.ProviderProjectID == projectID && file.SHA1 != "" && file.SHA512 != "" && file.SizeBytes > 0 && verifiedModrinthDownloadURL(file.DirectURL, projectID, file.ProviderVersionID) {
 			return file, "", ""
 		}
 	}

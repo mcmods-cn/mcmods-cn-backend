@@ -171,7 +171,40 @@ func catalogResourceRegistry(kind, observed string) string {
 	return observed
 }
 
+// Use the same stored identities for registry references, editor references
+// and JEI. Unified ChemicalStack was historically persisted as mekanism.gas.
+func ingredientStorageKind(value string) string {
+	// Do not collapse unrelated registries just because their name contains
+	// a substring such as "gas" or "fluid".
+	k := strings.ToLower(strings.TrimSpace(value))
+	if strings.HasSuffix(k, "stack") && (strings.HasPrefix(k, "mekanism.api.") || strings.HasPrefix(k, "net.minecraftforge.") || strings.HasPrefix(k, "net.neoforged.")) {
+		k = normalizeExportResourceKind(k)
+	}
+	for _, prefix := range []string{"minecraft:", "minecraft.", "forge:", "neoforge:", "mekanism:", "mekanism.", "mekanism_"} {
+		if rest, ok := strings.CutPrefix(k, prefix); ok {
+			k = rest
+			break
+		}
+	}
+	switch strings.TrimSuffix(k, "_stack") {
+	case "fluid", "fluids", "fluidstack":
+		return "minecraft.fluid"
+	case "chemical", "chemicals", "chemicalstack", "gas", "gasstack":
+		return "mekanism.gas"
+	case "infusion", "infuse_type", "infusionstack":
+		return "mekanism.infusion"
+	case "pigment":
+		return "mekanism.pigment"
+	case "slurry":
+		return "mekanism.slurry"
+	}
+	return ""
+}
+
 func resourceKindForRegistry(registry string) string {
+	if kind := ingredientStorageKind(registry); kind != "" {
+		return kind
+	}
 	normalized := strings.ToLower(strings.TrimSpace(registry))
 	// Tag exports use registry keys such as minecraft:item, while registry
 	// snapshots use their short names. They must resolve to the same identity.

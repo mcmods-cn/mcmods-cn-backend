@@ -16,6 +16,7 @@ type contentSectionMeta struct {
 	ID, VersionID                                                                                                                                 int64
 	PublicID, VersionPublicID, VersionLabel, TemplatePublicID, TemplateCode, TemplateKey, ParentID, SystemKey, DefaultLocale, DisplayMode, Status string
 	Builtin                                                                                                                                       bool
+	Depth                                                                                                                                         int
 	Ordinal                                                                                                                                       int
 	RevisionID                                                                                                                                    *string
 	Generation                                                                                                                                    int64
@@ -42,8 +43,11 @@ func (m *contentSectionMeta) targets(extra ...any) []any {
 	return append([]any{&m.ID, &m.VersionID, &m.PublicID, &m.VersionPublicID, &m.VersionLabel, &m.TemplatePublicID, &m.TemplateCode, &m.Builtin, &m.TemplateKey, &m.ParentID, &m.SystemKey, &m.DefaultLocale, &m.DisplayMode, &m.Ordinal, &m.Status, &m.RevisionID, &m.Generation, &m.Localizations}, extra...)
 }
 func (s *Server) readSectionMeta(ctx context.Context, modID int64, id string, root bool) (m contentSectionMeta, err error) {
-	err = s.db.QueryRow(ctx, "select "+contentSectionColumns+","+contentSectionNames+contentSectionFrom+`where section.mod_id=$1 and section.public_id=$2 and (not $3 or section.parent_id is null)
- and section.status='active' and version.status='active'`, modID, id, root).Scan(m.targets()...)
+	err = s.db.QueryRow(ctx, "select "+contentSectionColumns+","+contentSectionNames+`,(with recursive ancestors(id,parent_id) as (
+ select section.id,section.parent_id union select p.id,p.parent_id from mod_content_sections p
+ join ancestors a on a.parent_id=p.id where p.mod_id=section.mod_id and p.version_id=section.version_id
+ ) select count(*)-1 from ancestors)`+contentSectionFrom+`where section.mod_id=$1 and section.public_id=$2 and (not $3 or section.parent_id is null)
+ and section.status='active' and version.status='active'`, modID, id, root).Scan(m.targets(&m.Depth)...)
 	return
 }
 func (m contentSectionMeta) cursorRevision() string {
@@ -56,7 +60,7 @@ func (m contentSectionMeta) cursorRevision() string {
 func (m contentSectionMeta) response(count int, locales ...string) map[string]any {
 	locs, name := m.resolvedNames(locales)
 	return map[string]any{"code": m.TemplateCode, "displayName": name, "publicId": m.PublicID, "versionPublicId": m.VersionPublicID, "templatePublicId": m.TemplatePublicID,
-		"templateCode": m.TemplateCode, "templateBuiltin": m.Builtin, "templateI18nKey": m.TemplateKey, "parentPublicId": m.ParentID,
+		"templateCode": m.TemplateCode, "templateBuiltin": m.Builtin, "templateI18nKey": m.TemplateKey, "parentPublicId": m.ParentID, "parentId": m.ParentID, "depth": m.Depth,
 		"systemKey": m.SystemKey, "defaultLocale": m.DefaultLocale, "displayMode": m.DisplayMode, "ordinal": m.Ordinal, "status": m.Status,
 		"publishedRevisionId": m.RevisionID, "layoutGeneration": m.Generation, "localizations": locs, "resourceCount": count}
 }
@@ -88,7 +92,18 @@ func rollupSectionCounts(items []map[string]any) bool {
 			}
 		}
 	}
-	return len(leaves) == len(items)
+	if len(leaves) != len(items) {
+		return false
+	}
+	// Reverse the leaf order so every parent is known before its children.
+	for i := len(leaves) - 1; i >= 0; i-- {
+		item := byID[leaves[i]]
+		item["depth"] = 0
+		if parent := byID[item["parentPublicId"].(string)]; parent != nil {
+			item["depth"] = parent["depth"].(int) + 1
+		}
+	}
+	return true
 }
 
 func validSectionSearch(q string) bool {
@@ -169,6 +184,7 @@ func (s *Server) addCategoryPage(w http.ResponseWriter, r *http.Request, data ma
 			continue
 		}
 		last = modContentSectionPageCursor{Version: modContentSectionCursorVersion, Scope: scope, SortPath: path, ResourceID: child.ID}
+		child.Depth = m.Depth + len(path)/2 // each sort step stores (ordinal, internal ID)
 		item := child.response(count, locales...)
 		item["directCount"] = count
 		item["translationsComplete"] = id != ""
