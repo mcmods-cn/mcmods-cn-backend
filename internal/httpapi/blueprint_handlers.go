@@ -47,7 +47,7 @@ const blueprintGlobalActiveConversionCountSQL = `select count(*) from (
 const blueprintMaterialRevisionSQL = `select distinct on(revision.source_namespace) revision.source_namespace,revision.id::text
 	from catalog_import_revisions revision join mods public_source on public_source.id=revision.mod_id
 	where revision.source_namespace=any($1::text[]) and revision.is_active and revision.status in ('ready','partial')
-	and public_source.review_status='approved'
+	and public_source.review_status='approved' and revision.source_kind<>'iconexporter'
 	order by revision.source_namespace,coalesce(revision.activated_at,revision.created_at) desc,revision.id desc`
 
 func logBlueprintReadFailure(publicID, stage string, err error) {
@@ -609,7 +609,7 @@ func (s *Server) blueprintAssetRevisions(ctx context.Context, blueprintID int64)
  from namespaces n join catalog_import_revisions r on r.source_namespace=n.namespace
  join mods m on m.id=r.mod_id and m.review_status='approved'
  join mod_content_versions version on version.id=r.target_version_id and version.mod_id=m.id and version.status='active'
- where r.is_active and r.status in ('ready','partial')
+ where r.is_active and r.status in ('ready','partial') and r.source_kind<>'iconexporter'
  order by r.source_namespace,coalesce(r.activated_at,r.created_at) desc,r.id desc`, blueprintID)
 	if err != nil {
 		return nil, fmt.Errorf("query blueprint asset revisions: %w", err)

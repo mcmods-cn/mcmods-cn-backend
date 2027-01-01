@@ -47,6 +47,8 @@ func exportIngredientKind(ingredientType string) string {
 		return "mekanism_pigment"
 	case strings.Contains(value, ".slurry.") || strings.HasSuffix(value, "slurrystack"):
 		return "mekanism_slurry"
+	case normalizeExportResourceKind(value) == "chemical":
+		return "chemical"
 	case value == "":
 		return "unknown"
 	default:

@@ -199,7 +199,14 @@ func canEditReviewTarget(ctx context.Context, query databaseQuery, claims securi
 		}
 		return canEditReviewTarget(ctx, query, claims, targetType, targetInternalID, targetPublicID)
 	case "blueprint":
-		return claimsAllow(claims, "project.edit."+publicID) || claimsAllow(claims, "blueprint.review"), nil
+		// Blueprint authors can edit their own uploads without a project grant.
+		// The editor reads this lock before it can load the saved cover.
+		var ownerID int64
+		if err := query.QueryRow(ctx, `select owner_id from blueprints
+			where id=$1 and public_id=$2 and status<>'deleted'`, internalID, publicID).Scan(&ownerID); err != nil {
+			return false, err
+		}
+		return claims.Subject == ownerID || claimsAllow(claims, "project.edit."+publicID) || claimsAllow(claims, "blueprint.review"), nil
 	case "skin":
 		return claimsAllow(claims, "project.edit."+publicID) || claimsAllow(claims, "skin.review"), nil
 	default:

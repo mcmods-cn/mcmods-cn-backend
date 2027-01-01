@@ -80,6 +80,7 @@ type ContentClass uint8
 const (
 	ContentClassBody ContentClass = iota
 	ContentClassCreatorTeamRoleMetadata
+	ContentClassLayoutSettings
 )
 
 // ContentReservation lets a conditional writer release only its own duplicate

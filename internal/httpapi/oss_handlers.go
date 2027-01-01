@@ -83,6 +83,7 @@ type ossPresignRequest struct {
 }
 
 type ossDirectUploadRequest struct {
+	UploadTransport string `json:"uploadTransport,omitempty"`
 	OriginalName    string `json:"originalName"`
 	ContentType     string `json:"contentType"`
 	SizeBytes       int64  `json:"sizeBytes"`
@@ -159,7 +160,7 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "举报附件类型不支持或超过 25MB")
 		return
 	}
-	if (isModCatalog && req.SizeBytes > embeddedIconImportMaxBytes) || (isModExport && ext != ".zip") || (isModCatalog && ext != ".json") || (isProjectDownload && !projectFileExtensionAllowed(projectDownloadType, ext)) || (!isReportEvidence && !isModExport && !isModCatalog && !isProjectDownload && !allowedUploadExtension(ext, cfg.AllowedExtensions)) {
+	if (isModCatalog && req.SizeBytes > embeddedIconImportMaxBytes) || (isModExport && ext != ".zip") || (isModCatalog && ext != embeddedIconExtension(req.Source)) || (isProjectDownload && !projectFileExtensionAllowed(projectDownloadType, ext)) || (!isReportEvidence && !isModExport && !isModCatalog && !isProjectDownload && !allowedUploadExtension(ext, cfg.AllowedExtensions)) {
 		writeError(w, http.StatusBadRequest, "当前文件类型不允许上传")
 		return
 	}
@@ -193,6 +194,12 @@ func (s *Server) createOSSDirectUploadWithScope(w http.ResponseWriter, r *http.R
 			writeError(w, http.StatusForbidden, "没有权限上传该蓝图的封面")
 			return
 		}
+	}
+	canRelay := scope == "user" && validBlueprintRelayTarget(req.OriginalName, req.ContentType, source, blueprintUpload, req.SizeBytes) ||
+		isModCatalog && normalizeEmbeddedIconImportSource(source) == iconExporterImportSource
+	if req.UploadTransport != "" && (req.UploadTransport != "relay" || !canRelay) {
+		writeError(w, 400, "invalid upload transport")
+		return
 	}
 	if isModExport {
 		source = "mcmods_exporter"
@@ -1325,7 +1332,7 @@ func (s *Server) normalizeUploadCompletion(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "举报附件类型不支持或超过 25MB")
 		return req, false
 	}
-	if (isModCatalog && req.SizeBytes > embeddedIconImportMaxBytes) || (isModExport && ext != ".zip") || (isModCatalog && ext != ".json") || (isProjectDownload && !projectFileExtensionAllowed(projectDownloadType, ext)) || (!isReportEvidence && !isModExport && !isModCatalog && !isProjectDownload && !allowedUploadExtension(ext, cfg.AllowedExtensions)) {
+	if (isModCatalog && req.SizeBytes > embeddedIconImportMaxBytes) || (isModExport && ext != ".zip") || (isModCatalog && ext != embeddedIconExtension(req.Source)) || (isProjectDownload && !projectFileExtensionAllowed(projectDownloadType, ext)) || (!isReportEvidence && !isModExport && !isModCatalog && !isProjectDownload && !allowedUploadExtension(ext, cfg.AllowedExtensions)) {
 		writeError(w, http.StatusBadRequest, "当前文件类型不允许上传")
 		return req, false
 	}

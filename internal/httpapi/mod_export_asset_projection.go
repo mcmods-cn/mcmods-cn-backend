@@ -237,7 +237,13 @@ func exportModelJSONRule() *exportJSONRule {
 	exportFields(rule, "parent loader model render_type", exportResourceReferenceRule())
 	exportFields(rule, "ambientocclusion flip_v detectCullableFaces diffuseLighting automaticCulling shadeQuads", exportBoolRule())
 	// Forge composite models recursively use the same model contract.
-	rule.fields["children"] = exportMapRule(rule)
+	child := *rule
+	child.strings = true
+	child.validString = exportResourceReferenceRule().validString
+	rule.fields["children"] = exportMapRule(&child)
+	rule.fields["base"] = &child
+	rule.fields["perspectives"] = exportMapRule(&child)
+	exportFields(rule, "no_data emitting loader_model mtl_override", exportResourceReferenceRule())
 	return rule
 }
 
@@ -329,6 +335,15 @@ func projectExportWavefront(name string, data []byte, purpose exportAssetPurpose
 		if len(line) > 65536 || lineCount > 500000 || result.Len() > 16<<20 {
 			return nil, exportAssetRegistrationError(purpose, name)
 		}
+		// Forge material aliases (#side_glass etc.) refer to the enclosing
+		// model's texture dictionary, not a filesystem path or a comment.
+		if purpose == exportAssetMTL {
+			words := strings.Fields(line)
+			if len(words) == 2 && words[0] == "map_Kd" && strings.HasPrefix(words[1], "#") && exportResourceReferenceRule().validString(words[1]) {
+				result.WriteString("map_Kd " + words[1] + "\n")
+				continue
+			}
+		}
 		line, _, _ = strings.Cut(line, "#")
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
@@ -367,6 +382,11 @@ func projectExportWavefront(name string, data []byte, purpose exportAssetPurpose
 			}
 		} else {
 			switch command {
+			case "forge_TintIndex":
+				if len(fields) == 2 {
+					_, err := strconv.ParseInt(fields[1], 10, 32)
+					valid = err == nil
+				}
 			case "newmtl":
 				valid = len(fields) == 2 && exportWavefrontName(fields[1])
 			case "Ka", "Kd", "Ks", "Ke", "Tf", "Ns", "Ni", "d", "Tr", "illum":
@@ -377,7 +397,18 @@ func projectExportWavefront(name string, data []byte, purpose exportAssetPurpose
 				}
 			case "map_Kd", "map_Ka", "map_Ks", "map_Ke", "map_d", "bump", "map_Bump", "norm":
 				// Option-bearing material texture codecs require an explicit adapter.
-				valid = len(fields) == 2 && exportWavefrontReference(name, fields[1], ".png")
+				if len(fields) == 2 {
+					// Convert only same-namespace resource locations to relative
+					// references, then apply the normal Wavefront scope check.
+					if ns, local, ok := strings.Cut(fields[1], ":"); ok && ns == exportAssetNamespace(name) && exportResourceReferenceRule().validString(fields[1]) {
+						depth := strings.Count(path.Dir(name), "/") - 1
+						if depth > 0 {
+							local = strings.TrimPrefix(local, "textures/")
+							fields[1] = strings.Repeat("../", depth) + "textures/" + strings.TrimSuffix(local, ".png") + ".png"
+						}
+					}
+					valid = exportWavefrontReference(name, fields[1], ".png")
+				}
 			}
 		}
 		if !valid {

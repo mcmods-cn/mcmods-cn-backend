@@ -336,7 +336,7 @@ func TestFavoriteExportDependencyGraphStaysIndexedAtMillionRelationshipsIntegrat
 	if _, err = pool.Exec(ctx, `create temporary table public_routes(
 		id bigint primary key,public_id text not null,entity_type text not null,internal_id bigint not null);
 	create unique index idx_perf040_route_subject on public_routes(entity_type,internal_id);
-	create temporary table mods(id bigint primary key,primary_name text not null,review_status text not null,environment text not null default 'bothRequired');
+	create temporary table mods(id bigint primary key,modrinth_project_id text not null default '',primary_name text not null,review_status text not null,environment text not null default 'bothRequired');
 	create temporary table mod_relationships(
 		id bigint primary key,mod_id bigint not null,relation_type text not null,related_mod_id bigint,
 		group_id bigint,display_order integer not null);
@@ -346,7 +346,7 @@ func TestFavoriteExportDependencyGraphStaysIndexedAtMillionRelationshipsIntegrat
 	create temporary table project_external_sources(
 		project_route_id bigint not null,source_type text not null,external_project_id text not null);
 	create unique index idx_perf040_external_source on project_external_sources(project_route_id,source_type);
-	insert into mods select value,'Dependency '||value,'approved' from generate_series(1,1000000) value;
+	insert into mods(id,primary_name,review_status) select value,'Dependency '||value,'approved' from generate_series(1,1000000) value;
 	insert into public_routes select value,'route-'||value,'mod',value from generate_series(1,1000000) value;
 	insert into mod_relationships
 	select value,value,'dependency',case when value<1000 then value+1 else value end,null,0

@@ -1237,7 +1237,7 @@ func contentAction(action string) bool {
 }
 
 func duplicateFingerprintContent(input Evaluation) string {
-	if input.ContentClass == ContentClassCreatorTeamRoleMetadata {
+	if input.ContentClass == ContentClassCreatorTeamRoleMetadata || input.ContentClass == ContentClassLayoutSettings {
 		return ""
 	}
 	return input.Content

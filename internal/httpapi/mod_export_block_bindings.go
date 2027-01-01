@@ -88,7 +88,7 @@ func deriveModExportBlockBindings(files map[string]*zip.File, resolver catalogRe
 		if files[blockstate] == nil {
 			blockstate = ""
 		}
-		itemModel := exportItemModelPath(itemID)
+		itemModel := exportItemModelPath(defaultString(itemID, block.ID))
 		if files[itemModel] == nil {
 			itemModel = ""
 		}
@@ -201,7 +201,7 @@ func (index *exportResourcePathIndex) collect(revisionID, defaultNamespace strin
 		if strings.Contains(assetPath, "/models/") {
 			models[assetPath] = struct{}{}
 		}
-		if !strings.HasSuffix(strings.ToLower(assetPath), ".json") {
+		if ext := path.Ext(assetPath); ext != ".json" && ext != ".obj" && ext != ".mtl" {
 			continue
 		}
 		refs, ok := index.refs[assetPath]
@@ -242,16 +242,42 @@ func (index *exportResourcePathIndex) collect(revisionID, defaultNamespace strin
 }
 
 func (index *exportResourcePathIndex) record(name string, raw []byte) error {
+	seen := map[exportAssetReference]struct{}{}
 	var data any
-	if err := json.Unmarshal(raw, &data); err != nil {
+	if ext := path.Ext(name); ext == ".obj" || ext == ".mtl" {
+		// Both the importer and the repair path walk only registered projection
+		// output. Normalize relative references within the owning asset namespace.
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			texture := ext == ".mtl" && (strings.HasPrefix(fields[0], "map_") || fields[0] == "bump" || fields[0] == "norm")
+			suffix := ".mtl"
+			if texture {
+				suffix = ".png"
+			} else if fields[0] != "mtllib" {
+				continue
+			}
+			for _, file := range fields[1:] {
+				if exportWavefrontReference(name, file, suffix) {
+					seen[exportAssetReference{path.Join(path.Dir(name), file), texture}] = struct{}{}
+				}
+			}
+		}
+	} else if err := json.Unmarshal(raw, &data); err != nil {
 		return err
 	}
-	seen := map[exportAssetReference]struct{}{}
 	var walk func(any, string)
 	walk = func(v any, k string) {
 		switch x := v.(type) {
 		case map[string]any:
 			for key, value := range x {
+				if k == "children" || k == "perspectives" {
+					if _, ok := value.(string); ok {
+						key = "model"
+					}
+				}
 				if k == "textures" {
 					key = "texture"
 				}
@@ -262,7 +288,7 @@ func (index *exportResourcePathIndex) record(name string, raw []byte) error {
 				walk(item, k)
 			}
 		case string:
-			if k == "model" || k == "parent" || k == "texture" || k == "loader_model" {
+			if k == "model" || k == "parent" || k == "texture" || k == "loader_model" || k == "no_data" || k == "emitting" || k == "mtl_override" || k == "base" {
 				seen[exportAssetReference{value: x, texture: k == "texture"}] = struct{}{}
 			}
 		}
@@ -313,7 +339,11 @@ func persistModExportBlockBindings(ctx context.Context, tx pgx.Tx, bindings []mo
 
 func exportBlockstatePath(entry exportRegistryLinkEntry) string {
 	if entry.Namespace == "" || entry.Path == "" {
-		return ""
+		ns, local, ok := strings.Cut(entry.ID, ":")
+		if !ok || !validExportResourceID(entry.ID) {
+			return ""
+		}
+		entry.Namespace, entry.Path = ns, local
 	}
 	return "assets/" + strings.ToLower(entry.Namespace) + "/blockstates/" + entry.Path + ".json"
 }

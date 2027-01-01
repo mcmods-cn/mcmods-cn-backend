@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -211,6 +212,8 @@ func (s *Server) favoriteModpackExportDetail(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) downloadFavoriteModpackExport(w http.ResponseWriter, r *http.Request) {
+	w.Header().Add("Vary", "Accept")
+	w.Header().Set("Cache-Control", "private, no-store")
 	taskID := strings.ToLower(strings.TrimSpace(r.PathValue("taskId")))
 	var objectKey, name, minecraftVersion, loader, status string
 	var expires *time.Time
@@ -241,7 +244,73 @@ func (s *Server) downloadFavoriteModpackExport(w http.ResponseWriter, r *http.Re
 		return
 	}
 	filename := safeMRPackDownloadName(name, minecraftVersion, loader)
+	// A browser fetch cannot follow the storage redirect under the site's
+	// connect-src policy. Keep the signed redirect for navigation and older clients.
+	if r.Header.Get("Accept") == mrpackContentType {
+		s.serveFavoriteModpackArchive(w, r, taskID, objectKey, filename)
+		return
+	}
 	s.redirectOSSObjectAccess(w, r, objectKey, ossObjectAccessOptions{Expires: 10 * time.Minute, NotAfter: *expires, ContentDisposition: downloadContentDisposition(filename)})
+}
+
+const mrpackContentType = "application/x-modrinth-modpack+zip"
+
+func (s *Server) serveFavoriteModpackArchive(w http.ResponseWriter, r *http.Request, taskID, key, filename string) {
+	cfg, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+	if err != nil || !cfg.Enabled {
+		writeAPIError(w, http.StatusServiceUnavailable, "OSS_STORAGE_UNAVAILABLE", "storage unavailable", 15, nil)
+		return
+	}
+	var size int64
+	var digest string
+	// The worker publishes a small index ZIP. Bind the exact active receipt
+	// before reading it, then check it again after storage I/O without holding locks.
+	authorized := func() bool {
+		var currentSize int64
+		var currentDigest string
+		err := s.db.QueryRow(r.Context(), `select task.result_file_size,task.result_sha256
+			from favorite_modpack_export_tasks task join oss_files file on file.id=task.result_file_id
+			where task.public_id=$1 and task.owner_user_id=$2 and task.status='ready' and task.expires_at>now()
+			and file.object_key=$3 and file.bucket=$4 and file.api_endpoint=$5 and file.region=$6 and file.use_cname=$7
+			and file.status='active' and file.source='favorite_modpack_export' and file.scan_status='trusted_generated'
+			and file.uploader_id=task.owner_user_id and file.size_bytes=task.result_file_size
+			and file.stored_sha256=task.result_sha256 and file.sha256=task.result_sha256`,
+			taskID, currentClaims(r).Subject, key, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName).Scan(&currentSize, &currentDigest)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusInternalServerError, "failed to verify export download")
+			return false
+		}
+		if err != nil || currentSize <= 0 || currentSize > maxExportResponseBytes || len(currentDigest) != 64 ||
+			(size != 0 && (size != currentSize || digest != currentDigest)) {
+			writeAPIError(w, http.StatusGone, "MODPACK_EXPORT_DOWNLOAD_EXPIRED", "the temporary download is unavailable", 0, nil)
+			return false
+		}
+		size, digest = currentSize, currentDigest
+		return true
+	}
+	if !authorized() || !takeExportSlot(w, r, exportObjectSlots) {
+		return
+	}
+	defer func() { <-exportObjectSlots }()
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	body, err := openExportObject(ctx, cfg, key, s.cfg.ExportReadProtocol)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "failed to read export archive")
+		return
+	}
+	s.serveVerifiedExport(w, r, body, mrpackContentType, size, digest, func() bool {
+		current, err := s.ossConfigFromSettingsStrictWithQueryer(r.Context(), s.db)
+		if err != nil || !current.Enabled || current.revision != cfg.revision {
+			writeAPIError(w, http.StatusServiceUnavailable, "OSS_STORAGE_UNAVAILABLE", "storage unavailable", 15, nil)
+			return false
+		}
+		if !authorized() {
+			return false
+		}
+		w.Header().Set("Content-Disposition", downloadContentDisposition(filename))
+		return true
+	})
 }
 
 func safeMRPackDownloadName(name, minecraftVersion, loader string) string {

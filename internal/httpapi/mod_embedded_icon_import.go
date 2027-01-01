@@ -78,6 +78,8 @@ type embeddedIconImportBuild struct {
 
 func normalizeEmbeddedIconImportSource(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "iconexporter", "icon-exporter":
+		return iconExporterImportSource
 	case "iconrenderer", "icon-renderer":
 		return iconRendererImportSource
 	case "letmeseesee", "letmeseesee(yourcode)", "letmeseesee-yourcode", "yourcode":
@@ -91,6 +93,9 @@ func normalizeEmbeddedIconImportSource(value string) string {
 
 func embeddedIconImporterVersion(source string) string {
 	if source = normalizeEmbeddedIconImportSource(source); source != "" {
+		if source == iconExporterImportSource {
+			return iconExporterVersion
+		}
 		return source + "-json/v1"
 	}
 	return ""
@@ -98,6 +103,8 @@ func embeddedIconImporterVersion(source string) string {
 
 func embeddedIconSourceFromImporterVersion(version string) string {
 	switch strings.ToLower(strings.TrimSpace(version)) {
+	case iconExporterVersion:
+		return iconExporterImportSource
 	case iconRendererImportSource + "-json/v1":
 		return iconRendererImportSource
 	case letMeSeeSeeImportSource + "-json/v1":
@@ -160,7 +167,9 @@ func (s *Server) createEmbeddedIconImportJob(w http.ResponseWriter, r *http.Requ
 	var originalName, objectKey, digest, source, category string
 	var archiveFileID, size int64
 	err = tx.QueryRow(r.Context(), `select id,original_name,object_key,sha256,size_bytes,source,category
-		from oss_files where public_id=$1 and uploader_id=$2 and status='active' for update`, request.OSSFileID, claims.Subject).
+		from oss_files file where public_id=$1 and uploader_id=$2
+		and ($3<>'iconexporter' or (file.scan_status in ('pending','clean','trusted_generated') and `+ossCommittedSourceHashProofSQL+`))
+		and status='active' for update`, request.OSSFileID, claims.Subject, request.Source).
 		Scan(&archiveFileID, &originalName, &objectKey, &digest, &size, &source, &category)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusBadRequest, "catalog import file is unavailable")
@@ -172,7 +181,7 @@ func (s *Server) createEmbeddedIconImportJob(w http.ResponseWriter, r *http.Requ
 	}
 	expectedCategory := ossModImportCategory(identity.UniqueID, request.Source, "catalog")
 	if source != request.Source || category != expectedCategory ||
-		strings.ToLower(filepath.Ext(originalName)) != ".json" || size <= 0 || size > embeddedIconImportMaxBytes {
+		strings.ToLower(filepath.Ext(originalName)) != embeddedIconExtension(source) || size <= 0 || size > embeddedIconImportMaxBytes {
 		writeError(w, http.StatusBadRequest, "file does not match the selected catalog importer")
 		return
 	}
@@ -302,7 +311,12 @@ func (s *Server) runEmbeddedCatalog(ctx context.Context, jobID, runToken, source
 		return err
 	}
 	defer archive.close()
-	index, err := indexEmbeddedCatalog(ctx, archive.file, source)
+	var index *embeddedCatalogIndex
+	if source == iconExporterImportSource {
+		index, err = s.indexIconExporter(ctx, archive, modID, targetVersionID)
+	} else {
+		index, err = indexEmbeddedCatalog(ctx, archive.file, source)
+	}
 	if err != nil {
 		return err
 	}
@@ -410,6 +424,9 @@ func (s *Server) runEmbeddedCatalog(ctx context.Context, jobID, runToken, source
 		if err = s.runCatalogImportStagingTransaction(ctx, jobID, runToken, func(tx pgx.Tx) error {
 			if persistErr := persistExportPNGMedia(ctx, tx, media); persistErr != nil {
 				return persistErr
+			}
+			if source == iconExporterImportSource {
+				return stageIconExporterSnapshots(ctx, tx, resources)
 			}
 			return persistCatalogResources(ctx, tx, resources)
 		}); err != nil {
@@ -641,6 +658,10 @@ func decodeEmbeddedIconPNG(encoded string) (image.Image, error) {
 	if len(data) > maxEmbeddedIconEncodedBytes {
 		return nil, errors.New("icon exceeds size limit")
 	}
+	return decodeEmbeddedIconBytes(data)
+}
+
+func decodeEmbeddedIconBytes(data []byte) (image.Image, error) {
 	config, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || format != "png" {
 		return nil, errors.New("icon is not a valid PNG")

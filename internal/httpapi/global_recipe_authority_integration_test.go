@@ -193,7 +193,7 @@ func createGlobalRecipeAuthorityTestTables(t *testing.T, ctx context.Context, db
 		create temp table catalog_entities(id bigint primary key,public_id text not null,status text not null default 'placeholder',default_locale text not null default 'en-US',published_revision_id bigint,archived_at timestamptz);
 		create temp table content_revisions(id bigint primary key,public_id text not null);
 		create temp table catalog_import_revisions(
-			id text primary key,mod_id bigint not null,target_version_id bigint,package_id text not null,is_active boolean not null,status text not null,
+			id text primary key,mod_id bigint not null,target_version_id bigint,package_id text not null,is_active boolean not null,status text not null,source_kind text not null default 'mcmods_exporter',
 			activated_at timestamptz,created_at timestamptz not null);
 		create temp table recipe_types(entity_id bigint primary key,canonical_id text not null);
 		create temp table recipes(
@@ -201,7 +201,8 @@ func createGlobalRecipeAuthorityTestTables(t *testing.T, ctx context.Context, db
 			owner_mod_id bigint,identity_source text not null);
 		create temp table recipe_import_snapshots(
 			id text primary key,recipe_id bigint not null,revision_id text not null,source_recipe_id text not null,source_id_kind text not null,semantic_fingerprint text not null default '',binding_count int not null default 0);
-		create temp table recipe_layout_templates(
+		create temp table recipe_template_import_snapshots(id text primary key,revision_id text not null,background_path text,background_contains_ingredients boolean,coordinate_space text,image_pixels jsonb,content_rect jsonb);
+        create temp table recipe_layout_templates(
 			entity_id bigint primary key,recipe_type_id bigint not null,template_key text not null,canvas_width integer not null,
 			canvas_height integer not null,image_scale integer not null,background_file_id bigint,import_snapshot_id text);
 		create temp table recipe_template_slots(

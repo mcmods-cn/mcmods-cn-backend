@@ -36,16 +36,16 @@ func publishCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, revisionIDs []str
 	if _, err := lockImportedContentVersionTx(ctx, tx, versionID); err != nil {
 		return err
 	}
-	var incompatible, stale, partial bool
+	var incompatible, stale, partial, iconsOnly bool
 	if err := tx.QueryRow(ctx, `select coalesce(bool_or(v.status<>'active' or v.mod_id<>r.mod_id or
  `+importEnvironmentMismatchSQL("v.minecraft_versions", "v.loaders")+`),true),
  coalesce(bool_or((r.baseline_captured and r.previous_revision_id is distinct from a.id) or coalesce(a.revision_no>=r.revision_no,false)
  or exists(select from mod_identifiers i where lower(i.identifier)=lower(r.source_namespace) and i.mod_id<>r.mod_id)),false),
- coalesce(bool_or(r.status='partial'),true)
+ coalesce(bool_or(r.status='partial'),true),coalesce(bool_and(r.source_kind='iconexporter'),false)
  from catalog_import_revisions r join mod_content_versions v on v.id=r.target_version_id
  left join catalog_import_revisions a on a.target_version_id=r.target_version_id and a.mod_id=r.mod_id and a.source_kind=r.source_kind
  and a.source_namespace=r.source_namespace and a.is_active
- where r.id=any($1) and v.id=$2`, revisionIDs, versionID).Scan(&incompatible, &stale, &partial); err != nil {
+ where r.id=any($1) and v.id=$2`, revisionIDs, versionID).Scan(&incompatible, &stale, &partial, &iconsOnly); err != nil {
 		return err
 	}
 	if incompatible {
@@ -80,6 +80,9 @@ func publishCatalogRevisionsTx(ctx context.Context, tx pgx.Tx, revisionIDs []str
 	}
 	if len(revisionIDs) == 0 || tag.RowsAffected() != int64(len(revisionIDs)) {
 		return fmt.Errorf("expected %d publishable revisions, found %d", len(revisionIDs), tag.RowsAffected())
+	}
+	if iconsOnly {
+		return publishIconExporterTx(ctx, tx, revisionIDs, versionID, actorID)
 	}
 	if err := promoteImportResources(ctx, tx, revisionIDs); err != nil {
 		return err

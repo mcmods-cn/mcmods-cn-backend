@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -64,7 +65,7 @@ const favoriteExportDependencyGraphSQL = `with recursive reachable(node_ids,fron
 	where over_limit or cardinality(frontier)=0
 ), graph_nodes as (
 	select route.id route_id,route.public_id,mod.primary_name,mod.environment,
-		coalesce(external.external_project_id,'') modrinth_project_id,
+		coalesce(nullif(btrim(mod.modrinth_project_id),''),btrim(external.external_project_id),'') modrinth_project_id,
  exists(select from mod_relationships r join mod_relationship_groups g on g.id=r.group_id
  where r.mod_id=mod.id and r.relation_type='dependency' and btrim(g.mod_version)<>'') versioned
 	from completed
@@ -162,6 +163,9 @@ func (s *Server) loadFavoriteExportDependencyGraph(ctx context.Context, seedRout
 			nodeCount++
 			if nodeCount > maxFavoriteExportDependencyNodes {
 				return graph, fmt.Errorf("%w: more than %d nodes", errFavoriteExportDependencyLimit, maxFavoriteExportDependencyNodes)
+			}
+			if slices.Contains(s.cfg.LinkOnlyProjectIDs, node.PublicID) {
+				node.ModrinthProjectID = ""
 			}
 			graph.Nodes[node.RouteID] = node
 		case 1:

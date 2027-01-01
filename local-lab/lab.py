@@ -307,6 +307,14 @@ http {
       proxy_buffering off; proxy_cache off; gzip off; proxy_read_timeout 75s;
       proxy_pass http://api:8080; proxy_intercept_errors off; error_page 502 504 = @down;
     }
+    location ~ ^/api/v1/mods/[^/]+/catalog-imports/uploads/content$ {
+      client_max_body_size 128m; proxy_request_buffering off; proxy_next_upstream off; proxy_read_timeout 120s;
+      proxy_pass http://api:8080;
+    }
+    location = /api/v1/blueprints/uploads/content {
+      client_max_body_size 32m; proxy_request_buffering off; proxy_next_upstream off; proxy_read_timeout 120s;
+      proxy_pass http://api:8080;
+    }
     location ~ ^/(api/v1|api/yggdrasil)(/|$) {
       proxy_request_buffering on; proxy_next_upstream off; proxy_read_timeout 120s;
       proxy_pass http://api:8080; proxy_intercept_errors off; error_page 502 504 = @down;

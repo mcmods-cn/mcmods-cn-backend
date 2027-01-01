@@ -551,12 +551,19 @@ func (s *Server) modExportAssetContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { <-exportDocumentSlots }()
+	if strings.HasPrefix(assetPath, "compat/mekanism/") {
+		s.serveMekanismGeometry(w, r, revisionID, assetPath)
+		return
+	}
 	// Apply the limit in PostgreSQL before pgx allocates a result buffer.
 	var contentType string
 	var data []byte
 	err := s.db.QueryRow(r.Context(), `select mime,case when octet_length(payload)<=$3 then payload end from (
  select content_type mime,convert_to(coalesce(nullif(json_content::text,'null'),text_content,''),'UTF8') payload
  from catalog_import_text_assets where revision_id=$1 and asset_path=$2
+ union all select 'application/json',m.payload from block_entity_meshes m
+ where m.revision_id=$1 and exists(select from block_entity_model_variants v
+ where v.mesh_revision_id=m.revision_id and v.mesh_digest=m.digest and v.mesh_path=$2)
  union all select 'application/json',convert_to(p.capability_document,'UTF8') from catalog_import_revisions r join catalog_import_packages p on p.id=r.package_id
  where r.id=$1 and $2='compatibility/capabilities.json' and p.capability_document is not null
  union all select content_type,data from catalog_import_binary_assets where revision_id=$1 and asset_path=$2) asset`, revisionID, assetPath, maxExportResponseBytes).Scan(&contentType, &data)

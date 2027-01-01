@@ -167,5 +167,5 @@ func allocateImportRevisions(ctx context.Context, tx pgx.Tx, modID, version int6
 
 func checkCatalogLocation(ctx context.Context, q ossConfigQueryRower, cfg ossConfigPayload, id, owner int64, key string) error {
 	var ok bool
-	return q.QueryRow(ctx, `select true from oss_files file where id=$1 and uploader_id=$2 and ($3='' or object_key=$3) and bucket=$4 and api_endpoint=$5 and region=$6 and use_cname=$7 and status='active' and scan_status in ('pending','clean','trusted_generated') and source in ('mcmods_exporter','iconrenderer','letmeseesee','irr') and `+ossCommittedSourceHashProofSQL, id, owner, key, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName).Scan(&ok)
+	return q.QueryRow(ctx, `select true from oss_files file where id=$1 and uploader_id=$2 and ($3='' or object_key=$3) and bucket=$4 and api_endpoint=$5 and region=$6 and use_cname=$7 and status='active' and scan_status in ('pending','clean','trusted_generated') and source in ('mcmods_exporter','iconrenderer','letmeseesee','irr','iconexporter') and `+ossCommittedSourceHashProofSQL, id, owner, key, cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.UseCName).Scan(&ok)
 }

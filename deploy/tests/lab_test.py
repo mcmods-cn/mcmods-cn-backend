@@ -27,6 +27,13 @@ class Lab(unittest.TestCase):
         for directive in ["client_max_body_size 12m;", "location = /api/site-logo { client_max_body_size 8m;"]:
             self.assertIn(directive,production)
             self.assertIn(directive,lab.GATEWAY)
+        for route, limit in (("= /api/v1/blueprints/uploads/content", "32m"),
+                             ("~ ^/api/v1/mods/[^/]+/catalog-imports/uploads/content$", "128m")):
+            for gateway in (production, lab.GATEWAY):
+                location = gateway.split("location " + route + " {", 1)[1].split("}", 1)[0]
+                self.assertIn("client_max_body_size " + limit + ";", location)
+                self.assertIn("proxy_request_buffering off;", location)
+                self.assertIn("proxy_pass http://api:8080;", location)
         self.assertNotIn("1g",lab.GATEWAY.split("server_name objects.")[0].rsplit("server {",1)[0])
 
     def test_gateway_expect_continue_boundaries(self):

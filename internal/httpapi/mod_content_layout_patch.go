@@ -10,6 +10,18 @@ import (
 
 var errLayoutResourceLimit = errors.New("layout exceeds the 20000 active resource limit")
 
+const modContentLayoutPatchRoute = "PATCH /api/v1/mods/{siteId}/content-sections/{sectionId}/layout"
+
+// The reason for a reversible setting or placement change is audit metadata.
+// Category names/descriptions are user content and still use duplicate checks.
+func layoutSettingsOnly(body []byte) bool {
+	var patch modContentLayoutPatch
+	if json.Unmarshal(body, &patch) != nil || patch.DisplayMode == "" || len(patch.CategoryChanges) != 0 {
+		return false
+	}
+	return patch.Categories == nil || len(*patch.Categories) == 0
+}
+
 const maxModContentLayoutPatchResources = 1000
 
 type modContentLayoutPatch struct {

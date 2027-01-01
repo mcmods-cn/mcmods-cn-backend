@@ -11,7 +11,9 @@ func TestExportResourceResolutionRequiresRequestedKindBeforeRevisionPreferenceIn
 	if _, err := db.Exec(ctx, `create temp table catalog_import_revisions(
 		id text primary key,mod_id bigint not null,target_version_id bigint,minecraft_version text not null,loader text not null,
 		is_active boolean not null,status text not null,activated_at timestamptz,created_at timestamptz not null default now());
-		create temp table resource_kinds(code text primary key,family text not null);
+		create temp table catalog_import_media(revision_id text,asset_path text,oss_file_id bigint,media_kind text,sha256 text,byte_length bigint,content_type text);
+        create temp table oss_files(id bigint,source text,status text,scan_status text,raster_digest text,stored_sha256 text,sha256 text,size_bytes bigint,content_type text);
+        create temp table resource_kinds(code text primary key,family text not null);
 		create temp table catalog_entities(id bigint primary key,public_id text not null,status text not null default 'active',archived_at timestamptz);
 		create temp table game_resources(entity_id bigint primary key,kind_code text not null,canonical_id text not null,namespace text not null);
 		create temp table resource_import_snapshots(
@@ -21,7 +23,7 @@ func TestExportResourceResolutionRequiresRequestedKindBeforeRevisionPreferenceIn
 		create temp table mod_content_versions(id bigint primary key,mod_id bigint not null,public_id text not null,status text not null default 'active',updated_at timestamptz not null default now(),
 			minecraft_versions text[] not null default '{}', loaders text[] not null default '{}');
 		create temp table mod_resource_bindings(resource_id bigint not null,mod_id bigint not null);
-		create temp table mod_resource_version_details(resource_id bigint not null,version_id bigint not null,status text not null default 'active');
+		create temp table mod_resource_version_details(resource_id bigint not null,version_id bigint not null,icon_file_id bigint,status text not null default 'active');
 		create temp table mod_resource_version_detail_localizations(resource_id bigint not null,version_id bigint not null,locale text not null,name text not null);
 		insert into mods(id,slug) values(1,'preferred-mod'),(2,'correct-kind-mod');
 		insert into mod_content_versions(id,mod_id,public_id,minecraft_versions,loaders)

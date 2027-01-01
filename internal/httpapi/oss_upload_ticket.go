@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -40,7 +42,15 @@ func (s *Server) issueOSSUploadTicket(w http.ResponseWriter, r *http.Request, cl
 		response["blueprint"] = blueprintReceipt(blueprintPublicID, "uploading", "new")
 	}
 	uploadID := ""
-	if shouldUseOSSMultipart(req.SizeBytes) {
+	if req.UploadTransport == "relay" {
+		relayURL := "/api/v1/blueprints/uploads/content"
+		if strings.HasPrefix(scope, ossModCatalogScopePrefix) {
+			relayURL = "/api/v1/mods/" + url.PathEscape(r.PathValue("siteId")) + "/catalog-imports/uploads/content"
+		}
+		response["method"], response["url"] = "PUT", relayURL
+		response["headers"] = map[string]string{"Content-Type": "application/octet-stream", "X-Upload-Ticket": base64.RawURLEncoding.EncodeToString([]byte(objectKey))}
+		response["uploadTransport"] = "relay"
+	} else if shouldUseOSSMultipart(req.SizeBytes) {
 		multipart, err := s.initiateOSSMultipartUpload(r.Context(), client, cfg, objectKey, contentType, req.SHA256, req.SizeBytes, expires)
 		if err != nil {
 			if multipart.UploadID != "" {

@@ -198,7 +198,7 @@ func (s *Server) modContentSectionResources(w http.ResponseWriter, r *http.Reque
 		left join lateral (select snapshot.revision_id,snapshot.icon_path,snapshot.names,snapshot.data,snapshot.entry_type_code from resource_import_snapshots snapshot
 		 join catalog_import_revisions revision on revision.id=snapshot.revision_id
 		 where snapshot.resource_id=section_resource.resource_id and revision.target_version_id=$2 and `+publicImportRevisionSQL+`
-		 order by (snapshot.icon_path<>'') desc,revision.created_at desc limit 1) imported on true`+visibleSectionDefinitionJoin+`
+		 order by (revision.id=detail.import_revision_id) desc nulls last,(snapshot.icon_path<>'') desc,revision.created_at desc limit 1) imported on true`+visibleSectionDefinitionJoin+`
 		left join lateral (select jsonb_object_agg(localization.locale,localization.name) names
 		 from mod_resource_version_detail_localizations localization
 		 where detail.resource_id is not null and localization.resource_id=section_resource.resource_id and localization.version_id=$2
@@ -228,7 +228,11 @@ func (s *Server) modContentSectionResources(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusInternalServerError, "failed to decode content section resources")
 			return
 		}
-		resources = append(resources, map[string]any{"versionPublicId": meta.VersionPublicID, "resourcePublicId": resourcePublicID,
+		iconURL := ""
+		if iconFileID != "" || iconPath != "" {
+			iconURL = catalogResourceAssetURL(resourcePublicID, "icon-small", meta.VersionPublicID)
+		}
+		resources = append(resources, map[string]any{"versionPublicId": meta.VersionPublicID, "resourcePublicId": resourcePublicID, "iconUrl": iconURL,
 			"sectionPublicId": resourceSectionPublicID, "kindCode": kindCode, "canonicalId": canonicalID, "ordinal": resourceOrdinal, "revisionId": sourceRevisionID, "iconPath": iconPath,
 			"iconFileId": iconFileID, "similarGroupId": similarGroupID, "names": json.RawMessage(names), "hasDetailDescription": hasDetailDescription, "definition": json.RawMessage(definition)})
 		resourceCursors = append(resourceCursors, modContentSectionPageCursor{
