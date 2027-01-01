@@ -66,7 +66,7 @@ type Server struct {
 	logShareBodyReads              chan struct{}
 }
 
-const corsAllowedHeaders = "Authorization, Content-Type, Accept-Language, Idempotency-Key, X-Request-ID, X-Client-ID, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token, X-MCMods-Locale"
+const corsAllowedHeaders = "Authorization, Content-Type, Accept-Language, Idempotency-Key, X-Request-ID, X-Client-ID, X-Upload-Ticket, X-Anti-Abuse-Form, X-Anti-Abuse-Trap, X-Anti-Abuse-Challenge, X-MCMods-Bot-Token, X-MCMods-Locale"
 const corsExposedHeaders = "X-Request-ID, Retry-After, Link, X-Texture-Visibility, X-Has-More, X-Next-Cursor, X-Recipe-Layout-Version, " + backendResponseHeader + ", " + authStateHeader + ", " + permissionVersionHeader + ", " + rbacVersionHeader + ", " + projectACLVersionHeader
 
 // NewWorkerServices provides business operations without HTTP middleware,

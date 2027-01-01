@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -140,7 +141,8 @@ func TestWave1IconExporterJob(t *testing.T) {
 func TestWave1FavoriteBindings(t *testing.T) {
 	store := newTEST037Fixture(t)
 	f := test016FileFixture{test013Fixture: store.test013Fixture, server: store.server}
-	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "favorite.modpack_export")
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.editor], "favorite.modpack_export", "favorite.modpack_export.view_own")
+	grantTEST044Permissions(t, f.ctx, f.db, f.userIDs[f.otherEditor], "favorite.modpack_export.view_own")
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(r.URL.Path, "/")
 		if len(parts) != 4 || parts[1] != "project" || parts[3] != "version" {
@@ -197,6 +199,44 @@ func TestWave1FavoriteBindings(t *testing.T) {
 	if err = json.NewDecoder(r).Decode(&index); err != nil || len(index.Files) != 2 || index.Dependencies["minecraft"] != "1.21.1" || index.Dependencies["neoforge"] != "21.1.1" {
 		t.Fatalf("wrong modpack index, err=%v", err)
 	}
+	download := func(token string, want int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(f.ctx, http.MethodGet, f.origin.URL+"/api/v1/users/me/modpack-exports/"+task.TaskID+"/download", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Accept", "application/x-modrinth-modpack+zip")
+		req.Header.Set("Authorization", "Bearer "+token)
+		client := *f.origin.Client()
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want || resp.Header.Get("Location") != "" || resp.Header.Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("private download status=%d want=%d err=%v", resp.StatusCode, want, err)
+		}
+		if want == http.StatusOK && (!bytes.Equal(raw, data) || resp.Header.Get("Content-Type") != mrpackContentType ||
+			!strings.Contains(resp.Header.Get("Content-Disposition"), ".mrpack")) {
+			t.Fatal("API did not deliver the worker's archive")
+		}
+	}
+	download(f.editor, http.StatusOK)
+	download(f.otherEditor, http.StatusGone)
+	store.store.mu.Lock()
+	original := store.store.objects[key]
+	corrupt := original
+	corrupt.data = bytes.Repeat([]byte{0}, len(data))
+	store.store.objects[key] = corrupt
+	store.store.mu.Unlock()
+	download(f.editor, http.StatusBadGateway)
+	store.store.mu.Lock()
+	store.store.objects[key] = original
+	store.store.mu.Unlock()
+	f.execProject(t, "update favorite_modpack_export_tasks set expires_at=now() where public_id=$1", task.TaskID)
+	download(f.editor, http.StatusGone)
 }
 func TestWave1ExactRelease(t *testing.T) {
 	for _, loader := range []string{"NeoForge", "Forge", "Fabric"} {

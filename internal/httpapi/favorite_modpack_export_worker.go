@@ -542,7 +542,7 @@ func (worker *FavoriteModpackExportWorker) prepareExportArtifact(ctx context.Con
 			return 0, cfg, err
 		}
 	}
-	receipt, err := worker.server.storeGeneratedObject(ctx, client, cfg, prefix+randomObjectName()+".mrpack", name, "application/x-modrinth-modpack+zip", result.Data, owner, "favorite_modpack_export", nil)
+	receipt, err := worker.server.storeGeneratedObject(ctx, client, cfg, prefix+randomObjectName()+".mrpack", name, mrpackContentType, result.Data, owner, "favorite_modpack_export", nil)
 	return receipt.id, cfg, err
 }
 

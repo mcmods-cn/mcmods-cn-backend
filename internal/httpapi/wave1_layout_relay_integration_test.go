@@ -137,6 +137,9 @@ func TestWave1BlueprintAndCoverRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	cover := upload("cover.png", "image/png", "blueprint_cover:"+id, b.Bytes())
+	lock := "/api/v1/review-locks/blueprint/" + id
+	f.require(t, f.editor, http.MethodGet, lock, nil, http.StatusOK)
+	f.require(t, f.otherEditor, http.MethodGet, lock, nil, http.StatusForbidden)
 	var count int
 	if err = f.db.QueryRow(f.ctx, `select count(*) from oss_upload_byte_bindings b join oss_files f on f.id=b.file_id where b.status='committed' and f.public_id in ($1,$2)`, original["id"], cover["id"]).Scan(&count); err != nil || count != 2 || cover["blueprintId"] != id {
 		t.Fatalf("bindings %d err=%v", count, err)
